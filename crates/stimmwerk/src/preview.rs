@@ -5,15 +5,13 @@ use eframe::egui::{Pos2, Vec2, vec2};
 use egui_kittest::Harness;
 use egui_kittest::kittest::Queryable;
 use stimmwerk_dsp::calibration::{self, Hints, Report};
-use stimmwerk_dsp::{Calibration, Macros};
+use stimmwerk_dsp::{Calibration, Macros, Stage};
 use stimmwerk_engine::{InputDevice, MeterSnapshot, SAMPLE_RATE};
 
-use crate::app::{App, Status};
+use crate::app::{App, MIN_WINDOW_SIZE, Status, WINDOW_SIZE};
 use crate::config::Config;
 use crate::theme;
 use crate::wizard::Wizard;
-
-const WINDOW: [f32; 2] = [1120.0, 800.0];
 
 /// Something with the spectrum of a voice: harmonics of a low fundamental
 /// with two formants, falling off towards the top, over a little noise.
@@ -50,32 +48,52 @@ fn speaking(config: Config) -> App {
     app
 }
 
-/// Lets the displays settle on a plausible moment of speech.
-fn animate(harness: &mut Harness<'_, App>, steps: usize) {
+/// A plausible moment of speech.
+const SPEECH: MeterSnapshot = MeterSnapshot {
+    input_peak_db: -21.0,
+    input_rms_db: -31.0,
+    output_peak_db: -7.5,
+    output_rms_db: -18.5,
+    gate_db: 0.0,
+    compressor_db: 4.6,
+    deesser_db: 1.8,
+    limiter_db: 0.0,
+    voice: 0.96,
+    active: true,
+};
+
+/// Every stage hard at work, which makes for the longest numbers.
+const SHOUTING: MeterSnapshot = MeterSnapshot {
+    input_peak_db: -1.0,
+    input_rms_db: -9.0,
+    output_peak_db: -1.0,
+    output_rms_db: -8.0,
+    gate_db: 9.8,
+    compressor_db: 9.8,
+    deesser_db: 9.8,
+    limiter_db: 9.8,
+    voice: 1.0,
+    active: true,
+};
+
+/// Lets the displays settle on `moment`.
+fn animate(harness: &mut Harness<'_, App>, steps: usize, moment: &MeterSnapshot) {
     let signal = voice(8_192);
-    let snapshot = MeterSnapshot {
-        input_peak_db: -21.0,
-        input_rms_db: -31.0,
-        output_peak_db: -7.5,
-        output_rms_db: -18.5,
-        gate_db: 0.0,
-        compressor_db: 4.6,
-        deesser_db: 1.8,
-        limiter_db: 0.0,
-        voice: 0.96,
-        active: true,
-    };
     for _ in 0..steps {
         let app = harness.state_mut();
         app.spectrum.push(&signal);
-        app.feed_meters(&snapshot);
+        app.feed_meters(moment);
         harness.step();
     }
 }
 
 fn harness(app: App, render: bool) -> Harness<'static, App> {
+    sized_harness(app, render, WINDOW_SIZE)
+}
+
+fn sized_harness(app: App, render: bool, size: [f32; 2]) -> Harness<'static, App> {
     let builder = Harness::builder()
-        .with_size(vec2(WINDOW[0], WINDOW[1]))
+        .with_size(vec2(size[0], size[1]))
         .with_pixels_per_point(1.0)
         // The frame rate of the real window; it decides what still counts
         // as a double click.
@@ -116,6 +134,13 @@ fn views() -> Vec<(&'static str, App)> {
     let mut bypassed = speaking(Config::default());
     bypassed.bypass = true;
 
+    // Tuned for the shortest delay: the two stages that cost time are off,
+    // and so is one of the others.
+    let mut switched = speaking(Config::default());
+    for stage in [Stage::Denoise, Stage::Limiter, Stage::DeEsser] {
+        switched.config.toggle_stage(stage);
+    }
+
     let mut failed = App::preview(
         Config::default(),
         Status::Failed("PipeWire: connection refused".into()),
@@ -134,6 +159,7 @@ fn views() -> Vec<(&'static str, App)> {
         ("simple", simple),
         ("expert", expert),
         ("bypassed", bypassed),
+        ("stages-off", switched),
         ("failed", failed),
         ("wizard-intro", wizard(|_| {})),
         (
@@ -172,7 +198,7 @@ fn views() -> Vec<(&'static str, App)> {
 fn every_view_draws() {
     for (name, app) in views() {
         let mut harness = harness(app, false);
-        animate(&mut harness, 4);
+        animate(&mut harness, 4, &SPEECH);
         assert!(
             harness.state().config.input.is_some(),
             "{name}: drawing must not change the configuration"
@@ -180,7 +206,9 @@ fn every_view_draws() {
     }
 }
 
-/// Renders every view to `target/preview/NAME.png`. Needs a graphics
+/// Renders every view to `target/preview/NAME.png`, and the two main views
+/// once more as `NAME-small.png`: in the smallest window and with every
+/// stage working hard, which is when space is tightest. Needs a graphics
 /// adapter, so it only runs when asked for:
 /// `cargo test -p stimmwerk render_views -- --ignored`.
 #[test]
@@ -188,11 +216,17 @@ fn every_view_draws() {
 fn render_views() {
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/preview");
     std::fs::create_dir_all(&dir).unwrap();
-    for (name, app) in views() {
-        let mut harness = harness(app, true);
-        animate(&mut harness, 12);
+    let render = |name: String, app: App, size: [f32; 2], moment: &MeterSnapshot| {
+        let mut harness = sized_harness(app, true, size);
+        animate(&mut harness, 12, moment);
         let image = harness.render().unwrap();
         image.save(dir.join(format!("{name}.png"))).unwrap();
+    };
+    for (name, app) in views() {
+        render(name.to_owned(), app, WINDOW_SIZE, &SPEECH);
+    }
+    for (name, app) in views().into_iter().take(2) {
+        render(format!("{name}-small"), app, MIN_WINDOW_SIZE, &SHOUTING);
     }
 }
 
@@ -368,4 +402,102 @@ fn another_microphone_can_be_selected() {
     harness.get_by_label("Systemstandard").click();
     settle(&mut harness);
     assert_eq!(harness.state().config.input, None);
+}
+
+#[test]
+fn a_click_on_a_stage_switches_it() {
+    let mut harness = started();
+    let ms = |samples: usize| samples as f32 * 1000.0 / SAMPLE_RATE as f32;
+    assert_eq!(harness.state().latency_ms(), ms(960 + 119));
+
+    harness.get_by_label("Stufe Rauschfilter").click();
+    settle(&mut harness);
+    let app = harness.state();
+    assert!(!app.config.stages.denoise);
+    assert!(!app.config.effective_settings().denoise.enabled);
+    // Only the limiter's look-ahead is left.
+    assert_eq!(app.latency_ms(), ms(119));
+    // The control behind it stays where it was.
+    assert_eq!(app.config.macros, Macros::default());
+
+    harness.get_by_label("Stufe Limiter").click();
+    settle(&mut harness);
+    assert_eq!(harness.state().latency_ms(), 0.0);
+
+    harness.get_by_label("Stufe Rauschfilter").click();
+    harness.get_by_label("Stufe Limiter").click();
+    settle(&mut harness);
+    assert_eq!(
+        harness.state().config,
+        Config {
+            input: Some("scarlett".into()),
+            ..Config::default()
+        }
+    );
+}
+
+#[test]
+fn a_control_without_a_stage_cannot_be_turned() {
+    let mut harness = started();
+    harness.get_by_label("Stufe Kompressor").click();
+    settle(&mut harness);
+    let center = harness.get_by_label("Dichte").rect().center();
+    drag(&mut harness, center, vec2(0.0, -60.0));
+    assert_eq!(
+        harness.state().config.macros.density,
+        Macros::default().density
+    );
+
+    // The control for noise serves two stages and works while one is on.
+    harness.get_by_label("Stufe Rauschfilter").click();
+    settle(&mut harness);
+    let center = harness.get_by_label("Rauschen").rect().center();
+    drag(&mut harness, center, vec2(0.0, -34.0));
+    assert!(harness.state().config.macros.denoise > 0.6);
+    harness.get_by_label("Stufe Gate").click();
+    settle(&mut harness);
+    let before = harness.state().config.macros.denoise;
+    drag(&mut harness, center, vec2(0.0, 60.0));
+    assert_eq!(harness.state().config.macros.denoise, before);
+
+    // Switching the stage back on frees the control again.
+    harness.get_by_label("Stufe Kompressor").click();
+    settle(&mut harness);
+    let center = harness.get_by_label("Dichte").rect().center();
+    drag(&mut harness, center, vec2(0.0, -60.0));
+    assert!(harness.state().config.macros.density > 0.7);
+}
+
+#[test]
+fn a_stage_whose_control_is_at_zero_comes_back_on_a_click() {
+    let mut config = Config::default();
+    config.macros.deess = 0.0;
+    let mut harness = harness(speaking(config), false);
+    settle(&mut harness);
+    assert!(!harness.state().config.effective_settings().deesser.enabled);
+
+    harness.get_by_label("Stufe De-Esser").click();
+    settle(&mut harness);
+    let app = harness.state();
+    assert!(app.config.effective_settings().deesser.enabled);
+    assert_eq!(app.config.macros.deess, Macros::default().deess);
+}
+
+#[test]
+fn stages_switch_in_the_expert_view_too() {
+    let mut harness = started();
+    harness.get_by_label("Experte").click();
+    settle(&mut harness);
+
+    harness.get_by_label("Stufe Kompressor").click();
+    settle(&mut harness);
+    let app = harness.state();
+    assert!(!app.config.settings.compressor.enabled);
+    // The simple view keeps its own switches.
+    assert!(app.config.stages.compressor);
+
+    // The switch on the stage's own panel is the same switch.
+    harness.get_by_label("Kompressor").click();
+    settle(&mut harness);
+    assert!(harness.state().config.settings.compressor.enabled);
 }

@@ -17,6 +17,16 @@ pub struct LimiterSettings {
     pub release_ms: f32,
 }
 
+/// Length of the look-ahead window in samples.
+fn window(sample_rate: f32) -> usize {
+    ((LOOKAHEAD_S * sample_rate) as usize).max(2)
+}
+
+/// Delay of the stage in samples at the given sample rate.
+pub fn latency_samples(sample_rate: f32) -> usize {
+    window(sample_rate) - 1
+}
+
 impl Default for LimiterSettings {
     fn default() -> Self {
         Self {
@@ -55,7 +65,7 @@ pub struct Limiter {
 
 impl Limiter {
     pub fn new(sample_rate: f32, settings: &LimiterSettings) -> Self {
-        let window = ((LOOKAHEAD_S * sample_rate) as usize).max(2);
+        let window = window(sample_rate);
         let mut limiter = Self {
             sample_rate,
             settings: *settings,
@@ -85,10 +95,16 @@ impl Limiter {
         self.release = smoothing_coeff(settings.release_ms / 1000.0, self.sample_rate);
     }
 
-    /// Delay of the stage in samples. Constant, also while disabled, so that
-    /// switching the limiter does not shift the signal in time.
+    /// Delay of the stage in samples. While disabled it is a plain delay of
+    /// the same length; the chain takes it out of the path altogether.
     pub fn latency_samples(&self) -> usize {
         self.window - 1
+    }
+
+    /// After a pause, how many samples have to pass through before nothing
+    /// from before the pause is left in the delay line and the gain windows.
+    pub fn warmup_samples(&self) -> usize {
+        2 * self.window
     }
 
     /// Current gain reduction in dB (0 = none).

@@ -3,12 +3,12 @@
 use std::ops::RangeInclusive;
 
 use eframe::egui::{
-    self, Align, Align2, Color32, Layout, Pos2, Rect, RichText, Sense, Shape, Stroke, Ui, pos2,
-    vec2,
+    self, Align, Align2, Color32, CursorIcon, Layout, Pos2, Rect, RichText, Role, Sense, Shape,
+    Stroke, Ui, WidgetInfo, pos2, vec2,
 };
 use stimmwerk_dsp::calibration::{Error as CalibrationError, Report};
 use stimmwerk_dsp::eq::response_db;
-use stimmwerk_dsp::{Macros, Settings};
+use stimmwerk_dsp::{Macros, Settings, Stage};
 use stimmwerk_engine::SAMPLE_RATE;
 
 use crate::app::{App, GAP, Level, place};
@@ -289,81 +289,136 @@ fn smoothed(levels: &[f32; spectrum::POINTS]) -> [f32; spectrum::POINTS] {
 // --- Signal path ----------------------------------------------------------
 
 struct Chip {
+    stage: Stage,
     name: &'static str,
-    enabled: bool,
+    /// What the stage is for, in a sentence or two.
+    purpose: &'static str,
     value: String,
     /// How hard the stage works right now (0..1) and in which colour.
     activity: Option<(f32, Color32)>,
 }
 
+/// A gain reduction for the narrow space of a chip: one decimal while it
+/// is small, whole decibels from ten on.
 fn reduction_text(db: f32) -> String {
     if db < 0.05 {
         "0 dB".to_owned()
-    } else {
+    } else if db < 9.95 {
         format!("{MINUS}{} dB", widgets::number(db, 1))
+    } else {
+        format!("{MINUS}{} dB", widgets::number(db, 0))
     }
 }
 
-pub fn chain(app: &App, ui: &mut Ui, s: &Settings) {
+/// Delay a stage adds while it runs, in milliseconds.
+fn stage_delay_ms(stage: Stage) -> f32 {
+    stage.latency_samples(SAMPLE_RATE as f32) as f32 * 1000.0 / SAMPLE_RATE as f32
+}
+
+/// The stages in signal order. Each one shows what it does and what it
+/// costs in delay, and a click switches it on or off.
+pub fn chain(app: &mut App, ui: &mut Ui, s: &Settings) {
     let rect = ui.max_rect();
     widgets::card(ui, rect);
     let m = &app.meters;
     let chips = [
         Chip {
+            stage: Stage::Highpass,
             name: "Hochpass",
-            enabled: s.highpass.enabled,
+            purpose: "Entfernt Rumpeln und Trittschall unterhalb der Stimme.",
             value: format!("{:.0} Hz", s.highpass.freq_hz),
             activity: None,
         },
         Chip {
+            stage: Stage::Denoise,
             name: "Rauschfilter",
-            enabled: s.denoise.enabled,
-            value: format!("bis {MINUS}{:.0} dB", s.denoise.reduction_db),
+            purpose: "Nimmt Lüfter, Tastatur und Raumrauschen heraus. \
+                      Arbeitet dafür in Blöcken von 10 ms.",
+            value: format!("{MINUS}{:.0} dB", s.denoise.reduction_db),
             activity: None,
         },
         Chip {
+            stage: Stage::Gate,
             name: "Gate",
-            enabled: s.gate.enabled,
+            purpose: "Dreht das Mikrofon leiser, solange niemand spricht.",
             value: reduction_text(m.gate_db),
             activity: Some((m.gate_db / s.gate.range_db.max(1.0), theme::ACCENT)),
         },
         Chip {
+            stage: Stage::Compressor,
             name: "Kompressor",
-            enabled: s.compressor.enabled,
+            purpose: "Gleicht laute und leise Stellen einander an.",
             value: reduction_text(m.compressor_db),
             activity: Some((m.compressor_db / 12.0, theme::ACCENT)),
         },
         Chip {
+            stage: Stage::Eq,
             name: "Klang",
-            enabled: s.eq.enabled,
-            value: "4 Bänder".to_owned(),
+            purpose: "Vier Bänder für Mulm, Wärme, Präsenz und Luft.",
+            value: "EQ".to_owned(),
             activity: None,
         },
         Chip {
+            stage: Stage::DeEsser,
             name: "De-Esser",
-            enabled: s.deesser.enabled,
+            purpose: "Senkt die Höhen nur während scharfer S-Laute ab.",
             value: reduction_text(m.deesser_db),
             activity: Some((m.deesser_db / s.deesser.range_db.max(1.0), theme::ACCENT)),
         },
         Chip {
+            stage: Stage::Limiter,
             name: "Limiter",
-            enabled: s.limiter.enabled,
+            purpose: "Fängt Spitzen ab, damit nichts übersteuert. \
+                      Schaut dafür ein Stück voraus.",
             value: reduction_text(m.limiter_db),
             activity: Some((m.limiter_db / 6.0, theme::BAD)),
         },
     ];
 
     let inner = rect.shrink2(vec2(10.0, 9.0));
-    let arrow = 16.0;
+    let arrow = 14.0;
     let width = (inner.width() - arrow * (chips.len() - 1) as f32) / chips.len() as f32;
+    let mut clicked = None;
     for (index, chip) in chips.iter().enumerate() {
         let cell = Rect::from_min_size(
             pos2(inner.left() + (width + arrow) * index as f32, inner.top()),
             vec2(width, inner.height()),
         );
+        let on = s.stage_enabled(chip.stage);
+        let delay_ms = stage_delay_ms(chip.stage);
+
+        let response = ui
+            .allocate_rect(cell, Sense::click())
+            .on_hover_cursor(CursorIcon::PointingHand);
+        response.widget_info(|| {
+            WidgetInfo::selected(Role::Switch, true, on, format!("Stufe {}", chip.name))
+        });
+        if response.clicked() {
+            clicked = Some(chip.stage);
+        }
+        let hovered = response.hovered();
+        response.on_hover_text(format!(
+            "{}\n{}\nEin Klick schaltet die Stufe {}.",
+            chip.purpose,
+            if delay_ms > 0.0 {
+                format!(
+                    "Verzögert das Signal um {}.",
+                    widgets::milliseconds(delay_ms)
+                )
+            } else {
+                "Verzögert das Signal nicht.".to_owned()
+            },
+            if on { "aus" } else { "ein" },
+        ));
+
         let painter = ui.painter().with_clip_rect(cell);
-        painter.rect_filled(cell, 9.0, theme::WELL);
-        let (name_color, value_color) = if chip.enabled {
+        let (fill, track) = if hovered {
+            (theme::RAISED, theme::RAISED_HOVER)
+        } else {
+            (theme::WELL, theme::RAISED)
+        };
+        painter.rect_filled(cell, 9.0, fill);
+        let (name_color, value_color) = if on {
             (theme::TEXT, theme::TEXT_DIM)
         } else {
             (theme::TEXT_MUTED, theme::TEXT_MUTED)
@@ -375,24 +430,42 @@ pub fn chain(app: &App, ui: &mut Ui, s: &Settings) {
             theme::medium(12.5),
             name_color,
         );
+        // A lamp that is lit while the stage runs.
+        let lamp = pos2(cell.right() - 13.0, cell.top() + 16.0);
+        if on {
+            painter.circle_filled(lamp, 3.0, theme::ACCENT);
+        } else {
+            painter.circle_stroke(lamp, 2.6, Stroke::new(1.2, theme::TEXT_MUTED));
+        }
+
+        let second_row = cell.top() + 27.0;
         painter.text(
-            cell.left_bottom() + vec2(11.0, -8.0),
-            Align2::LEFT_BOTTOM,
-            if chip.enabled {
-                chip.value.as_str()
-            } else {
-                "aus"
-            },
+            pos2(cell.left() + 11.0, second_row),
+            Align2::LEFT_TOP,
+            if on { chip.value.as_str() } else { "aus" },
             theme::regular(11.5),
             value_color,
         );
-        if let (Some((amount, color)), true) = (chip.activity, chip.enabled) {
-            let bar = Rect::from_min_max(
-                pos2(cell.right() - 11.0 - width * 0.3, cell.bottom() - 17.0),
-                pos2(cell.right() - 11.0, cell.bottom() - 13.0),
+        if on {
+            // What the stage costs. A stage that is off costs nothing.
+            painter.text(
+                pos2(cell.right() - 10.0, second_row),
+                Align2::RIGHT_TOP,
+                widgets::milliseconds(delay_ms),
+                theme::regular(11.5),
+                if delay_ms > 0.0 {
+                    theme::WARN
+                } else {
+                    theme::TEXT_MUTED
+                },
             );
-            // On the dark chip the track needs to be lighter than a well.
-            ui.painter().rect_filled(bar, 2.0, theme::RAISED);
+        }
+        if let (Some((amount, color)), true) = (chip.activity, on) {
+            let bar = Rect::from_min_max(
+                pos2(cell.left() + 11.0, cell.bottom() - 9.0),
+                pos2(cell.right() - 11.0, cell.bottom() - 6.0),
+            );
+            painter.rect_filled(bar, 1.5, track);
             if amount > 0.005 {
                 let fill = Rect::from_min_size(
                     bar.min,
@@ -401,7 +474,7 @@ pub fn chain(app: &App, ui: &mut Ui, s: &Settings) {
                         bar.height(),
                     ),
                 );
-                ui.painter().rect_filled(fill, 2.0, color);
+                painter.rect_filled(fill, 1.5, color);
             }
         }
         if index + 1 < chips.len() {
@@ -413,6 +486,9 @@ pub fn chain(app: &App, ui: &mut Ui, s: &Settings) {
                 theme::TEXT_MUTED,
             );
         }
+    }
+    if let Some(stage) = clicked {
+        app.config.toggle_stage(stage);
     }
 }
 
@@ -456,6 +532,9 @@ fn tone_amount(value: f32) -> String {
 
 fn simple(app: &mut App, ui: &mut Ui, body: Rect) {
     let defaults = Macros::default();
+    // A control whose stages are all switched off has nothing to act on.
+    let stages = app.config.stages;
+    let cleaning = stages.denoise || stages.gate;
     let m = &mut app.config.macros;
     let groups: [(&str, [(&mut f32, Knob<'_>); 3]); 2] = [
         (
@@ -470,7 +549,7 @@ fn simple(app: &mut App, ui: &mut Ui, body: Rect) {
                         default: defaults.denoise,
                         bipolar: false,
                         format: percent,
-                        enabled: true,
+                        enabled: cleaning,
                     },
                 ),
                 (
@@ -482,7 +561,7 @@ fn simple(app: &mut App, ui: &mut Ui, body: Rect) {
                         default: defaults.deess,
                         bipolar: false,
                         format: percent,
-                        enabled: true,
+                        enabled: stages.deesser,
                     },
                 ),
                 (
@@ -494,7 +573,7 @@ fn simple(app: &mut App, ui: &mut Ui, body: Rect) {
                         default: defaults.density,
                         bipolar: false,
                         format: percent,
-                        enabled: true,
+                        enabled: stages.compressor,
                     },
                 ),
             ],
@@ -511,7 +590,7 @@ fn simple(app: &mut App, ui: &mut Ui, body: Rect) {
                         default: defaults.warmth,
                         bipolar: true,
                         format: tone_amount,
-                        enabled: true,
+                        enabled: stages.eq,
                     },
                 ),
                 (
@@ -523,7 +602,7 @@ fn simple(app: &mut App, ui: &mut Ui, body: Rect) {
                         default: defaults.presence,
                         bipolar: true,
                         format: tone_amount,
-                        enabled: true,
+                        enabled: stages.eq,
                     },
                 ),
                 (
@@ -535,7 +614,7 @@ fn simple(app: &mut App, ui: &mut Ui, body: Rect) {
                         default: defaults.air,
                         bipolar: true,
                         format: tone_amount,
-                        enabled: true,
+                        enabled: stages.eq,
                     },
                 ),
             ],
@@ -566,7 +645,13 @@ fn simple(app: &mut App, ui: &mut Ui, body: Rect) {
                 ),
                 widgets::KNOB_SIZE,
             );
-            widgets::knob(ui, rect, value, &knob);
+            let response = widgets::knob(ui, rect, value, &knob);
+            if !knob.enabled {
+                response.on_hover_text(
+                    "Ausgeschaltet. Ein Klick auf die Stufe in der Kette \
+                     darüber schaltet sie wieder ein.",
+                );
+            }
         }
     }
 }
@@ -630,7 +715,7 @@ impl Row<'_> {
     }
 }
 
-struct Stage<'a> {
+struct Section<'a> {
     title: &'a str,
     /// The switch of the stage, if it can be switched off.
     enabled: Option<&'a mut bool>,
@@ -640,7 +725,7 @@ struct Stage<'a> {
 const STAGE_HEADER: f32 = 40.0;
 const STAGE_PADDING: f32 = 14.0;
 
-impl Stage<'_> {
+impl Section<'_> {
     fn height(&self) -> f32 {
         STAGE_HEADER + self.rows.iter().map(Row::height).sum::<f32>() + 10.0
     }
@@ -701,9 +786,9 @@ fn expert(app: &mut App, ui: &mut Ui) {
     // set by default.
     let d = Macros::default().to_settings(&app.config.calibration);
     let s = &mut app.config.settings;
-    let columns: [Vec<Stage<'_>>; 3] = [
+    let columns: [Vec<Section<'_>>; 3] = [
         vec![
-            Stage {
+            Section {
                 title: "Pegel",
                 enabled: None,
                 rows: vec![
@@ -727,7 +812,7 @@ fn expert(app: &mut App, ui: &mut Ui) {
                     .signed(),
                 ],
             },
-            Stage {
+            Section {
                 title: "Hochpass",
                 enabled: Some(&mut s.highpass.enabled),
                 rows: vec![
@@ -742,7 +827,7 @@ fn expert(app: &mut App, ui: &mut Ui) {
                     .logarithmic(),
                 ],
             },
-            Stage {
+            Section {
                 title: "Rauschfilter",
                 enabled: Some(&mut s.denoise.enabled),
                 rows: vec![parameter(
@@ -754,7 +839,7 @@ fn expert(app: &mut App, ui: &mut Ui) {
                     0,
                 )],
             },
-            Stage {
+            Section {
                 title: "Gate",
                 enabled: Some(&mut s.gate.enabled),
                 rows: vec![
@@ -812,7 +897,7 @@ fn expert(app: &mut App, ui: &mut Ui) {
             },
         ],
         vec![
-            Stage {
+            Section {
                 title: "Kompressor",
                 enabled: Some(&mut s.compressor.enabled),
                 rows: vec![
@@ -868,7 +953,7 @@ fn expert(app: &mut App, ui: &mut Ui) {
                     ),
                 ],
             },
-            Stage {
+            Section {
                 title: "De-Esser",
                 enabled: Some(&mut s.deesser.enabled),
                 rows: vec![
@@ -907,7 +992,7 @@ fn expert(app: &mut App, ui: &mut Ui) {
                     ),
                 ],
             },
-            Stage {
+            Section {
                 title: "Limiter",
                 enabled: Some(&mut s.limiter.enabled),
                 rows: vec![
@@ -931,7 +1016,7 @@ fn expert(app: &mut App, ui: &mut Ui) {
                 ],
             },
         ],
-        vec![Stage {
+        vec![Section {
             title: "Klang",
             enabled: Some(&mut s.eq.enabled),
             rows: vec![
@@ -1029,7 +1114,7 @@ fn expert(app: &mut App, ui: &mut Ui) {
     let total = columns
         .iter()
         .map(|stages| {
-            stages.iter().map(Stage::height).sum::<f32>() + gap * (stages.len() - 1) as f32
+            stages.iter().map(Section::height).sum::<f32>() + gap * (stages.len() - 1) as f32
         })
         .fold(0.0_f32, f32::max);
 
@@ -1331,6 +1416,14 @@ fn hint(ui: &mut Ui, color: Color32, text: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reductions_stay_short() {
+        assert_eq!(reduction_text(0.0), "0 dB");
+        assert_eq!(reduction_text(4.56), format!("{MINUS}4,6 dB"));
+        assert_eq!(reduction_text(9.96), format!("{MINUS}10 dB"));
+        assert_eq!(reduction_text(18.2), format!("{MINUS}18 dB"));
+    }
 
     #[test]
     fn simple_controls_show_their_amount() {

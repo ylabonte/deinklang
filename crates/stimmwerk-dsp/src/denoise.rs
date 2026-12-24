@@ -18,6 +18,11 @@ const FRAME: usize = DenoiseState::FRAME_SIZE;
 /// overlap inside the network's synthesis window.
 pub const LATENCY_SAMPLES: usize = 2 * FRAME;
 
+/// After a pause, how many samples have to pass through before nothing from
+/// before the pause can be heard any more: the frames and the dry signal in
+/// this wrapper, and the network's overlap and pitch history (1728 samples).
+pub const WARMUP_SAMPLES: usize = 6 * FRAME;
+
 /// RNNoise expects samples scaled like 16-bit PCM.
 const PCM_SCALE: f32 = 32_768.0;
 

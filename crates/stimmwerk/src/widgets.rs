@@ -35,6 +35,17 @@ pub fn number(value: f32, decimals: usize) -> String {
     text.strip_prefix('+').map(str::to_owned).unwrap_or(text)
 }
 
+/// A delay for reading: whole milliseconds, one decimal below ten.
+pub fn milliseconds(ms: f32) -> String {
+    if ms < 0.05 {
+        "0 ms".to_owned()
+    } else if ms < 9.95 {
+        format!("{} ms", number(ms, 1))
+    } else {
+        format!("{} ms", number(ms, 0))
+    }
+}
+
 /// The background of a group of controls.
 pub fn card(ui: &Ui, rect: Rect) {
     ui.painter().rect(
@@ -551,6 +562,10 @@ mod tests {
         // No "minus zero" for values that round to nothing.
         assert_eq!(signed(-0.04, 1), "0,0");
         assert_eq!(number(12.0, 0), "12");
+        assert_eq!(milliseconds(0.0), "0 ms");
+        assert_eq!(milliseconds(2.479), "2,5 ms");
+        assert_eq!(milliseconds(20.0), "20 ms");
+        assert_eq!(milliseconds(22.479), "22 ms");
         assert_eq!(number(-12.5, 1), format!("{MINUS}12,5"));
     }
 }

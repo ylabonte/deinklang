@@ -22,10 +22,14 @@ pub const GAP: f32 = 14.0;
 const MARGIN: f32 = 16.0;
 const TOP_BAR_HEIGHT: f32 = 40.0;
 const METERS_WIDTH: f32 = 136.0;
-const CHAIN_HEIGHT: f32 = 64.0;
+const CHAIN_HEIGHT: f32 = 70.0;
 const SIMPLE_CONTROLS_HEIGHT: f32 = 230.0;
 const EXPERT_CONTROLS_HEIGHT: f32 = 372.0;
 /// Changes are written to disk once nothing has changed for this long.
+/// Size of the window when it opens, and the smallest it can be made.
+pub const WINDOW_SIZE: [f32; 2] = [1120.0, 800.0];
+pub const MIN_WINDOW_SIZE: [f32; 2] = [1060.0, 740.0];
+
 const SAVE_DELAY_S: f64 = 0.8;
 const FRAME_INTERVAL: Duration = Duration::from_millis(33);
 
@@ -212,9 +216,11 @@ impl App {
         }
     }
 
-    /// Delay the processing adds, in milliseconds.
-    pub fn latency_ms(&self) -> Option<f32> {
-        self.engine.as_ref().map(Engine::latency_ms)
+    /// Delay the processing adds with the stages that are switched on, in
+    /// milliseconds.
+    pub fn latency_ms(&self) -> f32 {
+        let rate = SAMPLE_RATE as f32;
+        self.config.effective_settings().latency_samples(rate) as f32 * 1000.0 / rate
     }
 
     pub fn refresh_devices(&mut self) {
@@ -459,10 +465,7 @@ impl App {
         let (color, text) = match self.status() {
             Status::Running => (
                 theme::GOOD,
-                match self.latency_ms() {
-                    Some(ms) => format!("Aktiv · {ms:.0} ms"),
-                    None => "Aktiv".to_owned(),
-                },
+                format!("Aktiv · {}", widgets::milliseconds(self.latency_ms())),
             ),
             Status::Connecting => (theme::WARN, "Verbinde …".to_owned()),
             Status::Failed(_) => (theme::BAD, "Fehler".to_owned()),
@@ -482,7 +485,8 @@ impl App {
         if matches!(self.status(), Status::Running) {
             response.on_hover_text(format!(
                 "Wähle im Voice-Chat „{VIRTUAL_MIC_NAME}“ als Mikrofon.\n\
-                 Die Zahl ist die Verzögerung durch die Bearbeitung."
+                 Die Zahl ist die Verzögerung durch die Bearbeitung; sie hängt \
+                 davon ab, welche Stufen der Kette eingeschaltet sind."
             ));
         }
     }
@@ -556,8 +560,8 @@ pub fn run(config: Config, config_path: Option<PathBuf>) -> Result<(), String> {
         viewport: egui::ViewportBuilder::default()
             .with_title("Stimmwerk")
             .with_app_id("stimmwerk")
-            .with_inner_size([1120.0, 800.0])
-            .with_min_inner_size([1000.0, 740.0]),
+            .with_inner_size(WINDOW_SIZE)
+            .with_min_inner_size(MIN_WINDOW_SIZE),
         ..Default::default()
     };
     eframe::run_native(

@@ -17,4 +17,4 @@ pub mod settings;
 pub mod util;
 
 pub use chain::{Meters, VoiceChain};
-pub use settings::{Calibration, Macros, Settings};
+pub use settings::{Calibration, Macros, Settings, Stage, Switches};

@@ -4,7 +4,7 @@
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
-use stimmwerk_dsp::{Calibration, Macros, Settings};
+use stimmwerk_dsp::{Calibration, Macros, Settings, Stage, Switches};
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -16,6 +16,8 @@ pub struct Config {
     pub expert: bool,
     pub calibration: Calibration,
     pub macros: Macros,
+    /// Which stages run in the simple view.
+    pub stages: Switches,
     /// The expert parameters. Only used while `expert` is set.
     pub settings: Settings,
 }
@@ -49,12 +51,46 @@ impl Config {
             .map_err(|e| format!("{}: {e}", path.display()))
     }
 
+    /// What the controls and switches of the simple view amount to.
+    fn simple_settings(&self) -> Settings {
+        let mut settings = self.macros.to_settings(&self.calibration);
+        self.stages.apply(&mut settings);
+        settings
+    }
+
     /// The parameters the chain should run with right now.
     pub fn effective_settings(&self) -> Settings {
         if self.expert {
             self.settings
         } else {
-            self.macros.to_settings(&self.calibration)
+            self.simple_settings()
+        }
+    }
+
+    /// Switches one stage of the chain on or off in the current view.
+    pub fn toggle_stage(&mut self, stage: Stage) {
+        let before = self.effective_settings();
+        let on = !before.stage_enabled(stage);
+        if self.expert {
+            self.settings.set_stage_enabled(stage, on);
+            return;
+        }
+        self.stages.set(stage, on);
+        if !on {
+            return;
+        }
+        // A control at zero would keep the stage off all the same.
+        let controls = self.macros;
+        self.macros.revive(stage);
+        if self.macros != controls {
+            // The control that came back may govern a second stage, but the
+            // click was meant for this one: the other stays as it was.
+            let after = self.simple_settings();
+            for other in Stage::ALL {
+                if other != stage && after.stage_enabled(other) && !before.stage_enabled(other) {
+                    self.stages.set(other, false);
+                }
+            }
         }
     }
 
@@ -63,7 +99,7 @@ impl Config {
     /// not change at the moment of switching.
     pub fn set_expert(&mut self, expert: bool) {
         if expert && !self.expert {
-            self.settings = self.macros.to_settings(&self.calibration);
+            self.settings = self.simple_settings();
         }
         self.expert = expert;
     }
@@ -142,6 +178,92 @@ mod tests {
         config.set_expert(false);
         assert_eq!(config.effective_settings(), simple);
         assert_eq!(config.settings.compressor.ratio, 8.0);
+    }
+
+    #[test]
+    fn stages_switch_in_the_simple_view() {
+        let mut config = Config::default();
+        let all_on = config.effective_settings();
+        assert_eq!(all_on.latency_samples(48_000.0), 960 + 119);
+
+        config.toggle_stage(Stage::Denoise);
+        let settings = config.effective_settings();
+        assert!(!settings.denoise.enabled);
+        assert_eq!(settings.latency_samples(48_000.0), 119);
+        // Nothing else changed, the controls included.
+        assert!(settings.gate.enabled);
+        assert_eq!(settings.gate, all_on.gate);
+        assert_eq!(config.macros, Macros::default());
+
+        config.toggle_stage(Stage::Denoise);
+        assert_eq!(config.effective_settings(), all_on);
+        assert_eq!(config.stages, Switches::default());
+    }
+
+    #[test]
+    fn switching_on_a_stage_whose_control_is_at_zero() {
+        let mut config = Config::default();
+        config.macros.denoise = 0.0;
+        config.macros.deess = 0.0;
+        let before = config.effective_settings();
+        assert!(!before.denoise.enabled && !before.gate.enabled && !before.deesser.enabled);
+
+        // The click has to do something: the control returns to its default.
+        config.toggle_stage(Stage::Gate);
+        let after = config.effective_settings();
+        assert!(after.gate.enabled);
+        assert_eq!(config.macros.denoise, Macros::default().denoise);
+        // The noise suppression hangs on the same control. It was off and
+        // was not clicked, so it stays off ...
+        assert!(!after.denoise.enabled);
+        // ... and so does a stage with a control of its own, without its
+        // switch being touched.
+        assert!(!after.deesser.enabled);
+        assert!(config.stages.deesser);
+
+        config.toggle_stage(Stage::Denoise);
+        assert!(config.effective_settings().denoise.enabled);
+        assert!(config.effective_settings().gate.enabled);
+    }
+
+    #[test]
+    fn stages_switch_in_the_expert_view() {
+        let mut config = Config::default();
+        config.toggle_stage(Stage::Compressor);
+        // The expert view starts from the simple one, switches included ...
+        config.set_expert(true);
+        assert!(!config.settings.compressor.enabled);
+        // ... and from there on switches its own parameters.
+        config.toggle_stage(Stage::Compressor);
+        config.toggle_stage(Stage::Limiter);
+        assert!(config.effective_settings().compressor.enabled);
+        assert!(!config.effective_settings().limiter.enabled);
+        assert!(!config.stages.compressor);
+        assert!(config.stages.limiter);
+
+        config.set_expert(false);
+        assert!(!config.effective_settings().compressor.enabled);
+        assert!(config.effective_settings().limiter.enabled);
+    }
+
+    #[test]
+    fn switches_are_stored_and_optional() {
+        let path = temporary_file("switches.toml");
+        let mut config = Config::default();
+        config.toggle_stage(Stage::Denoise);
+        config.save(&path).unwrap();
+        let loaded = Config::load(&path).unwrap();
+        assert_eq!(loaded, config);
+        assert!(!loaded.stages.denoise);
+
+        // A file from before there were switches: everything is on.
+        std::fs::write(&path, "[macros]\nwarmth = 0.4\n").unwrap();
+        assert_eq!(Config::load(&path).unwrap().stages, Switches::default());
+        // Naming one switch leaves the others on.
+        std::fs::write(&path, "[stages]\nlimiter = false\n").unwrap();
+        let stages = Config::load(&path).unwrap().stages;
+        assert!(!stages.limiter && stages.denoise);
+        std::fs::remove_file(&path).unwrap();
     }
 
     #[test]

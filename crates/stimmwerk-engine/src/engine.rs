@@ -109,13 +109,14 @@ pub struct Engine {
     shared: Arc<Shared>,
     input_tap: rtrb::Consumer<f32>,
     output_tap: rtrb::Consumer<f32>,
-    latency_samples: usize,
+    /// The parameters most recently handed over.
+    current: Settings,
 }
 
 impl Engine {
     pub fn start(config: EngineConfig) -> Result<Self, Error> {
         let chain = VoiceChain::new(SAMPLE_RATE as f32, &config.settings);
-        let latency_samples = chain.latency_samples();
+        let current = config.settings;
         let shared = Arc::new(Shared::default());
         let (settings, settings_consumer) = rtrb::RingBuffer::new(SETTINGS_QUEUE);
         let (input_producer, input_tap) = rtrb::RingBuffer::new(TAP_CAPACITY);
@@ -144,7 +145,7 @@ impl Engine {
             shared,
             input_tap,
             output_tap,
-            latency_samples,
+            current,
         })
     }
 
@@ -153,6 +154,7 @@ impl Engine {
         // Only if the audio thread is stuck can the queue be full; then the
         // newest settings wait here and go out with the next call.
         self.unsent = self.settings.push(*settings).err().map(|_| *settings);
+        self.current = *settings;
     }
 
     /// Call regularly (every frame of the user interface is fine): delivers
@@ -181,10 +183,11 @@ impl Engine {
         self.shared.snapshot()
     }
 
-    /// Delay the processing adds, in milliseconds (without the audio
-    /// system's own buffering).
+    /// Delay the processing adds with the current parameters, in
+    /// milliseconds (without the audio system's own buffering). Stages that
+    /// are switched off do not delay.
     pub fn latency_ms(&self) -> f32 {
-        self.latency_samples as f32 * 1000.0 / SAMPLE_RATE as f32
+        self.current.latency_samples(SAMPLE_RATE as f32) as f32 * 1000.0 / SAMPLE_RATE as f32
     }
 
     /// Moves everything captured since the last call to the end of `into`:
@@ -277,6 +280,17 @@ mod tests {
         h.settings.push(loud).unwrap();
         h.processor.process(&[0.0; 64], &mut [0.0; 64]);
         assert_eq!(h.processor.chain.settings().output_gain_db, 3.0);
+    }
+
+    #[test]
+    fn switching_a_stage_reaches_the_chain() {
+        let mut h = harness(&defaults());
+        assert_eq!(h.processor.chain.latency_samples(), 960 + 119);
+        let mut fast = defaults();
+        fast.denoise.enabled = false;
+        h.settings.push(fast).unwrap();
+        h.processor.process(&[0.0; 64], &mut [0.0; 64]);
+        assert_eq!(h.processor.chain.latency_samples(), 119);
     }
 
     #[test]

@@ -23,7 +23,8 @@ Working title; the interface is in German for now.
 
 Six rotary controls describe the result instead of the processing ("noise",
 "sibilants", "density", "warmth", "presence", "air") and set all of the above.
-The expert view shows every parameter. *Einmessen* (calibration) records the
+The expert view shows every parameter. The signal path between the two shows
+each stage at work and the delay it adds; a click switches a stage on or off. *Einmessen* (calibration) records the
 silent room and a few seconds of speech and derives the input gain and the
 gate threshold from them, so the controls behave the same whatever the
 microphone and the gain knob are set to.
@@ -86,9 +87,11 @@ graphics adapter.
 
 ## Good to know
 
-* The processing delays the signal by 22.5 ms (20 ms of that is the noise
-  suppression, which works on frames), plus one block of the audio system,
-  typically 5 ms.
+* With every stage on, the processing delays the signal by 22.5 ms: 20 ms
+  for the noise suppression, which works on frames, and 2.5 ms for the
+  limiter, which looks ahead. The other stages add nothing, and a stage that
+  is switched off costs nothing either, so switching those two off brings
+  the delay down to zero. The audio system adds one block, typically 5 ms.
 * The noise suppression expects 48 kHz; PipeWire converts if the interface
   runs at another rate.
 * Only one instance can run at a time.
