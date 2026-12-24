@@ -110,6 +110,14 @@ graphics adapter.
   allocates memory. That falls into the first quarter of a second, in which
   the output is still held silent.
 
+## Licence
+
+Stimmwerk is free software: you can redistribute it and modify it under the
+terms of the GNU General Public License as published by the Free Software
+Foundation, either version 3 of the License or, at your option, any later
+version. It comes without any warranty. The full text is in
+[LICENSE](LICENSE).
+
 ## Third-party material
 
 * [Inter](https://rsms.me/inter/) typeface, SIL Open Font License 1.1
