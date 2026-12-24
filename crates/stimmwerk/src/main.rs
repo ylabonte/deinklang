@@ -1,7 +1,15 @@
 //! Stimmwerk: makes a microphone sound good in voice chats.
 
+mod app;
 mod cli;
 mod config;
+mod panels;
+#[cfg(test)]
+mod preview;
+mod spectrum;
+mod theme;
+mod widgets;
+mod wizard;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -10,6 +18,8 @@ use config::Config;
 
 const USAGE: &str = "\
 Usage: stimmwerk [COMMAND]
+
+Without a command the window opens.
 
 Commands:
   devices                     List the microphones that can be used
@@ -74,6 +84,7 @@ fn run(arguments: Arguments) -> Result<(), String> {
         arguments.command.as_deref(),
         arguments.positional.as_slice(),
     ) {
+        (None, []) => app::run(config, path),
         (Some("devices"), []) => cli::devices(),
         (Some("headless"), []) => cli::headless(&config, arguments.seconds),
         (Some("process"), [input, output]) => {
@@ -93,7 +104,8 @@ fn main() -> ExitCode {
             }
         },
         Ok(None) => {
-            print!("{USAGE}");
+            // If nobody reads the help there is nothing to do about it.
+            let _ = std::io::Write::write_all(&mut std::io::stdout(), USAGE.as_bytes());
             ExitCode::SUCCESS
         }
         Err(message) => {

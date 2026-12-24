@@ -16,7 +16,8 @@
 //!   Result<Stream, Error>`: starts capturing from `config.input` and calls
 //!   `callback` on the realtime thread with mono blocks at
 //!   `config.sample_rate`. Whatever the callback writes is what the virtual
-//!   microphone delivers.
+//!   microphone delivers; other programs find it under
+//!   [`crate::VIRTUAL_MIC_ID`]. Fails if another instance already offers it.
 //! * `struct Stream`: keeps the audio running until it is dropped, and
 //!   reports with `fn state(&self) -> StreamState` how it is doing.
 
@@ -47,8 +48,6 @@ pub struct StreamConfig {
     pub input: Option<String>,
     /// Rate of the mono blocks handed to the callback.
     pub sample_rate: u32,
-    /// Identifier of the virtual microphone as other programs see it.
-    pub virtual_mic_id: String,
     /// Name of the virtual microphone as shown in other programs.
     pub virtual_mic_name: String,
 }

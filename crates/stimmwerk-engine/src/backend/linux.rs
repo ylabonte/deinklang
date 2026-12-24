@@ -7,6 +7,7 @@
 //! them from the same clock and no resampling is needed between them.
 
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
@@ -19,6 +20,7 @@ use pw::spa;
 use pw::stream::{StreamBox, StreamFlags};
 
 use super::{AudioCallback, Error, InputDevice, StreamConfig, StreamState};
+use crate::VIRTUAL_MIC_ID;
 
 const BYTES_PER_SAMPLE: usize = size_of::<f32>();
 /// Largest block handed to the callback at once.
@@ -33,9 +35,6 @@ const STALE_BLOCKS: usize = 3;
 const BLOCK_FRAMES: u32 = 256;
 /// How long to wait for the list of devices.
 const LIST_TIMEOUT: Duration = Duration::from_secs(2);
-/// Start of the group name shared by the nodes of one instance. It is also
-/// how the nodes of this program are told apart from real inputs.
-const GROUP_PREFIX: &str = "stimmwerk";
 
 impl From<pw::Error> for Error {
     fn from(error: pw::Error) -> Self {
@@ -80,6 +79,18 @@ fn set_state(state: &Mutex<StreamState>, new: StreamState) {
 }
 
 pub fn open(config: StreamConfig, callback: Box<dyn AudioCallback>) -> Result<Stream, Error> {
+    // A second instance would put a second virtual microphone of the same
+    // name next to the first. A node of this process does not count: a
+    // stream that was just closed may still be listed for a moment.
+    if sources()?
+        .iter()
+        .any(|node| node.name == VIRTUAL_MIC_ID && node.process != Some(std::process::id()))
+    {
+        return Err(Error::Backend(
+            "another instance of Stimmwerk is already running".into(),
+        ));
+    }
+
     let (stop, stop_receiver) = pw::channel::channel::<Stop>();
     let (ready, ready_receiver) = mpsc::channel::<Result<(), Error>>();
     let state = Arc::new(Mutex::new(StreamState::Connecting));
@@ -167,8 +178,11 @@ fn capture_process(stream: &pw::stream::Stream, capture: &mut Capture) {
         let frames = block.len() / BYTES_PER_SAMPLE;
         let input = &mut capture.input[..frames];
         let output = &mut capture.output[..frames];
-        for (sample, raw) in input.iter_mut().zip(block.chunks_exact(BYTES_PER_SAMPLE)) {
-            *sample = f32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
+        for (sample, raw) in input
+            .iter_mut()
+            .zip(block.as_chunks::<BYTES_PER_SAMPLE>().0)
+        {
+            *sample = f32::from_le_bytes(*raw);
         }
         capture.callback.process(input, output);
 
@@ -218,10 +232,10 @@ fn source_process(stream: &pw::stream::Stream, source: &mut Source) {
         bytes[..silence * BYTES_PER_SAMPLE].fill(0);
         if let Ok(chunk) = source.from_capture.read_chunk(ready) {
             let (first, second) = chunk.as_slices();
-            let target = bytes[silence * BYTES_PER_SAMPLE..frames * BYTES_PER_SAMPLE]
-                .chunks_exact_mut(BYTES_PER_SAMPLE);
-            for (raw, sample) in target.zip(first.iter().chain(second)) {
-                raw.copy_from_slice(&sample.to_le_bytes());
+            let (target, _) = bytes[silence * BYTES_PER_SAMPLE..frames * BYTES_PER_SAMPLE]
+                .as_chunks_mut::<BYTES_PER_SAMPLE>();
+            for (raw, sample) in target.iter_mut().zip(first.iter().chain(second)) {
+                *raw = sample.to_le_bytes();
             }
             chunk.commit_all();
         }
@@ -270,7 +284,7 @@ fn run(
     // The group makes the graph run both streams from the same clock; the
     // link group keeps the session manager from wiring the virtual
     // microphone into its own capture stream.
-    let group = format!("{GROUP_PREFIX}-{}", std::process::id());
+    let group = format!("{VIRTUAL_MIC_ID}-{}", std::process::id());
     let latency = format!("{BLOCK_FRAMES}/{}", config.sample_rate);
     let format = mono_format(config.sample_rate)?;
 
@@ -278,7 +292,7 @@ fn run(
         *pw::keys::MEDIA_TYPE => "Audio",
         *pw::keys::MEDIA_CATEGORY => "Capture",
         *pw::keys::MEDIA_ROLE => "Communication",
-        *pw::keys::NODE_NAME => format!("{}_capture", config.virtual_mic_id),
+        *pw::keys::NODE_NAME => format!("{VIRTUAL_MIC_ID}_capture"),
         *pw::keys::NODE_DESCRIPTION => format!("{} (Eingang)", config.virtual_mic_name),
         *pw::keys::NODE_GROUP => group.clone(),
         *pw::keys::NODE_LINK_GROUP => group.clone(),
@@ -323,7 +337,7 @@ fn run(
     let source_properties = properties! {
         *pw::keys::MEDIA_TYPE => "Audio",
         *pw::keys::MEDIA_CLASS => "Audio/Source",
-        *pw::keys::NODE_NAME => config.virtual_mic_id.clone(),
+        *pw::keys::NODE_NAME => VIRTUAL_MIC_ID,
         *pw::keys::NODE_DESCRIPTION => config.virtual_mic_name.clone(),
         *pw::keys::NODE_GROUP => group.clone(),
         *pw::keys::NODE_LINK_GROUP => group,
@@ -357,47 +371,61 @@ fn pod(bytes: &[u8]) -> Result<&spa::pod::Pod, Error> {
         .ok_or_else(|| Error::Backend("could not describe the audio format".into()))
 }
 
-pub fn inputs() -> Result<Vec<InputDevice>, Error> {
+/// What the registry knows about an audio source node.
+struct SourceNode {
+    name: String,
+    description: String,
+    /// Process that created the node, if PipeWire told.
+    process: Option<u32>,
+}
+
+/// Asks PipeWire for all audio sources, hardware and virtual.
+fn sources() -> Result<Vec<SourceNode>, Error> {
     pw::init();
     let mainloop = pw::main_loop::MainLoopRc::new(None)?;
     let context = pw::context::ContextRc::new(&mainloop, None)?;
     let core = context.connect_rc(None)?;
     let registry = core.get_registry()?;
 
-    let found = Rc::new(RefCell::new(Vec::new()));
+    // Nodes name the client that owns them, clients name their process.
+    let nodes = Rc::new(RefCell::new(Vec::new()));
+    let processes = Rc::new(RefCell::new(HashMap::new()));
     let _registry_listener = registry
         .add_listener_local()
         .global({
-            let found = found.clone();
+            let nodes = nodes.clone();
+            let processes = processes.clone();
             move |global| {
-                if global.type_ != pw::types::ObjectType::Node {
-                    return;
-                }
                 let Some(properties) = global.props else {
                     return;
                 };
-                let class = properties.get("media.class").unwrap_or_default();
-                if class != "Audio/Source" && class != "Audio/Source/Virtual" {
-                    return;
+                let number = |key: &str| properties.get(key).and_then(|v| v.parse::<u32>().ok());
+                match global.type_ {
+                    pw::types::ObjectType::Client => {
+                        if let Some(process) = number("pipewire.sec.pid") {
+                            processes.borrow_mut().insert(global.id, process);
+                        }
+                    }
+                    pw::types::ObjectType::Node => {
+                        let class = properties.get("media.class").unwrap_or_default();
+                        if class != "Audio/Source" && class != "Audio/Source/Virtual" {
+                            return;
+                        }
+                        let Some(name) = properties.get("node.name") else {
+                            return;
+                        };
+                        let description = properties
+                            .get("node.description")
+                            .or_else(|| properties.get("node.nick"))
+                            .unwrap_or(name);
+                        nodes.borrow_mut().push((
+                            name.to_owned(),
+                            description.to_owned(),
+                            number("client.id"),
+                        ));
+                    }
+                    _ => {}
                 }
-                // Nodes of this program (any instance) are not inputs.
-                if properties
-                    .get("node.link-group")
-                    .is_some_and(|group| group.starts_with(GROUP_PREFIX))
-                {
-                    return;
-                }
-                let Some(id) = properties.get("node.name") else {
-                    return;
-                };
-                let name = properties
-                    .get("node.description")
-                    .or_else(|| properties.get("node.nick"))
-                    .unwrap_or(id);
-                found.borrow_mut().push(InputDevice {
-                    id: id.to_owned(),
-                    name: name.to_owned(),
-                });
             }
         })
         .register();
@@ -432,7 +460,28 @@ pub fn inputs() -> Result<Vec<InputDevice>, Error> {
         return Err(Error::Backend("PipeWire did not answer in time".into()));
     }
 
-    let mut inputs = found.take();
-    inputs.sort_by(|a: &InputDevice, b| a.name.cmp(&b.name));
+    let processes = processes.take();
+    Ok(nodes
+        .take()
+        .into_iter()
+        .map(|(name, description, client)| SourceNode {
+            name,
+            description,
+            process: client.and_then(|client| processes.get(&client).copied()),
+        })
+        .collect())
+}
+
+pub fn inputs() -> Result<Vec<InputDevice>, Error> {
+    let mut inputs: Vec<InputDevice> = sources()?
+        .into_iter()
+        // The virtual microphone is not something to capture from.
+        .filter(|node| node.name != VIRTUAL_MIC_ID)
+        .map(|node| InputDevice {
+            id: node.name,
+            name: node.description,
+        })
+        .collect();
+    inputs.sort_by(|a, b| a.name.cmp(&b.name));
     Ok(inputs)
 }

@@ -6,7 +6,6 @@ publish.workspace = true
 
 [dependencies]
 nnnoiseless = { version = "0.5.2", default-features = false }
-rustfft = "6.4.1"
 serde = { version = "1.0.230", features = ["derive"] }
 
 [lints]

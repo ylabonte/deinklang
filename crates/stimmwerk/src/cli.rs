@@ -1,5 +1,6 @@
 //! The commands that work without a window.
 
+use std::io::Write;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -11,13 +12,22 @@ use crate::config::Config;
 /// Name of the virtual microphone as shown in other programs.
 pub const VIRTUAL_MIC_NAME: &str = "Stimmwerk Mikrofon";
 
+/// Prints a line. `false` means nobody is reading any more (the output was
+/// piped into something that has exited), which is a reason to stop quietly
+/// rather than an error.
+fn say(line: std::fmt::Arguments<'_>) -> bool {
+    writeln!(std::io::stdout(), "{line}").is_ok()
+}
+
 pub fn devices() -> Result<(), String> {
     let inputs = stimmwerk_engine::inputs().map_err(|e| e.to_string())?;
     if inputs.is_empty() {
-        println!("No microphones found.");
+        say(format_args!("No microphones found."));
     }
     for input in inputs {
-        println!("{}\n    {}", input.name, input.id);
+        if !say(format_args!("{}\n    {}", input.name, input.id)) {
+            break;
+        }
     }
     Ok(())
 }
@@ -31,11 +41,13 @@ pub fn headless(config: &Config, seconds: Option<u64>) -> Result<(), String> {
     })
     .map_err(|e| e.to_string())?;
 
-    println!(
+    if !say(format_args!(
         "Running. Select \"{VIRTUAL_MIC_NAME}\" as microphone in your voice chat. \
          Processing delay: {:.1} ms. Ctrl+C stops.",
         engine.latency_ms()
-    );
+    )) {
+        return Ok(());
+    }
     let started = Instant::now();
     let mut discard = Vec::new();
     loop {
@@ -51,8 +63,8 @@ pub fn headless(config: &Config, seconds: Option<u64>) -> Result<(), String> {
             return Err(message);
         }
         let m = engine.meters();
-        if m.active {
-            println!(
+        let heard = if m.active {
+            say(format_args!(
                 "in {:6.1} dBFS | out {:6.1} dBFS | gate {:4.1} | comp {:4.1} | de-ess {:4.1} | limit {:4.1} | voice {:3.0} %",
                 m.input_peak_db,
                 m.output_peak_db,
@@ -61,9 +73,12 @@ pub fn headless(config: &Config, seconds: Option<u64>) -> Result<(), String> {
                 m.deesser_db,
                 m.limiter_db,
                 m.voice * 100.0
-            );
+            ))
         } else {
-            println!("waiting for audio ...");
+            say(format_args!("waiting for audio ..."))
+        };
+        if !heard {
+            return Ok(());
         }
         if seconds.is_some_and(|s| started.elapsed() >= Duration::from_secs(s)) {
             return Ok(());

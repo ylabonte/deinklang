@@ -6,7 +6,9 @@ publish.workspace = true
 
 [dependencies]
 directories = "6.0.0"
+eframe = "0.38.1"
 hound = "3.5.1"
+rustfft = "6.4.1"
 serde = { version = "1.0.230", features = ["derive"] }
 stimmwerk-dsp = { version = "0.1.0", path = "../stimmwerk-dsp" }
 stimmwerk-engine = { version = "0.1.0", path = "../stimmwerk-engine" }
@@ -14,3 +16,6 @@ toml = "1.2.3"
 
 [lints]
 workspace = true
+
+[dev-dependencies]
+egui_kittest = { version = "0.38.1", features = ["wgpu", "snapshot"] }

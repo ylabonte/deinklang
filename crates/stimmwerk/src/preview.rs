@@ -1,0 +1,371 @@
+//! Runs the interface without a window, audio or disk: as a smoke test of
+//! every view, and to render pictures of them for looking at.
+
+use eframe::egui::{Pos2, Vec2, vec2};
+use egui_kittest::Harness;
+use egui_kittest::kittest::Queryable;
+use stimmwerk_dsp::calibration::{self, Hints, Report};
+use stimmwerk_dsp::{Calibration, Macros};
+use stimmwerk_engine::{InputDevice, MeterSnapshot, SAMPLE_RATE};
+
+use crate::app::{App, Status};
+use crate::config::Config;
+use crate::theme;
+use crate::wizard::Wizard;
+
+const WINDOW: [f32; 2] = [1120.0, 800.0];
+
+/// Something with the spectrum of a voice: harmonics of a low fundamental
+/// with two formants, falling off towards the top, over a little noise.
+fn voice(len: usize) -> Vec<f32> {
+    let mut noise = 12_345_u32;
+    (0..len)
+        .map(|n| {
+            let t = n as f32 / SAMPLE_RATE as f32;
+            let mut sample = 0.0;
+            for harmonic in 1..=70 {
+                let hz = 125.0 * harmonic as f32;
+                let formant = |center: f32, width: f32| (-((hz - center) / width).powi(2)).exp();
+                let level = 0.02 / harmonic as f32
+                    + 0.05 * formant(600.0, 250.0)
+                    + 0.02 * formant(2_600.0, 500.0);
+                sample += level * (std::f32::consts::TAU * hz * t).sin();
+            }
+            noise ^= noise << 13;
+            noise ^= noise >> 17;
+            noise ^= noise << 5;
+            sample + 0.0004 * (noise as f32 / u32::MAX as f32 - 0.5)
+        })
+        .collect()
+}
+
+/// An app that looks as if someone were speaking into a Scarlett.
+fn speaking(config: Config) -> App {
+    let mut app = App::preview(config, Status::Running);
+    app.devices = vec![InputDevice {
+        id: "scarlett".into(),
+        name: "Scarlett 2i2 3rd Gen Input 1 Mic/Inst/Line".into(),
+    }];
+    app.config.input = Some("scarlett".into());
+    app
+}
+
+/// Lets the displays settle on a plausible moment of speech.
+fn animate(harness: &mut Harness<'_, App>, steps: usize) {
+    let signal = voice(8_192);
+    let snapshot = MeterSnapshot {
+        input_peak_db: -21.0,
+        input_rms_db: -31.0,
+        output_peak_db: -7.5,
+        output_rms_db: -18.5,
+        gate_db: 0.0,
+        compressor_db: 4.6,
+        deesser_db: 1.8,
+        limiter_db: 0.0,
+        voice: 0.96,
+        active: true,
+    };
+    for _ in 0..steps {
+        let app = harness.state_mut();
+        app.spectrum.push(&signal);
+        app.feed_meters(&snapshot);
+        harness.step();
+    }
+}
+
+fn harness(app: App, render: bool) -> Harness<'static, App> {
+    let builder = Harness::builder()
+        .with_size(vec2(WINDOW[0], WINDOW[1]))
+        .with_pixels_per_point(1.0)
+        // The frame rate of the real window; it decides what still counts
+        // as a double click.
+        .with_step_dt(1.0 / 30.0)
+        .with_context_setup(theme::install);
+    let builder = if render { builder.wgpu() } else { builder };
+    builder.build_ui_state(|ui, app: &mut App| app.draw(ui), app)
+}
+
+fn report(hints: Hints) -> Report {
+    Report {
+        noise_floor_db: -63.0,
+        speech_level_db: -33.4,
+        speech_peak_db: -18.0,
+        hints,
+        calibration: Calibration {
+            input_gain_db: 9.4,
+            noise_floor_db: -63.0,
+        },
+    }
+}
+
+/// Every view the interface has, by name.
+fn views() -> Vec<(&'static str, App)> {
+    let simple = speaking(Config::default());
+
+    let mut expert = speaking(Config {
+        macros: Macros {
+            warmth: 0.3,
+            presence: 0.5,
+            air: 0.4,
+            ..Macros::default()
+        },
+        ..Config::default()
+    });
+    expert.config.set_expert(true);
+
+    let mut bypassed = speaking(Config::default());
+    bypassed.bypass = true;
+
+    let mut failed = App::preview(
+        Config::default(),
+        Status::Failed("PipeWire: connection refused".into()),
+    );
+    failed.config.input = Some("alsa_input.gone".into());
+
+    let wizard = |prepare: fn(&mut Wizard)| {
+        let mut app = speaking(Config::default());
+        let mut wizard = Wizard::new(SAMPLE_RATE as f32);
+        prepare(&mut wizard);
+        app.wizard = Some(wizard);
+        app
+    };
+
+    vec![
+        ("simple", simple),
+        ("expert", expert),
+        ("bypassed", bypassed),
+        ("failed", failed),
+        ("wizard-intro", wizard(|_| {})),
+        (
+            "wizard-silence",
+            wizard(|w| {
+                w.start();
+                w.feed(&vec![0.0; 60_000]);
+            }),
+        ),
+        (
+            "wizard-speech",
+            wizard(|w| {
+                w.start();
+                w.feed(&vec![0.0; 144_000 + 150_000]);
+            }),
+        ),
+        (
+            "wizard-result",
+            wizard(|w| {
+                w.finish_with(Ok(report(Hints {
+                    too_quiet: true,
+                    ..Hints::default()
+                })));
+            }),
+        ),
+        (
+            "wizard-failed",
+            wizard(|w| w.finish_with(Err(calibration::Error::NoSpeech))),
+        ),
+    ]
+}
+
+/// Draws every view a few frames long; a panic anywhere in the interface
+/// code fails this.
+#[test]
+fn every_view_draws() {
+    for (name, app) in views() {
+        let mut harness = harness(app, false);
+        animate(&mut harness, 4);
+        assert!(
+            harness.state().config.input.is_some(),
+            "{name}: drawing must not change the configuration"
+        );
+    }
+}
+
+/// Renders every view to `target/preview/NAME.png`. Needs a graphics
+/// adapter, so it only runs when asked for:
+/// `cargo test -p stimmwerk render_views -- --ignored`.
+#[test]
+#[ignore = "needs a graphics adapter"]
+fn render_views() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/preview");
+    std::fs::create_dir_all(&dir).unwrap();
+    for (name, app) in views() {
+        let mut harness = harness(app, true);
+        animate(&mut harness, 12);
+        let image = harness.render().unwrap();
+        image.save(dir.join(format!("{name}.png"))).unwrap();
+    }
+}
+
+/// A few frames, so that what a click changed has been drawn again.
+fn settle(harness: &mut Harness<'_, App>) {
+    for _ in 0..3 {
+        harness.step();
+    }
+}
+
+/// Presses at `from`, moves by `by` in a few steps like a hand would, and
+/// lets go.
+fn drag(harness: &mut Harness<'_, App>, from: Pos2, by: Vec2) {
+    harness.hover_at(from);
+    harness.step();
+    harness.drag_at(from);
+    harness.step();
+    for step in 1..=5 {
+        harness.hover_at(from + by * (step as f32 / 5.0));
+        harness.step();
+    }
+    harness.drop_at(from + by);
+    settle(harness);
+}
+
+fn started() -> Harness<'static, App> {
+    let mut harness = harness(speaking(Config::default()), false);
+    settle(&mut harness);
+    harness
+}
+
+#[test]
+fn tabs_switch_between_simple_and_expert() {
+    let mut harness = started();
+    assert!(harness.query_by_label("Kompressor Schwelle").is_none());
+
+    harness.get_by_label("Experte").click();
+    settle(&mut harness);
+    assert!(harness.state().config.expert);
+    // The expert view starts from what the simple controls had set.
+    assert_eq!(
+        harness.state().config.settings,
+        Macros::default().to_settings(&Calibration::default())
+    );
+    assert!(harness.query_by_label("Kompressor Schwelle").is_some());
+    assert!(harness.query_by_label("Rauschen").is_none());
+
+    harness.get_by_label("Einfach").click();
+    settle(&mut harness);
+    assert!(!harness.state().config.expert);
+    assert!(harness.query_by_label("Rauschen").is_some());
+}
+
+#[test]
+fn a_knob_turns_when_dragged_and_resets_on_double_click() {
+    let mut harness = started();
+    let center = harness.get_by_label("Rauschen").rect().center();
+    // 170 pixels are the whole range; upwards is more.
+    drag(&mut harness, center, vec2(0.0, -51.0));
+    let value = harness.state().config.macros.denoise;
+    assert!((value - 0.8).abs() < 0.05, "{value}");
+    // The other controls stay where they are.
+    assert_eq!(harness.state().config.macros.deess, Macros::default().deess);
+
+    // Two clicks in quick succession.
+    harness.get_by_label("Rauschen").click();
+    harness.step();
+    harness.get_by_label("Rauschen").click();
+    settle(&mut harness);
+    assert_eq!(
+        harness.state().config.macros.denoise,
+        Macros::default().denoise
+    );
+}
+
+#[test]
+fn a_tone_knob_goes_both_ways() {
+    let mut harness = started();
+    let center = harness.get_by_label("Wärme").rect().center();
+    drag(&mut harness, center, vec2(0.0, 40.0));
+    assert!(harness.state().config.macros.warmth < -0.3);
+    // Dragging far beyond the end stops at the end.
+    drag(&mut harness, center, vec2(0.0, -400.0));
+    assert_eq!(harness.state().config.macros.warmth, 1.0);
+}
+
+#[test]
+fn original_button_switches_the_bypass() {
+    let mut harness = started();
+    harness.get_by_label("Original hören").click();
+    settle(&mut harness);
+    assert!(harness.state().bypass);
+    harness.get_by_label("Original aktiv").click();
+    settle(&mut harness);
+    assert!(!harness.state().bypass);
+}
+
+#[test]
+fn calibration_runs_from_button_to_applied_result() {
+    let mut harness = started();
+    harness.get_by_label("Einmessen").click();
+    settle(&mut harness);
+    assert_eq!(
+        harness.state().wizard.as_ref().map(|w| w.phase().clone()),
+        Some(crate::wizard::Phase::Intro)
+    );
+
+    harness.get_by_label("Messung starten").click();
+    settle(&mut harness);
+    assert_eq!(
+        harness.state().wizard.as_ref().map(|w| w.phase().clone()),
+        Some(crate::wizard::Phase::Silence)
+    );
+
+    harness
+        .state_mut()
+        .wizard
+        .as_mut()
+        .unwrap()
+        .finish_with(Ok(report(Hints::default())));
+    settle(&mut harness);
+    harness.get_by_label("Übernehmen").click();
+    settle(&mut harness);
+    let app = harness.state();
+    assert!(app.wizard.is_none());
+    assert_eq!(app.config.calibration.input_gain_db, 9.4);
+    assert_eq!(app.config.effective_settings().input_gain_db, 9.4);
+}
+
+#[test]
+fn calibration_can_be_discarded() {
+    let mut harness = started();
+    harness.get_by_label("Einmessen").click();
+    settle(&mut harness);
+    harness
+        .state_mut()
+        .wizard
+        .as_mut()
+        .unwrap()
+        .finish_with(Ok(report(Hints::default())));
+    settle(&mut harness);
+    harness.get_by_label("Verwerfen").click();
+    settle(&mut harness);
+    assert!(harness.state().wizard.is_none());
+    assert_eq!(harness.state().config.calibration, Calibration::default());
+}
+
+#[test]
+fn expert_controls_change_their_parameters() {
+    let mut harness = started();
+    harness.get_by_label("Experte").click();
+    settle(&mut harness);
+    let before = harness.state().config.settings;
+
+    harness.get_by_label("Kompressor").click();
+    settle(&mut harness);
+    assert!(!harness.state().config.settings.compressor.enabled);
+
+    let slider = harness.get_by_label("Pegel Ausgang").rect();
+    drag(&mut harness, slider.center(), vec2(-20.0, 0.0));
+    let after = harness.state().config.settings;
+    assert!(after.output_gain_db < before.output_gain_db - 3.0);
+    // Nothing else moved.
+    assert_eq!(after.gate, before.gate);
+    assert_eq!(after.input_gain_db, before.input_gain_db);
+}
+
+#[test]
+fn another_microphone_can_be_selected() {
+    let mut harness = started();
+    harness.get_by_label("Mikrofon").click();
+    settle(&mut harness);
+    harness.get_by_label("Systemstandard").click();
+    settle(&mut harness);
+    assert_eq!(harness.state().config.input, None);
+}

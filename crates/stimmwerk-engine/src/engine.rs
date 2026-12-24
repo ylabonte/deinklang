@@ -6,9 +6,9 @@ use std::sync::atomic::Ordering;
 
 use stimmwerk_dsp::{Meters, Settings, VoiceChain};
 
+use crate::SAMPLE_RATE;
 use crate::backend::{self, AudioCallback, Error, StreamConfig, StreamState};
 use crate::shared::{MeterSnapshot, Shared};
-use crate::{SAMPLE_RATE, VIRTUAL_MIC_ID};
 
 /// Pending parameter changes; only the newest one matters.
 const SETTINGS_QUEUE: usize = 16;
@@ -125,7 +125,6 @@ impl Engine {
             StreamConfig {
                 input: config.input,
                 sample_rate: SAMPLE_RATE,
-                virtual_mic_id: VIRTUAL_MIC_ID.to_owned(),
                 virtual_mic_name: config.virtual_mic_name,
             },
             Box::new(Processor {
