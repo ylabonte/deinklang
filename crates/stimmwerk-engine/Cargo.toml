@@ -1,0 +1,16 @@
+[package]
+name = "stimmwerk-engine"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+rtrb = "0.4.1"
+stimmwerk-dsp = { version = "0.1.0", path = "../stimmwerk-dsp" }
+
+[lints]
+workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# 0.3.49 introduced the number of frames a playback buffer is asked for.
+pipewire = { version = "0.10.1", features = ["v0_3_49"] }

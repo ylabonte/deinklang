@@ -1,0 +1,438 @@
+//! Linux: PipeWire.
+//!
+//! Two streams on one connection. The first captures the microphone and runs
+//! the callback. The second is a node of the class `Audio/Source`, which is
+//! all it takes for PipeWire (and through it PulseAudio and JACK programs) to
+//! list it as a microphone. Both share a node group, so the graph schedules
+//! them from the same clock and no resampling is needed between them.
+
+use std::cell::RefCell;
+use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
+use std::thread::JoinHandle;
+use std::time::Duration;
+
+use pipewire as pw;
+use pw::properties::properties;
+use pw::spa;
+use pw::stream::{StreamBox, StreamFlags};
+
+use super::{AudioCallback, Error, InputDevice, StreamConfig, StreamState};
+
+const BYTES_PER_SAMPLE: usize = size_of::<f32>();
+/// Largest block handed to the callback at once.
+const MAX_BLOCK: usize = 8_192;
+/// Capacity of the hand-over between the two streams, in samples.
+const HANDOVER_CAPACITY: usize = 65_536;
+/// Samples waiting in the hand-over beyond this many blocks are stale (the
+/// virtual microphone was not being read) and are skipped.
+const STALE_BLOCKS: usize = 3;
+/// Block size asked of the graph. Smaller blocks mean less delay; other
+/// programs in the same graph can still ask for less.
+const BLOCK_FRAMES: u32 = 256;
+/// How long to wait for the list of devices.
+const LIST_TIMEOUT: Duration = Duration::from_secs(2);
+/// Start of the group name shared by the nodes of one instance. It is also
+/// how the nodes of this program are told apart from real inputs.
+const GROUP_PREFIX: &str = "stimmwerk";
+
+impl From<pw::Error> for Error {
+    fn from(error: pw::Error) -> Self {
+        Self::Backend(format!("PipeWire: {error}"))
+    }
+}
+
+struct Stop;
+
+pub struct Stream {
+    stop: pw::channel::Sender<Stop>,
+    thread: Option<JoinHandle<()>>,
+    state: Arc<Mutex<StreamState>>,
+}
+
+impl Stream {
+    pub fn state(&self) -> StreamState {
+        self.state
+            .lock()
+            .map_or_else(|poisoned| poisoned.into_inner().clone(), |s| s.clone())
+    }
+}
+
+impl Drop for Stream {
+    fn drop(&mut self) {
+        // The thread may already have ended on its own after an error.
+        let _ = self.stop.send(Stop);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+fn set_state(state: &Mutex<StreamState>, new: StreamState) {
+    if let Ok(mut state) = state.lock() {
+        // A failure is final; later state changes of a dying stream must not
+        // hide what went wrong.
+        if !matches!(*state, StreamState::Failed(_)) {
+            *state = new;
+        }
+    }
+}
+
+pub fn open(config: StreamConfig, callback: Box<dyn AudioCallback>) -> Result<Stream, Error> {
+    let (stop, stop_receiver) = pw::channel::channel::<Stop>();
+    let (ready, ready_receiver) = mpsc::channel::<Result<(), Error>>();
+    let state = Arc::new(Mutex::new(StreamState::Connecting));
+
+    let thread_state = state.clone();
+    let thread = std::thread::Builder::new()
+        .name("stimmwerk-pipewire".into())
+        .spawn(move || {
+            if let Err(error) = run(&config, callback, stop_receiver, &ready, &thread_state) {
+                set_state(&thread_state, StreamState::Failed(error.to_string()));
+                let _ = ready.send(Err(error));
+            }
+        })
+        .map_err(|e| Error::Backend(format!("could not start the audio thread: {e}")))?;
+
+    match ready_receiver.recv() {
+        Ok(Ok(())) => Ok(Stream {
+            stop,
+            thread: Some(thread),
+            state,
+        }),
+        Ok(Err(error)) => {
+            let _ = thread.join();
+            Err(error)
+        }
+        Err(_) => {
+            let _ = thread.join();
+            Err(Error::Backend("the audio thread ended unexpectedly".into()))
+        }
+    }
+}
+
+/// A mono 32-bit float format at the given rate, serialised the way stream
+/// parameters want it.
+fn mono_format(sample_rate: u32) -> Result<Vec<u8>, Error> {
+    let mut info = spa::param::audio::AudioInfoRaw::new();
+    info.set_format(spa::param::audio::AudioFormat::F32LE);
+    info.set_rate(sample_rate);
+    info.set_channels(1);
+    let mut position = [0; spa::param::audio::MAX_CHANNELS];
+    position[0] = spa::sys::SPA_AUDIO_CHANNEL_MONO;
+    info.set_position(position);
+
+    let object = spa::pod::Object {
+        type_: spa::utils::SpaTypes::ObjectParamFormat.as_raw(),
+        id: spa::param::ParamType::EnumFormat.as_raw(),
+        properties: info.into(),
+    };
+    spa::pod::serialize::PodSerializer::serialize(
+        std::io::Cursor::new(Vec::new()),
+        &spa::pod::Value::Object(object),
+    )
+    .map(|(cursor, _)| cursor.into_inner())
+    .map_err(|e| Error::Backend(format!("could not describe the audio format: {e:?}")))
+}
+
+struct Capture {
+    callback: Box<dyn AudioCallback>,
+    to_source: rtrb::Producer<f32>,
+    source_reading: Arc<AtomicBool>,
+    input: Vec<f32>,
+    output: Vec<f32>,
+}
+
+struct Source {
+    from_capture: rtrb::Consumer<f32>,
+}
+
+fn capture_process(stream: &pw::stream::Stream, capture: &mut Capture) {
+    let Some(mut buffer) = stream.dequeue_buffer() else {
+        return;
+    };
+    let Some(data) = buffer.datas_mut().first_mut() else {
+        return;
+    };
+    let offset = data.chunk().offset() as usize;
+    let size = data.chunk().size() as usize;
+    let Some(bytes) = data.data() else {
+        return;
+    };
+    let end = offset.saturating_add(size).min(bytes.len());
+    let bytes = &bytes[offset.min(end)..end];
+
+    for block in bytes.chunks(MAX_BLOCK * BYTES_PER_SAMPLE) {
+        let frames = block.len() / BYTES_PER_SAMPLE;
+        let input = &mut capture.input[..frames];
+        let output = &mut capture.output[..frames];
+        for (sample, raw) in input.iter_mut().zip(block.chunks_exact(BYTES_PER_SAMPLE)) {
+            *sample = f32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
+        }
+        capture.callback.process(input, output);
+
+        // Hand the result to the virtual microphone, if a program is reading
+        // from it. Should the hand-over be full the block is lost; the other
+        // side skips what has become stale.
+        if capture.source_reading.load(Ordering::Relaxed) {
+            let space = capture.to_source.slots().min(frames);
+            if let Ok(chunk) = capture.to_source.write_chunk_uninit(space) {
+                chunk.fill_from_iter(output.iter().copied());
+            }
+        }
+    }
+}
+
+fn source_process(stream: &pw::stream::Stream, source: &mut Source) {
+    let Some(mut buffer) = stream.dequeue_buffer() else {
+        return;
+    };
+    let requested = usize::try_from(buffer.requested()).unwrap_or(usize::MAX);
+    let Some(data) = buffer.datas_mut().first_mut() else {
+        return;
+    };
+    let frames = {
+        let Some(bytes) = data.data() else {
+            return;
+        };
+        let capacity = bytes.len() / BYTES_PER_SAMPLE;
+        let frames = if requested > 0 {
+            requested.min(capacity)
+        } else {
+            capacity
+        };
+
+        let mut available = source.from_capture.slots();
+        if available > STALE_BLOCKS * frames.max(BLOCK_FRAMES as usize) {
+            if let Ok(stale) = source.from_capture.read_chunk(available) {
+                stale.commit_all();
+            }
+            available = 0;
+        }
+        let ready = available.min(frames);
+        // If the capture side has not delivered enough yet (it runs later in
+        // the same cycle, or the stream has just started), silence comes
+        // first, so that what follows continues without another gap.
+        let silence = frames - ready;
+        bytes[..silence * BYTES_PER_SAMPLE].fill(0);
+        if let Ok(chunk) = source.from_capture.read_chunk(ready) {
+            let (first, second) = chunk.as_slices();
+            let target = bytes[silence * BYTES_PER_SAMPLE..frames * BYTES_PER_SAMPLE]
+                .chunks_exact_mut(BYTES_PER_SAMPLE);
+            for (raw, sample) in target.zip(first.iter().chain(second)) {
+                raw.copy_from_slice(&sample.to_le_bytes());
+            }
+            chunk.commit_all();
+        }
+        frames
+    };
+    let chunk = data.chunk_mut();
+    *chunk.offset_mut() = 0;
+    *chunk.stride_mut() = BYTES_PER_SAMPLE as i32;
+    *chunk.size_mut() = (frames * BYTES_PER_SAMPLE) as u32;
+}
+
+fn run(
+    config: &StreamConfig,
+    callback: Box<dyn AudioCallback>,
+    stop: pw::channel::Receiver<Stop>,
+    ready: &mpsc::Sender<Result<(), Error>>,
+    state: &Arc<Mutex<StreamState>>,
+) -> Result<(), Error> {
+    pw::init();
+    let mainloop = pw::main_loop::MainLoopRc::new(None)?;
+    let context = pw::context::ContextRc::new(&mainloop, None)?;
+    let core = context.connect_rc(None)?;
+
+    let _stop = stop.attach(mainloop.loop_(), {
+        let mainloop = mainloop.clone();
+        move |Stop| mainloop.quit()
+    });
+
+    // Losing the connection to PipeWire ends the stream.
+    let _core_listener = core
+        .add_listener_local()
+        .error({
+            let mainloop = mainloop.clone();
+            let state = state.clone();
+            move |id, _seq, _res, message| {
+                if id == pw::core::PW_ID_CORE {
+                    set_state(&state, StreamState::Failed(format!("PipeWire: {message}")));
+                    mainloop.quit();
+                }
+            }
+        })
+        .register();
+
+    let (to_source, from_capture) = rtrb::RingBuffer::new(HANDOVER_CAPACITY);
+    let source_reading = Arc::new(AtomicBool::new(false));
+    // The group makes the graph run both streams from the same clock; the
+    // link group keeps the session manager from wiring the virtual
+    // microphone into its own capture stream.
+    let group = format!("{GROUP_PREFIX}-{}", std::process::id());
+    let latency = format!("{BLOCK_FRAMES}/{}", config.sample_rate);
+    let format = mono_format(config.sample_rate)?;
+
+    let mut capture_properties = properties! {
+        *pw::keys::MEDIA_TYPE => "Audio",
+        *pw::keys::MEDIA_CATEGORY => "Capture",
+        *pw::keys::MEDIA_ROLE => "Communication",
+        *pw::keys::NODE_NAME => format!("{}_capture", config.virtual_mic_id),
+        *pw::keys::NODE_DESCRIPTION => format!("{} (Eingang)", config.virtual_mic_name),
+        *pw::keys::NODE_GROUP => group.clone(),
+        *pw::keys::NODE_LINK_GROUP => group.clone(),
+        *pw::keys::NODE_LATENCY => latency.clone(),
+    };
+    if let Some(input) = &config.input {
+        capture_properties.insert("target.object", input.clone());
+    }
+    let capture = StreamBox::new(&core, "stimmwerk-capture", capture_properties)?;
+    let _capture_listener = capture
+        .add_local_listener_with_user_data(Capture {
+            callback,
+            to_source,
+            source_reading: source_reading.clone(),
+            input: vec![0.0; MAX_BLOCK],
+            output: vec![0.0; MAX_BLOCK],
+        })
+        .state_changed({
+            let state = state.clone();
+            move |_, _, _, new| {
+                set_state(
+                    &state,
+                    match new {
+                        pw::stream::StreamState::Streaming => StreamState::Running,
+                        pw::stream::StreamState::Error(message) => {
+                            StreamState::Failed(format!("PipeWire: {message}"))
+                        }
+                        _ => StreamState::Connecting,
+                    },
+                );
+            }
+        })
+        .process(capture_process)
+        .register()?;
+    capture.connect(
+        spa::utils::Direction::Input,
+        None,
+        StreamFlags::AUTOCONNECT | StreamFlags::MAP_BUFFERS | StreamFlags::RT_PROCESS,
+        &mut [pod(&format)?],
+    )?;
+
+    let source_properties = properties! {
+        *pw::keys::MEDIA_TYPE => "Audio",
+        *pw::keys::MEDIA_CLASS => "Audio/Source",
+        *pw::keys::NODE_NAME => config.virtual_mic_id.clone(),
+        *pw::keys::NODE_DESCRIPTION => config.virtual_mic_name.clone(),
+        *pw::keys::NODE_GROUP => group.clone(),
+        *pw::keys::NODE_LINK_GROUP => group,
+        *pw::keys::NODE_LATENCY => latency,
+    };
+    let source = StreamBox::new(&core, "stimmwerk-source", source_properties)?;
+    let _source_listener = source
+        .add_local_listener_with_user_data(Source { from_capture })
+        .state_changed(move |_, _, _, new| {
+            source_reading.store(
+                matches!(new, pw::stream::StreamState::Streaming),
+                Ordering::Relaxed,
+            );
+        })
+        .process(source_process)
+        .register()?;
+    source.connect(
+        spa::utils::Direction::Output,
+        None,
+        StreamFlags::MAP_BUFFERS | StreamFlags::RT_PROCESS,
+        &mut [pod(&format)?],
+    )?;
+
+    let _ = ready.send(Ok(()));
+    mainloop.run();
+    Ok(())
+}
+
+fn pod(bytes: &[u8]) -> Result<&spa::pod::Pod, Error> {
+    spa::pod::Pod::from_bytes(bytes)
+        .ok_or_else(|| Error::Backend("could not describe the audio format".into()))
+}
+
+pub fn inputs() -> Result<Vec<InputDevice>, Error> {
+    pw::init();
+    let mainloop = pw::main_loop::MainLoopRc::new(None)?;
+    let context = pw::context::ContextRc::new(&mainloop, None)?;
+    let core = context.connect_rc(None)?;
+    let registry = core.get_registry()?;
+
+    let found = Rc::new(RefCell::new(Vec::new()));
+    let _registry_listener = registry
+        .add_listener_local()
+        .global({
+            let found = found.clone();
+            move |global| {
+                if global.type_ != pw::types::ObjectType::Node {
+                    return;
+                }
+                let Some(properties) = global.props else {
+                    return;
+                };
+                let class = properties.get("media.class").unwrap_or_default();
+                if class != "Audio/Source" && class != "Audio/Source/Virtual" {
+                    return;
+                }
+                // Nodes of this program (any instance) are not inputs.
+                if properties
+                    .get("node.link-group")
+                    .is_some_and(|group| group.starts_with(GROUP_PREFIX))
+                {
+                    return;
+                }
+                let Some(id) = properties.get("node.name") else {
+                    return;
+                };
+                let name = properties
+                    .get("node.description")
+                    .or_else(|| properties.get("node.nick"))
+                    .unwrap_or(id);
+                found.borrow_mut().push(InputDevice {
+                    id: id.to_owned(),
+                    name: name.to_owned(),
+                });
+            }
+        })
+        .register();
+
+    // The server answers the sync after it has announced everything it has.
+    let pending = core.sync(0)?;
+    let complete = Rc::new(std::cell::Cell::new(false));
+    let _core_listener = core
+        .add_listener_local()
+        .done({
+            let mainloop = mainloop.clone();
+            let complete = complete.clone();
+            move |id, seq| {
+                if id == pw::core::PW_ID_CORE && seq == pending {
+                    complete.set(true);
+                    mainloop.quit();
+                }
+            }
+        })
+        .register();
+    let timeout = mainloop.loop_().add_timer({
+        let mainloop = mainloop.clone();
+        move |_| mainloop.quit()
+    });
+    timeout
+        .update_timer(Some(LIST_TIMEOUT), None)
+        .into_result()
+        .map_err(|e| Error::Backend(format!("PipeWire: {e}")))?;
+
+    mainloop.run();
+    if !complete.get() {
+        return Err(Error::Backend("PipeWire did not answer in time".into()));
+    }
+
+    let mut inputs = found.take();
+    inputs.sort_by(|a: &InputDevice, b| a.name.cmp(&b.name));
+    Ok(inputs)
+}
