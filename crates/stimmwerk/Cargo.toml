@@ -6,13 +6,28 @@ publish.workspace = true
 
 [dependencies]
 directories = "6.0.0"
-eframe = "0.38.1"
+# Everything eframe switches on by default except its bundled fonts: one of
+# them (Ubuntu Light) comes under a licence that is not an open source one.
+eframe = { version = "0.38.1", default-features = false, features = [
+    "accesskit",
+    "clipboard",
+    "links",
+    "system_fonts",
+    "wayland",
+    "web_screen_reader",
+    "wgpu",
+    "x11",
+] }
 hound = "3.5.1"
 rustfft = "6.4.1"
 serde = { version = "1.0.230", features = ["derive"] }
 stimmwerk-dsp = { version = "0.1.0", path = "../stimmwerk-dsp" }
 stimmwerk-engine = { version = "0.1.0", path = "../stimmwerk-engine" }
 toml = "1.2.3"
+# Not used directly. eframe passes winit's default features on only through
+# its own defaults, and without them a window on Wayland has no title bar
+# under GNOME.
+winit = "0.30.13"
 
 [lints]
 workspace = true

@@ -58,7 +58,9 @@ pub fn mix(a: Color32, b: Color32, t: f32) -> Color32 {
 
 /// Sets up fonts and style; call once at startup.
 pub fn install(ctx: &egui::Context) {
-    let mut fonts = FontDefinitions::default();
+    // Inter alone. The fonts egui can bring along are left out of the build
+    // (see Cargo.toml); characters Inter lacks come from the system's fonts.
+    let mut fonts = FontDefinitions::empty();
     let faces: [(&str, &'static [u8]); 3] = [
         ("inter", include_bytes!("../assets/fonts/Inter-Regular.ttf")),
         (MEDIUM, include_bytes!("../assets/fonts/Inter-Medium.ttf")),
@@ -72,20 +74,15 @@ pub fn install(ctx: &egui::Context) {
             .font_data
             .insert(name.to_owned(), Arc::new(FontData::from_static(bytes)));
     }
-    // The bundled fonts stay behind Inter as fallback for missing glyphs.
-    let fallback = fonts
-        .families
-        .get(&FontFamily::Proportional)
-        .cloned()
-        .unwrap_or_default();
     for (family, face) in [
         (FontFamily::Proportional, "inter"),
+        // Nothing here is set in a monospaced face, but a family without a
+        // font would show no text at all.
+        (FontFamily::Monospace, "inter"),
         (FontFamily::Name(MEDIUM.into()), MEDIUM),
         (FontFamily::Name(SEMIBOLD.into()), SEMIBOLD),
     ] {
-        let mut faces = vec![face.to_owned()];
-        faces.extend(fallback.iter().cloned());
-        fonts.families.insert(family, faces);
+        fonts.families.insert(family, vec![face.to_owned()]);
     }
     ctx.set_fonts(fonts);
 
