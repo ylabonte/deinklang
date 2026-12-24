@@ -350,7 +350,8 @@ mod tests {
     #[test]
     fn stages_are_switched_by_name() {
         // Each stage and the switch it stands for, spelled out.
-        let stages: [(Stage, fn(&Settings) -> bool); 7] = [
+        type Switch = fn(&Settings) -> bool;
+        let stages: [(Stage, Switch); 7] = [
             (Stage::Highpass, |s| s.highpass.enabled),
             (Stage::Denoise, |s| s.denoise.enabled),
             (Stage::Gate, |s| s.gate.enabled),

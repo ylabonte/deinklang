@@ -94,9 +94,12 @@ graphics adapter.
   the delay down to zero. The audio system adds one block, typically 5 ms.
 * The audio thread runs with realtime priority, which keeps the sound free
   of drop-outs while the machine is busy. PipeWire grants it from the
-  user's limits or through RTKit. Before PipeWire 1.4 clients have to load
-  the module for that themselves, which Stimmwerk does; `ps -L -o cls,comm
-  -C stimmwerk` shows `RR` for `pw-data-loop` when it worked.
+  user's limits or through RTKit. Before PipeWire 1.4 a client has to load
+  the module for that itself, which Stimmwerk does (PipeWire 0.3.57 or
+  later). To check, list the program's threads with
+  `ps -L -o cls,rtprio,comm -p "$(pgrep -x stimmwerk)"`: the data loop
+  (`pw-data-loop`, from PipeWire 1.2 on `data-loop.0`) has the class `RR`
+  or `FF` when it worked.
 * The noise suppression expects 48 kHz; PipeWire converts if the interface
   runs at another rate.
 * Only one instance can run at a time.

@@ -25,11 +25,12 @@ const METERS_WIDTH: f32 = 136.0;
 const CHAIN_HEIGHT: f32 = 70.0;
 const SIMPLE_CONTROLS_HEIGHT: f32 = 230.0;
 const EXPERT_CONTROLS_HEIGHT: f32 = 372.0;
-/// Changes are written to disk once nothing has changed for this long.
-/// Size of the window when it opens, and the smallest it can be made.
+/// Size of the window when it opens.
 pub const WINDOW_SIZE: [f32; 2] = [1120.0, 800.0];
+/// The smallest the window can be made.
 pub const MIN_WINDOW_SIZE: [f32; 2] = [1060.0, 740.0];
 
+/// Changes are written to disk once nothing has changed for this long.
 const SAVE_DELAY_S: f64 = 0.8;
 const FRAME_INTERVAL: Duration = Duration::from_millis(33);
 
@@ -486,7 +487,8 @@ impl App {
             response.on_hover_text(format!(
                 "Wähle im Voice-Chat „{VIRTUAL_MIC_NAME}“ als Mikrofon.\n\
                  Die Zahl ist die Verzögerung durch die Bearbeitung; sie hängt \
-                 davon ab, welche Stufen der Kette eingeschaltet sind."
+                 davon ab, welche Stufen der Kette eingeschaltet sind. Dazu \
+                 kommt ein Block des Audiosystems, typisch 5 ms."
             ));
         }
     }

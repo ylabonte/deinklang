@@ -256,11 +256,16 @@ const REALTIME_BY_DEFAULT_SINCE: (u32, u32, u32) = (1, 3, 81);
 /// An addition to the client configuration that loads the realtime module.
 ///
 /// The module is told to leave out the desktop portal. That route is meant
-/// for sandboxed programs, and with some combinations of portal and D-Bus
-/// versions (Ubuntu 24.04 and Linux Mint 22 among them) the portal refuses
-/// while the module believes it succeeded, so the thread stays as it was.
-/// Without the portal the module uses the user's own limits where they
-/// allow realtime scheduling, and asks RTKit otherwise.
+/// for sandboxed programs. xdg-desktop-portal 1.20 needs a process handle
+/// for it that the D-Bus daemon 1.14 does not hand out (Linux Mint 22.3
+/// ships that pair): the portal refuses, the module believes it succeeded,
+/// and the thread stays as it was. Without the portal the module uses the
+/// user's own limits where they allow realtime scheduling, and asks RTKit
+/// otherwise.
+///
+/// PipeWire reads such an addition from 0.3.57 on, and the module knows
+/// the option from 0.3.73 on. Older libraries ignore what they do not know
+/// and behave as they did without this.
 const REALTIME_OVERRIDE: &str = "\
 context.modules = [
     { name = libpipewire-module-rt

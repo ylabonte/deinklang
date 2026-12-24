@@ -334,7 +334,8 @@ pub fn chain(app: &mut App, ui: &mut Ui, s: &Settings) {
             name: "Rauschfilter",
             purpose: "Nimmt Lüfter, Tastatur und Raumrauschen heraus. \
                       Arbeitet dafür in Blöcken von 10 ms.",
-            value: format!("{MINUS}{:.0} dB", s.denoise.reduction_db),
+            // A limit, not what is being removed right now.
+            value: format!("bis {} dB", widgets::number(s.denoise.reduction_db, 0)),
             activity: None,
         },
         Chip {

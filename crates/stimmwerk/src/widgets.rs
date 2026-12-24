@@ -35,15 +35,12 @@ pub fn number(value: f32, decimals: usize) -> String {
     text.strip_prefix('+').map(str::to_owned).unwrap_or(text)
 }
 
-/// A delay for reading: whole milliseconds, one decimal below ten.
+/// A delay for reading: milliseconds with one decimal, which is left out
+/// when it is zero. That way the delays of the stages add up to the total
+/// shown.
 pub fn milliseconds(ms: f32) -> String {
-    if ms < 0.05 {
-        "0 ms".to_owned()
-    } else if ms < 9.95 {
-        format!("{} ms", number(ms, 1))
-    } else {
-        format!("{} ms", number(ms, 0))
-    }
+    let text = number(ms.max(0.0), 1);
+    format!("{} ms", text.strip_suffix(",0").unwrap_or(&text))
 }
 
 /// The background of a group of controls.
@@ -565,7 +562,8 @@ mod tests {
         assert_eq!(milliseconds(0.0), "0 ms");
         assert_eq!(milliseconds(2.479), "2,5 ms");
         assert_eq!(milliseconds(20.0), "20 ms");
-        assert_eq!(milliseconds(22.479), "22 ms");
+        assert_eq!(milliseconds(22.479), "22,5 ms");
+        assert_eq!(milliseconds(0.04), "0 ms");
         assert_eq!(number(-12.5, 1), format!("{MINUS}12,5"));
     }
 }
