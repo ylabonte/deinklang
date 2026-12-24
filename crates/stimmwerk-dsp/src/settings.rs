@@ -349,22 +349,28 @@ mod tests {
 
     #[test]
     fn stages_are_switched_by_name() {
-        let mut settings = Settings::default();
-        for stage in Stage::ALL {
-            assert!(settings.stage_enabled(stage), "{stage:?}");
+        // Each stage and the switch it stands for, spelled out.
+        let stages: [(Stage, fn(&Settings) -> bool); 7] = [
+            (Stage::Highpass, |s| s.highpass.enabled),
+            (Stage::Denoise, |s| s.denoise.enabled),
+            (Stage::Gate, |s| s.gate.enabled),
+            (Stage::Compressor, |s| s.compressor.enabled),
+            (Stage::Eq, |s| s.eq.enabled),
+            (Stage::DeEsser, |s| s.deesser.enabled),
+            (Stage::Limiter, |s| s.limiter.enabled),
+        ];
+        assert_eq!(stages.map(|(stage, _)| stage), Stage::ALL);
+
+        for (stage, _) in stages {
+            let mut settings = Settings::default();
             settings.set_stage_enabled(stage, false);
-            assert!(!settings.stage_enabled(stage), "{stage:?}");
-            // Only this one changed.
-            let others = Stage::ALL.into_iter().filter(|&other| other != stage);
-            let mut expected = Settings::default();
-            expected.set_stage_enabled(stage, false);
-            assert_eq!(settings, expected);
-            for other in others {
-                assert!(settings.stage_enabled(other), "{other:?}");
+            for (other, enabled) in stages {
+                assert_eq!(enabled(&settings), other != stage, "{stage:?} / {other:?}");
+                assert_eq!(settings.stage_enabled(other), other != stage);
             }
             settings.set_stage_enabled(stage, true);
+            assert_eq!(settings, Settings::default());
         }
-        assert_eq!(settings, Settings::default());
     }
 
     #[test]

@@ -101,8 +101,23 @@ impl Limiter {
         self.window - 1
     }
 
-    /// After a pause, how many samples have to pass through before nothing
-    /// from before the pause is left in the delay line and the gain windows.
+    /// Forgets the delayed signal and the gain reduction. For coming back
+    /// after a pause: the release in particular would otherwise carry on
+    /// from where it stood, and turn the signal down for no reason.
+    pub fn reset(&mut self) {
+        self.queue_head = 0;
+        self.queue_len = 0;
+        self.released = 1.0;
+        self.average.fill(1.0);
+        self.average_pos = 0;
+        self.average_sum = self.window as f64;
+        self.delay.fill(0.0);
+        self.delay_pos = 0;
+        self.gain = 1.0;
+    }
+
+    /// After a [`Self::reset`], how many samples have to pass through
+    /// before the delay line and the gain windows hold the current signal.
     pub fn warmup_samples(&self) -> usize {
         2 * self.window
     }
@@ -242,6 +257,26 @@ mod tests {
         input[1_000] = 4.0;
         run(&mut limiter, &input);
         assert!(limiter.reduction_db() < 0.01);
+    }
+
+    #[test]
+    fn reset_forgets_signal_and_gain() {
+        let mut limiter = Limiter::new(FS, &LimiterSettings::default());
+        run(&mut limiter, &vec![4.0_f32; 4_800]);
+        assert!(limiter.reduction_db() > 10.0);
+        limiter.reset();
+        assert_eq!(limiter.reduction_db(), 0.0);
+        // Nothing of the loud signal comes out any more, and a quiet one
+        // passes at full level from the first sample on.
+        let output = run(&mut limiter, &vec![0.25_f32; 1_000]);
+        let latency = limiter.latency_samples();
+        assert!(output[..latency].iter().all(|&y| y == 0.0));
+        assert!(output[latency..].iter().all(|&y| y == 0.25));
+        // It still limits afterwards.
+        let ceiling = db_to_lin(LimiterSettings::default().ceiling_db);
+        let output = run(&mut limiter, &vec![4.0_f32; 4_800]);
+        assert!(peak(&output) <= ceiling);
+        assert!((output[4_799] - ceiling).abs() < 1e-3);
     }
 
     #[test]

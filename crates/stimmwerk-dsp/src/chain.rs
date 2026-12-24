@@ -40,13 +40,17 @@ impl Insert {
         }
     }
 
-    fn set(&mut self, on: bool) {
+    /// Returns whether the stage starts again after a pause, which is the
+    /// moment to clear what it still holds.
+    fn set(&mut self, on: bool) -> bool {
         // A stage that is still fading out has run all along and needs no
         // warm-up.
-        if on && !self.on && self.mix == 0.0 {
+        let restart = on && !self.on && self.mix == 0.0;
+        if restart {
             self.warming = self.warmup;
         }
         self.on = on;
+        restart
     }
 
     /// Whether the stage has to process the current sample.
@@ -162,7 +166,9 @@ impl VoiceChain {
         self.deesser.set(&s.deesser);
         self.output_gain.set(db_to_lin(s.output_gain_db));
         self.limiter.set(&s.limiter);
-        self.limiter_insert.set(s.limiter.enabled);
+        if self.limiter_insert.set(s.limiter.enabled) {
+            self.limiter.reset();
+        }
     }
 
     /// Switches between the processed signal and the untouched original
@@ -365,40 +371,69 @@ mod tests {
         );
     }
 
+    /// The steepest step between two samples of `signal`, as a multiple of
+    /// the steepest step of a pure tone of that frequency and amplitude.
+    fn steepness(signal: &[f32], hz: f32, amplitude: f32) -> f32 {
+        let natural = amplitude * std::f32::consts::TAU * hz / FS;
+        let steepest = signal
+            .windows(2)
+            .map(|pair| (pair[1] - pair[0]).abs())
+            .fold(0.0, f32::max);
+        steepest / natural
+    }
+
     /// Taking a stage in or out moves the signal in time; that must not
-    /// become a click.
+    /// become a click, at whatever moment the switch is thrown.
     #[test]
     fn switching_a_delaying_stage_is_smooth() {
+        // A tone that does not fit the delays a whole number of times, so
+        // that the two paths really differ.
+        const HZ: f32 = 310.0;
+        const BLOCK: usize = 64;
         let mut settings = transparent();
         settings.denoise = DELAY_ONLY;
         settings.limiter.enabled = true;
         let mut chain = VoiceChain::new(FS, &settings);
-        let input = sine(300.0, 0.4, FS, 120_000);
+        let input = sine(HZ, 0.4, FS, 2_000 * BLOCK);
         let mut output = vec![0.0; input.len()];
-        for (index, (i, o)) in input.chunks(480).zip(output.chunks_mut(480)).enumerate() {
+        for (index, (i, o)) in input
+            .chunks(BLOCK)
+            .zip(output.chunks_mut(BLOCK))
+            .enumerate()
+        {
             match index {
-                50 => settings.denoise.enabled = false,
-                // Back on in the middle of the fade out, and off again.
-                51 => settings.denoise.enabled = true,
-                70 => settings.denoise.enabled = false,
-                100 => settings.denoise.enabled = true,
-                150 => settings.limiter.enabled = false,
-                200 => settings.limiter.enabled = true,
+                // The fade takes 480 samples, the noise suppression's
+                // warm-up 2880 and the limiter's 240.
+                400 => settings.denoise.enabled = false,
+                // Back on in the middle of the fade out.
+                403 => settings.denoise.enabled = true,
+                600 => settings.denoise.enabled = false,
+                700 => settings.denoise.enabled = true,
+                // Off again during the warm-up.
+                710 => settings.denoise.enabled = false,
+                800 => settings.denoise.enabled = true,
+                // Off again in the middle of the fade in.
+                850 => settings.denoise.enabled = false,
+                1_000 => settings.denoise.enabled = true,
+                // The same for the limiter.
+                1_200 => settings.limiter.enabled = false,
+                1_203 => settings.limiter.enabled = true,
+                1_300 => settings.limiter.enabled = false,
+                1_400 => settings.limiter.enabled = true,
+                1_402 => settings.limiter.enabled = false,
+                1_500 => settings.limiter.enabled = true,
+                1_506 => settings.limiter.enabled = false,
+                1_700 => settings.limiter.enabled = true,
                 _ => {}
             }
             chain.set_settings(&settings);
             chain.process(i, o);
         }
-        // The steepest step of the tone itself; the first samples are the
-        // tone arriving out of the initial delay.
-        let natural = 0.4 * std::f32::consts::TAU * 300.0 / FS;
-        let steepest = output[2_000..]
-            .windows(2)
-            .map(|pair| (pair[1] - pair[0]).abs())
-            .fold(0.0, f32::max);
-        assert!(steepest < 1.3 * natural, "{steepest} vs {natural}");
+        // The first samples are the tone arriving out of the initial delay.
+        let steepness = steepness(&output[2_000..], HZ, 0.4);
+        assert!(steepness < 1.3, "{steepness} times the tone's own");
         // ... and it is still the full tone at the end.
-        assert!((peak(&output[110_000..]) - 0.4).abs() < 1e-3);
+        assert!((peak(&output[120_000..]) - 0.4).abs() < 1e-3);
     }
 
     /// A stage that is off does not run, so its buffers still hold what it
@@ -435,6 +470,97 @@ mod tests {
             let back = run(&mut chain, &silence, 256);
             assert_eq!(peak(&back), 0.0, "{stage}");
         }
+    }
+
+    /// The limiter's release carries on from where it stood. Switched off
+    /// while it was turning a loud signal down, it must not come back still
+    /// turning down.
+    #[test]
+    fn the_limiter_comes_back_without_its_old_gain() {
+        const HZ: f32 = 310.0;
+        let mut settings = transparent();
+        settings.limiter.enabled = true;
+        let mut chain = VoiceChain::new(FS, &settings);
+        // Far over the ceiling, up to the switch and through the fade out.
+        run(&mut chain, &sine(HZ, 3.5, FS, 24_000), 240);
+        settings.limiter.enabled = false;
+        chain.set_settings(&settings);
+        run(&mut chain, &sine(HZ, 3.5, FS, 2_400), 240);
+        run(&mut chain, &sine(HZ, 0.1, FS, 48_000), 240);
+
+        settings.limiter.enabled = true;
+        chain.set_settings(&settings);
+        let quiet = sine(HZ, 0.1, FS, 4_800);
+        let mut output = vec![0.0; quiet.len()];
+        let mut reduction = 0.0_f32;
+        for (i, o) in quiet.chunks(240).zip(output.chunks_mut(240)) {
+            reduction = reduction.max(chain.process(i, o).limiter_db);
+        }
+        // Nothing to limit, so nothing is turned down ...
+        assert_eq!(reduction, 0.0);
+        // ... the tone has its level as soon as the limiter is back in the
+        // path (240 samples of warm-up, 480 of fade) ...
+        let back = &output[720..720 + 2 * 155];
+        assert!((peak(back) - 0.1).abs() < 1e-3, "{}", peak(back));
+        // ... and neither the loud tone nor a gap shows up on the way.
+        assert!(peak(&output) < 0.1 + 1e-4);
+        let steepness = steepness(&output, HZ, 0.1);
+        assert!(steepness < 1.3, "{steepness} times the tone's own");
+    }
+
+    /// Something like a voice: a fundamental with harmonics that fall off,
+    /// over a little noise.
+    fn voice(fundamental: f32, amplitude: f32, len: usize, seed: u32) -> Vec<f32> {
+        let mut signal = noise(amplitude * 0.02, len, seed);
+        for harmonic in 1..=24 {
+            let level = amplitude / harmonic as f32;
+            let tone = sine(fundamental * harmonic as f32, level, FS, len);
+            for (x, t) in signal.iter_mut().zip(tone) {
+                *x += t;
+            }
+        }
+        signal
+    }
+
+    /// The noise suppression remembers more than a second of signal in
+    /// several places. What it heard before a pause must not colour what it
+    /// does after it.
+    #[test]
+    fn the_noise_suppression_comes_back_without_its_past() {
+        let after = voice(140.0, 0.1, 24_000, 3);
+        let pause = voice(140.0, 0.1, 24_000, 4);
+        let run_after = |before: &[f32]| {
+            let mut settings = transparent();
+            settings.denoise = DenoiseSettings {
+                enabled: true,
+                reduction_db: 30.0,
+            };
+            let mut chain = VoiceChain::new(FS, &settings);
+            run(&mut chain, before, 256);
+            settings.denoise.enabled = false;
+            chain.set_settings(&settings);
+            run(&mut chain, &pause, 256);
+            settings.denoise.enabled = true;
+            chain.set_settings(&settings);
+            run(&mut chain, &after, 256)
+        };
+        // Two very different pasts: a low loud voice and a high quiet one.
+        let one = run_after(&voice(95.0, 0.3, 48_000, 1));
+        let other = run_after(&voice(260.0, 0.03, 48_000, 2));
+        // Frame by frame from the moment of switching on: whenever the
+        // stage becomes audible, the two results have to agree by then.
+        let worst = one
+            .chunks(480)
+            .zip(other.chunks(480))
+            .take(20)
+            .map(|(a, b)| {
+                let difference: Vec<f32> = a.iter().zip(b).map(|(x, y)| x - y).collect();
+                lin_to_db(rms(&difference) / rms(a))
+            })
+            .fold(f32::NEG_INFINITY, f32::max);
+        // About -40 dB remain, from the network's own memory. A warm-up of
+        // four frames instead of six leaves -30 dB, one of two frames -19.
+        assert!(worst < -33.0, "{worst} dB");
     }
 
     #[test]
