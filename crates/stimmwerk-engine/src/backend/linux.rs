@@ -8,6 +8,7 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
@@ -247,6 +248,101 @@ fn source_process(stream: &pw::stream::Stream, source: &mut Source) {
     *chunk.size_mut() = (frames * BYTES_PER_SAMPLE) as u32;
 }
 
+/// From this version on PipeWire gives the audio thread of every client
+/// realtime priority. Before, the configuration for clients does not load
+/// the module that does it.
+const REALTIME_BY_DEFAULT_SINCE: (u32, u32, u32) = (1, 3, 81);
+
+/// An addition to the client configuration that loads the realtime module.
+///
+/// The module is told to leave out the desktop portal. That route is meant
+/// for sandboxed programs, and with some combinations of portal and D-Bus
+/// versions (Ubuntu 24.04 and Linux Mint 22 among them) the portal refuses
+/// while the module believes it succeeded, so the thread stays as it was.
+/// Without the portal the module uses the user's own limits where they
+/// allow realtime scheduling, and asks RTKit otherwise.
+const REALTIME_OVERRIDE: &str = "\
+context.modules = [
+    { name = libpipewire-module-rt
+        args = { rtportal.enabled = false }
+        flags = [ ifexists nofail ]
+    }
+]
+";
+const REALTIME_OVERRIDE_NAME: &str = "realtime.conf";
+
+/// Version of the PipeWire library this process runs with.
+fn library_version() -> String {
+    // SAFETY: the function takes nothing and returns a pointer to a static,
+    // NUL-terminated string (or, defensively, null).
+    let version = unsafe { pw::sys::pw_get_library_version() };
+    if version.is_null() {
+        return String::new();
+    }
+    // SAFETY: not null, and static and NUL-terminated as said above.
+    unsafe { std::ffi::CStr::from_ptr(version) }
+        .to_string_lossy()
+        .into_owned()
+}
+
+/// Whether a library of this version leaves it to the client to load the
+/// realtime module.
+fn needs_realtime_module(version: &str) -> bool {
+    let mut numbers = version.split('.').map(|part| {
+        let digits: String = part.chars().take_while(char::is_ascii_digit).collect();
+        digits.parse::<u32>().ok()
+    });
+    match (numbers.next(), numbers.next(), numbers.next()) {
+        (Some(Some(major)), Some(Some(minor)), Some(Some(micro))) => {
+            (major, minor, micro) < REALTIME_BY_DEFAULT_SINCE
+        }
+        // A version that does not look like the ones known today is more
+        // likely to be new than old.
+        _ => false,
+    }
+}
+
+/// Puts [`REALTIME_OVERRIDE`] where PipeWire can read it and returns the
+/// directory, or nothing if there is no suitable place.
+fn write_realtime_override(runtime_dir: Option<std::ffi::OsString>) -> Option<PathBuf> {
+    // The runtime directory belongs to the user alone. Anywhere else,
+    // somebody else could plant the file.
+    let runtime_dir = PathBuf::from(runtime_dir?);
+    if !runtime_dir.is_absolute() {
+        return None;
+    }
+    let directory = runtime_dir.join(VIRTUAL_MIC_ID);
+    std::fs::create_dir_all(&directory).ok()?;
+    std::fs::write(directory.join(REALTIME_OVERRIDE_NAME), REALTIME_OVERRIDE).ok()?;
+    Some(directory)
+}
+
+/// A context whose audio thread runs with realtime priority where the
+/// system grants it. Without that the thread competes with everything else
+/// on the machine, and the sound drops out when the machine is busy.
+fn realtime_context(
+    mainloop: &pw::main_loop::MainLoopRc,
+) -> Result<pw::context::ContextRc, pw::Error> {
+    if needs_realtime_module(&library_version())
+        && let Some(directory) = write_realtime_override(std::env::var_os("XDG_RUNTIME_DIR"))
+        && let Some(directory) = directory.to_str()
+    {
+        // By name: the constants for these keys would raise the PipeWire
+        // version needed to build. A library too old to know them ignores
+        // them.
+        let properties = properties! {
+            "config.override.prefix" => directory,
+            "config.override.name" => REALTIME_OVERRIDE_NAME,
+        };
+        // Should PipeWire not accept the addition: sound without the
+        // priority is better than no sound.
+        if let Ok(context) = pw::context::ContextRc::new(mainloop, Some(properties)) {
+            return Ok(context);
+        }
+    }
+    pw::context::ContextRc::new(mainloop, None)
+}
+
 fn run(
     config: &StreamConfig,
     callback: Box<dyn AudioCallback>,
@@ -256,7 +352,7 @@ fn run(
 ) -> Result<(), Error> {
     pw::init();
     let mainloop = pw::main_loop::MainLoopRc::new(None)?;
-    let context = pw::context::ContextRc::new(&mainloop, None)?;
+    let context = realtime_context(&mainloop)?;
     let core = context.connect_rc(None)?;
 
     let _stop = stop.attach(mainloop.loop_(), {
@@ -484,4 +580,53 @@ pub fn inputs() -> Result<Vec<InputDevice>, Error> {
         .collect();
     inputs.sort_by(|a, b| a.name.cmp(&b.name));
     Ok(inputs)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn old_libraries_get_the_realtime_module_from_us() {
+        for old in ["0.3.49", "0.3.65", "1.0.5", "1.2.7", "1.3.80"] {
+            assert!(needs_realtime_module(old), "{old}");
+        }
+        for new in ["1.3.81", "1.4.0", "1.4.9", "1.6.0", "2.0.0"] {
+            assert!(!needs_realtime_module(new), "{new}");
+        }
+        // Whatever a distribution appends does not matter.
+        assert!(needs_realtime_module("1.0.5-1ubuntu3"));
+        assert!(!needs_realtime_module("1.6.0+git"));
+        // Not a version at all: leave the defaults alone.
+        for odd in ["", "unknown", "1.4", "x.y.z"] {
+            assert!(!needs_realtime_module(odd), "{odd:?}");
+        }
+    }
+
+    #[test]
+    fn the_library_reports_a_version() {
+        let version = library_version();
+        assert!(
+            version.split('.').count() >= 3 && version.starts_with(|c: char| c.is_ascii_digit()),
+            "{version:?}"
+        );
+    }
+
+    #[test]
+    fn the_override_goes_into_the_runtime_directory_only() {
+        let runtime = std::env::temp_dir().join(format!("stimmwerk-rt-{}", std::process::id()));
+        std::fs::create_dir_all(&runtime).unwrap();
+        let directory = write_realtime_override(Some(runtime.clone().into())).unwrap();
+        assert_eq!(directory, runtime.join(VIRTUAL_MIC_ID));
+        let written = std::fs::read_to_string(directory.join(REALTIME_OVERRIDE_NAME)).unwrap();
+        assert_eq!(written, REALTIME_OVERRIDE);
+        // Writing again (the next start) is fine.
+        assert!(write_realtime_override(Some(runtime.clone().into())).is_some());
+        std::fs::remove_dir_all(&runtime).unwrap();
+
+        // No runtime directory, or one that is not a full path: no file.
+        assert_eq!(write_realtime_override(None), None);
+        assert_eq!(write_realtime_override(Some("".into())), None);
+        assert_eq!(write_realtime_override(Some("relative/dir".into())), None);
+    }
 }

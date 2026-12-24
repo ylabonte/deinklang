@@ -92,6 +92,11 @@ graphics adapter.
   limiter, which looks ahead. The other stages add nothing, and a stage that
   is switched off costs nothing either, so switching those two off brings
   the delay down to zero. The audio system adds one block, typically 5 ms.
+* The audio thread runs with realtime priority, which keeps the sound free
+  of drop-outs while the machine is busy. PipeWire grants it from the
+  user's limits or through RTKit. Before PipeWire 1.4 clients have to load
+  the module for that themselves, which Stimmwerk does; `ps -L -o cls,comm
+  -C stimmwerk` shows `RR` for `pw-data-loop` when it worked.
 * The noise suppression expects 48 kHz; PipeWire converts if the interface
   runs at another rate.
 * Only one instance can run at a time.
