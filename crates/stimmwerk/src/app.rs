@@ -6,11 +6,11 @@ use std::time::Duration;
 use eframe::egui::{self, Align, Align2, Layout, Rect, Sense, Ui, UiBuilder, pos2, vec2};
 use stimmwerk_dsp::Settings;
 use stimmwerk_dsp::util::SILENCE_DB;
+use stimmwerk_engine::identity::{ID, NAME, VIRTUAL_MIC_NAME};
 use stimmwerk_engine::{
     Engine, EngineConfig, InputDevice, MeterSnapshot, SAMPLE_RATE, StreamState,
 };
 
-use crate::cli::VIRTUAL_MIC_NAME;
 use crate::config::Config;
 use crate::spectrum::Spectrum;
 use crate::widgets::{self, ButtonKind};
@@ -397,7 +397,7 @@ impl App {
         let title = painter.text(
             pos2(mark.right() + 11.0, rect.center().y),
             Align2::LEFT_CENTER,
-            "Stimmwerk",
+            NAME,
             theme::semibold(18.5),
             theme::TEXT,
         );
@@ -560,14 +560,14 @@ pub fn place<R>(ui: &mut Ui, rect: Rect, add: impl FnOnce(&mut Ui) -> R) -> R {
 pub fn run(config: Config, config_path: Option<PathBuf>) -> Result<(), String> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("Stimmwerk")
-            .with_app_id("stimmwerk")
+            .with_title(NAME)
+            .with_app_id(ID)
             .with_inner_size(WINDOW_SIZE)
             .with_min_inner_size(MIN_WINDOW_SIZE),
         ..Default::default()
     };
     eframe::run_native(
-        "Stimmwerk",
+        NAME,
         options,
         Box::new(move |context| {
             theme::install(&context.egui_ctx);

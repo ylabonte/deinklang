@@ -15,9 +15,13 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use config::Config;
+use stimmwerk_engine::identity::ID;
 
-const USAGE: &str = "\
-Usage: stimmwerk [COMMAND]
+/// The help text.
+fn usage() -> String {
+    format!(
+        "\
+Usage: {ID} [COMMAND]
 
 Without a command the window opens.
 
@@ -30,7 +34,9 @@ Options:
   --input ID                  Use this microphone (see `devices`)
   --config FILE               Use this configuration file
   -h, --help                  Show this help
-";
+"
+    )
+}
 
 struct Arguments {
     command: Option<String>,
@@ -90,7 +96,7 @@ fn run(arguments: Arguments) -> Result<(), String> {
         (Some("process"), [input, output]) => {
             cli::process(&config, input.as_ref(), output.as_ref())
         }
-        _ => Err(format!("unknown command\n\n{USAGE}")),
+        _ => Err(format!("unknown command\n\n{}", usage())),
     }
 }
 
@@ -99,17 +105,17 @@ fn main() -> ExitCode {
         Ok(Some(arguments)) => match run(arguments) {
             Ok(()) => ExitCode::SUCCESS,
             Err(message) => {
-                eprintln!("stimmwerk: {message}");
+                eprintln!("{ID}: {message}");
                 ExitCode::FAILURE
             }
         },
         Ok(None) => {
             // If nobody reads the help there is nothing to do about it.
-            let _ = std::io::Write::write_all(&mut std::io::stdout(), USAGE.as_bytes());
+            let _ = std::io::Write::write_all(&mut std::io::stdout(), usage().as_bytes());
             ExitCode::SUCCESS
         }
         Err(message) => {
-            eprintln!("stimmwerk: {message}\n\n{USAGE}");
+            eprintln!("{ID}: {message}\n\n{}", usage());
             ExitCode::FAILURE
         }
     }

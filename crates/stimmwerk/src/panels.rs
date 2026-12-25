@@ -10,6 +10,7 @@ use stimmwerk_dsp::calibration::{Error as CalibrationError, Report};
 use stimmwerk_dsp::eq::response_db;
 use stimmwerk_dsp::{Macros, Settings, Stage};
 use stimmwerk_engine::SAMPLE_RATE;
+use stimmwerk_engine::identity::NAME;
 
 use crate::app::{App, GAP, Level, place};
 use crate::spectrum::{self, MAX_HZ, MIN_HZ};
@@ -1191,7 +1192,7 @@ pub fn calibration(app: &mut App, ctx: &egui::Context) {
                     body(
                         ui,
                         &format!(
-                            "Stimmwerk hört erst {SILENCE_S:.0} Sekunden in den stillen Raum \
+                            "{NAME} hört erst {SILENCE_S:.0} Sekunden in den stillen Raum \
                              und danach {SPEECH_S:.0} Sekunden auf deine Stimme. Daraus \
                              ergeben sich Vorverstärkung und Gate-Schwelle – die Grundlage, \
                              auf der alle Regler arbeiten."

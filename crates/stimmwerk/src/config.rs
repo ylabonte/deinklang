@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use stimmwerk_dsp::{Calibration, Macros, Settings, Stage, Switches};
+use stimmwerk_engine::identity::ID;
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -25,16 +26,27 @@ pub struct Config {
 impl Config {
     /// Where the configuration lives, if the platform has a place for it.
     pub fn path() -> Option<PathBuf> {
-        directories::ProjectDirs::from("", "", "stimmwerk")
-            .map(|dirs| dirs.config_dir().join("config.toml"))
+        directories::ProjectDirs::from("", "", ID).map(|dirs| dirs.config_dir().join("config.toml"))
     }
 
     /// Loads the configuration; a missing file gives the defaults.
     pub fn load(path: &Path) -> Result<Self, String> {
         match std::fs::read_to_string(path) {
-            Ok(text) => toml::from_str(&text).map_err(|e| format!("{}: {e}", path.display())),
+            Ok(text) => Self::parse(&text).map_err(|e| format!("{}: {e}", path.display())),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
             Err(e) => Err(format!("{}: {e}", path.display())),
+        }
+    }
+
+    /// Reads a configuration from its text form.
+    pub fn parse(text: &str) -> Result<Self, String> {
+        let config = toml::from_str(text).map_err(|e| e.to_string())?;
+        // TOML can spell "infinite" and "not a number", and the chain would
+        // carry such a parameter straight into the signal.
+        let table: toml::Table = toml::from_str(text).map_err(|e| e.to_string())?;
+        match unusable_number(&toml::Value::Table(table), "") {
+            Some(key) => Err(format!("{key} is not a number that can be used")),
+            None => Ok(config),
         }
     }
 
@@ -113,14 +125,58 @@ impl Config {
     }
 }
 
+/// The key of the first number in `value` that is infinite, not a number,
+/// or too large for the precision the chain works with.
+fn unusable_number(value: &toml::Value, key: &str) -> Option<String> {
+    match value {
+        toml::Value::Float(number) => (!(*number as f32).is_finite()).then(|| key.to_owned()),
+        toml::Value::Table(table) => table.iter().find_map(|(name, value)| {
+            let key = if key.is_empty() {
+                name.clone()
+            } else {
+                format!("{key}.{name}")
+            };
+            unusable_number(value, &key)
+        }),
+        toml::Value::Array(items) => items
+            .iter()
+            .enumerate()
+            .find_map(|(index, value)| unusable_number(value, &format!("{key}[{index}]"))),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn temporary_file(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("stimmwerk-test-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("{ID}-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         dir.join(name)
+    }
+
+    #[test]
+    fn numbers_the_chain_cannot_use_are_refused() {
+        for (text, key) in [
+            ("[settings]\ninput_gain_db = nan", "settings.input_gain_db"),
+            (
+                "[settings.gate]\nthreshold_db = -inf",
+                "settings.gate.threshold_db",
+            ),
+            ("[macros]\nwarmth = inf", "macros.warmth"),
+            (
+                "[calibration]\ninput_gain_db = 1e60",
+                "calibration.input_gain_db",
+            ),
+        ] {
+            let error = Config::parse(text).unwrap_err();
+            assert!(error.starts_with(key), "{text:?} gave {error:?}");
+        }
+        // Ordinary numbers pass, whole ones included.
+        let config = Config::parse("[settings]\ninput_gain_db = 6").unwrap();
+        assert_eq!(config.settings.input_gain_db, 6.0);
+        assert_eq!(Config::parse("").unwrap(), Config::default());
     }
 
     #[test]

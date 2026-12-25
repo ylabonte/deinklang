@@ -5,12 +5,10 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use stimmwerk_dsp::VoiceChain;
+use stimmwerk_engine::identity::VIRTUAL_MIC_NAME;
 use stimmwerk_engine::{Engine, EngineConfig, SAMPLE_RATE, StreamState};
 
 use crate::config::Config;
-
-/// Name of the virtual microphone as shown in other programs.
-pub const VIRTUAL_MIC_NAME: &str = "Stimmwerk Mikrofon";
 
 /// Prints a line. `false` means nobody is reading any more (the output was
 /// piped into something that has exited), which is a reason to stop quietly

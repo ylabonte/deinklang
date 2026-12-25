@@ -5,6 +5,7 @@
 
 pub mod backend;
 mod engine;
+pub mod identity;
 mod shared;
 
 pub use backend::{Error, InputDevice, StreamState, inputs};
@@ -16,4 +17,4 @@ pub use shared::MeterSnapshot;
 pub const SAMPLE_RATE: u32 = 48_000;
 
 /// Identifier of the virtual microphone as other programs see it.
-pub const VIRTUAL_MIC_ID: &str = "stimmwerk";
+pub const VIRTUAL_MIC_ID: &str = identity::ID;

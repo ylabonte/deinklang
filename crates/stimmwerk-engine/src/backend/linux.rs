@@ -22,6 +22,7 @@ use pw::stream::{StreamBox, StreamFlags};
 
 use super::{AudioCallback, Error, InputDevice, StreamConfig, StreamState};
 use crate::VIRTUAL_MIC_ID;
+use crate::identity::{ID, NAME};
 
 const BYTES_PER_SAMPLE: usize = size_of::<f32>();
 /// Largest block handed to the callback at once.
@@ -87,9 +88,9 @@ pub fn open(config: StreamConfig, callback: Box<dyn AudioCallback>) -> Result<St
         .iter()
         .any(|node| node.name == VIRTUAL_MIC_ID && node.process != Some(std::process::id()))
     {
-        return Err(Error::Backend(
-            "another instance of Stimmwerk is already running".into(),
-        ));
+        return Err(Error::Backend(format!(
+            "another instance of {NAME} is already running"
+        )));
     }
 
     let (stop, stop_receiver) = pw::channel::channel::<Stop>();
@@ -98,7 +99,7 @@ pub fn open(config: StreamConfig, callback: Box<dyn AudioCallback>) -> Result<St
 
     let thread_state = state.clone();
     let thread = std::thread::Builder::new()
-        .name("stimmwerk-pipewire".into())
+        .name(format!("{ID}-pipewire"))
         .spawn(move || {
             if let Err(error) = run(&config, callback, stop_receiver, &ready, &thread_state) {
                 set_state(&thread_state, StreamState::Failed(error.to_string()));
@@ -316,7 +317,7 @@ fn write_realtime_override(runtime_dir: Option<std::ffi::OsString>) -> Option<Pa
     if !runtime_dir.is_absolute() {
         return None;
     }
-    let directory = runtime_dir.join(VIRTUAL_MIC_ID);
+    let directory = runtime_dir.join(ID);
     std::fs::create_dir_all(&directory).ok()?;
     std::fs::write(directory.join(REALTIME_OVERRIDE_NAME), REALTIME_OVERRIDE).ok()?;
     Some(directory)
@@ -402,7 +403,7 @@ fn run(
     if let Some(input) = &config.input {
         capture_properties.insert("target.object", input.clone());
     }
-    let capture = StreamBox::new(&core, "stimmwerk-capture", capture_properties)?;
+    let capture = StreamBox::new(&core, &format!("{ID}-capture"), capture_properties)?;
     let _capture_listener = capture
         .add_local_listener_with_user_data(Capture {
             callback,
@@ -444,7 +445,7 @@ fn run(
         *pw::keys::NODE_LINK_GROUP => group,
         *pw::keys::NODE_LATENCY => latency,
     };
-    let source = StreamBox::new(&core, "stimmwerk-source", source_properties)?;
+    let source = StreamBox::new(&core, &format!("{ID}-source"), source_properties)?;
     let _source_listener = source
         .add_local_listener_with_user_data(Source { from_capture })
         .state_changed(move |_, _, _, new| {
@@ -619,10 +620,10 @@ mod tests {
 
     #[test]
     fn the_override_goes_into_the_runtime_directory_only() {
-        let runtime = std::env::temp_dir().join(format!("stimmwerk-rt-{}", std::process::id()));
+        let runtime = std::env::temp_dir().join(format!("{ID}-rt-{}", std::process::id()));
         std::fs::create_dir_all(&runtime).unwrap();
         let directory = write_realtime_override(Some(runtime.clone().into())).unwrap();
-        assert_eq!(directory, runtime.join(VIRTUAL_MIC_ID));
+        assert_eq!(directory, runtime.join(ID));
         let written = std::fs::read_to_string(directory.join(REALTIME_OVERRIDE_NAME)).unwrap();
         assert_eq!(written, REALTIME_OVERRIDE);
         // Writing again (the next start) is fine.
