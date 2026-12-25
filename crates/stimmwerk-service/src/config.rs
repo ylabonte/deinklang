@@ -5,7 +5,8 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use stimmwerk_dsp::{Calibration, Macros, Settings, Stage, Switches};
-use stimmwerk_engine::identity::ID;
+
+use crate::paths;
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -26,7 +27,7 @@ pub struct Config {
 impl Config {
     /// Where the configuration lives, if the platform has a place for it.
     pub fn path() -> Option<PathBuf> {
-        directories::ProjectDirs::from("", "", ID).map(|dirs| dirs.config_dir().join("config.toml"))
+        paths::config_dir().map(|directory| directory.join("config.toml"))
     }
 
     /// Loads the configuration; a missing file gives the defaults.
@@ -151,7 +152,8 @@ mod tests {
     use super::*;
 
     fn temporary_file(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("{ID}-test-{}", std::process::id()));
+        let id = stimmwerk_engine::identity::ID;
+        let dir = std::env::temp_dir().join(format!("{id}-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         dir.join(name)
     }

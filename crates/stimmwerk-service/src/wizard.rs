@@ -38,8 +38,7 @@ impl Wizard {
         &self.phase
     }
 
-    /// Jumps to the end with the given outcome.
-    #[cfg(test)]
+    /// Jumps to the end with the given outcome, without recording.
     pub fn finish_with(&mut self, outcome: Result<Report, Error>) {
         self.phase = Phase::Finished(outcome);
     }

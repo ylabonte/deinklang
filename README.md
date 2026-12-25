@@ -64,6 +64,7 @@ Settings are stored in `~/.config/stimmwerk/config.toml`.
 | --- | --- |
 | `stimmwerk-dsp` | The signal processing: plain arithmetic on samples, no devices, no threads, no operating system |
 | `stimmwerk-engine` | Runs the chain on the audio thread and talks to the audio system |
+| `stimmwerk-service` | What needs no window: the stored settings, the spectrum analysis, the calibration sequence |
 | `stimmwerk` | The window and the command line |
 
 Everything specific to an operating system is in
