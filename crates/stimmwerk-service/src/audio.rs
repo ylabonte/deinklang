@@ -1,0 +1,202 @@
+//! The audio side as the service sees it, so that everything above it can
+//! run without a sound system.
+
+use std::cell::{RefCell, RefMut};
+use std::rc::Rc;
+
+use stimmwerk_dsp::Settings;
+use stimmwerk_engine::identity::VIRTUAL_MIC_NAME;
+use stimmwerk_engine::{Engine, EngineConfig, InputDevice, MeterSnapshot, StreamState};
+
+use crate::proto::AudioState;
+
+pub trait Audio {
+    /// Opens the microphone and the virtual microphone, closing what was
+    /// open. A failure shows in [`Self::state`].
+    fn start(&mut self, input: Option<&str>, settings: &Settings);
+    fn state(&self) -> AudioState;
+    /// Applies new parameters at the start of the next audio block.
+    fn set_settings(&mut self, settings: &Settings);
+    /// Switches between the processed signal and the untouched original.
+    fn set_bypass(&mut self, bypass: bool);
+    /// Call regularly: delivers settings that had to wait.
+    fn poll(&mut self);
+    /// The extremes of all meters since the previous call.
+    fn meters(&mut self) -> Option<MeterSnapshot>;
+    /// Moves the raw microphone signal captured since the last call to the
+    /// end of `into`.
+    fn read_input(&mut self, into: &mut Vec<f32>);
+    /// Like [`Self::read_input`], for the processed signal.
+    fn read_output(&mut self, into: &mut Vec<f32>);
+    /// The microphones that can be used, if they can be listed right now.
+    fn inputs(&self) -> Option<Vec<InputDevice>>;
+}
+
+/// The real thing: the engine on the platform's audio system.
+#[derive(Default)]
+pub struct System {
+    engine: Option<Engine>,
+    /// Why the engine could not be started.
+    error: Option<String>,
+}
+
+impl Audio for System {
+    fn start(&mut self, input: Option<&str>, settings: &Settings) {
+        // The old stream has to be gone before the new one claims the name
+        // of the virtual microphone.
+        self.engine = None;
+        self.error = None;
+        match Engine::start(EngineConfig {
+            input: input.map(str::to_owned),
+            virtual_mic_name: VIRTUAL_MIC_NAME.to_owned(),
+            settings: *settings,
+        }) {
+            Ok(engine) => self.engine = Some(engine),
+            Err(error) => self.error = Some(error.to_string()),
+        }
+    }
+
+    fn state(&self) -> AudioState {
+        if let Some(message) = &self.error {
+            return AudioState::Failed(message.clone());
+        }
+        match self.engine.as_ref().map(Engine::state) {
+            Some(StreamState::Running) => AudioState::Running,
+            Some(StreamState::Failed(message)) => AudioState::Failed(message),
+            Some(StreamState::Connecting) | None => AudioState::Connecting,
+        }
+    }
+
+    fn set_settings(&mut self, settings: &Settings) {
+        if let Some(engine) = &mut self.engine {
+            engine.set_settings(settings);
+        }
+    }
+
+    fn set_bypass(&mut self, bypass: bool) {
+        if let Some(engine) = &self.engine {
+            engine.set_bypass(bypass);
+        }
+    }
+
+    fn poll(&mut self) {
+        if let Some(engine) = &mut self.engine {
+            engine.poll();
+        }
+    }
+
+    fn meters(&mut self) -> Option<MeterSnapshot> {
+        self.engine.as_ref().map(Engine::meters)
+    }
+
+    fn read_input(&mut self, into: &mut Vec<f32>) {
+        if let Some(engine) = &mut self.engine {
+            engine.read_input(into);
+        }
+    }
+
+    fn read_output(&mut self, into: &mut Vec<f32>) {
+        if let Some(engine) = &mut self.engine {
+            engine.read_output(into);
+        }
+    }
+
+    fn inputs(&self) -> Option<Vec<InputDevice>> {
+        stimmwerk_engine::inputs().ok()
+    }
+}
+
+/// What a [`Scripted`] audio side reports, and what was asked of it.
+#[derive(Debug)]
+pub struct Script {
+    pub state: AudioState,
+    /// Handed out at the next reading of the meters.
+    pub meters: Option<MeterSnapshot>,
+    /// Signal waiting to be read: the raw microphone and the processed one.
+    pub input: Vec<f32>,
+    pub output: Vec<f32>,
+    pub inputs: Option<Vec<InputDevice>>,
+    /// The device asked for at every opening of the microphone.
+    pub starts: Vec<Option<String>>,
+    /// The parameters in force, and how often they were changed while the
+    /// microphone was open.
+    pub settings: Settings,
+    pub settings_changes: usize,
+    pub bypass: bool,
+    pub meter_readings: usize,
+    pub signal_readings: usize,
+}
+
+/// Stands in for the sound system where there is none: in tests, and for
+/// looking at the interface with canned content. Copies share one script.
+#[derive(Clone)]
+pub struct Scripted(Rc<RefCell<Script>>);
+
+impl Scripted {
+    pub fn new(state: AudioState) -> Self {
+        Self(Rc::new(RefCell::new(Script {
+            state,
+            meters: None,
+            input: Vec::new(),
+            output: Vec::new(),
+            inputs: Some(Vec::new()),
+            starts: Vec::new(),
+            settings: Settings::default(),
+            settings_changes: 0,
+            bypass: false,
+            meter_readings: 0,
+            signal_readings: 0,
+        })))
+    }
+
+    /// For setting up what is reported and for looking at what was asked.
+    pub fn script(&self) -> RefMut<'_, Script> {
+        self.0.borrow_mut()
+    }
+}
+
+impl Audio for Scripted {
+    fn start(&mut self, input: Option<&str>, settings: &Settings) {
+        let mut script = self.script();
+        script.starts.push(input.map(str::to_owned));
+        script.settings = *settings;
+    }
+
+    fn state(&self) -> AudioState {
+        self.script().state.clone()
+    }
+
+    fn set_settings(&mut self, settings: &Settings) {
+        let mut script = self.script();
+        script.settings = *settings;
+        script.settings_changes += 1;
+    }
+
+    fn set_bypass(&mut self, bypass: bool) {
+        self.script().bypass = bypass;
+    }
+
+    fn poll(&mut self) {}
+
+    fn meters(&mut self) -> Option<MeterSnapshot> {
+        let mut script = self.script();
+        script.meter_readings += 1;
+        script.meters.take()
+    }
+
+    fn read_input(&mut self, into: &mut Vec<f32>) {
+        let mut script = self.script();
+        script.signal_readings += 1;
+        into.append(&mut script.input);
+    }
+
+    fn read_output(&mut self, into: &mut Vec<f32>) {
+        let mut script = self.script();
+        script.signal_readings += 1;
+        into.append(&mut script.output);
+    }
+
+    fn inputs(&self) -> Option<Vec<InputDevice>> {
+        self.script().inputs.clone()
+    }
+}

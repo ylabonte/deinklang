@@ -5,10 +5,12 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use stimmwerk_dsp::VoiceChain;
+use stimmwerk_engine::SAMPLE_RATE;
 use stimmwerk_engine::identity::VIRTUAL_MIC_NAME;
-use stimmwerk_engine::{Engine, EngineConfig, SAMPLE_RATE, StreamState};
-
-use crate::config::Config;
+use stimmwerk_service::audio::System;
+use stimmwerk_service::config::Config;
+use stimmwerk_service::core::Core;
+use stimmwerk_service::proto::{AudioState, Event, Live, Request, Status};
 
 /// Prints a line. `false` means nobody is reading any more (the output was
 /// piped into something that has exited), which is a reason to stop quietly
@@ -32,55 +34,57 @@ pub fn devices() -> Result<(), String> {
 
 /// Runs the chain without a window and prints the meters once per second.
 pub fn headless(config: &Config, seconds: Option<u64>) -> Result<(), String> {
-    let mut engine = Engine::start(EngineConfig {
-        input: config.input.clone(),
-        virtual_mic_name: VIRTUAL_MIC_NAME.to_owned(),
-        settings: config.effective_settings(),
-    })
-    .map_err(|e| e.to_string())?;
+    // Without a place to write to: this command only reads the configuration.
+    let mut core = Core::new(System::default(), config.clone(), None);
+    core.attach();
+    core.handle(Request::Watch(true));
 
-    if !say(format_args!(
-        "Running. Select \"{VIRTUAL_MIC_NAME}\" as microphone in your voice chat. \
-         Processing delay: {:.1} ms. Ctrl+C stops.",
-        engine.latency_ms()
-    )) {
-        return Ok(());
-    }
+    let rate = SAMPLE_RATE as f32;
+    let delay_ms = config.effective_settings().latency_samples(rate) as f32 * 1000.0 / rate;
     let started = Instant::now();
-    let mut discard = Vec::new();
+    let mut announced = false;
     loop {
-        std::thread::sleep(Duration::from_secs(1));
-        engine.poll();
-        // Nobody looks at the signal here; keep the taps from filling up.
-        discard.clear();
-        engine.read_input(&mut discard);
-        discard.clear();
-        engine.read_output(&mut discard);
-
-        if let StreamState::Failed(message) = engine.state() {
-            return Err(message);
+        while let Some(event) = core.next_event() {
+            let heard = match event {
+                Event::Status(Status {
+                    audio: AudioState::Failed(message),
+                    ..
+                }) => return Err(message),
+                Event::Live(Live {
+                    meters: Some(m), ..
+                }) => say(format_args!(
+                    "in {:6.1} dBFS | out {:6.1} dBFS | gate {:4.1} | comp {:4.1} | de-ess {:4.1} | limit {:4.1} | voice {:3.0} %",
+                    m.input_peak_db,
+                    m.output_peak_db,
+                    m.gate_db,
+                    m.compressor_db,
+                    m.deesser_db,
+                    m.limiter_db,
+                    m.voice * 100.0
+                )),
+                Event::Live(Live { meters: None, .. }) => {
+                    say(format_args!("waiting for audio ..."))
+                }
+                _ => true,
+            };
+            if !heard {
+                return Ok(());
+            }
         }
-        let m = engine.meters();
-        let heard = if m.active {
-            say(format_args!(
-                "in {:6.1} dBFS | out {:6.1} dBFS | gate {:4.1} | comp {:4.1} | de-ess {:4.1} | limit {:4.1} | voice {:3.0} %",
-                m.input_peak_db,
-                m.output_peak_db,
-                m.gate_db,
-                m.compressor_db,
-                m.deesser_db,
-                m.limiter_db,
-                m.voice * 100.0
-            ))
-        } else {
-            say(format_args!("waiting for audio ..."))
-        };
-        if !heard {
-            return Ok(());
+        if !announced {
+            announced = true;
+            if !say(format_args!(
+                "Running. Select \"{VIRTUAL_MIC_NAME}\" as microphone in your voice chat. \
+                 Processing delay: {delay_ms:.1} ms. Ctrl+C stops."
+            )) {
+                return Ok(());
+            }
         }
         if seconds.is_some_and(|s| started.elapsed() >= Duration::from_secs(s)) {
             return Ok(());
         }
+        std::thread::sleep(Duration::from_secs(1));
+        core.tick(started.elapsed().as_secs_f64());
     }
 }
 
