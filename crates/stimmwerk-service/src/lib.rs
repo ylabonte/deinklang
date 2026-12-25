@@ -6,6 +6,7 @@ pub mod analysis;
 pub mod audio;
 pub mod config;
 pub mod core;
+pub mod link;
 pub mod paths;
 pub mod proto;
 pub mod wizard;

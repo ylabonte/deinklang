@@ -1,7 +1,6 @@
 //! The spectrum shown behind the tone curve: how the display follows what
-//! the analysis measures.
+//! the service measures.
 
-use stimmwerk_service::analysis::Analyzer;
 pub use stimmwerk_service::analysis::{FLOOR_DB, MAX_HZ, MIN_HZ, POINTS, frequency};
 
 /// How fast the display falls after the signal is gone.
@@ -10,21 +9,22 @@ const FALL_DB_PER_S: f32 = 36.0;
 const RISE_RATE: f32 = 28.0;
 
 pub struct Spectrum {
-    analyzer: Analyzer,
+    /// A measurement that is not on display yet.
+    measured: Option<[f32; POINTS]>,
     levels: [f32; POINTS],
 }
 
 impl Spectrum {
-    pub fn new(sample_rate: f32) -> Self {
+    pub fn new() -> Self {
         Self {
-            analyzer: Analyzer::new(sample_rate),
+            measured: None,
             levels: [FLOOR_DB; POINTS],
         }
     }
 
-    /// Adds newly arrived samples.
-    pub fn push(&mut self, samples: &[f32]) {
-        self.analyzer.push(samples);
+    /// Takes a new measurement: the level in dB at each point of the curve.
+    pub fn set_bands(&mut self, bands: [f32; POINTS]) {
+        self.measured = Some(bands);
     }
 
     /// Level in dB of each point of the curve; see [`frequency`].
@@ -35,7 +35,7 @@ impl Spectrum {
     /// Advances the display by `dt` seconds; call once per frame.
     pub fn update(&mut self, dt: f32) {
         let fall = FALL_DB_PER_S * dt;
-        let Some(measured) = self.analyzer.bands() else {
+        let Some(measured) = self.measured.take() else {
             for level in &mut self.levels {
                 *level = (*level - fall).max(FLOOR_DB);
             }
@@ -56,42 +56,47 @@ impl Spectrum {
 mod tests {
     use super::*;
 
-    fn sine(freq: f32, amplitude: f32, len: usize) -> Vec<f32> {
-        (0..len)
-            .map(|n| amplitude * (std::f32::consts::TAU * freq * n as f32 / 48_000.0).sin())
-            .collect()
+    /// A spectrum with one point standing out.
+    fn peak_at(index: usize, level: f32) -> [f32; POINTS] {
+        let mut bands = [FLOOR_DB; POINTS];
+        bands[index] = level;
+        bands
     }
 
-    fn settled(samples: &[f32]) -> Spectrum {
-        let mut spectrum = Spectrum::new(48_000.0);
-        for _ in 0..20 {
-            spectrum.push(samples);
+    #[test]
+    fn rises_quickly_but_not_at_once() {
+        let mut spectrum = Spectrum::new();
+        spectrum.set_bands(peak_at(40, -10.0));
+        spectrum.update(0.01);
+        let first = spectrum.levels()[40];
+        assert!((first - (FLOOR_DB + 100.0 * RISE_RATE * 0.01)).abs() < 1e-3);
+        for _ in 0..100 {
+            spectrum.set_bands(peak_at(40, -10.0));
+            spectrum.update(0.01);
+        }
+        assert!((spectrum.levels()[40] - (-10.0)).abs() < 0.01);
+        assert_eq!(spectrum.levels()[41], FLOOR_DB);
+    }
+
+    #[test]
+    fn falls_at_a_steady_pace() {
+        let mut spectrum = Spectrum::new();
+        for _ in 0..100 {
+            spectrum.set_bands(peak_at(40, -10.0));
             spectrum.update(0.1);
         }
-        spectrum
-    }
-
-    fn loudest_point(spectrum: &Spectrum) -> usize {
-        (0..POINTS)
-            .max_by(|&a, &b| spectrum.levels()[a].total_cmp(&spectrum.levels()[b]))
-            .unwrap()
-    }
-
-    #[test]
-    fn settles_on_what_was_measured() {
-        let spectrum = settled(&sine(1_000.0, 0.5, 8_192));
-        let peak = loudest_point(&spectrum);
-        assert!((frequency(peak) / 1_000.0).log2().abs() < 0.08);
-        assert!((spectrum.levels()[peak] - (-6.0)).abs() < 1.0);
-    }
-
-    #[test]
-    fn falls_when_the_signal_stops() {
-        let mut spectrum = settled(&sine(1_000.0, 0.5, 8_192));
-        let peak = loudest_point(&spectrum);
-        let before = spectrum.levels()[peak];
+        // Without a new measurement ...
+        let before = spectrum.levels()[40];
         spectrum.update(0.5);
-        assert!((before - spectrum.levels()[peak] - FALL_DB_PER_S * 0.5).abs() < 0.01);
+        assert!((before - spectrum.levels()[40] - FALL_DB_PER_S * 0.5).abs() < 0.01);
+        // ... and towards one that is lower, but no further than that.
+        spectrum.set_bands(peak_at(40, -60.0));
+        spectrum.update(0.5);
+        assert!((before - spectrum.levels()[40] - FALL_DB_PER_S).abs() < 0.01);
+        spectrum.set_bands(peak_at(40, -60.0));
+        spectrum.update(0.5);
+        assert_eq!(spectrum.levels()[40], -60.0);
+
         for _ in 0..100 {
             spectrum.update(0.5);
         }

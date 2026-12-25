@@ -11,7 +11,7 @@ use stimmwerk_engine::{InputDevice, MeterSnapshot, SAMPLE_RATE};
 use crate::app::{App, MIN_WINDOW_SIZE, Status, WINDOW_SIZE};
 use crate::config::Config;
 use crate::theme;
-use crate::wizard::Wizard;
+use crate::wizard::{Phase, Wizard};
 
 /// Something with the spectrum of a voice: harmonics of a low fundamental
 /// with two formants, falling off towards the top, over a little noise.
@@ -80,9 +80,11 @@ const SHOUTING: MeterSnapshot = MeterSnapshot {
 fn animate(harness: &mut Harness<'_, App>, steps: usize, moment: &MeterSnapshot) {
     let signal = voice(8_192);
     for _ in 0..steps {
-        let app = harness.state_mut();
-        app.spectrum.push(&signal);
-        app.feed_meters(moment);
+        {
+            let mut script = harness.state().script();
+            script.output = signal.clone();
+            script.meters = Some(*moment);
+        }
         harness.step();
     }
 }
@@ -132,7 +134,7 @@ fn views() -> Vec<(&'static str, App)> {
     expert.config.set_expert(true);
 
     let mut bypassed = speaking(Config::default());
-    bypassed.bypass = true;
+    bypassed.set_bypass(true);
 
     // Tuned for the shortest delay: the two stages that cost time are off,
     // and so is one of the others.
@@ -149,7 +151,7 @@ fn views() -> Vec<(&'static str, App)> {
 
     let wizard = |prepare: fn(&mut Wizard)| {
         let mut app = speaking(Config::default());
-        let mut wizard = Wizard::new(SAMPLE_RATE as f32);
+        let mut wizard = Wizard::new();
         prepare(&mut wizard);
         app.wizard = Some(wizard);
         app
@@ -164,17 +166,11 @@ fn views() -> Vec<(&'static str, App)> {
         ("wizard-intro", wizard(|_| {})),
         (
             "wizard-silence",
-            wizard(|w| {
-                w.start();
-                w.feed(&vec![0.0; 60_000]);
-            }),
+            wizard(|w| w.show(Phase::Silence, 60_000.0 / 144_000.0)),
         ),
         (
             "wizard-speech",
-            wizard(|w| {
-                w.start();
-                w.feed(&vec![0.0; 144_000 + 150_000]);
-            }),
+            wizard(|w| w.show(Phase::Speech, 150_000.0 / 384_000.0)),
         ),
         (
             "wizard-result",
@@ -500,4 +496,186 @@ fn stages_switch_in_the_expert_view_too() {
     harness.get_by_label("Kompressor").click();
     settle(&mut harness);
     assert!(harness.state().config.settings.compressor.enabled);
+}
+
+/// A tone at `hz`, as long as `seconds` at the engine's rate.
+fn tone(hz: f32, amplitude: f32, seconds: f32) -> Vec<f32> {
+    let rate = SAMPLE_RATE as f32;
+    (0..(seconds * rate) as usize)
+        .map(|n| amplitude * (std::f32::consts::TAU * hz * n as f32 / rate).sin())
+        .collect()
+}
+
+#[test]
+fn what_is_set_in_the_window_reaches_the_audio_side() {
+    let mut harness = started();
+    // The microphone was chosen after the start, which opened it anew.
+    assert_eq!(
+        harness.state().script().starts,
+        [None, Some("scarlett".to_owned())]
+    );
+
+    harness.get_by_label("Stufe Rauschfilter").click();
+    settle(&mut harness);
+    let app = harness.state();
+    assert!(!app.script().settings.denoise.enabled);
+    assert_eq!(app.script().settings, app.config.effective_settings());
+    // Switching a stage does not open the microphone again.
+    assert_eq!(app.script().starts.len(), 2);
+
+    harness.get_by_label("Original hören").click();
+    settle(&mut harness);
+    assert!(harness.state().script().bypass);
+
+    harness.state_mut().select_input(None);
+    settle(&mut harness);
+    let app = harness.state();
+    assert_eq!(app.script().starts.len(), 3);
+    assert_eq!(app.script().starts.last(), Some(&None));
+    // The new stream still passes the original on.
+    assert!(app.script().bypass);
+}
+
+#[test]
+fn the_displays_show_what_the_service_measures() {
+    let mut harness = started();
+    let loud = MeterSnapshot {
+        input_peak_db: -9.0,
+        ..SPEECH
+    };
+    for _ in 0..40 {
+        {
+            let mut script = harness.state().script();
+            script.meters = Some(loud);
+            script.output = tone(1_000.0, 0.5, 0.2);
+        }
+        harness.step();
+    }
+    let app = harness.state();
+    assert!((app.meters.input.peak - (-9.0)).abs() < 0.5);
+    let levels = app.spectrum.levels();
+    let loudest = (0..levels.len())
+        .max_by(|&a, &b| levels[a].total_cmp(&levels[b]))
+        .unwrap();
+    assert!((crate::spectrum::frequency(loudest) / 1_000.0).log2().abs() < 0.08);
+    assert!((levels[loudest] - (-6.0)).abs() < 1.5);
+
+    // When nothing comes any more, they fall back.
+    for _ in 0..200 {
+        harness.step();
+    }
+    let app = harness.state();
+    assert!(app.meters.input.peak < -50.0);
+    assert!(app.spectrum.levels().iter().all(|&level| level < -100.0));
+}
+
+#[test]
+fn calibration_measures_through_the_service() {
+    let mut harness = started();
+    harness.get_by_label("Einmessen").click();
+    settle(&mut harness);
+    harness.get_by_label("Messung starten").click();
+    settle(&mut harness);
+
+    // Three seconds of a quiet room, then eight of a voice.
+    let mut recording = tone(1_000.0, 0.0005, 3.0);
+    recording.extend(tone(220.0, 0.05, 8.0));
+    let mut halfway = false;
+    for block in recording.chunks(16_000) {
+        harness.state().script().input = block.to_vec();
+        harness.step();
+        let wizard = harness.state().wizard.as_ref().unwrap();
+        halfway |= *wizard.phase() == Phase::Speech && (0.4..0.6).contains(&wizard.progress());
+    }
+    settle(&mut harness);
+    assert!(halfway, "the progress of the recording never showed");
+    let Some(Phase::Finished(Ok(measured))) =
+        harness.state().wizard.as_ref().map(|w| w.phase().clone())
+    else {
+        panic!("the measurement did not finish");
+    };
+    // 0.05 peak is -29 dBFS RMS; -24 is the target.
+    assert!((measured.calibration.input_gain_db - 5.0).abs() < 1.0);
+
+    harness.get_by_label("Übernehmen").click();
+    settle(&mut harness);
+    let app = harness.state();
+    assert!(app.wizard.is_none());
+    assert_eq!(app.config.calibration, measured.calibration);
+    assert_eq!(
+        app.script().settings.input_gain_db,
+        measured.calibration.input_gain_db
+    );
+
+    // A new assistant starts from the beginning, not from the old result.
+    harness.get_by_label("Einmessen").click();
+    settle(&mut harness);
+    assert_eq!(
+        harness.state().wizard.as_ref().map(|w| w.phase().clone()),
+        Some(Phase::Intro)
+    );
+}
+
+#[test]
+fn a_failure_shows_and_the_microphone_can_be_opened_again() {
+    let mut harness = started();
+    assert!(harness.query_by_label("Neu verbinden").is_none());
+
+    harness.state().script().state = stimmwerk_service::proto::AudioState::Failed("gone".into());
+    settle(&mut harness);
+    assert_eq!(harness.state().status(), Status::Failed("gone".into()));
+    let starts = harness.state().script().starts.len();
+
+    harness.get_by_label("Neu verbinden").click();
+    harness.step();
+    assert_eq!(harness.state().script().starts.len(), starts + 1);
+    // This time it works.
+    harness.state().script().state = stimmwerk_service::proto::AudioState::Running;
+    settle(&mut harness);
+    assert_eq!(harness.state().status(), Status::Running);
+    assert!(harness.query_by_label("Neu verbinden").is_none());
+}
+
+#[test]
+fn the_microphones_come_from_the_service() {
+    let mut harness = started();
+    harness.state().script().inputs = Some(vec![InputDevice {
+        id: "usb-mic".into(),
+        name: "Ein USB-Mikrofon".into(),
+    }]);
+    // Opening the list asks for what is plugged in right now.
+    harness.get_by_label("Mikrofon").click();
+    settle(&mut harness);
+    harness.get_by_label("Ein USB-Mikrofon").click();
+    settle(&mut harness);
+    let app = harness.state();
+    assert_eq!(app.config.input.as_deref(), Some("usb-mic"));
+    assert_eq!(
+        app.script().starts.last(),
+        Some(&Some("usb-mic".to_owned()))
+    );
+}
+
+#[test]
+fn changes_are_on_disk_when_the_window_has_closed() {
+    let path = std::env::temp_dir().join(format!(
+        "{}-window-{}.toml",
+        stimmwerk_engine::identity::ID,
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&path);
+    let mut harness = harness(
+        App::preview_with_file(Config::default(), path.clone()),
+        false,
+    );
+    settle(&mut harness);
+    harness.get_by_label("Stufe Limiter").click();
+    settle(&mut harness);
+    assert!(!path.exists(), "written before the usual pause");
+
+    eframe::App::on_exit(harness.state_mut());
+    let saved = Config::load(&path).unwrap();
+    assert!(!saved.stages.limiter);
+    assert_eq!(saved, harness.state().config);
+    std::fs::remove_file(&path).unwrap();
 }

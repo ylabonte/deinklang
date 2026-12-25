@@ -139,7 +139,7 @@ impl Scripted {
             meters: None,
             input: Vec::new(),
             output: Vec::new(),
-            inputs: Some(Vec::new()),
+            inputs: None,
             starts: Vec::new(),
             settings: Settings::default(),
             settings_changes: 0,

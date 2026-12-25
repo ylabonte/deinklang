@@ -64,7 +64,12 @@ pub struct Live {
 pub enum Event {
     /// The configuration in force. Reported to a window that arrives, not
     /// in answer to its own changes.
-    Config(Box<Config>),
+    Config {
+        config: Box<Config>,
+        /// How many of this window's own changes it includes. A report
+        /// that includes fewer than the window has made is out of date.
+        answered: u64,
+    },
     /// Reported on arrival and whenever it changes.
     Status(Status),
     /// A problem that came up, or the news that it is gone.

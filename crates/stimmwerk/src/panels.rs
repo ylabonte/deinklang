@@ -1153,7 +1153,7 @@ enum Decision {
 
 pub fn calibration(app: &mut App, ctx: &egui::Context) {
     let input = app.meters.input;
-    let Some(wizard) = &mut app.wizard else {
+    let Some(wizard) = &app.wizard else {
         return;
     };
     let phase = wizard.phase().clone();
@@ -1312,11 +1312,11 @@ pub fn calibration(app: &mut App, ctx: &egui::Context) {
     }
     match decision {
         Decision::None => {}
-        Decision::Close => app.wizard = None,
-        Decision::Start => wizard.start(),
+        Decision::Close => app.close_calibration(),
+        Decision::Start => app.start_calibration(),
         Decision::Apply(report) => {
             app.config.apply_calibration(report.calibration);
-            app.wizard = None;
+            app.close_calibration();
         }
     }
 }

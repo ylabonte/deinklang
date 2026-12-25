@@ -8,13 +8,14 @@ mod preview;
 mod spectrum;
 mod theme;
 mod widgets;
+mod wizard;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
 
 use stimmwerk_engine::identity::ID;
+use stimmwerk_service::config;
 use stimmwerk_service::config::Config;
-use stimmwerk_service::{config, wizard};
 
 /// The help text.
 fn usage() -> String {

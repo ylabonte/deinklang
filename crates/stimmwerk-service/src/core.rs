@@ -25,6 +25,8 @@ pub struct Core<A: Audio> {
     saved: Config,
     changed_at: Option<f64>,
     notice: Option<Notice>,
+    /// How many changes the window that is attached has made.
+    answered: u64,
     /// The parameters the audio side currently runs with.
     applied: Settings,
     bypass: bool,
@@ -50,6 +52,7 @@ impl<A: Audio> Core<A> {
             path,
             changed_at: None,
             notice: None,
+            answered: 0,
             bypass: false,
             watched: false,
             analyzer: Analyzer::new(SAMPLE_RATE as f32),
@@ -69,8 +72,11 @@ impl<A: Audio> Core<A> {
 
     /// Reports everything a window that has just arrived needs to know.
     pub fn attach(&mut self) {
-        self.events
-            .push_back(Event::Config(Box::new(self.config.clone())));
+        self.answered = 0;
+        self.events.push_back(Event::Config {
+            config: Box::new(self.config.clone()),
+            answered: 0,
+        });
         self.reported_status = None;
         self.reported_calibration = None;
         if self.notice.is_some() {
@@ -84,6 +90,7 @@ impl<A: Audio> Core<A> {
             Request::SetConfig(config) => {
                 let other_microphone = config.input != self.config.input;
                 self.config = *config;
+                self.answered += 1;
                 if other_microphone {
                     self.start_audio();
                 } else {
@@ -319,7 +326,10 @@ mod tests {
         assert_eq!(
             events(&mut core),
             [
-                Event::Config(Box::new(config)),
+                Event::Config {
+                    config: Box::new(config),
+                    answered: 0
+                },
                 Event::Status(Status {
                     audio: AudioState::Running,
                     bypass: true

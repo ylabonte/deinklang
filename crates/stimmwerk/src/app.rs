@@ -4,17 +4,18 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use eframe::egui::{self, Align, Align2, Layout, Rect, Sense, Ui, UiBuilder, pos2, vec2};
-use stimmwerk_dsp::Settings;
 use stimmwerk_dsp::util::SILENCE_DB;
 use stimmwerk_engine::identity::{ID, NAME, VIRTUAL_MIC_NAME};
-use stimmwerk_engine::{
-    Engine, EngineConfig, InputDevice, MeterSnapshot, SAMPLE_RATE, StreamState,
-};
+use stimmwerk_engine::{InputDevice, MeterSnapshot, SAMPLE_RATE};
+use stimmwerk_service::audio::{Audio, System};
+use stimmwerk_service::core::Core;
+use stimmwerk_service::link::{Link, Local};
+use stimmwerk_service::proto::{AudioState, Event, Notice, Request};
 
 use crate::config::Config;
 use crate::spectrum::Spectrum;
 use crate::widgets::{self, ButtonKind};
-use crate::wizard::Wizard;
+use crate::wizard::{Phase, Wizard};
 use crate::{panels, theme};
 
 /// Space around and between the cards.
@@ -30,8 +31,6 @@ pub const WINDOW_SIZE: [f32; 2] = [1120.0, 800.0];
 /// The smallest the window can be made.
 pub const MIN_WINDOW_SIZE: [f32; 2] = [1060.0, 740.0];
 
-/// Changes are written to disk once nothing has changed for this long.
-const SAVE_DELAY_S: f64 = 0.8;
 const FRAME_INTERVAL: Duration = Duration::from_millis(33);
 
 /// One level meter with the usual ballistics: quick up, slow down, and a
@@ -139,81 +138,93 @@ pub enum Status {
 }
 
 pub struct App {
+    /// The configuration as the controls show it.
     pub config: Config,
-    config_path: Option<PathBuf>,
-    /// What is on disk, to notice changes.
-    saved: Config,
-    changed_at: Option<f64>,
-    engine: Option<Engine>,
-    engine_error: Option<String>,
-    /// The parameters the engine currently runs with.
-    applied: Settings,
+    /// The configuration the service has been given, and how many times
+    /// it has been given one.
+    sent: Config,
+    changes: u64,
+    link: Box<dyn Link>,
+    audio: AudioState,
     pub devices: Vec<InputDevice>,
     pub meters: MeterView,
     pub spectrum: Spectrum,
-    scratch: Vec<f32>,
     pub wizard: Option<Wizard>,
     pub bypass: bool,
     /// A problem worth showing that is not about audio (saving failed).
     notice: Option<String>,
-    /// Without audio, for looking at the interface with canned content.
-    preview: Option<Status>,
+    /// The audio side of an instance made for looking at the interface.
+    #[cfg(test)]
+    scripted: Option<stimmwerk_service::audio::Scripted>,
 }
 
 impl App {
+    /// A window on a service core of its own, which opens the microphone
+    /// and keeps the configuration at `config_path`.
     pub fn new(config: Config, config_path: Option<PathBuf>) -> Self {
-        let mut app = Self::without_audio(config, config_path);
-        app.refresh_devices();
-        app.start_engine();
-        app
+        Self::on(System::default(), config, config_path)
     }
 
-    fn without_audio(config: Config, config_path: Option<PathBuf>) -> Self {
+    fn on(audio: impl Audio + 'static, config: Config, config_path: Option<PathBuf>) -> Self {
+        let core = Core::new(audio, config.clone(), config_path);
+        let mut link: Box<dyn Link> = Box::new(Local::new(core));
+        link.send(Request::Watch(true));
+        link.send(Request::ListInputs);
         Self {
-            saved: config.clone(),
-            applied: config.effective_settings(),
+            sent: config.clone(),
+            changes: 0,
             config,
-            config_path,
-            changed_at: None,
-            engine: None,
-            engine_error: None,
+            link,
+            audio: AudioState::Connecting,
             devices: Vec::new(),
             meters: MeterView::default(),
-            spectrum: Spectrum::new(SAMPLE_RATE as f32),
-            scratch: Vec::new(),
+            spectrum: Spectrum::new(),
             wizard: None,
             bypass: false,
             notice: None,
-            preview: None,
+            #[cfg(test)]
+            scripted: None,
         }
     }
 
-    /// An instance that shows the given status and never touches audio or
-    /// the disk.
+    /// An instance whose audio side shows the given status and plays back
+    /// what it is told to; it never touches audio or the disk.
     #[cfg(test)]
     pub fn preview(config: Config, status: Status) -> Self {
-        let mut app = Self::without_audio(config, None);
-        app.preview = Some(status);
+        let scripted = stimmwerk_service::audio::Scripted::new(match status {
+            Status::Running => AudioState::Running,
+            Status::Connecting => AudioState::Connecting,
+            Status::Failed(message) => AudioState::Failed(message),
+        });
+        let mut app = Self::on(scripted.clone(), config, None);
+        app.scripted = Some(scripted);
         app
     }
 
-    /// Moves the meters as if the engine had reported `snapshot`.
+    /// Like [`Self::preview`] with audio running, but keeping its
+    /// configuration in a file.
     #[cfg(test)]
-    pub fn feed_meters(&mut self, snapshot: &MeterSnapshot) {
-        self.meters.update(snapshot, 0.033);
+    pub fn preview_with_file(config: Config, path: PathBuf) -> Self {
+        let scripted = stimmwerk_service::audio::Scripted::new(AudioState::Running);
+        let mut app = Self::on(scripted.clone(), config, Some(path));
+        app.scripted = Some(scripted);
+        app
+    }
+
+    /// The script of a [`Self::preview`] instance's audio side.
+    #[cfg(test)]
+    pub fn script(&self) -> std::cell::RefMut<'_, stimmwerk_service::audio::Script> {
+        self.scripted
+            .as_ref()
+            .expect("an instance made by preview()")
+            .script()
     }
 
     pub fn status(&self) -> Status {
-        if let Some(status) = &self.preview {
-            return status.clone();
-        }
-        if let Some(message) = &self.engine_error {
-            return Status::Failed(message.clone());
-        }
-        match self.engine.as_ref().map(Engine::state) {
-            Some(StreamState::Running) => Status::Running,
-            Some(StreamState::Failed(message)) => Status::Failed(message),
-            Some(StreamState::Connecting) | None => Status::Connecting,
+        match &self.audio {
+            AudioState::Running => Status::Running,
+            AudioState::Connecting => Status::Connecting,
+            AudioState::Failed(message) => Status::Failed(message.clone()),
         }
     }
 
@@ -224,51 +235,32 @@ impl App {
         self.config.effective_settings().latency_samples(rate) as f32 * 1000.0 / rate
     }
 
+    /// Asks for the microphones that are plugged in right now.
     pub fn refresh_devices(&mut self) {
-        if self.preview.is_some() {
-            return;
-        }
-        // On failure the status display already tells what is wrong; the
-        // list just stays as it was.
-        if let Ok(devices) = stimmwerk_engine::inputs() {
-            self.devices = devices;
-        }
-    }
-
-    pub fn start_engine(&mut self) {
-        if self.preview.is_some() {
-            return;
-        }
-        // The old stream has to be gone before the new one claims the name
-        // of the virtual microphone.
-        self.engine = None;
-        self.engine_error = None;
-        let settings = self.config.effective_settings();
-        match Engine::start(EngineConfig {
-            input: self.config.input.clone(),
-            virtual_mic_name: VIRTUAL_MIC_NAME.to_owned(),
-            settings,
-        }) {
-            Ok(engine) => {
-                engine.set_bypass(self.bypass);
-                self.applied = settings;
-                self.engine = Some(engine);
-            }
-            Err(error) => self.engine_error = Some(error.to_string()),
-        }
+        self.link.send(Request::ListInputs);
     }
 
     pub fn select_input(&mut self, input: Option<String>) {
-        if self.config.input != input {
-            self.config.input = input;
-            self.start_engine();
-        }
+        // The service opens the other microphone when it learns of it.
+        self.config.input = input;
     }
 
     pub fn set_bypass(&mut self, bypass: bool) {
         self.bypass = bypass;
-        if let Some(engine) = &self.engine {
-            engine.set_bypass(bypass);
+        self.link.send(Request::SetBypass(bypass));
+    }
+
+    /// Starts (or restarts) the measurement the assistant is showing.
+    pub fn start_calibration(&mut self) {
+        if let Some(wizard) = &mut self.wizard {
+            wizard.show(Phase::Silence, 0.0);
+            self.link.send(Request::StartCalibration);
+        }
+    }
+
+    pub fn close_calibration(&mut self) {
+        if self.wizard.take().is_some() {
+            self.link.send(Request::EndCalibration);
         }
     }
 
@@ -276,57 +268,55 @@ impl App {
     fn tick(&mut self, ctx: &egui::Context) {
         let (dt, now) = ctx.input(|i| (i.stable_dt.min(0.1), i.time));
 
-        if let Some(engine) = &mut self.engine {
-            engine.poll();
-            let snapshot = engine.meters();
-            if snapshot.active {
-                self.meters.update(&snapshot, dt);
-            } else {
-                self.meters.decay(dt);
-            }
+        if self.config != self.sent {
+            self.sent = self.config.clone();
+            self.changes += 1;
+            self.link
+                .send(Request::SetConfig(Box::new(self.sent.clone())));
+        }
+        self.link.advance(now);
 
-            self.scratch.clear();
-            engine.read_output(&mut self.scratch);
-            self.spectrum.push(&self.scratch);
-
-            self.scratch.clear();
-            engine.read_input(&mut self.scratch);
-            if let Some(wizard) = &mut self.wizard {
-                wizard.feed(&self.scratch);
+        let mut metered = false;
+        while let Some(event) = self.link.next_event() {
+            match event {
+                Event::Config { config, answered } => {
+                    // Not if it is older than a change made here, whether
+                    // that change is still to be sent or on its way.
+                    if answered == self.changes && self.config == self.sent {
+                        self.config = (*config).clone();
+                        self.sent = *config;
+                    }
+                }
+                Event::Status(status) => {
+                    self.audio = status.audio;
+                    self.bypass = status.bypass;
+                }
+                Event::Notice(notice) => {
+                    self.notice = notice.map(|Notice::NotSaved(reason)| {
+                        format!("Einstellungen konnten nicht gespeichert werden: {reason}")
+                    });
+                }
+                Event::Inputs(devices) => self.devices = devices,
+                Event::Live(live) => {
+                    if let Some(snapshot) = live.meters {
+                        self.meters.update(&snapshot, dt);
+                        metered = true;
+                    }
+                    if let Some(bands) = live.bands {
+                        self.spectrum.set_bands(*bands);
+                    }
+                }
+                Event::Calibration { phase, progress } => {
+                    if let Some(wizard) = &mut self.wizard {
+                        wizard.show(phase, progress);
+                    }
+                }
             }
-
-            let settings = self.config.effective_settings();
-            if settings != self.applied {
-                engine.set_settings(&settings);
-                self.applied = settings;
-            }
-        } else if self.preview.is_none() {
+        }
+        if !metered {
             self.meters.decay(dt);
         }
         self.spectrum.update(dt);
-
-        if self.config != self.saved {
-            let changed_at = *self.changed_at.get_or_insert(now);
-            if now - changed_at >= SAVE_DELAY_S {
-                self.save();
-            }
-        }
-    }
-
-    /// Writes the configuration to disk if it has changed.
-    pub fn save(&mut self) {
-        self.changed_at = None;
-        if self.config == self.saved {
-            return;
-        }
-        self.saved = self.config.clone();
-        if let Some(path) = &self.config_path {
-            self.notice = self
-                .config
-                .save(path)
-                .err()
-                .map(|e| format!("Einstellungen konnten nicht gespeichert werden: {e}"));
-        }
     }
 
     /// Draws one frame into `ui`, which is expected to span the window.
@@ -423,7 +413,7 @@ impl App {
                     .on_hover_text("Misst Raum und Stimme und stellt die Pegel darauf ein.")
                     .clicked()
                 {
-                    self.wizard = Some(Wizard::new(SAMPLE_RATE as f32));
+                    self.wizard = Some(Wizard::new());
                 }
 
                 self.input_selector(ui);
@@ -527,7 +517,7 @@ impl App {
         if retry {
             if widgets::button(ui, button, "Neu verbinden", ButtonKind::Secondary).clicked() {
                 self.refresh_devices();
-                self.start_engine();
+                self.link.send(Request::RestartAudio);
             }
         } else if ui.allocate_rect(rect, Sense::click()).clicked() {
             self.notice = None;
@@ -541,7 +531,7 @@ impl eframe::App for App {
     }
 
     fn on_exit(&mut self) {
-        self.save();
+        self.link.close();
     }
 }
 
