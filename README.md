@@ -260,6 +260,11 @@ for what it accepts (these tests need administrator rights and are
 skipped without `-- --include-ignored`). Attaching to a real microphone
 is not tested automatically.
 
+Dependencies are kept up to date by Dependabot (`.github/dependabot.yml`):
+once a week it proposes newer crates, actions and the Rust toolchain as
+pull requests, each release only after it has been out for a week. Fixes
+for known vulnerabilities come at once.
+
 ## Good to know
 
 * With every stage on, the processing delays the signal by 22.5 ms: 20 ms
