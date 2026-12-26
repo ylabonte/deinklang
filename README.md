@@ -237,6 +237,12 @@ cargo test -p deinklang render_views -- --ignored  # pictures of every view in t
 The interface tests run without a display. Rendering the pictures needs a
 graphics adapter.
 
+The tests of the audio side (`crates/deinklang/tests/sound_system`) start a
+PipeWire server of their own for every test, with generated tones as
+microphones, and need its programs for that (`sudo apt install
+pipewire-bin`). The PipeWire you are logged in to is neither needed nor
+touched.
+
 Every pull request is checked for formatting, lints (warnings count as
 errors), tests, and the licences and advisories of the dependencies
 (`deny.toml`). It also may not lower the share of lines the tests run:

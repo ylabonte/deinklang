@@ -17,8 +17,10 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
-  # What the audio backend needs to build.
-  SYSTEM_PACKAGES: libpipewire-0.3-dev libclang-dev pkg-config
+  # What the audio backend needs to build, and what its tests need to run:
+  # PipeWire itself and its tools (the tests start a server of their own;
+  # nothing has to be running).
+  SYSTEM_PACKAGES: libpipewire-0.3-dev libclang-dev pkg-config pipewire-bin
 
 jobs:
   check:

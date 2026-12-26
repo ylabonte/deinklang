@@ -610,6 +610,21 @@ mod tests {
     }
 
     #[test]
+    fn a_failure_stays_when_the_stream_changes_state_afterwards() {
+        let state = Mutex::new(StreamState::Connecting);
+        set_state(&state, StreamState::Running);
+        assert_eq!(*state.lock().unwrap(), StreamState::Running);
+        set_state(&state, StreamState::Failed("the reason".into()));
+        // What a stream goes through while it is taken down.
+        set_state(&state, StreamState::Connecting);
+        set_state(&state, StreamState::Failed("something later".into()));
+        assert_eq!(
+            *state.lock().unwrap(),
+            StreamState::Failed("the reason".into())
+        );
+    }
+
+    #[test]
     fn the_library_reports_a_version() {
         let version = library_version();
         assert!(
