@@ -1,7 +1,11 @@
 name: CI
 
+# Not on pushes to other branches: a commit in a pull request would then be
+# checked twice under the same names, and only the pull request's run
+# compares the coverage.
 on:
   push:
+    branches: [main]
   pull_request:
 
 permissions:
@@ -27,6 +31,33 @@ jobs:
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets --locked -- --deny warnings
       - run: cargo test --workspace --locked
+
+  windows:
+    name: Windows audio effect
+    runs-on: windows-2025
+    defaults:
+      run:
+        shell: bash
+    env:
+      # The crates that have a Windows side. The rest of the workspace
+      # needs PipeWire.
+      CRATES: --package deinklang-windows --package deinklang-apo --package deinklang-apo-setup
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: cargo clippy $CRATES --all-targets --locked -- --deny warnings
+      # Builds the library and loads it the way the audio engine does
+      # (crates/deinklang-apo/tests/host.rs). Nothing is installed. The
+      # ignored tests are the ones that need administrator rights, which
+      # the runner has: owners and links in the setup's directory
+      # (crates/deinklang-windows/tests/directory.rs).
+      - run: cargo test $CRATES --locked -- --include-ignored
+      # The same once more with the library as it is passed on: the
+      # optimised build is the one that runs in the audio engine.
+      - run: cargo build --release --locked --package deinklang-apo
+      - run: cargo test --locked --package deinklang-apo --test host
+        env:
+          DEINKLANG_APO_DLL: ${{ github.workspace }}\target\release\deinklang_apo.dll
 
   dependencies:
     name: Licences and advisories

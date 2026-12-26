@@ -100,4 +100,13 @@ mod tests {
         }
         assert!((v - 1.0).abs() < 1e-4);
     }
+
+    #[test]
+    fn without_a_time_constant_the_target_is_reached_at_once() {
+        for time_s in [0.0, -1.0] {
+            let mut s = Smoothed::new(0.25, time_s, 48_000.0);
+            s.set(1.0);
+            assert_eq!(s.tick(), 1.0);
+        }
+    }
 }

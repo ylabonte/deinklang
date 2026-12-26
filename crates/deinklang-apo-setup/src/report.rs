@@ -1,0 +1,446 @@
+//! What `list` and `status` print.
+
+use std::io;
+
+use deinklang_dsp::util::lin_to_db;
+use deinklang_windows::block::{Counter, Levels};
+use deinklang_windows::{Control, State, Status};
+
+use crate::endpoint::{Endpoint, FxState};
+use crate::journal::Backup;
+use crate::names;
+use crate::plan::Slot;
+use crate::registry::Registry;
+use crate::text;
+
+/// The microphones, numbered the way `install --endpoint` counts them.
+pub fn list(registry: &dyn Registry, endpoints: &[Endpoint]) -> io::Result<Vec<String>> {
+    if endpoints.is_empty() {
+        return Ok(vec!["Windows knows no microphone.".to_owned()]);
+    }
+    let mut lines = Vec::new();
+    for (index, endpoint) in endpoints.iter().enumerate() {
+        lines.push(format!(
+            "{}. {} ({})",
+            index + 1,
+            endpoint.name,
+            endpoint.presence.label()
+        ));
+        lines.push(format!("   {}", endpoint.guid()));
+        for line in FxState::read(registry, endpoint.guid())?.describe() {
+            lines.push(format!("   {line}"));
+        }
+    }
+    Ok(lines)
+}
+
+/// What to tell about a microphone whose effects are switched off
+/// altogether, if they are: nothing the setup registers runs then, and
+/// neither `status` nor a self-test that finds nothing says why.
+pub fn enhancements_note(registry: &dyn Registry, guid: &str) -> io::Result<Option<&'static str>> {
+    Ok(FxState::read(registry, guid)?
+        .effects_disabled()
+        .then_some(text::ENHANCEMENTS_OFF))
+}
+
+/// The shared block, read twice a moment apart.
+#[derive(Clone, Copy, Debug)]
+pub struct BlockReport {
+    /// What the tools last asked for; none while somebody is writing.
+    pub control: Option<Control>,
+    pub earlier: Status,
+    pub now: Status,
+    pub levels: Levels,
+}
+
+/// Everything `status` shows that is not in the registry.
+pub struct Snapshot<'a> {
+    /// The backup of the installation; an error is the reason it cannot be
+    /// read.
+    pub backup: Result<Option<&'a Backup>, String>,
+    /// Whether the library is where it was installed.
+    pub library_present: bool,
+    /// The shared block; an error is the reason it cannot be read.
+    pub block: Result<BlockReport, String>,
+}
+
+pub fn status(registry: &dyn Registry, snapshot: &Snapshot) -> io::Result<Vec<String>> {
+    let mut lines = Vec::new();
+
+    match &snapshot.backup {
+        Ok(Some(backup)) => {
+            let slot = backup
+                .slot
+                .as_deref()
+                .and_then(Slot::from_name)
+                .map_or("in no slot (the installation did not finish)", Slot::title);
+            lines.push(format!("Installed on {}: {slot}.", backup.endpoint_name));
+            let guid = backup.endpoint_guid();
+            for line in FxState::read(registry, guid)?.describe() {
+                lines.push(format!("  {line}"));
+            }
+            lines.extend(enhancements_note(registry, guid)?.map(|note| format!("  {note}")));
+        }
+        Ok(None) => lines.push("Not installed (there is no backup).".to_owned()),
+        Err(reason) => lines.push(format!("The backup cannot be read: {reason}")),
+    }
+
+    let library = registry
+        .get(&names::server_key(), "")?
+        .and_then(|value| value.as_string());
+    lines.push(match library {
+        Some(path) => format!(
+            "COM class: registered, {path} ({})",
+            if snapshot.library_present {
+                "the file is there"
+            } else {
+                "THE FILE IS MISSING"
+            }
+        ),
+        None => "COM class: not registered".to_owned(),
+    });
+    lines.push(format!(
+        "Audio processing object: {}",
+        if registry.key_exists(&names::apo_key())? {
+            "registered"
+        } else {
+            "not registered"
+        }
+    ));
+    let switch = registry.get(names::AUDIO, names::SWITCH)?;
+    lines.push(format!(
+        "{}: {}",
+        names::SWITCH,
+        match switch.as_ref().map(|value| value.as_dword()) {
+            None => "not set (Windows may refuse unsigned effects)".to_owned(),
+            Some(Some(1)) => "1 (unsigned effects can load)".to_owned(),
+            Some(Some(other)) => format!("{other} (Windows may refuse unsigned effects)"),
+            Some(None) => "set to something that is not a number".to_owned(),
+        }
+    ));
+
+    match &snapshot.block {
+        Ok(report) => block(report, &mut lines),
+        Err(reason) => lines.push(format!("Shared block: {reason}")),
+    }
+    Ok(lines)
+}
+
+fn block(report: &BlockReport, lines: &mut Vec<String>) {
+    let BlockReport {
+        control,
+        earlier,
+        now,
+        levels,
+    } = report;
+    lines.push(match control {
+        Some(control) => format!("Shared block: mode {}", control.mode.name()),
+        None => "Shared block: somebody is writing the settings".to_owned(),
+    });
+
+    let calls = now.calls_since(earlier);
+    if calls == 0 {
+        lines.push(
+            "  The effect is not processing audio right now: no program is recording from the \
+             microphone, or Windows did not load the effect (`selftest` tells which)."
+                .to_owned(),
+        );
+    } else {
+        lines.push(format!(
+            "  The effect is processing audio right now: {}",
+            match now.state {
+                State::Idle => "starting",
+                State::Bypassed => "bypassed, the signal passes untouched",
+                State::Probe => "probe mode, 12 dB quieter",
+                State::Chain => "the voice chain",
+                State::WrongRate =>
+                    "NOT the voice chain, because the microphone does not run at 48 kHz; the \
+                     signal passes untouched (set the microphone to 48000 Hz in its Windows \
+                     properties)",
+                State::Faulted => "after a failure in the processing, the signal passes untouched",
+            }
+        ));
+        lines.push(format!(
+            "  Levels: input peak {:.1} dBFS, output peak {:.1} dBFS; reduction by gate {:.1}, \
+             compressor {:.1}, de-esser {:.1}, limiter {:.1} dB; voice {:.2}",
+            lin_to_db(levels.input_peak),
+            lin_to_db(levels.output_peak),
+            levels.gate_db,
+            levels.compressor_db,
+            levels.deesser_db,
+            levels.limiter_db,
+            levels.voice
+        ));
+    }
+
+    if now.counter(Counter::Locked) == 0 {
+        lines.push("  No stream has been started since the block was created.".to_owned());
+    } else {
+        lines.push(format!(
+            "  Last stream: {} Hz, {} channel(s), up to {} frames a block, in process {}",
+            now.rate, now.channels, now.max_frames, now.process
+        ));
+    }
+    lines.push(format!(
+        "  Counted: {} object(s) created ({} of them as part of the audio engine's own), {} \
+         initialised, {} stream(s) started and {} ended, {} blocks and {} frames processed, {} \
+         format(s) refused, {} failure(s)",
+        now.counter(Counter::Created),
+        now.counter(Counter::Aggregated),
+        now.counter(Counter::Initialized),
+        now.counter(Counter::Locked),
+        now.counter(Counter::Unlocked),
+        now.counter(Counter::Calls),
+        now.counter(Counter::Frames),
+        now.counter(Counter::Rejected),
+        now.counter(Counter::Faults),
+    ));
+    if now.error != 0 {
+        lines.push(format!("  Last error: 0x{:08X}", now.error));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::endpoint::Presence;
+    use crate::endpoint::tests::{GUID, endpoint};
+    use crate::install::tests::{FakeSystem, bare_machine, microphone};
+    use crate::install::{Request, install};
+    use crate::journal::Journal;
+    use crate::journal::tests::Scratch;
+    use crate::names::pid;
+    use crate::registry::Value;
+    use crate::registry::memory::MemoryRegistry;
+    use crate::selftest::StreamMode;
+    use deinklang_dsp::{Meters, Settings};
+    use deinklang_windows::{Block, Mode};
+
+    #[test]
+    fn microphones_are_listed_with_their_effects() {
+        let registry = MemoryRegistry::default().with(
+            &names::fx_key(GUID),
+            &[(&names::fx(pid::STREAM), Value::string("{vendor}"))],
+        );
+        let endpoints = [
+            endpoint(1, "Microphone (Scarlett 2i2 USB)", Presence::Active),
+            endpoint(2, "Headset (A50)", Presence::Unplugged),
+        ];
+        assert_eq!(
+            list(&registry, &endpoints).unwrap(),
+            [
+                "1. Microphone (Scarlett 2i2 USB) (active)",
+                "   {6b4e9d1c-0001-4a5b-8c7d-112233445566}",
+                "   stream effect (SFX): {vendor}",
+                "2. Headset (A50) (unplugged)",
+                "   {6b4e9d1c-0002-4a5b-8c7d-112233445566}",
+                "   no effects (the driver registers none: no FxProperties key)",
+            ]
+        );
+        assert_eq!(
+            list(&registry, &[]).unwrap(),
+            ["Windows knows no microphone."]
+        );
+    }
+
+    fn idle_block() -> BlockReport {
+        let block = Block::in_memory(&Control {
+            mode: Mode::Probe,
+            settings: Settings::default(),
+        });
+        BlockReport {
+            control: block.read_control().map(|(_, control)| control),
+            earlier: block.status(),
+            now: block.status(),
+            levels: block.take_levels(),
+        }
+    }
+
+    #[test]
+    fn a_machine_without_deinklang_says_so() {
+        let registry = bare_machine();
+        let snapshot = Snapshot {
+            backup: Ok(None),
+            library_present: false,
+            block: Err("there is none".to_owned()),
+        };
+        assert_eq!(
+            status(&registry, &snapshot).unwrap(),
+            [
+                "Not installed (there is no backup).",
+                "COM class: not registered",
+                "Audio processing object: not registered",
+                "DisableProtectedAudioDG: not set (Windows may refuse unsigned effects)",
+                "Shared block: there is none",
+            ]
+        );
+    }
+
+    #[test]
+    fn an_installation_is_shown_with_what_it_registered() {
+        let scratch = Scratch::new();
+        let mut system = FakeSystem::new(bare_machine(), &[(Slot::Endpoint, &StreamMode::ALL)]);
+        let microphone = microphone();
+        let request = Request {
+            endpoint: &microphone,
+            allow_unsigned: true,
+            mode: Mode::Probe,
+            slot: None,
+            verify: true,
+        };
+        assert!(install(&mut system, &scratch.file(), &request));
+        let journal = Journal::load(&scratch.file()).unwrap().unwrap();
+
+        let mut snapshot = Snapshot {
+            backup: Ok(Some(&journal.backup)),
+            library_present: true,
+            block: Ok(idle_block()),
+        };
+        let lines = status(&system, &snapshot).unwrap();
+        assert_eq!(
+            lines[..7],
+            [
+                "Installed on Microphone (Scarlett 2i2 USB): endpoint effect (EFX).",
+                "  endpoint effect (EFX): {00FC2DDE-A6EB-4EA6-AD32-98820846177C} (Deinklang)",
+                "  modes with endpoint effects: Default",
+                r"COM class: registered, C:\Program Files\Deinklang\deinklang_apo.dll (the file is there)",
+                "Audio processing object: registered",
+                "DisableProtectedAudioDG: 1 (unsigned effects can load)",
+                "Shared block: mode probe",
+            ]
+        );
+        assert!(lines[7].contains("not processing audio right now"));
+        assert_eq!(
+            lines[8],
+            "  No stream has been started since the block was created."
+        );
+        assert!(lines[9].starts_with("  Counted: 0 object(s) created"));
+        assert_eq!(lines.len(), 10);
+
+        snapshot.library_present = false;
+        assert!(status(&system, &snapshot).unwrap()[3].contains("THE FILE IS MISSING"));
+
+        // Windows gave up on the microphone's effects: the installation is
+        // there and runs nothing, and the status says why.
+        assert_eq!(enhancements_note(&system, GUID).unwrap(), None);
+        system
+            .registry
+            .set(
+                &names::fx_key(GUID),
+                names::DISABLE_EFFECTS,
+                &Value::dword(1),
+            )
+            .unwrap();
+        assert_eq!(
+            enhancements_note(&system, GUID).unwrap(),
+            Some(text::ENHANCEMENTS_OFF)
+        );
+        let lines = status(&system, &snapshot).unwrap();
+        assert_eq!(lines.len(), 12);
+        assert_eq!(
+            lines[3],
+            "  audio enhancements are switched off: no effect runs"
+        );
+        assert_eq!(lines[4], format!("  {}", text::ENHANCEMENTS_OFF));
+    }
+
+    #[test]
+    fn a_running_effect_is_shown_with_what_it_does() {
+        let registry = bare_machine();
+        let block = Block::in_memory(&Control {
+            mode: Mode::Chain,
+            settings: Settings::default(),
+        });
+        let earlier = block.status();
+        for counter in [Counter::Created, Counter::Aggregated, Counter::Initialized] {
+            block.count(counter);
+        }
+        block.stream_started(4242, 48_000, 2, 480);
+        block.beat(480, State::Chain);
+        block.publish(&Meters {
+            input_peak: 0.5,
+            output_peak: 0.25,
+            compressor_db: 3.0,
+            voice: 0.9,
+            ..Meters::default()
+        });
+        let mut report = BlockReport {
+            control: block.read_control().map(|(_, control)| control),
+            earlier,
+            now: block.status(),
+            levels: block.take_levels(),
+        };
+        let lines = |report: &BlockReport| {
+            let snapshot = Snapshot {
+                backup: Ok(None),
+                library_present: false,
+                block: Ok(*report),
+            };
+            status(&registry, &snapshot).unwrap()[4..].to_vec()
+        };
+        assert_eq!(
+            lines(&report),
+            [
+                "Shared block: mode chain",
+                "  The effect is processing audio right now: the voice chain",
+                "  Levels: input peak -6.0 dBFS, output peak -12.0 dBFS; reduction by gate 0.0, \
+                 compressor 3.0, de-esser 0.0, limiter 0.0 dB; voice 0.90",
+                "  Last stream: 48000 Hz, 2 channel(s), up to 480 frames a block, in process 4242",
+                "  Counted: 1 object(s) created (1 of them as part of the audio engine's own), 1 \
+                 initialised, 1 stream(s) started and 0 ended, 1 blocks and 480 frames processed, \
+                 0 format(s) refused, 0 failure(s)",
+            ]
+        );
+
+        for (state, says) in [
+            (State::Idle, "starting"),
+            (State::Bypassed, "bypassed"),
+            (State::Probe, "12 dB quieter"),
+            (State::WrongRate, "does not run at 48 kHz"),
+            (State::Faulted, "after a failure"),
+        ] {
+            block.beat(480, state);
+            report.now = block.status();
+            assert!(lines(&report)[1].contains(says), "{state:?}");
+        }
+
+        block.set_error(0x887D_0003);
+        report.now = block.status();
+        report.control = None;
+        let lines = lines(&report);
+        assert_eq!(lines[0], "Shared block: somebody is writing the settings");
+        assert_eq!(lines.last().unwrap(), "  Last error: 0x887D0003");
+    }
+
+    #[test]
+    fn oddities_are_shown_as_what_they_are() {
+        let registry = bare_machine().with(names::AUDIO, &[(names::SWITCH, Value::dword(0))]);
+        let scratch = Scratch::new();
+        // An installation that was interrupted before a slot was found.
+        let journal = Journal::create(&scratch.file(), &microphone().id, "Mic").unwrap();
+        let snapshot = Snapshot {
+            backup: Ok(Some(&journal.backup)),
+            library_present: false,
+            block: Err("cannot be opened".to_owned()),
+        };
+        let lines = status(&registry, &snapshot).unwrap();
+        assert_eq!(
+            lines[0],
+            "Installed on Mic: in no slot (the installation did not finish)."
+        );
+        assert!(lines.contains(
+            &"DisableProtectedAudioDG: 0 (Windows may refuse unsigned effects)".to_owned()
+        ));
+
+        let registry = bare_machine().with(names::AUDIO, &[(names::SWITCH, Value::string("1"))]);
+        let snapshot = Snapshot {
+            backup: Err("backup.toml: broken".to_owned()),
+            ..snapshot
+        };
+        let lines = status(&registry, &snapshot).unwrap();
+        assert_eq!(lines[0], "The backup cannot be read: backup.toml: broken");
+        assert!(lines.contains(
+            &"DisableProtectedAudioDG: set to something that is not a number".to_owned()
+        ));
+    }
+}

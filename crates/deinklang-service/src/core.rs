@@ -312,9 +312,7 @@ mod tests {
 
     fn temporary_file(name: &str) -> PathBuf {
         let id = deinklang_engine::identity::ID;
-        let directory = std::env::temp_dir().join(format!("{id}-core-{}", std::process::id()));
-        std::fs::create_dir_all(&directory).unwrap();
-        let path = directory.join(name);
+        let path = std::env::temp_dir().join(format!("{id}-core-{}-{name}", std::process::id()));
         let _ = std::fs::remove_file(&path);
         path
     }
@@ -737,5 +735,30 @@ mod tests {
         audio.script().state = AudioState::Failed("gone".into());
         core.tick(1.0);
         assert!(matches!(events(&mut core).first(), Some(Event::Status(_))));
+    }
+
+    #[test]
+    fn a_measurement_nobody_watches_starts_with_fresh_sound_too() {
+        let (mut core, audio) = core(Config::default(), None);
+        // Piled up while nobody was reading.
+        audio.script().input = tone(220.0, 0.9, 48_000);
+        core.handle(Request::StartCalibration);
+        assert!(audio.script().input.is_empty());
+        events(&mut core);
+        core.tick(0.0);
+        assert_eq!(events(&mut core), []);
+
+        // What comes from now on counts: a third of the three seconds.
+        audio.script().input = noise(0.001, 48_000);
+        core.tick(1.0);
+        let reported = events(&mut core);
+        assert!(
+            matches!(
+                reported.as_slice(),
+                [Event::Calibration { phase: Phase::Silence, progress }]
+                    if (progress - 1.0 / 3.0).abs() < 1e-3
+            ),
+            "{reported:?}"
+        );
     }
 }

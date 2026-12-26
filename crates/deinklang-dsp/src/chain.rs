@@ -15,6 +15,12 @@ const FADE_S: f32 = 0.02;
 /// Time over which a stage with a delay is faded into or out of the path.
 const SWITCH_FADE_S: f32 = 0.01;
 
+/// The loudest sample the chain takes in: 36 dB over full scale, which no
+/// microphone delivers. Far above it the stages stop computing with numbers
+/// (a square overflows, a filter state becomes infinite) and do not come
+/// back from that by themselves.
+pub const INPUT_LIMIT: f32 = 64.0;
+
 /// Takes a stage that delays the signal into and out of the path. While the
 /// stage is off it does not run and the signal passes without its delay;
 /// switching is a short crossfade between the two paths.
@@ -139,10 +145,6 @@ impl VoiceChain {
         }
     }
 
-    pub fn sample_rate(&self) -> f32 {
-        self.sample_rate
-    }
-
     pub fn settings(&self) -> &Settings {
         &self.settings
     }
@@ -192,8 +194,14 @@ impl VoiceChain {
         }
 
         for (&raw, out) in input.iter().zip(output.iter_mut()) {
-            // A broken driver must not poison the filter states for good.
-            let raw = if raw.is_finite() { raw } else { 0.0 };
+            // A broken driver must not poison the filter states for good:
+            // what is not a number counts as silence, and what is absurdly
+            // loud is cut off.
+            let raw = if raw.is_finite() {
+                raw.clamp(-INPUT_LIMIT, INPUT_LIMIT)
+            } else {
+                0.0
+            };
             meters.input_peak = meters.input_peak.max(raw.abs());
             meters.input_power += raw * raw;
 
@@ -637,6 +645,23 @@ mod tests {
     }
 
     #[test]
+    fn a_burst_far_beyond_full_scale_does_not_stick() {
+        // With the noise suppression on: its transform is what such
+        // numbers break first.
+        let settings = Macros::default().to_settings(&Calibration::default());
+        let ceiling = db_to_lin(settings.limiter.ceiling_db);
+        for burst in [1.0e16, 1.0e20, f32::MAX, -f32::MAX] {
+            let mut chain = VoiceChain::new(FS, &settings);
+            let mut input = noise(0.1, 96_000, 9);
+            input[4_800..5_280].fill(burst);
+            let output = run(&mut chain, &input, 480);
+            assert!(output.iter().all(|y| y.is_finite()), "{burst}");
+            assert!(peak(&output) <= ceiling, "{burst}");
+            assert!(rms(&output[48_000..]) > 0.001, "{burst}");
+        }
+    }
+
+    #[test]
     fn bypass_returns_the_original() {
         let settings = Macros::default().to_settings(&Calibration::default());
         let mut chain = VoiceChain::new(FS, &settings);
@@ -674,5 +699,40 @@ mod tests {
         let input = sine(300.0, 0.1, 44_100.0, 44_100);
         let output = run(&mut chain, &input, 256);
         assert!(rms(&output[22_050..]) > 0.01);
+    }
+
+    #[test]
+    fn new_parameters_apply_at_other_sample_rates_too() {
+        const RATE: f32 = 44_100.0;
+        let mut settings = transparent();
+        let mut chain = VoiceChain::new(RATE, &settings);
+        let input = sine(300.0, 0.1, RATE, 44_100);
+        let before = run(&mut chain, &input, 256);
+
+        // Asking for the noise suppression, which this rate does not have,
+        // costs nothing; everything else follows.
+        settings.denoise.enabled = true;
+        settings.output_gain_db = 6.0;
+        chain.set_settings(&settings);
+        assert_eq!(chain.latency_samples(), 0);
+        let after = run(&mut chain, &input, 256);
+        let gain = lin_to_db(rms(&after[22_050..]) / rms(&before[22_050..]));
+        assert!((gain - 6.0).abs() < 0.05, "{gain} dB");
+    }
+
+    #[test]
+    fn an_empty_block_is_no_block() {
+        let settings = tone_friendly();
+        let mut chain = VoiceChain::new(FS, &settings);
+        // Not a number would come out of averaging over nothing.
+        assert_eq!(chain.process(&[], &mut []), Meters::default());
+        let input = sine(300.0, 0.1, FS, 4_800);
+        let mut output = run(&mut chain, &input[..2_400], 480);
+        chain.process(&[], &mut []);
+        output.extend(run(&mut chain, &input[2_400..], 480));
+        assert_eq!(
+            output,
+            run(&mut VoiceChain::new(FS, &settings), &input, 480)
+        );
     }
 }

@@ -1,0 +1,372 @@
+//! Stopping and starting the Windows audio services: the order of things,
+//! which runs and is tested everywhere. Talking to the service manager is
+//! `crate::win::services`.
+//!
+//! The audio engine reads a microphone's effects when it builds the
+//! endpoint, so changes take effect when the two services behind it start
+//! anew: `AudioEndpointBuilder` and `Audiosrv`, which depends on it (the
+//! names are those of `sc query`). A service only stops once everything
+//! that depends on it has stopped, which on some machines includes
+//! services of the sound card's maker; those are stopped as well and
+//! started again afterwards.
+//!
+//! Without the two audio services the machine has no sound, so getting
+//! them back comes before everything else: a service of the sound card's
+//! maker that does not start again is reported, not treated as a failure,
+//! and a console window that is closed half-way still starts them
+//! ([`console_event`]).
+
+use std::io;
+
+/// The service that builds the endpoints, and the audio service proper.
+pub const BUILDER: &str = "AudioEndpointBuilder";
+pub const AUDIO: &str = "Audiosrv";
+
+/// The service manager, as far as stopping and starting needs it.
+pub trait Manager {
+    fn is_stopped(&mut self, name: &str) -> io::Result<bool>;
+
+    /// The running services that depend on this one.
+    fn active_dependents(&mut self, name: &str) -> io::Result<Vec<String>>;
+
+    /// Stops a service that nothing running depends on, and waits for it.
+    fn stop(&mut self, name: &str) -> io::Result<()>;
+
+    /// Starts a service and waits for it; one that runs is not an error.
+    fn start(&mut self, name: &str) -> io::Result<()>;
+}
+
+fn stop(manager: &mut dyn Manager, name: &str, stopped: &mut Vec<String>) -> io::Result<()> {
+    if manager.is_stopped(name)? {
+        return Ok(());
+    }
+    for dependent in manager.active_dependents(name)? {
+        stop(manager, &dependent, stopped)?;
+    }
+    manager.stop(name)?;
+    if !stopped.iter().any(|known| known == name) {
+        stopped.push(name.to_owned());
+    }
+    Ok(())
+}
+
+/// The audio services, and what was stopped along with them.
+#[derive(Debug, Default)]
+pub struct AudioServices {
+    /// The services this stopped and has not started again, in the order
+    /// they stopped.
+    stopped: Vec<String>,
+}
+
+impl AudioServices {
+    /// Stops both services and what depends on them. Returns the names of
+    /// the services that were running and are stopped now.
+    pub fn stop(&mut self, manager: &mut dyn Manager) -> io::Result<Vec<String>> {
+        let before = self.stopped.len();
+        stop(manager, BUILDER, &mut self.stopped)?;
+        // Stops with the builder as one of its dependents, unless the
+        // dependency is not there for some reason.
+        stop(manager, AUDIO, &mut self.stopped)?;
+        Ok(self.stopped[before..].to_vec())
+    }
+
+    /// Starts both services, and then whatever `stop` stopped with them.
+    ///
+    /// Fails only if one of the two audio services does not start; what
+    /// was stopped is remembered then, for the next try. Any other
+    /// service that does not start is returned by name with the reason,
+    /// and stays remembered as well.
+    pub fn start(&mut self, manager: &mut dyn Manager) -> io::Result<Vec<String>> {
+        manager.start(BUILDER)?;
+        manager.start(AUDIO)?;
+        let mut failures = Vec::new();
+        let mut waiting = Vec::new();
+        // The other way round: what stopped last was depended on.
+        for name in std::mem::take(&mut self.stopped).into_iter().rev() {
+            if name == BUILDER || name == AUDIO {
+                continue;
+            }
+            if let Err(error) = manager.start(&name) {
+                failures.push(format!("{name}: {error}"));
+                waiting.push(name);
+            }
+        }
+        waiting.reverse();
+        self.stopped = waiting;
+        Ok(failures)
+    }
+}
+
+/// What can happen to the console window the setup runs in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConsoleEvent {
+    /// Ctrl-C or Ctrl-Break: somebody wants the program to stop.
+    Interrupt,
+    /// The window is closed, the user logs off or the machine shuts down:
+    /// the program is ended within seconds, whatever it is doing.
+    Closing,
+}
+
+/// Reads the number Windows passes to a console control handler
+/// (`CTRL_C_EVENT` 0, `CTRL_BREAK_EVENT` 1, `CTRL_CLOSE_EVENT` 2,
+/// `CTRL_LOGOFF_EVENT` 5, `CTRL_SHUTDOWN_EVENT` 6; Learn, "HandlerRoutine
+/// callback function").
+///
+/// While the machine is being changed, an interrupt is not obeyed: the
+/// audio services may be stopped and the registry half-way, and the work
+/// ends by itself within a minute or two. Closing cannot be refused; the
+/// audio services are started before the program goes, and the backup
+/// lets `uninstall` put the rest back.
+pub fn console_event(code: u32) -> Option<ConsoleEvent> {
+    match code {
+        0 | 1 => Some(ConsoleEvent::Interrupt),
+        2 | 5 | 6 => Some(ConsoleEvent::Closing),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A service manager in memory: which services run, what depends on
+    /// what, and which refuse to start.
+    #[derive(Default)]
+    struct Fake {
+        running: Vec<&'static str>,
+        /// A service and the services that depend on it.
+        dependents: Vec<(&'static str, Vec<&'static str>)>,
+        stubborn: Vec<&'static str>,
+        /// What was asked for, in order.
+        log: Vec<String>,
+    }
+
+    impl Fake {
+        /// The two audio services, a service of the sound card's maker
+        /// that depends on the audio service, and one that depends on
+        /// that.
+        fn typical() -> Self {
+            Self {
+                running: vec![BUILDER, AUDIO, "VendorAudio", "VendorPanel", "Unrelated"],
+                dependents: vec![
+                    (BUILDER, vec![AUDIO]),
+                    (AUDIO, vec!["VendorAudio"]),
+                    ("VendorAudio", vec!["VendorPanel"]),
+                ],
+                ..Self::default()
+            }
+        }
+    }
+
+    impl Manager for Fake {
+        fn is_stopped(&mut self, name: &str) -> io::Result<bool> {
+            Ok(!self.running.contains(&name))
+        }
+
+        fn active_dependents(&mut self, name: &str) -> io::Result<Vec<String>> {
+            Ok(self
+                .dependents
+                .iter()
+                .filter(|(service, _)| *service == name)
+                .flat_map(|(_, dependents)| dependents)
+                .filter(|dependent| self.running.contains(dependent))
+                .map(|dependent| (*dependent).to_owned())
+                .collect())
+        }
+
+        fn stop(&mut self, name: &str) -> io::Result<()> {
+            assert!(
+                self.active_dependents(name)?.is_empty(),
+                "{name} is still depended on"
+            );
+            self.running.retain(|running| *running != name);
+            self.log.push(format!("stop {name}"));
+            Ok(())
+        }
+
+        fn start(&mut self, name: &str) -> io::Result<()> {
+            if self.stubborn.contains(&name) {
+                self.log.push(format!("start {name} (fails)"));
+                return Err(io::Error::other("did not start within 30s"));
+            }
+            // Windows would try to start what the service depends on, and
+            // fail the same way if that does not start.
+            let needs = self
+                .dependents
+                .iter()
+                .find(|(_, dependents)| dependents.contains(&name));
+            if let Some((service, _)) = needs
+                && !self.running.contains(service)
+            {
+                self.log.push(format!("start {name} (fails)"));
+                return Err(io::Error::other(format!("{service} does not run")));
+            }
+            if !self.running.contains(&name) {
+                let known = [BUILDER, AUDIO, "VendorAudio", "VendorPanel", "Mixer"];
+                self.running
+                    .push(known.into_iter().find(|known| *known == name).unwrap());
+            }
+            self.log.push(format!("start {name}"));
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn services_stop_dependents_first_and_start_in_reverse() {
+        let mut manager = Fake::typical();
+        let mut services = AudioServices::default();
+        assert_eq!(
+            services.stop(&mut manager).unwrap(),
+            ["VendorPanel", "VendorAudio", AUDIO, BUILDER]
+        );
+        assert_eq!(manager.running, ["Unrelated"]);
+
+        assert_eq!(services.start(&mut manager).unwrap(), Vec::<String>::new());
+        assert_eq!(
+            manager.log[4..],
+            [
+                format!("start {BUILDER}"),
+                format!("start {AUDIO}"),
+                "start VendorAudio".to_owned(),
+                "start VendorPanel".to_owned(),
+            ]
+        );
+        let mut running = manager.running.clone();
+        running.sort_unstable();
+        let mut expected = Fake::typical().running;
+        expected.sort_unstable();
+        assert_eq!(running, expected);
+
+        // Nothing is remembered: a second start only looks after the two.
+        manager.log.clear();
+        services.start(&mut manager).unwrap();
+        assert_eq!(manager.log.len(), 2);
+    }
+
+    #[test]
+    fn what_is_stopped_already_is_neither_stopped_nor_started() {
+        let mut manager = Fake::typical();
+        manager.running = vec![BUILDER, AUDIO];
+        let mut services = AudioServices::default();
+        assert_eq!(services.stop(&mut manager).unwrap(), [AUDIO, BUILDER]);
+        // Stopping twice in a row (a slot that did not load, then the
+        // next) finds nothing to do and forgets nothing.
+        assert_eq!(services.stop(&mut manager).unwrap(), Vec::<String>::new());
+        services.start(&mut manager).unwrap();
+        assert_eq!(
+            manager.log,
+            [
+                format!("stop {AUDIO}"),
+                format!("stop {BUILDER}"),
+                format!("start {BUILDER}"),
+                format!("start {AUDIO}"),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_service_that_came_back_by_itself_is_remembered_once() {
+        let mut manager = Fake::typical();
+        let mut services = AudioServices::default();
+        services.stop(&mut manager).unwrap();
+        // Something asked for sound in between, and Windows started the
+        // services for it.
+        manager.running.extend([BUILDER, AUDIO, "VendorAudio"]);
+        assert_eq!(
+            services.stop(&mut manager).unwrap(),
+            Vec::<String>::new(),
+            "nothing that was not known as stopped already"
+        );
+        assert_eq!(manager.running, ["Unrelated"]);
+
+        manager.log.clear();
+        assert!(services.start(&mut manager).unwrap().is_empty());
+        assert_eq!(
+            manager.log,
+            [
+                format!("start {BUILDER}"),
+                format!("start {AUDIO}"),
+                "start VendorAudio".to_owned(),
+                "start VendorPanel".to_owned(),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_dependent_that_does_not_come_back_does_not_keep_the_others_down() {
+        let mut manager = Fake::typical();
+        let mut services = AudioServices::default();
+        services.stop(&mut manager).unwrap();
+
+        manager.stubborn = vec!["VendorAudio"];
+        let failures = services.start(&mut manager).unwrap();
+        assert_eq!(
+            failures,
+            [
+                "VendorAudio: did not start within 30s",
+                "VendorPanel: VendorAudio does not run",
+            ]
+        );
+        // The audio services run, and the one after the failure was tried.
+        assert!(manager.running.contains(&BUILDER));
+        assert!(manager.running.contains(&AUDIO));
+
+        // Both are remembered, and started with the next try, in order.
+        manager.stubborn.clear();
+        manager.log.clear();
+        assert!(services.start(&mut manager).unwrap().is_empty());
+        assert_eq!(
+            manager.log,
+            [
+                format!("start {BUILDER}"),
+                format!("start {AUDIO}"),
+                "start VendorAudio".to_owned(),
+                "start VendorPanel".to_owned(),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_dependent_that_starts_does_not_wait_for_one_that_does_not() {
+        let mut manager = Fake::typical();
+        manager.running.push("Mixer");
+        manager.dependents[1].1.push("Mixer");
+        let mut services = AudioServices::default();
+        services.stop(&mut manager).unwrap();
+
+        manager.stubborn = vec!["Mixer"];
+        let failures = services.start(&mut manager).unwrap();
+        assert_eq!(failures, ["Mixer: did not start within 30s"]);
+        assert!(manager.running.contains(&"VendorAudio"));
+        assert!(manager.running.contains(&"VendorPanel"));
+    }
+
+    #[test]
+    fn an_audio_service_that_does_not_start_is_an_error_and_nothing_is_forgotten() {
+        for stubborn in [BUILDER, AUDIO] {
+            let mut manager = Fake::typical();
+            let mut services = AudioServices::default();
+            services.stop(&mut manager).unwrap();
+            manager.stubborn = vec![stubborn];
+            assert!(services.start(&mut manager).is_err());
+            assert!(!manager.running.contains(&"VendorAudio"));
+
+            manager.stubborn.clear();
+            assert!(services.start(&mut manager).unwrap().is_empty());
+            assert!(manager.running.contains(&"VendorAudio"));
+            assert!(manager.running.contains(&"VendorPanel"));
+        }
+    }
+
+    #[test]
+    fn a_closing_window_is_told_from_an_interrupt() {
+        assert_eq!(console_event(0), Some(ConsoleEvent::Interrupt));
+        assert_eq!(console_event(1), Some(ConsoleEvent::Interrupt));
+        for closing in [2, 5, 6] {
+            assert_eq!(console_event(closing), Some(ConsoleEvent::Closing));
+        }
+        for unknown in [3, 4, 7, u32::MAX] {
+            assert_eq!(console_event(unknown), None);
+        }
+    }
+}

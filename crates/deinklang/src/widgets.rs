@@ -472,10 +472,11 @@ pub fn slider(ui: &mut Ui, rect: Rect, value: &mut f32, slider: &Slider<'_>) -> 
         } else {
             1.0
         };
-        let t = to_t(*value) + response.drag_delta().x / track.width() * fine;
-        let new = from_t(t.clamp(0.0, 1.0));
-        if new != *value {
-            *value = new;
+        let delta = response.drag_delta().x / track.width() * fine;
+        // Without a movement along the track the value stays exactly what
+        // it is: going to its place on the track and back rounds it.
+        if delta != 0.0 {
+            *value = from_t((to_t(*value) + delta).clamp(0.0, 1.0));
             response.mark_changed();
         }
     }

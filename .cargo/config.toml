@@ -1,0 +1,7 @@
+# The Windows audio effect is loaded into the audio engine's process, on
+# machines that may not have the Visual C++ runtime installed: a native
+# Windows build links the C runtime into its files instead of depending on
+# it. (The cross build from Linux, ci/build-windows.sh, only needs the C
+# runtime that is a part of Windows.)
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

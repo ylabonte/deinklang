@@ -1436,4 +1436,17 @@ mod tests {
         assert_eq!(reduction_text(0.0), "0 dB");
         assert_eq!(reduction_text(3.26), format!("{MINUS}3,3 dB"));
     }
+
+    #[test]
+    fn levels_close_to_clipping_stand_out() {
+        for (db, number, bar) in [
+            (-2.9, theme::BAD, theme::BAD),
+            (-3.1, theme::WARN, theme::WARN),
+            (-11.9, theme::WARN, theme::WARN),
+            (-12.1, theme::TEXT, theme::GOOD),
+        ] {
+            assert_eq!(level_color(db), number, "{db}");
+            assert_eq!(level_bar_color(db), bar, "{db}");
+        }
+    }
 }

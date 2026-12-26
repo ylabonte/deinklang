@@ -1,0 +1,761 @@
+//! The block of memory the audio processing object shares with the tools:
+//! settings go in, proof of life and meters come out.
+//!
+//! The object runs inside the audio engine, on a realtime thread of a
+//! process that belongs to the system. It may not wait for anybody, so the
+//! block is nothing but 32-bit words that both sides read and write
+//! atomically, and it lives in a file both sides map (see
+//! `crate::mapping`). The file is the block: [`BYTES`] bytes, the words in
+//! little-endian order as on every Windows target.
+//!
+//! | Words | Written by | Contents |
+//! | --- | --- | --- |
+//! | 0..8 | whoever creates the file | [`MAGIC`], [`VERSION`], [`WORDS`] |
+//! | 8..64 | the tools | sequence counter, [`Mode`], the settings ([`crate::wire`]) |
+//! | 64..96 | the object | counters, the stream's format, [`State`], last error |
+//! | 96..128 | the object | meters |
+//!
+//! The settings are many words that belong together. A sequence counter
+//! hands them over without a lock: the writer makes it odd, writes, and
+//! makes it even again; a reader that saw the same even number before and
+//! after copying has a consistent set, and otherwise keeps what it had.
+//! There is one writer at a time (a tool the user started); two at once
+//! could mix their settings, which decoding would still turn into valid
+//! ones.
+//!
+//! Every local user can write the file. Nothing read from it is trusted:
+//! see [`crate::wire`] and [`Mode::from_word`].
+
+use std::fmt;
+use std::sync::atomic::{AtomicU32, Ordering};
+
+use deinklang_dsp::{Meters, Settings};
+
+use crate::wire;
+
+/// First word of every block: the letters `DKLG`.
+pub const MAGIC: u32 = u32::from_le_bytes(*b"DKLG");
+
+/// Version of the layout described in this module. A block with another
+/// version is not used at all.
+pub const VERSION: u32 = 1;
+
+/// Length of the block in words.
+pub const WORDS: usize = 128;
+
+/// Length of the block, and of its file, in bytes.
+pub const BYTES: usize = WORDS * 4;
+
+/// The memory of a block.
+pub type Words = [AtomicU32; WORDS];
+
+const AT_MAGIC: usize = 0;
+const AT_VERSION: usize = 1;
+const AT_WORDS: usize = 2;
+
+const AT_SEQUENCE: usize = 8;
+const AT_MODE: usize = 9;
+const AT_SETTINGS: usize = 10;
+
+const AT_PROCESS: usize = 64;
+const AT_RATE: usize = 65;
+const AT_CHANNELS: usize = 66;
+const AT_MAX_FRAMES: usize = 67;
+const AT_STATE: usize = 68;
+const AT_ERROR: usize = 69;
+const AT_COUNTERS: usize = 72;
+
+const AT_INPUT_PEAK: usize = 96;
+const AT_OUTPUT_PEAK: usize = 97;
+const AT_GATE: usize = 98;
+const AT_COMPRESSOR: usize = 99;
+const AT_DEESSER: usize = 100;
+const AT_LIMITER: usize = 101;
+const AT_VOICE: usize = 102;
+
+const _: () = assert!(AT_SETTINGS + wire::WORDS <= AT_PROCESS);
+const _: () = assert!(AT_COUNTERS + Counter::ALL.len() <= AT_INPUT_PEAK);
+
+/// How often a reader tries to get a consistent set of settings before it
+/// gives up for this time. It runs on the realtime thread and must not
+/// wait for a writer.
+const READ_ATTEMPTS: usize = 3;
+
+/// What the object does with the audio.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mode {
+    /// Passes the audio through untouched.
+    Bypass,
+    /// Turns the signal down by a fixed [`PROBE_GAIN_DB`] and does nothing
+    /// else: the first thing to try on a new machine, because it can be
+    /// heard and measured and cannot go wrong.
+    Probe,
+    /// The voice chain with the settings from the block.
+    Chain,
+}
+
+/// What the probe mode does to the level, in dB.
+pub const PROBE_GAIN_DB: f32 = -12.0;
+
+/// The same as the factor every sample is multiplied with.
+pub const PROBE_GAIN: f32 = 0.251_188_64;
+
+impl Mode {
+    pub const ALL: [Self; 3] = [Self::Bypass, Self::Probe, Self::Chain];
+
+    fn word(self) -> u32 {
+        match self {
+            Self::Bypass => 0,
+            Self::Probe => 1,
+            Self::Chain => 2,
+        }
+    }
+
+    /// A word nobody defined leaves the audio alone.
+    fn from_word(word: u32) -> Self {
+        match word {
+            1 => Self::Probe,
+            2 => Self::Chain,
+            _ => Self::Bypass,
+        }
+    }
+
+    /// The name on the command line.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Bypass => "bypass",
+            Self::Probe => "probe",
+            Self::Chain => "chain",
+        }
+    }
+
+    pub fn from_name(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|mode| mode.name() == name)
+    }
+}
+
+/// What the tools tell the object.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Control {
+    pub mode: Mode,
+    pub settings: Settings,
+}
+
+/// What the object did with the most recent block of audio.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum State {
+    /// Nothing was processed yet.
+    Idle,
+    /// The audio passed untouched because the mode says so.
+    Bypassed,
+    Probe,
+    Chain,
+    /// The mode asks for the chain, but the microphone does not run at
+    /// 48 kHz: the audio passed untouched.
+    WrongRate,
+    /// The processing failed earlier in this stream: the audio passes
+    /// untouched until the stream starts again.
+    Faulted,
+}
+
+impl State {
+    fn word(self) -> u32 {
+        match self {
+            Self::Idle => 0,
+            Self::Bypassed => 1,
+            Self::Probe => 2,
+            Self::Chain => 3,
+            Self::WrongRate => 4,
+            Self::Faulted => 5,
+        }
+    }
+
+    fn from_word(word: u32) -> Self {
+        match word {
+            1 => Self::Bypassed,
+            2 => Self::Probe,
+            3 => Self::Chain,
+            4 => Self::WrongRate,
+            5 => Self::Faulted,
+            _ => Self::Idle,
+        }
+    }
+}
+
+/// Things the object counts. They only ever go up and wrap around; what
+/// matters to a reader is whether and how far one moved.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Counter {
+    /// Objects created.
+    Created,
+    /// Objects created as part of another object (COM aggregation), which
+    /// is how the audio engine is expected to do it.
+    Aggregated,
+    /// Calls of `Initialize`.
+    Initialized,
+    /// Streams started (`LockForProcess`).
+    Locked,
+    /// Streams ended (`UnlockForProcess`).
+    Unlocked,
+    /// Blocks of audio processed (`APOProcess`): the heartbeat.
+    Calls,
+    /// Frames of audio processed.
+    Frames,
+    /// Formats the object refused. Windows switches an endpoint's effects
+    /// off after ten failures in a row, and these count.
+    Rejected,
+    /// Failures caught inside the processing.
+    Faults,
+}
+
+impl Counter {
+    pub const ALL: [Self; 9] = [
+        Self::Created,
+        Self::Aggregated,
+        Self::Initialized,
+        Self::Locked,
+        Self::Unlocked,
+        Self::Calls,
+        Self::Frames,
+        Self::Rejected,
+        Self::Faults,
+    ];
+
+    fn at(self) -> usize {
+        AT_COUNTERS
+            + match self {
+                Self::Created => 0,
+                Self::Aggregated => 1,
+                Self::Initialized => 2,
+                Self::Locked => 3,
+                Self::Unlocked => 4,
+                Self::Calls => 5,
+                Self::Frames => 6,
+                Self::Rejected => 7,
+                Self::Faults => 8,
+            }
+    }
+}
+
+/// What the object reports about itself.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Status {
+    /// The process the object last started a stream in (the audio engine).
+    pub process: u32,
+    /// Format of the stream started last: frames per second, channels and
+    /// the largest number of frames in one block.
+    pub rate: u32,
+    pub channels: u32,
+    pub max_frames: u32,
+    pub state: State,
+    /// The most recent error as an `HRESULT`, 0 if there was none.
+    pub error: u32,
+    counters: [u32; Counter::ALL.len()],
+}
+
+impl Status {
+    pub fn counter(&self, counter: Counter) -> u32 {
+        self.counters[counter.at() - AT_COUNTERS]
+    }
+
+    /// How many blocks of audio were processed between `earlier` and this.
+    pub fn calls_since(&self, earlier: &Self) -> u32 {
+        self.counter(Counter::Calls)
+            .wrapping_sub(earlier.counter(Counter::Calls))
+    }
+}
+
+/// The meters since they were last read: the extremes for everything but
+/// `voice`, which is the latest value.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Levels {
+    /// Highest absolute sample before and after the processing.
+    pub input_peak: f32,
+    pub output_peak: f32,
+    /// Largest reduction of each dynamics stage in dB.
+    pub gate_db: f32,
+    pub compressor_db: f32,
+    pub deesser_db: f32,
+    pub limiter_db: f32,
+    /// Probability (0..1) that speech is present.
+    pub voice: f32,
+}
+
+/// Why a piece of memory is not a block this version can use.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mismatch {
+    /// It does not start with [`MAGIC`].
+    NotABlock,
+    /// Written by a program with another layout.
+    Version(u32),
+    /// The right version with the wrong length: damaged.
+    Length(u32),
+}
+
+impl fmt::Display for Mismatch {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NotABlock => write!(f, "not a Deinklang shared block"),
+            Self::Version(found) => write!(
+                f,
+                "shared block has layout version {found}, this program uses {VERSION}"
+            ),
+            Self::Length(found) => write!(
+                f,
+                "shared block says it is {found} words long instead of {WORDS}"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for Mismatch {}
+
+/// A view of a shared block. Copies refer to the same memory.
+///
+/// The memory is borrowed for the rest of the program: a mapping stays
+/// until the process ends, since the object can be called at any time.
+#[derive(Clone, Copy)]
+pub struct Block {
+    words: &'static Words,
+}
+
+impl Block {
+    /// Makes `words` a block that holds `control` and reports nothing yet.
+    pub fn format(words: &'static Words, control: &Control) -> Self {
+        for word in words {
+            word.store(0, Ordering::Relaxed);
+        }
+        let block = Self { words };
+        block.write_control(control);
+        words[AT_WORDS].store(WORDS as u32, Ordering::Relaxed);
+        words[AT_VERSION].store(VERSION, Ordering::Relaxed);
+        // Last, so that nobody takes a half-written block for a whole one.
+        words[AT_MAGIC].store(MAGIC, Ordering::SeqCst);
+        block
+    }
+
+    /// Whether somebody formatted `words` as a block with this layout.
+    pub fn check(words: &Words) -> Result<(), Mismatch> {
+        if words[AT_MAGIC].load(Ordering::SeqCst) != MAGIC {
+            return Err(Mismatch::NotABlock);
+        }
+        let version = words[AT_VERSION].load(Ordering::Relaxed);
+        if version != VERSION {
+            return Err(Mismatch::Version(version));
+        }
+        let length = words[AT_WORDS].load(Ordering::Relaxed);
+        if length != WORDS as u32 {
+            return Err(Mismatch::Length(length));
+        }
+        Ok(())
+    }
+
+    /// Uses `words` as a block if they pass [`Self::check`].
+    pub fn attach(words: &'static Words) -> Result<Self, Mismatch> {
+        Self::check(words).map(|()| Self { words })
+    }
+
+    /// A block in ordinary memory, for one process alone. The memory is
+    /// never given back.
+    pub fn in_memory(control: &Control) -> Self {
+        Self::format(Self::zeroed(), control)
+    }
+
+    /// Memory for a block, never given back.
+    pub fn zeroed() -> &'static Words {
+        Box::leak(Box::new(std::array::from_fn(|_| AtomicU32::new(0))))
+    }
+
+    // The tools' side.
+
+    /// Hands new settings to the object. One writer at a time.
+    pub fn write_control(&self, control: &Control) {
+        let sequence = &self.words[AT_SEQUENCE];
+        // Odd from here on, also if a writer died half-way and left it odd.
+        let writing = sequence.load(Ordering::SeqCst).wrapping_add(1) | 1;
+        sequence.store(writing, Ordering::SeqCst);
+        self.words[AT_MODE].store(control.mode.word(), Ordering::Relaxed);
+        for (word, value) in self.words[AT_SETTINGS..]
+            .iter()
+            .zip(wire::encode(&control.settings))
+        {
+            word.store(value, Ordering::Relaxed);
+        }
+        sequence.store(writing.wrapping_add(1), Ordering::SeqCst);
+    }
+
+    pub fn status(&self) -> Status {
+        let load = |at: usize| self.words[at].load(Ordering::Relaxed);
+        Status {
+            process: load(AT_PROCESS),
+            rate: load(AT_RATE),
+            channels: load(AT_CHANNELS),
+            max_frames: load(AT_MAX_FRAMES),
+            state: State::from_word(load(AT_STATE)),
+            error: load(AT_ERROR),
+            counters: Counter::ALL.map(|counter| load(counter.at())),
+        }
+    }
+
+    /// Reads the meters and starts them afresh.
+    pub fn take_levels(&self) -> Levels {
+        let take = |at: usize| f32::from_bits(self.words[at].swap(0, Ordering::Relaxed));
+        Levels {
+            input_peak: take(AT_INPUT_PEAK),
+            output_peak: take(AT_OUTPUT_PEAK),
+            gate_db: take(AT_GATE),
+            compressor_db: take(AT_COMPRESSOR),
+            deesser_db: take(AT_DEESSER),
+            limiter_db: take(AT_LIMITER),
+            voice: f32::from_bits(self.words[AT_VOICE].load(Ordering::Relaxed)),
+        }
+    }
+
+    // The object's side. Everything below is safe on the realtime thread.
+
+    /// Number that changes whenever the settings were written.
+    pub fn sequence(&self) -> u32 {
+        self.words[AT_SEQUENCE].load(Ordering::SeqCst)
+    }
+
+    /// The settings together with their [`Self::sequence`], or `None` while
+    /// a writer is at work: ask again with the next block of audio.
+    pub fn read_control(&self) -> Option<(u32, Control)> {
+        for _ in 0..READ_ATTEMPTS {
+            let before = self.sequence();
+            if before & 1 == 1 {
+                std::hint::spin_loop();
+                continue;
+            }
+            let mode = self.words[AT_MODE].load(Ordering::Relaxed);
+            let mut settings = [0; wire::WORDS];
+            for (value, word) in settings.iter_mut().zip(&self.words[AT_SETTINGS..]) {
+                *value = word.load(Ordering::Relaxed);
+            }
+            if self.sequence() == before {
+                let control = Control {
+                    mode: Mode::from_word(mode),
+                    settings: wire::decode(&settings),
+                };
+                return Some((before, control));
+            }
+        }
+        None
+    }
+
+    pub fn count(&self, counter: Counter) {
+        self.words[counter.at()].fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// A stream started in `process` with this format.
+    pub fn stream_started(&self, process: u32, rate: u32, channels: u32, max_frames: u32) {
+        self.words[AT_PROCESS].store(process, Ordering::Relaxed);
+        self.words[AT_RATE].store(rate, Ordering::Relaxed);
+        self.words[AT_CHANNELS].store(channels, Ordering::Relaxed);
+        self.words[AT_MAX_FRAMES].store(max_frames, Ordering::Relaxed);
+        self.count(Counter::Locked);
+    }
+
+    /// The heartbeat: one block of `frames` frames went through, and
+    /// `state` is what happened to it.
+    pub fn beat(&self, frames: u32, state: State) {
+        self.words[AT_STATE].store(state.word(), Ordering::Relaxed);
+        self.words[Counter::Frames.at()].fetch_add(frames, Ordering::Relaxed);
+        self.count(Counter::Calls);
+    }
+
+    /// Remembers the most recent error (an `HRESULT`).
+    pub fn set_error(&self, error: u32) {
+        self.words[AT_ERROR].store(error, Ordering::Relaxed);
+    }
+
+    /// Raises the meters to what one block of audio showed.
+    pub fn publish(&self, meters: &Meters) {
+        // The bit patterns of non-negative floats sort like the floats
+        // themselves, so an atomic integer maximum does the job; `max`
+        // also turns a NaN into zero.
+        let raise = |at: usize, value: f32| {
+            self.words[at].fetch_max(value.max(0.0).to_bits(), Ordering::Relaxed);
+        };
+        raise(AT_INPUT_PEAK, meters.input_peak);
+        raise(AT_OUTPUT_PEAK, meters.output_peak);
+        raise(AT_GATE, meters.gate_db);
+        raise(AT_COMPRESSOR, meters.compressor_db);
+        raise(AT_DEESSER, meters.deesser_db);
+        raise(AT_LIMITER, meters.limiter_db);
+        self.words[AT_VOICE].store(meters.voice.clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use deinklang_dsp::{Calibration, Macros};
+
+    fn control(mode: Mode) -> Control {
+        Control {
+            mode,
+            settings: Macros::default().to_settings(&Calibration::default()),
+        }
+    }
+
+    #[test]
+    fn a_new_block_holds_its_settings_and_reports_nothing() {
+        let block = Block::in_memory(&control(Mode::Probe));
+        let (sequence, read) = block.read_control().unwrap();
+        assert_eq!(read, control(Mode::Probe));
+        assert_eq!(sequence, block.sequence());
+        assert_eq!(sequence & 1, 0);
+
+        let status = block.status();
+        assert_eq!(status.state, State::Idle);
+        assert_eq!((status.process, status.rate, status.error), (0, 0, 0));
+        for counter in Counter::ALL {
+            assert_eq!(status.counter(counter), 0, "{counter:?}");
+        }
+        assert_eq!(block.take_levels().input_peak, 0.0);
+    }
+
+    #[test]
+    fn the_layout_is_the_documented_one() {
+        // Read the raw words: this is the file format.
+        let words = Block::zeroed();
+        let block = Block::format(words, &control(Mode::Chain));
+        let word = |at: usize| words[at].load(Ordering::Relaxed);
+        assert_eq!(word(0).to_le_bytes(), *b"DKLG");
+        assert_eq!(word(1), 1);
+        assert_eq!(word(2), 128);
+        assert_eq!(BYTES, 512);
+        assert_eq!(word(9), 2, "the mode");
+        assert_eq!(
+            word(10),
+            control(Mode::Chain).settings.input_gain_db.to_bits()
+        );
+
+        block.stream_started(4711, 48_000, 2, 480);
+        block.beat(480, State::Chain);
+        block.set_error(0x887D_0003);
+        assert_eq!(
+            [word(64), word(65), word(66), word(67), word(68), word(69)],
+            [4711, 48_000, 2, 480, 3, 0x887D_0003]
+        );
+        for (index, counter) in Counter::ALL.into_iter().enumerate() {
+            block.count(counter);
+            assert!(word(72 + index) >= 1, "{counter:?}");
+        }
+        assert_eq!(word(72 + 5), 2, "calls: one beat and one count");
+        assert_eq!(word(72 + 6), 481, "frames");
+
+        block.publish(&Meters {
+            input_peak: 0.5,
+            voice: 0.25,
+            ..Meters::default()
+        });
+        assert_eq!(word(96), 0.5_f32.to_bits());
+        assert_eq!(word(102), 0.25_f32.to_bits());
+    }
+
+    #[test]
+    fn new_settings_arrive_with_a_new_sequence() {
+        let block = Block::in_memory(&control(Mode::Probe));
+        let (first, _) = block.read_control().unwrap();
+
+        let mut changed = control(Mode::Chain);
+        changed.settings.output_gain_db = 3.0;
+        block.write_control(&changed);
+
+        let (second, read) = block.read_control().unwrap();
+        assert_ne!(first, second);
+        assert_eq!(read, changed);
+        // Nothing written, nothing new.
+        assert_eq!(block.sequence(), second);
+    }
+
+    #[test]
+    fn a_reader_does_not_take_half_written_settings() {
+        let words = Block::zeroed();
+        let block = Block::format(words, &control(Mode::Probe));
+        // A writer that is at work, or died there.
+        words[AT_SEQUENCE].fetch_add(1, Ordering::SeqCst);
+        assert_eq!(block.read_control(), None);
+
+        // The next writer takes over and leaves the counter even.
+        block.write_control(&control(Mode::Chain));
+        let (sequence, read) = block.read_control().unwrap();
+        assert_eq!(sequence & 1, 0);
+        assert_eq!(read.mode, Mode::Chain);
+    }
+
+    #[test]
+    fn readers_only_ever_see_settings_that_were_written() {
+        let block = Block::in_memory(&control(Mode::Probe));
+        // Two sets that differ in every number the writer touches.
+        let quiet = Control {
+            mode: Mode::Chain,
+            settings: Settings {
+                input_gain_db: -20.0,
+                output_gain_db: -20.0,
+                ..Settings::default()
+            },
+        };
+        let loud = Control {
+            mode: Mode::Probe,
+            settings: Settings {
+                input_gain_db: 20.0,
+                output_gain_db: 20.0,
+                ..Settings::default()
+            },
+        };
+
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                for round in 0..20_000 {
+                    block.write_control(if round % 2 == 0 { &quiet } else { &loud });
+                }
+            });
+            let mut seen = 0;
+            for _ in 0..20_000 {
+                if let Some((_, read)) = block.read_control() {
+                    assert!(
+                        read == quiet || read == loud || read == control(Mode::Probe),
+                        "{read:?}"
+                    );
+                    seen += 1;
+                }
+            }
+            assert!(seen > 0);
+        });
+    }
+
+    #[test]
+    fn memory_that_is_something_else_is_refused() {
+        let words = Block::zeroed();
+        assert_eq!(Block::attach(words).err(), Some(Mismatch::NotABlock));
+
+        Block::format(words, &control(Mode::Probe));
+        assert!(Block::attach(words).is_ok());
+
+        words[AT_VERSION].store(2, Ordering::Relaxed);
+        assert_eq!(Block::attach(words).err(), Some(Mismatch::Version(2)));
+        words[AT_VERSION].store(VERSION, Ordering::Relaxed);
+        words[AT_WORDS].store(64, Ordering::Relaxed);
+        assert_eq!(Block::attach(words).err(), Some(Mismatch::Length(64)));
+
+        for (mismatch, text) in [
+            (Mismatch::NotABlock, "not a Deinklang shared block"),
+            (Mismatch::Version(2), "layout version 2"),
+            (Mismatch::Length(64), "64 words"),
+        ] {
+            assert!(mismatch.to_string().contains(text), "{mismatch}");
+        }
+    }
+
+    #[test]
+    fn an_attached_view_sees_what_the_other_side_wrote() {
+        let words = Block::zeroed();
+        let tool = Block::format(words, &control(Mode::Probe));
+        let object = Block::attach(words).unwrap();
+
+        let before = tool.status();
+        object.stream_started(42, 44_100, 2, 441);
+        object.beat(441, State::Probe);
+        object.beat(441, State::Probe);
+        let after = tool.status();
+
+        assert_eq!(after.calls_since(&before), 2);
+        assert_eq!(after.counter(Counter::Frames), 882);
+        assert_eq!(after.counter(Counter::Locked), 1);
+        assert_eq!(after.state, State::Probe);
+        assert_eq!(
+            (after.process, after.rate, after.channels, after.max_frames),
+            (42, 44_100, 2, 441)
+        );
+    }
+
+    #[test]
+    fn the_heartbeat_survives_the_counter_wrapping_around() {
+        let words = Block::zeroed();
+        let block = Block::format(words, &control(Mode::Probe));
+        words[Counter::Calls.at()].store(u32::MAX, Ordering::Relaxed);
+        let before = block.status();
+        block.beat(480, State::Probe);
+        block.beat(480, State::Probe);
+        assert_eq!(block.status().calls_since(&before), 2);
+    }
+
+    #[test]
+    fn meters_hold_the_extremes_until_they_are_read() {
+        let block = Block::in_memory(&control(Mode::Chain));
+        for (peak, reduction, voice) in [(0.1, 2.0, 0.9), (0.5, 6.0, 0.2), (0.2, 1.0, 0.7)] {
+            block.publish(&Meters {
+                input_peak: peak,
+                output_peak: peak / 2.0,
+                compressor_db: reduction,
+                limiter_db: reduction / 2.0,
+                voice,
+                ..Meters::default()
+            });
+        }
+        let levels = block.take_levels();
+        assert_eq!(levels.input_peak, 0.5);
+        assert_eq!(levels.output_peak, 0.25);
+        assert_eq!(levels.compressor_db, 6.0);
+        assert_eq!(levels.limiter_db, 3.0);
+        assert_eq!(levels.gate_db, 0.0);
+        assert_eq!(levels.voice, 0.7);
+
+        let idle = block.take_levels();
+        assert_eq!(idle.input_peak, 0.0);
+        assert_eq!(idle.compressor_db, 0.0);
+
+        // A broken value does not stick.
+        block.publish(&Meters {
+            input_peak: f32::NAN,
+            deesser_db: -0.0,
+            voice: 7.0,
+            ..Meters::default()
+        });
+        let levels = block.take_levels();
+        assert_eq!(levels.input_peak, 0.0);
+        assert_eq!(levels.deesser_db, 0.0);
+        assert_eq!(levels.voice, 1.0);
+    }
+
+    #[test]
+    fn words_nobody_defined_mean_the_harmless_thing() {
+        let words = Block::zeroed();
+        let block = Block::format(words, &control(Mode::Chain));
+        words[AT_MODE].store(77, Ordering::Relaxed);
+        assert_eq!(block.read_control().unwrap().1.mode, Mode::Bypass);
+        words[AT_STATE].store(77, Ordering::Relaxed);
+        assert_eq!(block.status().state, State::Idle);
+
+        for state in [
+            State::Idle,
+            State::Bypassed,
+            State::Probe,
+            State::Chain,
+            State::WrongRate,
+            State::Faulted,
+        ] {
+            block.beat(0, state);
+            assert_eq!(block.status().state, state);
+        }
+    }
+
+    #[test]
+    fn the_probe_gain_is_twelve_decibels() {
+        let exact = 10.0_f64.powf(f64::from(PROBE_GAIN_DB) / 20.0);
+        assert!((f64::from(PROBE_GAIN) - exact).abs() < 1e-8);
+    }
+
+    #[test]
+    fn modes_have_names() {
+        for mode in Mode::ALL {
+            assert_eq!(Mode::from_name(mode.name()), Some(mode));
+            assert_eq!(Mode::from_word(mode.word()), mode);
+        }
+        assert_eq!(Mode::from_name("Probe"), None);
+        assert_eq!(Mode::from_name(""), None);
+    }
+}

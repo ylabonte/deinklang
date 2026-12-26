@@ -1,0 +1,199 @@
+//! What the setup tells the user in more than a line.
+
+use deinklang_windows::Mode;
+
+pub const USAGE: &str = "\
+Attaches Deinklang's voice processing to a microphone as a Windows audio effect.
+
+  deinklang-apo-setup list
+      The microphones Windows knows, with their effects.
+  deinklang-apo-setup status
+      What is installed, and whether the effect is running.
+  deinklang-apo-setup install --endpoint WHICH [--allow-unsigned] [--mode MODE]
+                              [--slot SLOT] [--no-verify]
+      Attaches the effect to one microphone and tests it. WHICH is the
+      number, the GUID or a part of the name from `list`.
+      --allow-unsigned  set the switch that lets Windows load effects that
+                        are not signed by Microsoft (see below)
+      --mode MODE       probe (default), chain or bypass
+      --slot SLOT       efx, lfx, sfx or mfx: use this effect slot only
+                        instead of trying them in turn
+      --no-verify       keep the registration without testing it
+  deinklang-apo-setup uninstall
+      Removes the effect and restores what the installation changed.
+  deinklang-apo-setup selftest
+      Opens the microphone in four ways and reports whether the effect ran.
+  deinklang-apo-setup mode MODE [--config FILE]
+      Switches the running effect: probe turns the microphone down by 12 dB
+      and nothing else, chain runs the voice chain, bypass does nothing.
+      FILE is a Deinklang configuration (config.toml) to take the settings
+      of the chain from.
+
+`install` and `uninstall` change the registry of the machine and restart the
+Windows audio services; they ask for administrator rights. Every change is
+recorded in %ProgramData%\\Deinklang\\backup.toml before it is made, and
+everything that is done is written to %ProgramData%\\Deinklang\\setup.log.
+";
+
+/// What the switch is, said when the installation goes on without it.
+pub const SWITCH_EXPLAINED: &str = "\
+About unsigned effects: Windows can run its audio engine in a protected \
+environment that only loads effects signed through Microsoft's hardware \
+programme. Deinklang's effect is not signed. The registry value \
+DisableProtectedAudioDG, which Microsoft documents as a test setting, takes \
+the audio engine out of that environment, for the whole machine and not \
+only for this microphone. The price: programs that insist on a protected \
+audio path, as some copy-protected (DRM) playback does, may refuse to play \
+while it is set. It is not set, and this installation leaves it alone. \
+Reports differ on whether current Windows needs it, so the self-test below \
+decides. If nothing loads, run `install` again with --allow-unsigned: that \
+sets the value, records what it was, and `uninstall` puts it back.";
+
+pub const SWITCH_SET: &str = "\
+DisableProtectedAudioDG is set now, as asked with --allow-unsigned: the audio \
+engine of this machine loads unsigned effects, and copy-protected (DRM) \
+playback may refuse to play until `uninstall` puts the value back.";
+
+pub const SWITCH_ALREADY_SET: &str = "\
+DisableProtectedAudioDG is set already (by another program or by hand): \
+unsigned effects can load. It is left as it is, also on `uninstall`.";
+
+pub const SWITCH_RESTORED: &str = "\
+DisableProtectedAudioDG was put back to what it was before the installation. \
+Another unsigned audio effect that was installed since may need it.";
+
+pub const UNDO_INCOMPLETE: &str = "\
+Not everything could be put back, so nothing else was removed: the effect \
+stays registered and its library stays where it is, because a microphone \
+that still names an effect Windows cannot find loses all its effects. The \
+backup was kept: it lists what is left. Run `uninstall` to try again.";
+
+/// Said before the audio services stop for the first time.
+pub const KEEP_OPEN: &str = "\
+The Windows audio services are stopped and started while this runs: sound \
+pauses for a moment, more than once. Keep this window open until it says \
+what came of it. If it is closed before that, `uninstall` puts everything \
+back, and a restart of the computer brings the sound back in any case.";
+
+pub const AUDIO_NOT_STARTED: &str = "\
+The Windows audio services did not start again: there is no sound until \
+they run. `net start audiosrv` at an administrator's command prompt starts \
+them, and so does a restart of the computer.";
+
+/// Said when the value that switches a microphone's effects off was put
+/// back to what it held before the installation.
+pub const ENHANCEMENTS_RESTORED: &str = "\
+Audio enhancements had been switched off for this microphone, which they \
+were not before the installation: Windows does that by itself when an \
+effect failed to start ten times (and a user can, in the sound settings). \
+They are on again, as they were.";
+
+/// Said by `status` and `selftest` when a microphone's effects are off.
+pub const ENHANCEMENTS_OFF: &str = "\
+Audio enhancements are switched off for this microphone (the registry \
+value Disable_SysFx): Windows runs no effect on it, Deinklang's included. \
+Windows sets this by itself when an effect failed to start ten times. \
+`uninstall` puts back what was there before the installation; the switch \
+\"Audio enhancements\" in the microphone's Windows sound settings does it \
+by hand.";
+
+/// What to do after an installation in which no slot loaded.
+pub fn nothing_loaded(switch_set: bool) -> &'static str {
+    if switch_set {
+        "\
+Nothing loaded although the switch was set. Things to check: Smart App \
+Control (Windows Security, App & browser control) blocks unsigned libraries \
+and has to be off; some machines only pick up a new effect after a reboot \
+(`install --allow-unsigned --slot efx --no-verify` keeps the registration, \
+`selftest` after the reboot shows the result, `uninstall` removes it); the \
+microphone must be allowed for desktop apps in the privacy settings."
+    } else {
+        "\
+Nothing loaded. The likely reason is that Windows refuses unsigned effects: \
+run `install` again with --allow-unsigned (read above what that means). If \
+that does not help either: Smart App Control has to be off, and some \
+machines only pick up a new effect after a reboot."
+    }
+}
+
+/// What the user has now, depending on the mode the effect starts in.
+pub fn after_install(mode: Mode) -> &'static str {
+    match mode {
+        Mode::Probe => {
+            "\
+The effect is in probe mode: the microphone is 12 dB quieter in every program \
+that goes through it, which is how to hear that it works. \
+`deinklang-apo-setup mode chain` switches to the voice chain."
+        }
+        Mode::Chain => {
+            "\
+The effect runs the voice chain. `deinklang-apo-setup mode probe` switches \
+to the plain 12 dB test."
+        }
+        Mode::Bypass => {
+            "\
+The effect is in bypass mode and leaves the signal alone. \
+`deinklang-apo-setup mode chain` switches to the voice chain."
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_switch_is_explained_with_its_price() {
+        for must_say in [
+            "DisableProtectedAudioDG",
+            "not signed",
+            "whole machine",
+            "DRM",
+            "--allow-unsigned",
+            "`uninstall` puts it back",
+        ] {
+            assert!(SWITCH_EXPLAINED.contains(must_say), "{must_say}");
+        }
+        assert!(SWITCH_SET.contains("DRM"));
+    }
+
+    #[test]
+    fn a_failure_says_what_to_try_next() {
+        assert!(nothing_loaded(false).contains("--allow-unsigned"));
+        assert!(!nothing_loaded(true).contains("again with --allow-unsigned"));
+        for switch_set in [false, true] {
+            assert!(nothing_loaded(switch_set).contains("Smart App Control"));
+            assert!(nothing_loaded(switch_set).contains("reboot"));
+        }
+    }
+
+    #[test]
+    fn what_goes_wrong_comes_with_a_way_out() {
+        assert!(UNDO_INCOMPLETE.contains("backup was kept"));
+        assert!(UNDO_INCOMPLETE.contains("`uninstall`"));
+        for way_out in ["Keep this window open", "`uninstall`", "restart"] {
+            assert!(KEEP_OPEN.contains(way_out), "{way_out}");
+        }
+        assert!(AUDIO_NOT_STARTED.contains("net start audiosrv"));
+        assert!(ENHANCEMENTS_OFF.contains("Disable_SysFx"));
+        assert!(ENHANCEMENTS_OFF.contains("`uninstall`"));
+        assert!(ENHANCEMENTS_RESTORED.contains("on again"));
+    }
+
+    #[test]
+    fn every_mode_says_how_to_get_to_another() {
+        assert!(after_install(Mode::Probe).contains("mode chain"));
+        assert!(after_install(Mode::Chain).contains("mode probe"));
+        assert!(after_install(Mode::Bypass).contains("mode chain"));
+    }
+
+    #[test]
+    fn the_usage_names_every_command() {
+        for command in ["list", "status", "install", "uninstall", "selftest", "mode"] {
+            assert!(
+                USAGE.contains(&format!("deinklang-apo-setup {command}")),
+                "{command}"
+            );
+        }
+    }
+}

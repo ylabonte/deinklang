@@ -101,8 +101,8 @@ impl AudioCallback for Processor {
 
 /// A running voice chain. Dropping it stops the audio and removes the
 /// virtual microphone.
-pub struct Engine {
-    stream: backend::Stream,
+pub struct Engine<S = backend::Stream> {
+    stream: S,
     settings: rtrb::Producer<Settings>,
     /// Settings that did not fit into the queue yet.
     unsent: Option<Settings>,
@@ -115,6 +115,20 @@ pub struct Engine {
 
 impl Engine {
     pub fn start(config: EngineConfig) -> Result<Self, Error> {
+        Self::start_on(backend::open, config)
+    }
+
+    pub fn state(&self) -> StreamState {
+        self.stream.state()
+    }
+}
+
+impl<S> Engine<S> {
+    /// Starts on the audio that `open` opens.
+    fn start_on(
+        open: impl FnOnce(StreamConfig, Box<dyn AudioCallback>) -> Result<S, Error>,
+        config: EngineConfig,
+    ) -> Result<Self, Error> {
         let chain = VoiceChain::new(SAMPLE_RATE as f32, &config.settings);
         let current = config.settings;
         let shared = Arc::new(Shared::default());
@@ -122,7 +136,7 @@ impl Engine {
         let (input_producer, input_tap) = rtrb::RingBuffer::new(TAP_CAPACITY);
         let (output_producer, output_tap) = rtrb::RingBuffer::new(TAP_CAPACITY);
 
-        let stream = backend::open(
+        let stream = open(
             StreamConfig {
                 input: config.input,
                 sample_rate: SAMPLE_RATE,
@@ -172,10 +186,6 @@ impl Engine {
 
     pub fn bypass(&self) -> bool {
         self.shared.bypass.load(Ordering::Relaxed)
-    }
-
-    pub fn state(&self) -> StreamState {
-        self.stream.state()
     }
 
     /// The extremes of all meters since the previous call.
@@ -348,5 +358,157 @@ mod tests {
             h.processor.process(&input, &mut output);
         }
         assert!((output[4_799] - 0.2).abs() < 1e-4);
+    }
+
+    /// An engine whose audio is the callback itself, for calling it by hand.
+    fn engine(settings: Settings) -> Engine<Box<dyn AudioCallback>> {
+        let config = EngineConfig {
+            input: Some("usb-mic".into()),
+            virtual_mic_name: "A microphone".into(),
+            settings,
+        };
+        Engine::start_on(
+            |stream, callback| {
+                assert_eq!(stream.input.as_deref(), Some("usb-mic"));
+                assert_eq!(stream.virtual_mic_name, "A microphone");
+                assert_eq!(stream.sample_rate, SAMPLE_RATE);
+                Ok(callback)
+            },
+            config,
+        )
+        .unwrap()
+    }
+
+    /// Everything off, so that levels can be compared.
+    fn plain() -> Settings {
+        let mut settings = Settings::default();
+        for stage in deinklang_dsp::Stage::ALL {
+            settings.set_stage_enabled(stage, false);
+        }
+        settings
+    }
+
+    fn gain(db: f32) -> Settings {
+        Settings {
+            output_gain_db: db,
+            ..plain()
+        }
+    }
+
+    /// The highest output sample while the engine hears 0.1, after the
+    /// silence at the start and every fade are over.
+    fn output_peak(engine: &mut Engine<Box<dyn AudioCallback>>) -> f32 {
+        let tone: Vec<f32> = (0..480)
+            .map(|n| 0.1 * (std::f32::consts::TAU * 300.0 * n as f32 / 48_000.0).sin())
+            .collect();
+        let mut output = vec![0.0; 480];
+        for _ in 0..100 {
+            engine.stream.process(&tone, &mut output);
+        }
+        output.iter().fold(0.0, |m, y| m.max(y.abs()))
+    }
+
+    #[test]
+    fn audio_that_does_not_open_is_an_error() {
+        let refused = Error::Backend("refused".into());
+        let started = Engine::<()>::start_on(
+            |_, _| Err(refused.clone()),
+            EngineConfig {
+                input: None,
+                virtual_mic_name: String::new(),
+                settings: plain(),
+            },
+        );
+        assert_eq!(started.err(), Some(refused));
+    }
+
+    #[test]
+    fn the_handle_controls_the_audio_thread() {
+        let mut engine = engine(plain());
+        let level = output_peak(&mut engine);
+        assert!((level - 0.1).abs() < 2e-3, "{level}");
+
+        engine.set_settings(&gain(6.0));
+        let level = output_peak(&mut engine);
+        assert!((level - 0.2).abs() < 4e-3, "{level}");
+
+        assert!(!engine.bypass());
+        engine.set_bypass(true);
+        assert!(engine.bypass());
+        let level = output_peak(&mut engine);
+        assert!((level - 0.1).abs() < 2e-3, "{level}");
+    }
+
+    #[test]
+    fn the_handle_shows_what_went_through() {
+        let mut engine = engine(plain());
+        assert!(!engine.meters().active);
+        let input: Vec<f32> = (0..20_000).map(|n| (n % 100) as f32 / 200.0).collect();
+        let mut output = vec![0.0; input.len()];
+        engine.stream.process(&input, &mut output);
+
+        assert!(engine.meters().active);
+        // Appended to what is there, and handed out once.
+        let mut seen = vec![7.0];
+        engine.read_input(&mut seen);
+        engine.read_input(&mut seen);
+        assert_eq!(seen[0], 7.0);
+        assert_eq!(seen[1..], input);
+        let mut heard = Vec::new();
+        engine.read_output(&mut heard);
+        engine.read_output(&mut heard);
+        assert_eq!(heard, output);
+        // While the audio system settles there is silence, then the signal.
+        let (settling, settled) = heard.split_at(SETTLE_SAMPLES);
+        assert!(settling.iter().all(|y| *y == 0.0));
+        assert!(settled.iter().any(|y| *y != 0.0));
+    }
+
+    #[test]
+    fn settings_that_find_the_queue_full_are_delivered_later() {
+        let mut engine = engine(plain());
+        // The audio thread is stuck, and the controls keep moving.
+        for _ in 0..SETTINGS_QUEUE + 3 {
+            engine.set_settings(&gain(-20.0));
+        }
+        engine.set_settings(&gain(6.0));
+        // Still stuck: trying again must not lose them.
+        engine.poll();
+        engine.poll();
+        let level = output_peak(&mut engine);
+        assert!((level - 0.01).abs() < 1e-3, "{level}");
+
+        engine.poll();
+        let level = output_peak(&mut engine);
+        assert!((level - 0.2).abs() < 4e-3, "{level}");
+    }
+
+    #[test]
+    fn settings_that_had_to_wait_do_not_come_back_over_newer_ones() {
+        let mut engine = engine(plain());
+        for _ in 0..SETTINGS_QUEUE {
+            engine.set_settings(&gain(-20.0));
+        }
+        // No room for these: they wait.
+        engine.set_settings(&gain(6.0));
+        let level = output_peak(&mut engine);
+        assert!((level - 0.01).abs() < 1e-3, "{level}");
+
+        // There is room again, and the controls move before anyone polls.
+        engine.set_settings(&gain(0.0));
+        engine.poll();
+        let level = output_peak(&mut engine);
+        assert!((level - 0.1).abs() < 2e-3, "{level}");
+    }
+
+    #[test]
+    fn the_delay_follows_the_settings() {
+        // From the start, and with every change.
+        let mut engine = engine(plain());
+        assert_eq!(engine.latency_ms(), 0.0);
+        engine.set_settings(&defaults());
+        assert!((engine.latency_ms() - 1_079.0 / 48.0).abs() < 1e-3);
+        engine.set_settings(&plain());
+        assert_eq!(engine.latency_ms(), 0.0);
     }
 }

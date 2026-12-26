@@ -58,6 +58,150 @@ deinklang process IN OUT      run a 48 kHz WAV file through the chain
 
 Settings are stored in `~/.config/deinklang/config.toml`.
 
+## Windows (experimental)
+
+On Windows there is no window yet, only the voice chain itself, as an audio
+effect on the real microphone: every program that records from that
+microphone gets the processed voice, and nothing has to be selected in the
+voice chat. It is what Equalizer APO does for loudspeakers: a library (an
+"audio processing object") that the Windows audio engine loads into its
+own process, and registry entries that attach it to one microphone. No
+driver is involved.
+
+**This has never run on a real Windows.** It was written on Linux. Its
+tests pass there under Wine, and the CI runs them on Windows; they cover
+the effect itself and the decisions of the setup. The setup's work on a
+real machine (finding the microphones, the registry keys of a real driver,
+restarting the audio services, the self-test, the owner and access list of
+its directory) has only been compiled. Try it on a machine where a silent
+microphone for a few minutes is no disaster, and read what the setup
+prints.
+
+### Building
+
+On Linux, with [llvm-mingw](https://github.com/mstorsjo/llvm-mingw)
+unpacked somewhere:
+
+```sh
+LLVM_MINGW=/path/to/llvm-mingw ci/build-windows.sh    # result in dist/windows
+```
+
+On Windows, with the Rust toolchain for MSVC:
+
+```
+cargo build --release --package deinklang-apo --package deinklang-apo-setup
+```
+
+Either way the result is two files that belong into one folder:
+`deinklang_apo.dll` (the effect) and `deinklang-apo-setup.exe`. Install
+the release build only: the audio engine calls the effect a few hundred
+times a second, and an unoptimised build does not keep up.
+
+### Installing and removing
+
+```
+deinklang-apo-setup list                    the microphones, numbered
+deinklang-apo-setup install --endpoint 1    attach to microphone 1 and test
+deinklang-apo-setup mode chain              run the voice chain
+deinklang-apo-setup status                  what is installed, is it running
+deinklang-apo-setup uninstall               put everything back
+```
+
+`install` and `uninstall` ask for administrator rights. `install`
+
+1. stops the Windows audio services (all sound pauses for a few seconds),
+2. copies the library to `%ProgramFiles%\Deinklang` and registers it,
+3. writes the effect into one slot of the chosen microphone, after
+   recording every registry value it is about to change in
+   `%ProgramData%\Deinklang\backup.toml`,
+4. starts the services and opens the microphone in four ways (plain, as a
+   voice chat does, "raw", and both) to see whether the audio engine
+   really runs the effect,
+5. tries the next slot if not, and takes everything back if no slot
+   works.
+
+A microphone has four slots for effects, and none works with every driver.
+The setup starts with the one Windows applies to every stream and says
+which one it ended up with and which programs that leaves out. `uninstall`
+restores exactly what the backup recorded; a value that something else
+changed in the meantime is left alone and named. Everything either command
+does is written to `%ProgramData%\Deinklang\setup.log`, which stays.
+
+If something goes wrong on the way:
+
+* **The window was closed, or the machine went down, in the middle.** The
+  audio services are stopped and started several times while `install`
+  runs. Closing the window starts them before the program goes; logging
+  off does not. `uninstall` puts back whatever was changed up to then, and
+  a restart of the computer brings the sound back in any case (so does
+  `net start audiosrv` at an administrator's command prompt). Ctrl-C is
+  ignored while the machine is being changed.
+* **A value cannot be put back.** Then nothing else is removed either:
+  the effect stays registered and its library stays in place, because a
+  microphone that names an effect Windows cannot find loses all its
+  effects. The backup is kept, and `uninstall` can be run again.
+* **Windows switched the microphone's effects off.** It does that by
+  itself when an effect failed to start ten times (the registry value
+  `Disable_SysFx`, the switch "Audio enhancements" in the sound settings).
+  The setup notes what the value was before it began and puts that back
+  when it takes an attempt or the installation back; `status` and
+  `selftest` say when the effects are off.
+* **`%ProgramData%\Deinklang` is refused.** `install` and `uninstall` work
+  with administrator rights and follow the backup they find there. So the
+  directory and the files in it have to belong to the administrators or
+  the system, and may not be links; anything else is named and left
+  alone, and nothing is changed. Every account can create a directory of
+  that name before the first installation: look at what is there, remove
+  it, and run the setup again.
+
+The effect starts in **probe** mode: it turns the microphone down by 12 dB
+and does nothing else, which is easy to hear and to measure. `mode chain`
+switches to the voice chain, `mode chain --config config.toml` with the
+settings of a Deinklang configuration file (from the Linux program),
+`mode bypass` to doing nothing. The switch takes effect at once, in
+running calls too.
+
+### The switch for unsigned effects
+
+Windows can run its audio engine in a protected environment that only
+loads effects signed through Microsoft's hardware programme, which this
+one is not. The registry value `DisableProtectedAudioDG` (under
+`HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Audio`, documented by
+Microsoft as a test setting) takes the audio engine out of that
+environment, for the whole machine. The price: programs that insist on a
+protected audio path, as some copy-protected playback does, may refuse to
+play while it is set.
+
+Reports differ on whether current Windows needs it, so `install` does not
+set it but explains it and lets the self-test decide. If nothing loads,
+`install --endpoint 1 --allow-unsigned` sets the value and records what it
+was; `uninstall` puts that back.
+
+### Known limits
+
+* The chain runs at 48 kHz only. A microphone set to another rate passes
+  through unprocessed, and `status` says so; set its format to 48 kHz in
+  the sound settings.
+* The effect takes 32-bit float audio, which is what the audio engine
+  works with. Asked for anything else, it suggests float in the same
+  shape.
+* Settings reach the effect within limits (filters up to 20 kHz, gains up
+  to 40 dB), and what it passes on is bounded at 36 dB over full scale
+  whatever the settings are. If the chain ever produces something that is
+  not a number, it is not passed on: that stream gets the microphone
+  unprocessed from then on, and `status` counts a fault.
+* The first channel is processed and written to all channels.
+* One microphone at a time.
+* Programs that open the microphone in exclusive mode bypass every effect
+  of Windows, this one included.
+* Smart App Control (Windows 11) blocks unsigned libraries and has to be
+  off.
+* A driver update or a larger Windows update can rewrite the microphone's
+  effects; then run `uninstall` and `install` again.
+* There are no meters and no calibration on Windows; `status` shows the
+  levels of the last moment.
+* Only 64-bit Intel/AMD is built and tested.
+
 ## How the code is organised
 
 | Crate | Contents |
@@ -66,6 +210,9 @@ Settings are stored in `~/.config/deinklang/config.toml`.
 | `deinklang-engine` | Runs the chain on the audio thread and talks to the audio system |
 | `deinklang-service` | What needs no window: the stored settings, the spectrum analysis, the calibration sequence |
 | `deinklang` | The window and the command line |
+| `deinklang-windows` | What the Windows effect and its setup share: names, and the block of memory through which settings go in and meters come out |
+| `deinklang-apo` | The Windows effect: the chain as a library for the Windows audio engine |
+| `deinklang-apo-setup` | Attaches the effect to a microphone and removes it again |
 
 Everything specific to an operating system is in
 `crates/deinklang-engine/src/backend`. A platform has to deliver the
@@ -74,7 +221,11 @@ the module documentation spells out the three items a new platform module
 provides. On Linux this takes no driver: a PipeWire node of the class
 `Audio/Source` is a microphone. Windows and macOS do need a virtual audio
 device (a signed driver, respectively an Audio Server plug-in), or an
-existing virtual cable to play into.
+existing virtual cable to play into. The three Windows crates go another
+way that needs neither (see above): they put the chain on the real
+microphone instead of offering a second one. They build on every platform,
+to next to nothing where there is no Windows, so that their logic is
+tested everywhere.
 
 ## Tests
 
@@ -92,6 +243,16 @@ errors), tests, and the licences and advisories of the dependencies
 there is no fixed bar, the pull request is measured against the commit it
 is aimed at. `ci/coverage.sh` prints the number
 ([cargo-llvm-cov](https://github.com/taiki-e/cargo-llvm-cov) required).
+
+The Windows crates are also built, linted and tested on Windows. There a
+test loads the built library, the debug build and the release build, and
+drives it the way the audio engine does, on its own and as a part of
+another object, once through the `windows` crate and once through slot
+numbers taken from Microsoft's headers; two processes exchange settings
+and meters through the shared block; and the setup's directory is checked
+for what it accepts (these tests need administrator rights and are
+skipped without `-- --include-ignored`). Attaching to a real microphone
+is not tested automatically.
 
 ## Good to know
 
@@ -132,3 +293,32 @@ version. It comes without any warranty. The full text is in
   (`crates/deinklang/assets/fonts/LICENSE.txt`).
 * RNNoise model and algorithm through
   [nnnoiseless](https://github.com/jneem/nnnoiseless), BSD 3-Clause.
+* The Windows crates use Microsoft's
+  [windows](https://github.com/microsoft/windows-rs) crates, MIT or
+  Apache-2.0.
+* The layout of the COM object in `crates/deinklang-apo/src/com.rs` (one
+  table of functions per interface at the head of the object, and a private
+  `IUnknown` for aggregation) follows
+  [hush](https://github.com/exelaguilar/hush), Copyright (c) 2026 Exel,
+  MIT licence.
+* Opening the registry keys of a microphone with the backup and restore
+  privileges instead of changing their owner, in
+  `crates/deinklang-apo-setup/src/win/registry.rs`, follows
+  [Somike](https://github.com/Eric-MR/somike), Copyright (c) 2026 Eric-MR
+  and the Somike contributors, MIT licence.
+
+The MIT licence of the last two: "Permission is hereby granted, free of
+charge, to any person obtaining a copy of this software and associated
+documentation files (the "Software"), to deal in the Software without
+restriction, including without limitation the rights to use, copy, modify,
+merge, publish, distribute, sublicense, and/or sell copies of the Software,
+and to permit persons to whom the Software is furnished to do so, subject
+to the following conditions: The above copyright notice and this permission
+notice shall be included in all copies or substantial portions of the
+Software. THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
+EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN
+NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM,
+DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR
+OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE
+USE OR OTHER DEALINGS IN THE SOFTWARE."

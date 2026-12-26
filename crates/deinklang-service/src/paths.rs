@@ -11,32 +11,61 @@ fn absolute(value: Option<OsString>) -> Option<PathBuf> {
     value.map(PathBuf::from).filter(|path| path.is_absolute())
 }
 
-/// The directory for the configuration file, from what the environment
-/// says: `named` is the variable that names the place directly, `home` the
-/// user's home directory.
-fn config_dir_from(named: Option<OsString>, home: Option<PathBuf>) -> Option<PathBuf> {
-    if cfg!(target_os = "windows") {
-        // %APPDATA%
-        absolute(named).map(|roaming| roaming.join(ID).join("config"))
+/// The kinds of system that differ in where a program keeps its files.
+#[derive(Clone, Copy, Debug)]
+enum Platform {
+    Windows,
+    MacOs,
+    /// Linux and everything else that follows the XDG specification.
+    Xdg,
+}
+
+impl Platform {
+    const CURRENT: Self = if cfg!(target_os = "windows") {
+        Self::Windows
     } else if cfg!(target_os = "macos") {
-        home.map(|home| home.join("Library/Application Support").join(ID))
+        Self::MacOs
     } else {
-        // $XDG_CONFIG_HOME, with the default the specification gives.
-        absolute(named)
-            .or_else(|| home.map(|home| home.join(".config")))
-            .map(|base| base.join(ID))
+        Self::Xdg
+    };
+
+    /// The environment variable that names the place directly.
+    fn variable(self) -> Option<&'static str> {
+        match self {
+            Self::Windows => Some("APPDATA"),
+            Self::MacOs => None,
+            Self::Xdg => Some("XDG_CONFIG_HOME"),
+        }
+    }
+
+    /// The directory for the configuration file, from what the environment
+    /// says: `named` is the content of [`Self::variable`], `home` the
+    /// user's home directory.
+    fn config_dir(self, named: Option<OsString>, home: Option<PathBuf>) -> Option<PathBuf> {
+        match self {
+            Self::Windows => absolute(named).map(|roaming| roaming.join(ID).join("config")),
+            Self::MacOs => home.map(|home| home.join("Library/Application Support").join(ID)),
+            // With the default the specification gives.
+            Self::Xdg => absolute(named)
+                .or_else(|| home.map(|home| home.join(".config")))
+                .map(|base| base.join(ID)),
+        }
     }
 }
 
 /// The directory for the configuration file, if the platform has a place
 /// for it.
 pub fn config_dir() -> Option<PathBuf> {
-    let named = if cfg!(target_os = "windows") {
-        "APPDATA"
-    } else {
-        "XDG_CONFIG_HOME"
-    };
-    config_dir_from(std::env::var_os(named), std::env::home_dir())
+    config_dir_with(|name| std::env::var_os(name), std::env::home_dir())
+}
+
+/// [`config_dir`] with `variable` for looking up environment variables.
+fn config_dir_with(
+    variable: impl FnOnce(&str) -> Option<OsString>,
+    home: Option<PathBuf>,
+) -> Option<PathBuf> {
+    let platform = Platform::CURRENT;
+    platform.config_dir(platform.variable().and_then(variable), home)
 }
 
 #[cfg(all(test, target_os = "linux"))]
@@ -47,17 +76,50 @@ mod tests {
     fn the_configuration_goes_where_the_desktop_says() {
         let home = || Some(PathBuf::from("/home/someone"));
         assert_eq!(
-            config_dir_from(Some("/elsewhere/config".into()), home()),
+            Platform::Xdg.config_dir(Some("/elsewhere/config".into()), home()),
             Some(PathBuf::from("/elsewhere/config").join(ID))
         );
         // Without the variable, and with one that is not a place, the
         // default applies.
         for named in [None, Some(OsString::from("config")), Some(OsString::new())] {
             assert_eq!(
-                config_dir_from(named, home()),
+                Platform::Xdg.config_dir(named, home()),
                 Some(PathBuf::from("/home/someone/.config").join(ID))
             );
         }
-        assert_eq!(config_dir_from(None, None), None);
+        assert_eq!(Platform::Xdg.config_dir(None, None), None);
+    }
+
+    #[test]
+    fn windows_keeps_it_in_the_roaming_profile() {
+        let home = || Some(PathBuf::from("/Users/someone"));
+        assert_eq!(Platform::Windows.variable(), Some("APPDATA"));
+        assert_eq!(
+            Platform::Windows.config_dir(Some("/roaming".into()), home()),
+            Some(PathBuf::from("/roaming").join(ID).join("config"))
+        );
+        // There is no second place to look for it.
+        for named in [None, Some(OsString::from("roaming"))] {
+            assert_eq!(Platform::Windows.config_dir(named, home()), None);
+        }
+    }
+
+    #[test]
+    fn macos_keeps_it_in_the_library() {
+        assert_eq!(Platform::MacOs.variable(), None);
+        assert_eq!(
+            Platform::MacOs.config_dir(None, Some("/Users/someone".into())),
+            Some(PathBuf::from("/Users/someone/Library/Application Support").join(ID))
+        );
+        assert_eq!(Platform::MacOs.config_dir(None, None), None);
+    }
+
+    #[test]
+    fn this_system_is_asked_for_its_own_variable() {
+        let variable = |name: &str| (name == "XDG_CONFIG_HOME").then(|| "/elsewhere".into());
+        assert_eq!(
+            config_dir_with(variable, Some("/home/someone".into())),
+            Some(PathBuf::from("/elsewhere").join(ID))
+        );
     }
 }
