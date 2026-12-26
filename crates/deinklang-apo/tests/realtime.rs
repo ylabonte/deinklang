@@ -1,0 +1,164 @@
+//! Proof that processing does not touch the allocator once a stream runs.
+//!
+//! The audio engine calls the object on a realtime thread, where a trip to
+//! the allocator can mean waiting for a lock another thread holds. This
+//! test binary replaces the allocator with one that counts, per thread,
+//! and runs the object the way the engine does.
+
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::Cell;
+
+use deinklang_apo::processing::{Core, Format};
+use deinklang_dsp::{Calibration, Macros};
+use deinklang_windows::{Block, Control, Mode};
+
+thread_local! {
+    /// Allocations and reallocations made by this thread.
+    static ALLOCATIONS: Cell<usize> = const { Cell::new(0) };
+}
+
+struct Counting;
+
+// SAFETY: hands every request on to the system allocator unchanged.
+unsafe impl GlobalAlloc for Counting {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        ALLOCATIONS.set(ALLOCATIONS.get() + 1);
+        // SAFETY: the caller's contract is passed on as it is.
+        unsafe { System.alloc(layout) }
+    }
+
+    unsafe fn dealloc(&self, pointer: *mut u8, layout: Layout) {
+        // SAFETY: as above.
+        unsafe { System.dealloc(pointer, layout) }
+    }
+
+    unsafe fn realloc(&self, pointer: *mut u8, layout: Layout, size: usize) -> *mut u8 {
+        ALLOCATIONS.set(ALLOCATIONS.get() + 1);
+        // SAFETY: as above.
+        unsafe { System.realloc(pointer, layout, size) }
+    }
+}
+
+#[global_allocator]
+static ALLOCATOR: Counting = Counting;
+
+const STEREO_48K: Format = Format {
+    float: true,
+    bytes_per_sample: 4,
+    valid_bits: 32,
+    channels: 2,
+    rate: 48_000.0,
+};
+
+/// Ten milliseconds of stereo, the size the audio engine works in.
+const BLOCK: usize = 480 * 2;
+
+fn chain(denoise: bool) -> Control {
+    let mut settings = Macros::default().to_settings(&Calibration::default());
+    settings.denoise.enabled = denoise;
+    Control {
+        mode: Mode::Chain,
+        settings,
+    }
+}
+
+/// How many allocations `blocks` blocks of noise through `core` cost this
+/// thread.
+fn allocations_while_processing(core: &mut Core, buffer: &mut [f32], blocks: usize) -> usize {
+    let mut seed = 1_u32;
+    let before = ALLOCATIONS.get();
+    for _ in 0..blocks {
+        for sample in buffer.iter_mut() {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            *sample = (seed >> 8) as f32 / (1 << 24) as f32 - 0.5;
+        }
+        core.process(buffer);
+    }
+    ALLOCATIONS.get() - before
+}
+
+#[test]
+fn a_running_stream_does_not_allocate() {
+    std::thread::spawn(|| {
+        let block = Block::in_memory(&chain(true));
+        let mut core = Core::new(Some(block));
+        core.lock(&STEREO_48K, 480, 1).unwrap();
+        let mut buffer = vec![0.0_f32; BLOCK];
+
+        // The first block warms the thread up; that may allocate, once.
+        allocations_while_processing(&mut core, &mut buffer, 1);
+        assert_eq!(allocations_while_processing(&mut core, &mut buffer, 500), 0);
+        // The chain did run: this is not the count of doing nothing.
+        assert_eq!(block.status().state, deinklang_windows::State::Chain);
+    })
+    .join()
+    .unwrap();
+}
+
+#[test]
+fn switching_the_noise_suppression_on_in_a_running_stream_does_not_allocate() {
+    std::thread::spawn(|| {
+        // The stream starts in probe mode, with the noise suppression off
+        // in the settings: nothing has asked for it yet.
+        let mut control = chain(false);
+        control.mode = Mode::Probe;
+        let block = Block::in_memory(&control);
+        let mut core = Core::new(Some(block));
+        core.lock(&STEREO_48K, 480, 1).unwrap();
+        let mut buffer = vec![0.0_f32; BLOCK];
+        allocations_while_processing(&mut core, &mut buffer, 1);
+        assert_eq!(allocations_while_processing(&mut core, &mut buffer, 50), 0);
+
+        // Blocks that do not line up with the network's frames of 480.
+        let mut odd = vec![0.0_f32; 441 * 2];
+        block.write_control(&chain(false));
+        assert_eq!(allocations_while_processing(&mut core, &mut odd, 50), 0);
+        block.write_control(&chain(true));
+        assert_eq!(allocations_while_processing(&mut core, &mut odd, 200), 0);
+        block.write_control(&chain(false));
+        assert_eq!(allocations_while_processing(&mut core, &mut odd, 200), 0);
+    })
+    .join()
+    .unwrap();
+}
+
+#[test]
+fn a_second_stream_on_a_thread_that_is_warm_never_allocates() {
+    std::thread::spawn(|| {
+        let block = Block::in_memory(&chain(true));
+        let mut buffer = vec![0.0_f32; BLOCK];
+        let mut first = Core::new(Some(block));
+        first.lock(&STEREO_48K, 480, 1).unwrap();
+        allocations_while_processing(&mut first, &mut buffer, 1);
+
+        // Locking allocates, as it may; the first block then does not.
+        let mut second = Core::new(Some(block));
+        second.lock(&STEREO_48K, 480, 1).unwrap();
+        assert_eq!(
+            allocations_while_processing(&mut second, &mut buffer, 100),
+            0
+        );
+    })
+    .join()
+    .unwrap();
+}
+
+#[test]
+fn without_the_warm_up_the_first_frame_would_allocate() {
+    // What the warm-up is there for: a thread that has never run the noise
+    // suppression pays for it on the first frame of 480 samples. If this
+    // ever stops being true, the warm-up can go.
+    std::thread::spawn(|| {
+        use deinklang_dsp::denoise::{DenoiseSettings, Denoiser};
+        let mut denoiser = Denoiser::new(&DenoiseSettings::default());
+        let before = ALLOCATIONS.get();
+        for _ in 0..479 {
+            denoiser.process(0.1);
+        }
+        assert_eq!(ALLOCATIONS.get() - before, 0);
+        denoiser.process(0.1);
+        assert!(ALLOCATIONS.get() - before > 0);
+    })
+    .join()
+    .unwrap();
+}

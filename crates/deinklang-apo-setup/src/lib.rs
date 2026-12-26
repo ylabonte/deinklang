@@ -1,0 +1,151 @@
+//! The setup of Deinklang's Windows audio effect.
+//!
+//! Windows has no supported way to put an effect on somebody else's
+//! microphone: a driver names its effects in its installation file. What
+//! Equalizer APO and others do instead, and what this does, is to write the
+//! same registry values by hand. That is delicate: a wrong value takes the
+//! microphone's effects, or the microphone, away. So the tool
+//!
+//! * records every value before it changes it ([`journal`]) and puts
+//!   exactly that back on `uninstall`,
+//! * proves that the audio engine runs the effect instead of trusting the
+//!   registry ([`selftest`]), and
+//! * takes everything back if it does not ([`install`]).
+//!
+//! What to write where is decided in [`plan`] and carried out against the
+//! [`registry::Registry`] trait, so that all of it is tested on any
+//! platform against a registry in memory. Only the `win` module, which
+//! exists on Windows alone, touches the real machine.
+
+pub mod args;
+pub mod endpoint;
+pub mod install;
+pub mod journal;
+pub mod names;
+pub mod plan;
+pub mod registry;
+pub mod report;
+pub mod selftest;
+pub mod services;
+pub mod text;
+#[cfg(windows)]
+mod win;
+
+use std::io::Write;
+use std::path::Path;
+
+use deinklang_dsp::Settings;
+use deinklang_service::config::Config;
+
+use crate::args::{Command, Invocation};
+
+/// Exit codes: 0 done, 1 not done, 2 not understood.
+const FAILED: u8 = 1;
+const MISUSED: u8 = 2;
+
+/// The settings the voice chain runs with: those of a Deinklang
+/// configuration file, or without one the defaults of the program.
+pub fn chain_settings(config: Option<&Path>) -> Result<Settings, String> {
+    let config = match config {
+        // `load` takes a missing file for a first start; a file somebody
+        // names has to be there.
+        Some(path) if !path.exists() => return Err(format!("{}: no such file", path.display())),
+        Some(path) => Config::load(path)?,
+        None => Config::default(),
+    };
+    Ok(config.effective_settings())
+}
+
+/// Runs the program with the arguments after its name and returns the exit
+/// code.
+pub fn run(arguments: impl IntoIterator<Item = String>, out: &mut dyn Write) -> u8 {
+    let invocation = match args::parse(arguments) {
+        Ok(invocation) => invocation,
+        Err(reason) => {
+            // Nothing to do about a console that is gone.
+            let _ = write!(out, "{reason}\n\n{}", text::USAGE);
+            return MISUSED;
+        }
+    };
+    if invocation.command == Command::Help {
+        let _ = write!(out, "{}", text::USAGE);
+        return 0;
+    }
+    on_this_platform(&invocation, out)
+}
+
+#[cfg(windows)]
+fn on_this_platform(invocation: &Invocation, out: &mut dyn Write) -> u8 {
+    if win::run(invocation, out) { 0 } else { FAILED }
+}
+
+#[cfg(not(windows))]
+fn on_this_platform(_invocation: &Invocation, out: &mut dyn Write) -> u8 {
+    let _ = writeln!(
+        out,
+        "This tool sets up an audio effect of Windows and does nothing anywhere else."
+    );
+    FAILED
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::journal::tests::Scratch;
+    use deinklang_dsp::{Calibration, Macros};
+
+    fn run_line(line: &str) -> (u8, String) {
+        let mut out = Vec::new();
+        let code = run(line.split_whitespace().map(str::to_owned), &mut out);
+        (code, String::from_utf8(out).unwrap())
+    }
+
+    #[test]
+    fn help_is_printed_on_request_and_after_a_mistake() {
+        for line in ["", "help", "--help"] {
+            assert_eq!(run_line(line), (0, text::USAGE.to_owned()));
+        }
+        let (code, printed) = run_line("instal");
+        assert_eq!(code, 2);
+        assert!(printed.starts_with("unknown command \"instal\"\n\n"));
+        assert!(printed.ends_with(text::USAGE));
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn elsewhere_the_tool_says_what_it_is_for() {
+        for line in ["list", "uninstall", "install --endpoint 1"] {
+            let (code, printed) = run_line(line);
+            assert_eq!(code, 1);
+            assert!(printed.contains("Windows"), "{printed}");
+        }
+    }
+
+    #[test]
+    fn the_chain_runs_with_the_program_s_defaults_unless_told_otherwise() {
+        let defaults = Macros::default().to_settings(&Calibration::default());
+        assert_eq!(chain_settings(None), Ok(defaults));
+
+        // A configuration carried over from the Linux program.
+        let scratch = Scratch::new();
+        let file = scratch.0.join("config.toml");
+        std::fs::write(
+            &file,
+            "[calibration]\ninput_gain_db = 9.5\n[macros]\ndenoise = 0.0\n",
+        )
+        .unwrap();
+        let settings = chain_settings(Some(&file)).unwrap();
+        assert_eq!(settings.input_gain_db, 9.5);
+        assert!(!settings.denoise.enabled);
+        assert!(settings.limiter.enabled);
+
+        let missing = chain_settings(Some(&scratch.0.join("nothing.toml")));
+        assert!(missing.unwrap_err().ends_with("nothing.toml: no such file"));
+        std::fs::write(&file, "[macros]\ndenoise = \"much\"\n").unwrap();
+        assert!(
+            chain_settings(Some(&file))
+                .unwrap_err()
+                .contains("config.toml")
+        );
+    }
+}

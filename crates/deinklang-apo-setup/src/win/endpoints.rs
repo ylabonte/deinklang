@@ -1,0 +1,75 @@
+//! The microphones Windows knows, from its audio API.
+
+use std::io;
+
+use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
+use windows::Win32::Media::Audio::{
+    DEVICE_STATE, DEVICE_STATEMASK_ALL, IMMDevice, IMMDeviceEnumerator, MMDeviceEnumerator,
+    eCapture,
+};
+use windows::Win32::System::Com::StructuredStorage::PropVariantClear;
+use windows::Win32::System::Com::{
+    CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree, STGM_READ,
+};
+use windows::Win32::System::Variant::VT_LPWSTR;
+
+use crate::endpoint::{Endpoint, Presence};
+
+/// Makes COM usable on this thread; needed before anything else in here.
+pub fn initialize_com() -> io::Result<()> {
+    // SAFETY: nothing is passed. The thread keeps COM for its lifetime,
+    // which is that of the program.
+    unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.ok()?;
+    Ok(())
+}
+
+pub fn enumerator() -> windows::core::Result<IMMDeviceEnumerator> {
+    // SAFETY: a class and an interface that belong together.
+    unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) }
+}
+
+/// The name Windows shows for a device, such as "Microphone (USB Audio)".
+fn friendly_name(device: &IMMDevice) -> Option<String> {
+    // SAFETY: plain COM calls. The value is only read as the string its
+    // type says it is, and cleared afterwards.
+    unsafe {
+        let store = device.OpenPropertyStore(STGM_READ).ok()?;
+        let mut value = store.GetValue(&PKEY_Device_FriendlyName).ok()?;
+        let name = {
+            let inner = &value.Anonymous.Anonymous;
+            (inner.vt == VT_LPWSTR && !inner.Anonymous.pwszVal.is_null())
+                .then(|| inner.Anonymous.pwszVal.to_string().ok())
+                .flatten()
+        };
+        let _ = PropVariantClear(&mut value);
+        name
+    }
+}
+
+/// All capture endpoints, also the ones that are disabled or unplugged, so
+/// that the user sees why one cannot be chosen.
+pub fn capture() -> io::Result<Vec<Endpoint>> {
+    // SAFETY: plain COM calls on live interfaces; the identifier is freed
+    // as the API asks.
+    unsafe {
+        let devices =
+            enumerator()?.EnumAudioEndpoints(eCapture, DEVICE_STATE(DEVICE_STATEMASK_ALL))?;
+        let mut endpoints = Vec::new();
+        for index in 0..devices.GetCount()? {
+            let device = devices.Item(index)?;
+            let raw = device.GetId()?;
+            let id = raw.to_string();
+            CoTaskMemFree(Some(raw.as_ptr().cast()));
+            let id = id.map_err(io::Error::other)?;
+            endpoints.push(Endpoint {
+                name: friendly_name(&device).unwrap_or_else(|| "(no name)".to_owned()),
+                presence: Presence::from_state(device.GetState()?.0),
+                id,
+            });
+        }
+        // The API's order is not promised to be the same twice, and the
+        // user chooses by number.
+        endpoints.sort_by(|a, b| (&a.name, &a.id).cmp(&(&b.name, &b.id)));
+        Ok(endpoints)
+    }
+}

@@ -1,0 +1,995 @@
+//! The backup: a record of every registry value the installation changes,
+//! written before the value is touched, from which the changes are taken
+//! back.
+//!
+//! It is a TOML file an administrator can read (and, if all else fails,
+//! follow by hand in the registry editor). Values are kept raw, as their
+//! type number and their bytes in hexadecimal, so that what is restored is
+//! exactly what was there:
+//!
+//! ```toml
+//! version = 1
+//! endpoint = "{0.0.1.00000000}.{6b4e9d1c-...}"
+//! endpoint_name = "Microphone (Scarlett 2i2 USB)"
+//! slot = "efx"
+//!
+//! [[keys]]            # keys that did not exist before
+//! key = 'SOFTWARE\Classes\CLSID\{00FC2DDE-...}'
+//! ours = true         # ours alone: removed with everything in it
+//!
+//! [[changes]]         # in the order they were made
+//! key = 'SOFTWARE\Microsoft\...\FxProperties'
+//! name = "{d04e05a6-594b-4fb6-a80d-01af5eed7d1d},7"
+//! [changes.after]     # no "before": the value did not exist
+//! kind = 1
+//! data = "7b0030003000..."
+//! ```
+//!
+//! `uninstall` follows the file with administrator rights, and can get
+//! past access lists with them. So a file is only followed if all it names
+//! is what an installation changes ([`Backup::in_scope`]): the effect
+//! values of the one microphone, the switch for unsigned effects, and the
+//! processing object's own two keys.
+
+use std::io;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+use crate::endpoint::is_guid;
+use crate::names;
+use crate::registry::{Registry, Value, same_name};
+
+/// Version of the file format.
+const VERSION: u32 = 1;
+
+/// A registry value in the file.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Stored {
+    kind: u32,
+    data: String,
+}
+
+impl From<&Value> for Stored {
+    fn from(value: &Value) -> Self {
+        Self {
+            kind: value.kind,
+            data: value
+                .data
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect(),
+        }
+    }
+}
+
+impl Stored {
+    pub fn value(&self) -> io::Result<Value> {
+        let broken = || io::Error::new(io::ErrorKind::InvalidData, "backup: broken value data");
+        if !self.data.is_ascii() || !self.data.len().is_multiple_of(2) {
+            return Err(broken());
+        }
+        let data = (0..self.data.len())
+            .step_by(2)
+            .map(|at| u8::from_str_radix(&self.data[at..at + 2], 16).map_err(|_| broken()))
+            .collect::<io::Result<Vec<u8>>>()?;
+        Ok(Value {
+            kind: self.kind,
+            data,
+        })
+    }
+}
+
+/// One value that was changed: what it held before and what was written.
+/// A side that is missing means the value did not exist.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Change {
+    pub key: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    before: Option<Stored>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    after: Option<Stored>,
+}
+
+/// A key that was created.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreatedKey {
+    pub key: String,
+    /// Whether the key is the processing object's alone and goes with
+    /// everything in it. Any other key only goes if it is empty again.
+    pub ours: bool,
+}
+
+/// The contents of the backup file.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Backup {
+    version: u32,
+    /// The microphone the object is attached to, as the audio API names it.
+    pub endpoint: String,
+    pub endpoint_name: String,
+    /// The slot in use, once one was found to work.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slot: Option<String>,
+    /// Where the library was copied to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub library: Option<String>,
+    /// What the value that switches the microphone's effects off
+    /// ([`names::DISABLE_EFFECTS`]) held before the installation, if it
+    /// was there. Windows sets that value by itself when an effect fails
+    /// to start; with this the setup can tell, and put back what was.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enhancements: Option<Stored>,
+    #[serde(default)]
+    pub keys: Vec<CreatedKey>,
+    #[serde(default)]
+    pub changes: Vec<Change>,
+}
+
+impl Backup {
+    /// The GUID that names the microphone's registry key (see
+    /// `Endpoint::guid`).
+    pub fn endpoint_guid(&self) -> &str {
+        self.endpoint.rsplit('.').next().unwrap_or_default()
+    }
+
+    /// Checks that the backup names nothing but what an installation
+    /// changes. A file that does was not written by this program, and
+    /// following it could change any value and delete any key of the
+    /// machine.
+    pub fn in_scope(&self) -> Result<(), String> {
+        let guid = self.endpoint_guid();
+        if !is_guid(guid) {
+            return Err(format!("\"{}\" does not name a microphone", self.endpoint));
+        }
+        let effects = names::fx_key(guid);
+        for change in &self.changes {
+            let ours = same_name(&change.key, &effects)
+                || (same_name(&change.key, names::AUDIO) && same_name(&change.name, names::SWITCH));
+            if !ours {
+                return Err(format!(
+                    r"it names the value {}\{}, which no installation changes",
+                    change.key, change.name
+                ));
+            }
+        }
+        for created in &self.keys {
+            let allowed: &[String] = if created.ours {
+                &[names::class_key(), names::apo_key()]
+            } else {
+                &[effects.clone(), names::AUDIO.to_owned()]
+            };
+            if !allowed.iter().any(|key| same_name(&created.key, key)) {
+                return Err(format!(
+                    "it names the key {}, which no installation creates",
+                    created.key
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Which changes to take back.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Undo {
+    /// All of them, whatever the values hold now: for an installation that
+    /// is abandoned moments after it began.
+    Everything,
+    /// Only values that still hold what was written. One that changed since
+    /// (a driver update, another installer) is somebody else's by now.
+    Untouched,
+}
+
+/// What taking changes back came to.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Undone {
+    /// Things the user should know, such as values that were left alone.
+    pub notes: Vec<String>,
+    /// What could not be put back.
+    pub failures: Vec<String>,
+}
+
+/// The backup file and what it holds. Every change goes to the file first
+/// and to the registry second, so that the file never knows less than the
+/// registry.
+#[derive(Debug)]
+pub struct Journal {
+    path: PathBuf,
+    pub backup: Backup,
+}
+
+impl Journal {
+    /// Starts the backup of a new installation. Fails if there is one
+    /// already: two installations would overwrite each other's originals.
+    pub fn create(path: &Path, endpoint: &str, endpoint_name: &str) -> io::Result<Self> {
+        if path.exists() {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                format!("{} exists", path.display()),
+            ));
+        }
+        let journal = Self {
+            path: path.to_owned(),
+            backup: Backup {
+                version: VERSION,
+                endpoint: endpoint.to_owned(),
+                endpoint_name: endpoint_name.to_owned(),
+                ..Backup::default()
+            },
+        };
+        journal.save()?;
+        Ok(journal)
+    }
+
+    /// Reads the backup of the current installation, if there is one. A
+    /// file that names anything an installation does not change is
+    /// refused ([`Backup::in_scope`]).
+    pub fn load(path: &Path) -> io::Result<Option<Self>> {
+        let Some(journal) = Self::read(path)? else {
+            return Ok(None);
+        };
+        journal.backup.in_scope().map_err(|reason| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("{}: {reason}", path.display()),
+            )
+        })?;
+        Ok(Some(journal))
+    }
+
+    /// Reads a backup file as far as its format goes.
+    fn read(path: &Path) -> io::Result<Option<Self>> {
+        let text = match std::fs::read_to_string(path) {
+            Ok(text) => text,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        let invalid = |reason: String| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("{}: {reason}", path.display()),
+            )
+        };
+        let backup: Backup = toml::from_str(&text).map_err(|error| invalid(error.to_string()))?;
+        if backup.version != VERSION {
+            return Err(invalid(format!(
+                "format version {}, this program reads {VERSION}",
+                backup.version
+            )));
+        }
+        // Better to find a broken value now than half-way through undoing.
+        let changed = backup
+            .changes
+            .iter()
+            .flat_map(|change| [&change.before, &change.after]);
+        for stored in changed.chain([&backup.enhancements]).flatten() {
+            stored.value().map_err(|error| invalid(error.to_string()))?;
+        }
+        Ok(Some(Self {
+            path: path.to_owned(),
+            backup,
+        }))
+    }
+
+    pub fn save(&self) -> io::Result<()> {
+        let text = toml::to_string_pretty(&self.backup).map_err(io::Error::other)?;
+        // Written next to the target and renamed, so that a crash cannot
+        // leave half a backup behind.
+        let temporary = self.path.with_extension("toml.new");
+        std::fs::write(&temporary, text)?;
+        std::fs::rename(&temporary, &self.path)
+    }
+
+    /// Removes the file: nothing is installed any more.
+    pub fn discard(self) -> io::Result<()> {
+        std::fs::remove_file(&self.path)
+    }
+
+    /// Writes (or, with no value, removes) a registry value, after noting
+    /// down what it held.
+    pub fn set(
+        &mut self,
+        registry: &mut dyn Registry,
+        key: &str,
+        name: &str,
+        after: Option<&Value>,
+    ) -> io::Result<()> {
+        let before = registry.get(key, name)?;
+        if before.as_ref() == after {
+            return Ok(());
+        }
+        let after_stored = after.map(Stored::from);
+        match self
+            .backup
+            .changes
+            .iter_mut()
+            .find(|change| change.key == key && change.name == name)
+        {
+            // Changed before: what counts as the original stays.
+            Some(change) => change.after = after_stored,
+            None => self.backup.changes.push(Change {
+                key: key.to_owned(),
+                name: name.to_owned(),
+                before: before.as_ref().map(Stored::from),
+                after: after_stored,
+            }),
+        }
+        self.save()?;
+        match after {
+            Some(value) => registry.set(key, name, value),
+            None => registry.delete_value(key, name),
+        }
+    }
+
+    /// Makes sure a key exists, noting down if it had to be created.
+    pub fn create_key(
+        &mut self,
+        registry: &mut dyn Registry,
+        key: &str,
+        ours: bool,
+    ) -> io::Result<()> {
+        let known = self.backup.keys.iter().any(|created| created.key == key);
+        // A key of ours is removed in the end whether or not an earlier
+        // attempt left it behind.
+        if !known && (ours || !registry.key_exists(key)?) {
+            self.backup.keys.push(CreatedKey {
+                key: key.to_owned(),
+                ours,
+            });
+            self.save()?;
+        }
+        registry.create_key(key)
+    }
+
+    /// A point to return to with [`Self::undo_to`].
+    pub fn mark(&self) -> usize {
+        self.backup.changes.len()
+    }
+
+    /// Takes back the changes made since `mark`, whatever the values hold
+    /// now, and forgets them.
+    pub fn undo_to(&mut self, registry: &mut dyn Registry, mark: usize) -> io::Result<()> {
+        while self.backup.changes.len() > mark {
+            let change = &self.backup.changes[self.backup.changes.len() - 1];
+            restore(registry, change)?;
+            self.backup.changes.pop();
+            self.save()?;
+        }
+        Ok(())
+    }
+
+    /// Takes back all changes, latest first, and then the keys. What was
+    /// put back is forgotten; what failed stays in the file. The keys only
+    /// go once every value is back: a value that is left may still name
+    /// the processing object, whose registration is two of those keys, and
+    /// a microphone that names an effect Windows cannot find loses its
+    /// effects altogether.
+    pub fn undo(&mut self, registry: &mut dyn Registry, how: Undo) -> Undone {
+        let mut undone = Undone::default();
+        let mut remaining = Vec::new();
+        for change in std::mem::take(&mut self.backup.changes).into_iter().rev() {
+            let label = format!(r"{}\{}", change.key, change.name);
+            let untouched = || -> io::Result<bool> {
+                let current = registry.get(&change.key, &change.name)?;
+                Ok(current.as_ref().map(Stored::from) == change.after)
+            };
+            let result = match how {
+                Undo::Everything => restore(registry, &change),
+                Undo::Untouched => match untouched() {
+                    Ok(true) => restore(registry, &change),
+                    Ok(false) => {
+                        undone.notes.push(format!(
+                            "Left {label} as it is: it was changed after the installation."
+                        ));
+                        Ok(())
+                    }
+                    Err(error) => Err(error),
+                },
+            };
+            if let Err(error) = result {
+                undone.failures.push(format!("{label}: {error}"));
+                remaining.push(change);
+            }
+        }
+        remaining.reverse();
+        self.backup.changes = remaining;
+
+        if self.backup.changes.is_empty() {
+            let mut kept = Vec::new();
+            for created in std::mem::take(&mut self.backup.keys).into_iter().rev() {
+                match remove_key(registry, &created) {
+                    Ok(true) => {}
+                    Ok(false) => undone.notes.push(format!(
+                        "Left the key {} in place: it is not empty.",
+                        created.key
+                    )),
+                    Err(error) => {
+                        undone.failures.push(format!("{}: {error}", created.key));
+                        kept.push(created);
+                    }
+                }
+            }
+            kept.reverse();
+            self.backup.keys = kept;
+        }
+
+        if let Err(error) = self.save() {
+            undone
+                .failures
+                .push(format!("{}: {error}", self.path.display()));
+        }
+        undone
+    }
+}
+
+/// Puts a value back to what it was before the change.
+fn restore(registry: &mut dyn Registry, change: &Change) -> io::Result<()> {
+    match &change.before {
+        Some(stored) => {
+            // The key may have gone with a driver; then there is nothing
+            // to put the value into.
+            if !registry.key_exists(&change.key)? {
+                return Ok(());
+            }
+            registry.set(&change.key, &change.name, &stored.value()?)
+        }
+        None => registry.delete_value(&change.key, &change.name),
+    }
+}
+
+/// Removes a key that was created; returns whether it is gone.
+fn remove_key(registry: &mut dyn Registry, created: &CreatedKey) -> io::Result<bool> {
+    // Creating it may have failed, or it went with a driver.
+    if !registry.key_exists(&created.key)? {
+        return Ok(true);
+    }
+    let empty =
+        registry.values(&created.key)?.is_empty() && registry.subkeys(&created.key)?.is_empty();
+    if created.ours || empty {
+        registry.delete_key(&created.key)?;
+        Ok(true)
+    } else {
+        Ok(false)
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use crate::endpoint::tests::GUID;
+    use crate::registry::memory::MemoryRegistry;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    /// The microphone of `GUID` as the audio API names it.
+    const ENDPOINT: &str = "{0.0.1.00000000}.{6b4e9d1c-0001-4a5b-8c7d-112233445566}";
+
+    /// A directory of its own for one test, removed when dropped.
+    pub struct Scratch(pub PathBuf);
+
+    impl Scratch {
+        pub fn new() -> Self {
+            static NEXT: AtomicU32 = AtomicU32::new(0);
+            let path = std::env::temp_dir().join(format!(
+                "deinklang-setup-test-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            std::fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+
+        pub fn file(&self) -> PathBuf {
+            self.0.join("backup.toml")
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    const KEY: &str = r"SOFTWARE\Test\FxProperties";
+
+    fn registry() -> MemoryRegistry {
+        MemoryRegistry::default().with(
+            KEY,
+            &[
+                ("kept", Value::string("driver")),
+                ("replaced", Value::string("vendor effect")),
+                ("removed", Value::dword(1)),
+            ],
+        )
+    }
+
+    /// The three kinds of change: replace, add, remove.
+    fn change_three(journal: &mut Journal, registry: &mut MemoryRegistry) {
+        journal
+            .set(registry, KEY, "replaced", Some(&Value::string("ours")))
+            .unwrap();
+        journal
+            .set(registry, KEY, "added", Some(&Value::strings(&["a", "b"])))
+            .unwrap();
+        journal.set(registry, KEY, "removed", None).unwrap();
+    }
+
+    #[test]
+    fn undoing_everything_gives_back_the_registry_bit_for_bit() {
+        let scratch = Scratch::new();
+        let original = registry();
+        let mut registry = original.clone();
+        let mut journal = Journal::create(&scratch.file(), "{id}", "Mic").unwrap();
+        journal
+            .create_key(&mut registry, r"SOFTWARE\Ours\Below", true)
+            .unwrap();
+        journal
+            .create_key(&mut registry, r"SOFTWARE\Test\New", false)
+            .unwrap();
+        journal
+            .set(
+                &mut registry,
+                r"SOFTWARE\Ours\Below",
+                "x",
+                Some(&Value::dword(7)),
+            )
+            .unwrap();
+        change_three(&mut journal, &mut registry);
+        assert_ne!(registry.contents(), original);
+        assert_eq!(
+            registry.get(KEY, "replaced").unwrap(),
+            Some(Value::string("ours"))
+        );
+        assert_eq!(registry.get(KEY, "removed").unwrap(), None);
+
+        let undone = journal.undo(&mut registry, Undo::Everything);
+        assert_eq!(undone, Undone::default());
+        // `SOFTWARE\Ours` was made on the way to the key and is not ours
+        // to remove; it stays, empty.
+        let expected = original.clone().with(r"SOFTWARE\Ours", &[]);
+        assert_eq!(registry.contents(), expected.contents());
+        assert!(journal.backup.changes.is_empty());
+        assert!(journal.backup.keys.is_empty());
+    }
+
+    #[test]
+    fn the_file_knows_of_a_change_before_the_registry_does() {
+        let scratch = Scratch::new();
+        let mut registry = registry();
+        registry.refuse.push("fxproperties".to_owned());
+        let mut journal = Journal::create(&scratch.file(), "{id}", "Mic").unwrap();
+        let refused = journal.set(&mut registry, KEY, "replaced", Some(&Value::string("ours")));
+        assert_eq!(refused.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+
+        // The change is on disk although it never reached the registry.
+        let reloaded = Journal::read(&scratch.file()).unwrap().unwrap();
+        assert_eq!(reloaded.backup.changes.len(), 1);
+        assert_eq!(reloaded.backup.changes[0].name, "replaced");
+        // And undoing it is harmless.
+        registry.refuse.clear();
+        let mut journal = reloaded;
+        assert_eq!(
+            journal.undo(&mut registry, Undo::Everything),
+            Undone::default()
+        );
+        assert_eq!(registry.contents(), self::registry().contents());
+    }
+
+    #[test]
+    fn a_backup_survives_being_written_and_read() {
+        let scratch = Scratch::new();
+        let mut registry = registry();
+        let mut journal =
+            Journal::create(&scratch.file(), "{0.0.1}.{id}", "Mikrofon (Größe)").unwrap();
+        journal
+            .create_key(&mut registry, r"SOFTWARE\Ours", true)
+            .unwrap();
+        change_three(&mut journal, &mut registry);
+        journal.backup.slot = Some("efx".to_owned());
+        journal.backup.library = Some(r"C:\Program Files\Deinklang\deinklang_apo.dll".to_owned());
+        journal.save().unwrap();
+
+        let reloaded = Journal::read(&scratch.file()).unwrap().unwrap();
+        assert_eq!(reloaded.backup, journal.backup);
+        assert_eq!(reloaded.backup.endpoint_name, "Mikrofon (Größe)");
+
+        // The file is the documented one.
+        let text = std::fs::read_to_string(scratch.file()).unwrap();
+        for expected in [
+            "version = 1",
+            "slot = \"efx\"",
+            "[[keys]]",
+            "ours = true",
+            "[[changes]]",
+            "name = \"replaced\"",
+            "[changes.before]",
+            "kind = 1",
+            // "ours" in UTF-16 with its terminator.
+            "data = \"6f00750072007300",
+        ] {
+            assert!(text.contains(expected), "{expected} is missing in:\n{text}");
+        }
+        assert!(!scratch.0.join("backup.toml.new").exists());
+    }
+
+    #[test]
+    fn uninstalling_leaves_alone_what_somebody_else_changed() {
+        let scratch = Scratch::new();
+        let mut registry = registry();
+        let mut journal = Journal::create(&scratch.file(), "{id}", "Mic").unwrap();
+        journal
+            .create_key(&mut registry, r"SOFTWARE\Test\New", false)
+            .unwrap();
+        change_three(&mut journal, &mut registry);
+
+        // A driver update rewrites one value, brings one back, and puts
+        // something into the key that was created.
+        registry
+            .set(KEY, "replaced", &Value::string("new vendor effect"))
+            .unwrap();
+        registry.set(KEY, "removed", &Value::dword(1)).unwrap();
+        registry
+            .set(r"SOFTWARE\Test\New", "theirs", &Value::dword(1))
+            .unwrap();
+
+        let undone = journal.undo(&mut registry, Undo::Untouched);
+        assert!(undone.failures.is_empty());
+        assert_eq!(
+            undone.notes,
+            [
+                r"Left SOFTWARE\Test\FxProperties\removed as it is: it was changed after the installation.",
+                r"Left SOFTWARE\Test\FxProperties\replaced as it is: it was changed after the installation.",
+                r"Left the key SOFTWARE\Test\New in place: it is not empty.",
+            ]
+        );
+        assert_eq!(
+            registry.get(KEY, "replaced").unwrap(),
+            Some(Value::string("new vendor effect"))
+        );
+        // What was untouched is back to the original: the added value gone.
+        assert_eq!(registry.get(KEY, "added").unwrap(), None);
+        assert!(registry.key_exists(r"SOFTWARE\Test\New").unwrap());
+    }
+
+    #[test]
+    fn a_key_that_is_empty_again_goes_and_one_of_ours_goes_anyway() {
+        let scratch = Scratch::new();
+        let mut registry =
+            MemoryRegistry::default().with(r"SOFTWARE\Stale", &[("x", Value::dword(1))]);
+        let mut journal = Journal::create(&scratch.file(), "{id}", "Mic").unwrap();
+        // Ours although it was there already, left over from an earlier try.
+        journal
+            .create_key(&mut registry, r"SOFTWARE\Stale", true)
+            .unwrap();
+        journal
+            .create_key(&mut registry, r"SOFTWARE\Fresh", false)
+            .unwrap();
+        // Asking twice does not record twice.
+        journal
+            .create_key(&mut registry, r"SOFTWARE\Fresh", false)
+            .unwrap();
+        // A key that existed and is not ours is not recorded at all.
+        registry.create_key(r"SOFTWARE\Theirs").unwrap();
+        journal
+            .create_key(&mut registry, r"SOFTWARE\Theirs", false)
+            .unwrap();
+        assert_eq!(journal.backup.keys.len(), 2);
+
+        journal
+            .set(
+                &mut registry,
+                r"SOFTWARE\Fresh",
+                "v",
+                Some(&Value::dword(1)),
+            )
+            .unwrap();
+        let undone = journal.undo(&mut registry, Undo::Untouched);
+        assert_eq!(undone, Undone::default());
+        assert!(!registry.key_exists(r"SOFTWARE\Stale").unwrap());
+        assert!(!registry.key_exists(r"SOFTWARE\Fresh").unwrap());
+        assert!(registry.key_exists(r"SOFTWARE\Theirs").unwrap());
+    }
+
+    #[test]
+    fn a_failed_attempt_is_taken_back_to_the_mark() {
+        let scratch = Scratch::new();
+        let mut registry = registry();
+        let mut journal = Journal::create(&scratch.file(), "{id}", "Mic").unwrap();
+        journal
+            .set(&mut registry, KEY, "kept", Some(&Value::string("first")))
+            .unwrap();
+        let after_first = registry.contents();
+
+        let mark = journal.mark();
+        change_three(&mut journal, &mut registry);
+        // Windows reacts to the attempt by changing one of the values.
+        registry.set(KEY, "added", &Value::dword(9)).unwrap();
+        journal.undo_to(&mut registry, mark).unwrap();
+
+        assert_eq!(registry.contents(), after_first);
+        assert_eq!(journal.backup.changes.len(), 1);
+        assert_eq!(
+            Journal::read(&scratch.file()).unwrap().unwrap().backup,
+            journal.backup
+        );
+    }
+
+    #[test]
+    fn a_value_changed_twice_keeps_its_first_original() {
+        let scratch = Scratch::new();
+        let mut registry = registry();
+        let mut journal = Journal::create(&scratch.file(), "{id}", "Mic").unwrap();
+        journal
+            .set(&mut registry, KEY, "replaced", Some(&Value::string("one")))
+            .unwrap();
+        journal
+            .set(&mut registry, KEY, "replaced", Some(&Value::string("two")))
+            .unwrap();
+        // Writing what is there already is no change.
+        journal
+            .set(&mut registry, KEY, "replaced", Some(&Value::string("two")))
+            .unwrap();
+        journal.set(&mut registry, KEY, "missing", None).unwrap();
+        assert_eq!(journal.backup.changes.len(), 1);
+
+        journal.undo(&mut registry, Undo::Untouched);
+        assert_eq!(
+            registry.get(KEY, "replaced").unwrap(),
+            Some(Value::string("vendor effect"))
+        );
+    }
+
+    #[test]
+    fn what_cannot_be_put_back_stays_in_the_file() {
+        let scratch = Scratch::new();
+        let mut registry = registry();
+        let mut journal = Journal::create(&scratch.file(), "{id}", "Mic").unwrap();
+        journal
+            .create_key(&mut registry, r"SOFTWARE\Ours", true)
+            .unwrap();
+        journal
+            .create_key(&mut registry, r"SOFTWARE\Locked\Key", false)
+            .unwrap();
+        journal
+            .set(
+                &mut registry,
+                r"SOFTWARE\Locked\Key",
+                "v",
+                Some(&Value::dword(1)),
+            )
+            .unwrap();
+        change_three(&mut journal, &mut registry);
+
+        registry.refuse.push("locked".to_owned());
+        for how in [Undo::Everything, Undo::Untouched] {
+            let undone = journal.undo(&mut registry, how);
+            assert_eq!(undone.failures.len(), 1, "{undone:?}");
+            assert!(undone.failures[0].contains(r"SOFTWARE\Locked\Key\v"));
+            assert!(undone.notes.is_empty());
+        }
+        let reloaded = Journal::read(&scratch.file()).unwrap().unwrap();
+        assert_eq!(reloaded.backup.changes.len(), 1);
+        // The keys wait for the value that is left, ours included.
+        assert_eq!(reloaded.backup.keys.len(), 2);
+        assert!(registry.key_exists(r"SOFTWARE\Ours").unwrap());
+        // Every other value went back.
+        assert_eq!(
+            registry.get(KEY, "replaced").unwrap(),
+            Some(Value::string("vendor effect"))
+        );
+
+        // Once the obstacle is gone, a second run finishes the job.
+        registry.refuse.clear();
+        assert_eq!(
+            journal.undo(&mut registry, Undo::Untouched),
+            Undone::default()
+        );
+        assert!(!registry.key_exists(r"SOFTWARE\Locked\Key").unwrap());
+        assert!(!registry.key_exists(r"SOFTWARE\Ours").unwrap());
+        journal.discard().unwrap();
+        assert!(Journal::read(&scratch.file()).unwrap().is_none());
+    }
+
+    #[test]
+    fn a_key_that_cannot_be_removed_stays_in_the_file() {
+        let scratch = Scratch::new();
+        let original = registry();
+        let mut registry = original.clone();
+        let mut journal = Journal::create(&scratch.file(), "{id}", "Mic").unwrap();
+        journal
+            .create_key(&mut registry, r"SOFTWARE\Locked\Ours", true)
+            .unwrap();
+        journal
+            .create_key(&mut registry, r"SOFTWARE\Elsewhere", false)
+            .unwrap();
+        change_three(&mut journal, &mut registry);
+
+        registry.refuse.push("locked".to_owned());
+        let undone = journal.undo(&mut registry, Undo::Everything);
+        assert_eq!(undone.failures.len(), 1, "{undone:?}");
+        assert!(undone.failures[0].starts_with(r"SOFTWARE\Locked\Ours: "));
+        // Every value is back, and the key that could go went.
+        assert!(!registry.key_exists(r"SOFTWARE\Elsewhere").unwrap());
+        let reloaded = Journal::read(&scratch.file()).unwrap().unwrap();
+        assert!(reloaded.backup.changes.is_empty());
+        assert_eq!(reloaded.backup.keys.len(), 1);
+        assert_eq!(reloaded.backup.keys[0].key, r"SOFTWARE\Locked\Ours");
+
+        registry.refuse.clear();
+        assert_eq!(
+            journal.undo(&mut registry, Undo::Everything),
+            Undone::default()
+        );
+        assert!(!registry.key_exists(r"SOFTWARE\Locked\Ours").unwrap());
+    }
+
+    #[test]
+    fn a_value_whose_key_is_gone_is_not_missed() {
+        let scratch = Scratch::new();
+        let mut registry = registry();
+        let mut journal = Journal::create(&scratch.file(), "{id}", "Mic").unwrap();
+        change_three(&mut journal, &mut registry);
+        // The driver was removed, and the endpoint with it.
+        registry.delete_key(KEY).unwrap();
+        let undone = journal.undo(&mut registry, Undo::Everything);
+        assert_eq!(undone, Undone::default());
+        assert!(!registry.key_exists(KEY).unwrap());
+    }
+
+    #[test]
+    fn a_second_installation_is_refused() {
+        let scratch = Scratch::new();
+        let _first = Journal::create(&scratch.file(), "{id}", "Mic").unwrap();
+        let second = Journal::create(&scratch.file(), "{other}", "Other");
+        assert_eq!(second.unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+    }
+
+    #[test]
+    fn a_file_that_is_not_a_backup_is_not_followed() {
+        let scratch = Scratch::new();
+        assert!(Journal::load(&scratch.file()).unwrap().is_none());
+
+        let good = format!("version = 1\nendpoint = '{ENDPOINT}'\nendpoint_name = \"Mic\"\n");
+        let key = names::fx_key(GUID);
+        let change =
+            format!("[[changes]]\nkey = '{key}'\nname = \"n\"\n[changes.before]\nkind = 1\n");
+        for (text, reason) in [
+            ("not toml at all [", "backup.toml: "),
+            (
+                "version = 2\nendpoint = \"\"\nendpoint_name = \"\"\n",
+                "format version 2",
+            ),
+            ("endpoint = \"x\"\n", "version"),
+            (
+                &format!("{good}{change}data = \"0g\"\n"),
+                "broken value data",
+            ),
+            (
+                &format!("{good}{change}data = \"abc\"\n"),
+                "broken value data",
+            ),
+            (
+                &format!("{good}{change}data = \"äö\"\n"),
+                "broken value data",
+            ),
+            (
+                &format!("{good}[enhancements]\nkind = 4\ndata = \"1\"\n"),
+                "broken value data",
+            ),
+        ] {
+            std::fs::write(scratch.file(), text).unwrap();
+            let error = Journal::load(&scratch.file()).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+            assert!(error.to_string().contains(reason), "{error}");
+        }
+
+        std::fs::write(scratch.file(), format!("{good}{change}data = \"00ff\"\n")).unwrap();
+        let journal = Journal::load(&scratch.file()).unwrap().unwrap();
+        assert_eq!(
+            journal.backup.changes[0]
+                .before
+                .as_ref()
+                .unwrap()
+                .value()
+                .unwrap()
+                .data,
+            [0, 255]
+        );
+
+        // Something in the way that is not a file.
+        std::fs::remove_file(scratch.file()).unwrap();
+        std::fs::create_dir(scratch.file()).unwrap();
+        assert!(Journal::load(&scratch.file()).is_err());
+    }
+
+    #[test]
+    fn a_backup_that_names_anything_but_an_installation_s_changes_is_not_followed() {
+        let scratch = Scratch::new();
+        let effects = names::fx_key(GUID);
+        let head = format!("version = 1\nendpoint = '{ENDPOINT}'\nendpoint_name = \"Mic\"\n");
+        let change = |key: &str, name: &str| {
+            format!(
+                "[[changes]]\nkey = '{key}'\nname = '{name}'\n[changes.after]\nkind = 4\ndata = \"01000000\"\n"
+            )
+        };
+        let created = |key: &str, ours: bool| format!("[[keys]]\nkey = '{key}'\nours = {ours}\n");
+
+        // Everything an installation writes, in whatever case.
+        let whole = [
+            head.clone(),
+            created(&names::class_key().to_lowercase(), true),
+            created(&names::apo_key(), true),
+            created(&effects, false),
+            created(names::AUDIO, false),
+            change(&effects.to_uppercase(), &names::fx(7)),
+            change(&effects, names::DISABLE_EFFECTS),
+            change(names::AUDIO, &names::SWITCH.to_lowercase()),
+        ]
+        .concat();
+        std::fs::write(scratch.file(), whole).unwrap();
+        let journal = Journal::load(&scratch.file()).unwrap().unwrap();
+        assert_eq!(journal.backup.changes.len(), 3);
+        assert_eq!(journal.backup.keys.len(), 4);
+        assert_eq!(journal.backup.endpoint_guid(), GUID);
+
+        let other_endpoint = names::fx_key("{6b4e9d1c-0002-4a5b-8c7d-112233445566}");
+        for (text, reason) in [
+            // A value of a service, to be "restored" with administrator
+            // rights.
+            (
+                change(r"SYSTEM\CurrentControlSet\Services\Victim", "ImagePath"),
+                r"the value SYSTEM\CurrentControlSet\Services\Victim\ImagePath, which no installation changes",
+            ),
+            (
+                change(names::AUDIO, "SomethingElse"),
+                "which no installation changes",
+            ),
+            (
+                change(&other_endpoint, &names::fx(7)),
+                "which no installation changes",
+            ),
+            (
+                change(&format!(r"{effects}\Below"), "x"),
+                "which no installation changes",
+            ),
+            // A key to delete with everything below it.
+            (
+                created(r"SOFTWARE\Policies\Something", true),
+                r"the key SOFTWARE\Policies\Something, which no installation creates",
+            ),
+            (created(&effects, true), "which no installation creates"),
+            (created(names::AUDIO, true), "which no installation creates"),
+            (
+                created(r"SOFTWARE\Classes\CLSID", true),
+                "which no installation creates",
+            ),
+            (
+                created(&names::class_key(), false),
+                "which no installation creates",
+            ),
+            (
+                created(&other_endpoint, false),
+                "which no installation creates",
+            ),
+        ] {
+            std::fs::write(scratch.file(), format!("{head}{text}")).unwrap();
+            let error = Journal::load(&scratch.file()).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+            assert!(error.to_string().contains(reason), "{error}");
+            // The format is fine; it is what the file asks for that is not.
+            assert!(Journal::read(&scratch.file()).unwrap().is_some());
+        }
+
+        // A microphone that is no microphone: the key its changes would
+        // have to be in cannot be told.
+        for endpoint in ["{id}", "", r"{0.0.1.00000000}.{6b4e9d1c}\..\.."] {
+            let text = format!("version = 1\nendpoint = '{endpoint}'\nendpoint_name = \"Mic\"\n");
+            std::fs::write(scratch.file(), text).unwrap();
+            let error = Journal::load(&scratch.file()).unwrap_err();
+            assert!(
+                error.to_string().contains("does not name a microphone"),
+                "{error}"
+            );
+        }
+    }
+}
