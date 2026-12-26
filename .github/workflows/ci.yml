@@ -112,10 +112,12 @@ jobs:
         run: ci/coverage.sh "$RUNNER_TEMP/now"
       - name: Measure what the pull request is aimed at
         if: github.event_name == 'pull_request'
-        env:
-          BASE: ${{ github.event.pull_request.base.sha }}
         run: |
-          git worktree add ../base "$BASE"
+          # What is checked out is the pull request merged into its
+          # target. The first parent of that merge is the target as it
+          # was merged into, which the event's own record of it need not
+          # be when the target has moved on since.
+          git worktree add ../base "$(git rev-parse HEAD^1)"
           # Measured the way this commit measures, also where the base
           # measures differently.
           script="$PWD/ci/coverage.sh"
@@ -128,15 +130,15 @@ jobs:
         if: ${{ !cancelled() }}
         env:
           HEAD: ${{ github.event.pull_request.head.sha }}
-          BASE: ${{ github.event.pull_request.base.sha }}
           BASE_BRANCH: ${{ github.event.pull_request.base.ref }}
         run: |
           report="$RUNNER_TEMP/report.md"
           if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
             python3 ci/report.py coverage "$RUNNER_TEMP/now" "$RUNNER_TEMP/before" > "$report"
-            # A pull request is measured as it would be after merging.
-            printf '\n<sub>Measured for %s merged into `%s` (%s).</sub>\n' \
-              "${HEAD:0:7}" "$BASE_BRANCH" "${BASE:0:7}" >> "$report"
+            # A pull request is run as it would be after merging.
+            base=$(git rev-parse HEAD^1)
+            printf '\n<sub>Run for %s merged into `%s` (%s).</sub>\n' \
+              "${HEAD:0:7}" "$BASE_BRANCH" "${base:0:7}" >> "$report"
           else
             python3 ci/report.py coverage "$RUNNER_TEMP/now" > "$report"
           fi

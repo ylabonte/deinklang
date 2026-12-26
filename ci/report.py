@@ -259,7 +259,12 @@ def coverage_tables(now, before):
         ]
     else:
         out += ["| Crate | Lines | Lines not run | Functions | Regions |", "| --- | ---: | ---: | ---: | ---: |"]
-    for crate, total in sorted(crates.items()):
+    for crate in sorted(set(crates) | set(before_crates)):
+        if crate not in crates:
+            old = share(*before_crates[crate]["lines"])
+            out.append(f"| {code(crate)} | {percent(old)} | removed | | | | |")
+            continue
+        total = crates[crate]
         lines, functions, regions = (total[kind] for kind, _ in KINDS)
         rest = f"{lines[1] - lines[0]} | {percent(share(*functions))} | {percent(share(*regions))} |"
         if not before:
