@@ -264,16 +264,21 @@ impl App {
         }
     }
 
-    /// Everything that happens once per frame besides drawing.
-    fn tick(&mut self, ctx: &egui::Context) {
-        let (dt, now) = ctx.input(|i| (i.stable_dt.min(0.1), i.time));
-
+    /// Hands the service what the controls have changed.
+    fn send_changes(&mut self) {
         if self.config != self.sent {
             self.sent = self.config.clone();
             self.changes += 1;
             self.link
                 .send(Request::SetConfig(Box::new(self.sent.clone())));
         }
+    }
+
+    /// Everything that happens once per frame besides drawing.
+    fn tick(&mut self, ctx: &egui::Context) {
+        let (dt, now) = ctx.input(|i| (i.stable_dt.min(0.1), i.time));
+
+        self.send_changes();
         self.link.advance(now);
 
         let mut metered = false;
@@ -413,6 +418,7 @@ impl App {
                     .on_hover_text("Misst Raum und Stimme und stellt die Pegel darauf ein.")
                     .clicked()
                 {
+                    self.close_calibration();
                     self.wizard = Some(Wizard::new());
                 }
 
@@ -531,6 +537,8 @@ impl eframe::App for App {
     }
 
     fn on_exit(&mut self) {
+        // Also what the very last frame changed.
+        self.send_changes();
         self.link.close();
     }
 }

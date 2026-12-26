@@ -103,7 +103,11 @@ impl<A: Audio> Core<A> {
             }
             Request::Watch(watch) => {
                 if watch && !self.watched {
-                    self.forget_what_piled_up();
+                    // A measurement that runs meanwhile has kept reading
+                    // the microphone and must not lose a piece of it.
+                    let measuring = self.wizard.is_some();
+                    self.forget_what_piled_up(!measuring);
+                    self.analyzer = Analyzer::new(SAMPLE_RATE as f32);
                 }
                 self.watched = watch;
             }
@@ -117,7 +121,7 @@ impl<A: Audio> Core<A> {
             }
             Request::StartCalibration => {
                 if !self.watched {
-                    self.forget_what_piled_up();
+                    self.forget_what_piled_up(true);
                 }
                 let mut wizard = Wizard::new(SAMPLE_RATE as f32);
                 wizard.start();
@@ -133,6 +137,9 @@ impl<A: Audio> Core<A> {
     /// otherwise.
     pub fn tick(&mut self, now: f64) {
         self.audio.poll();
+        // First, so that whoever listens learns that audio has stopped
+        // before it gets displays without audio.
+        self.report();
 
         if self.watched {
             let meters = self.audio.meters().filter(|meters| meters.active);
@@ -164,19 +171,22 @@ impl<A: Audio> Core<A> {
         self.events.pop_front()
     }
 
-    /// Writes the configuration to disk if it has changed.
+    /// Writes the configuration to disk if it has changed, or if the last
+    /// attempt to write it failed.
     pub fn save(&mut self) {
         self.changed_at = None;
-        if self.config == self.saved {
+        if self.config == self.saved && self.notice.is_none() {
             return;
         }
         self.saved = self.config.clone();
         if let Some(path) = &self.path {
             let notice = self.config.save(path).err().map(Notice::NotSaved);
-            if notice != self.notice {
-                self.notice = notice.clone();
-                self.events.push_back(Event::Notice(notice));
+            // Every failure is reported, also one like the last: whoever
+            // put the message away has to learn that it still holds.
+            if notice.is_some() || self.notice.is_some() {
+                self.events.push_back(Event::Notice(notice.clone()));
             }
+            self.notice = notice;
         }
     }
 
@@ -185,6 +195,12 @@ impl<A: Audio> Core<A> {
         self.audio.start(self.config.input.as_deref(), &settings);
         self.audio.set_bypass(self.bypass);
         self.applied = settings;
+        // A measurement must not mix what two streams delivered.
+        if let Some(wizard) = &mut self.wizard
+            && matches!(wizard.phase(), Phase::Silence | Phase::Speech)
+        {
+            wizard.start();
+        }
     }
 
     fn apply_settings(&mut self) {
@@ -198,10 +214,12 @@ impl<A: Audio> Core<A> {
     /// While nobody reads, the meters keep collecting extremes and the
     /// signal taps hold on to the oldest two seconds. Neither is what
     /// somebody who starts looking now should see.
-    fn forget_what_piled_up(&mut self) {
+    fn forget_what_piled_up(&mut self, input_too: bool) {
         let _ = self.audio.meters();
         self.scratch.clear();
-        self.audio.read_input(&mut self.scratch);
+        if input_too {
+            self.audio.read_input(&mut self.scratch);
+        }
         self.audio.read_output(&mut self.scratch);
         self.scratch.clear();
     }
@@ -233,7 +251,7 @@ impl<A: Audio> Core<A> {
 
 impl<A: Audio> Drop for Core<A> {
     fn drop(&mut self) {
-        // Whatever ends the service: the last changes are not lost.
+        // Whatever ends the service: the last changes get one more try.
         self.save();
     }
 }
@@ -598,15 +616,113 @@ mod tests {
             .into_iter()
             .filter(|event| matches!(event, Event::Notice(_)))
             .collect();
-        let [Event::Notice(Some(Notice::NotSaved(reason)))] = notices.as_slice() else {
+        // Once per failed write, so that a message put away comes back.
+        let [
+            Event::Notice(Some(Notice::NotSaved(reason))),
+            Event::Notice(Some(Notice::NotSaved(again))),
+        ] = notices.as_slice()
+        else {
             panic!("{notices:?}");
         };
         assert!(reason.contains("not-a-directory"));
+        assert_eq!(reason, again);
 
         // A window that arrives later is told as well.
         core.attach();
         assert!(events(&mut core).contains(&Event::Notice(Some(Notice::NotSaved(reason.clone())))));
         drop(core);
         std::fs::remove_file(&blocker).unwrap();
+    }
+    #[test]
+    fn a_write_that_failed_is_tried_again_at_the_end() {
+        let directory = temporary_file("appears-later");
+        let path = directory.join("config.toml");
+        let (mut core, _audio) = core(Config::default(), Some(path.clone()));
+        let mut config = Config::default();
+        config.macros.air = 0.9;
+        core.handle(Request::SetConfig(Box::new(config.clone())));
+        // In the way at first: a file where the directory belongs.
+        std::fs::write(&directory, "").unwrap();
+        core.tick(0.0);
+        core.tick(SAVE_DELAY_S);
+        assert!(
+            events(&mut core)
+                .iter()
+                .any(|e| matches!(e, Event::Notice(Some(_))))
+        );
+
+        std::fs::remove_file(&directory).unwrap();
+        core.save();
+        assert_eq!(Config::load(&path).unwrap(), config);
+        assert_eq!(events(&mut core), [Event::Notice(None)]);
+        // And once it is written, it is not written again.
+        std::fs::remove_dir_all(&directory).unwrap();
+        drop(core);
+        assert!(!directory.exists());
+    }
+
+    #[test]
+    fn a_measurement_survives_a_pause_of_the_displays_in_one_piece() {
+        let (mut core, audio) = core(Config::default(), None);
+        core.handle(Request::Watch(true));
+        core.handle(Request::StartCalibration);
+        core.handle(Request::Watch(false));
+        let silence = noise(0.001, 3 * 48_000);
+        let speech = tone(220.0, 0.05, 8 * 48_000);
+        let expected = calibration::analyze(FS, &silence, &speech).unwrap();
+        let recording: Vec<f32> = silence.iter().chain(&speech).copied().collect();
+        let (first, rest) = recording.split_at(100_000);
+
+        audio.script().input = first.to_vec();
+        core.tick(1.0);
+        // What arrives before the displays come back belongs to it too.
+        audio.script().input = rest[..20_000].to_vec();
+        audio.script().output = tone(5_000.0, 0.9, 8_192);
+        core.handle(Request::Watch(true));
+        audio.script().input.extend_from_slice(&rest[20_000..]);
+        events(&mut core);
+        core.tick(2.0);
+        let reported = events(&mut core);
+        assert!(reported.contains(&Event::Calibration {
+            phase: Phase::Finished(Ok(expected)),
+            progress: 1.0
+        }));
+        // The spectrum starts afresh: nothing from before the pause.
+        assert!(reported.contains(&Event::Live(Live {
+            meters: None,
+            bands: None
+        })));
+    }
+
+    #[test]
+    fn a_measurement_starts_over_with_another_microphone() {
+        let (mut core, audio) = core(Config::default(), None);
+        core.handle(Request::Watch(true));
+        core.handle(Request::StartCalibration);
+        audio.script().input = tone(220.0, 0.5, 2 * 48_000);
+        core.tick(0.0);
+        events(&mut core);
+
+        core.handle(Request::SetConfig(Box::new(Config {
+            input: Some("usb-mic".into()),
+            ..Config::default()
+        })));
+        assert_eq!(
+            events(&mut core),
+            [Event::Calibration {
+                phase: Phase::Silence,
+                progress: 0.0
+            }]
+        );
+    }
+
+    #[test]
+    fn a_stream_that_ends_is_reported_before_the_displays() {
+        let (mut core, audio) = core(Config::default(), None);
+        core.handle(Request::Watch(true));
+        events(&mut core);
+        audio.script().state = AudioState::Failed("gone".into());
+        core.tick(1.0);
+        assert!(matches!(events(&mut core).first(), Some(Event::Status(_))));
     }
 }

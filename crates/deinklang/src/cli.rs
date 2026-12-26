@@ -43,6 +43,7 @@ pub fn headless(config: &Config, seconds: Option<u64>) -> Result<(), String> {
     let delay_ms = config.effective_settings().latency_samples(rate) as f32 * 1000.0 / rate;
     let started = Instant::now();
     let mut announced = false;
+    let mut ticked = false;
     loop {
         while let Some(event) = core.next_event() {
             let heard = match event {
@@ -80,11 +81,12 @@ pub fn headless(config: &Config, seconds: Option<u64>) -> Result<(), String> {
                 return Ok(());
             }
         }
-        if seconds.is_some_and(|s| started.elapsed() >= Duration::from_secs(s)) {
+        if ticked && seconds.is_some_and(|s| started.elapsed() >= Duration::from_secs(s)) {
             return Ok(());
         }
         std::thread::sleep(Duration::from_secs(1));
         core.tick(started.elapsed().as_secs_f64());
+        ticked = true;
     }
 }
 
