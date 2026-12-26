@@ -15,6 +15,12 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
+# Named, because the shell GitHub picks on Linux when none is named does
+# not fail a step whose command fails in front of a pipe.
+defaults:
+  run:
+    shell: bash
+
 env:
   CARGO_TERM_COLOR: always
   # What the audio backend needs to build, and what its tests need to run:
@@ -28,24 +34,29 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - run: sudo apt-get update && sudo apt-get install --yes --no-install-recommends $SYSTEM_PACKAGES
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets --locked -- --deny warnings
-      - run: cargo test --workspace --locked
+      - name: Tests
+        run: |
+          cargo test --workspace --locked 2>&1 | tee "$RUNNER_TEMP/tests.log" && status=0 || status=$?
+          { echo "## Tests"; python3 ci/report.py tests "$RUNNER_TEMP/tests.log"; } >> "$GITHUB_STEP_SUMMARY"
+          exit "$status"
 
   windows:
     name: Windows audio effect
     runs-on: windows-2025
-    defaults:
-      run:
-        shell: bash
     env:
       # The crates that have a Windows side. The rest of the workspace
       # needs PipeWire.
       CRATES: --package deinklang-windows --package deinklang-apo --package deinklang-apo-setup
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo clippy $CRATES --all-targets --locked -- --deny warnings
       # Builds the library and loads it the way the audio engine does
@@ -53,19 +64,29 @@ jobs:
       # ignored tests are the ones that need administrator rights, which
       # the runner has: owners and links in the setup's directory
       # (crates/deinklang-windows/tests/directory.rs).
-      - run: cargo test $CRATES --locked -- --include-ignored
+      - name: Tests
+        run: |
+          cargo test $CRATES --locked -- --include-ignored 2>&1 | tee "$RUNNER_TEMP/tests.log" && status=0 || status=$?
+          { echo "## Tests on Windows"; python ci/report.py tests "$RUNNER_TEMP/tests.log"; } >> "$GITHUB_STEP_SUMMARY"
+          exit "$status"
       # The same once more with the library as it is passed on: the
       # optimised build is the one that runs in the audio engine.
       - run: cargo build --release --locked --package deinklang-apo
-      - run: cargo test --locked --package deinklang-apo --test host
+      - name: Tests with the optimised library
         env:
           DEINKLANG_APO_DLL: ${{ github.workspace }}\target\release\deinklang_apo.dll
+        run: |
+          cargo test --locked --package deinklang-apo --test host 2>&1 | tee "$RUNNER_TEMP/host.log" && status=0 || status=$?
+          { echo "## Tests on Windows with the optimised library"; python ci/report.py tests "$RUNNER_TEMP/host.log"; } >> "$GITHUB_STEP_SUMMARY"
+          exit "$status"
 
   dependencies:
     name: Licences and advisories
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
         with:
           command: check
@@ -74,9 +95,12 @@ jobs:
   coverage:
     name: Coverage must not fall
     runs-on: ubuntu-24.04
+    outputs:
+      report: ${{ steps.summarise.outputs.report }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
           # The commit a pull request is aimed at has to be there as well.
           fetch-depth: 0
       - run: sudo apt-get update && sudo apt-get install --yes --no-install-recommends $SYSTEM_PACKAGES
@@ -85,7 +109,7 @@ jobs:
         with:
           tool: cargo-llvm-cov@0.9.4
       - name: Measure this commit
-        run: echo "NOW=$(ci/coverage.sh)" >> "$GITHUB_ENV"
+        run: ci/coverage.sh "$RUNNER_TEMP/now"
       - name: Measure what the pull request is aimed at
         if: github.event_name == 'pull_request'
         env:
@@ -93,19 +117,69 @@ jobs:
         run: |
           git worktree add ../base "$BASE"
           # Measured the way this commit measures, also where the base
-          # has no such script yet.
+          # measures differently.
           script="$PWD/ci/coverage.sh"
-          echo "BEFORE=$(cd ../base && CARGO_TARGET_DIR="$PWD/target" "$script")" >> "$GITHUB_ENV"
-      - name: Compare
+          cd ../base
+          CARGO_TARGET_DIR="$PWD/target" "$script" "$RUNNER_TEMP/before"
+      - name: Summarise
+        id: summarise
+        # Also when a step before it failed: then the summary says which
+        # tests failed and that nothing was measured.
+        if: ${{ !cancelled() }}
+        env:
+          HEAD: ${{ github.event.pull_request.head.sha }}
+          BASE: ${{ github.event.pull_request.base.sha }}
+          BASE_BRANCH: ${{ github.event.pull_request.base.ref }}
         run: |
-          if [ -z "${BEFORE:-}" ]; then
-            echo "Lines run by the tests: $NOW %" | tee -a "$GITHUB_STEP_SUMMARY"
-            exit 0
+          report="$RUNNER_TEMP/report.md"
+          if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
+            python3 ci/report.py coverage "$RUNNER_TEMP/now" "$RUNNER_TEMP/before" > "$report"
+            # A pull request is measured as it would be after merging.
+            printf '\n<sub>Measured for %s merged into `%s` (%s).</sub>\n' \
+              "${HEAD:0:7}" "$BASE_BRANCH" "${BASE:0:7}" >> "$report"
+          else
+            python3 ci/report.py coverage "$RUNNER_TEMP/now" > "$report"
           fi
-          echo "Lines run by the tests: $BEFORE % before, $NOW % now" | tee -a "$GITHUB_STEP_SUMMARY"
-          # No fixed bar: only not less than before. A hundredth of a
-          # point is allowed for rounding.
-          jq --null-input --exit-status --argjson now "$NOW" --argjson before "$BEFORE" '$now + 0.01 >= $before' > /dev/null || {
-            echo "::error::The tests run a smaller share of the lines than before ($BEFORE % -> $NOW %)."
-            exit 1
-          }
+          cat "$report" >> "$GITHUB_STEP_SUMMARY"
+          # For the job that writes the comment.
+          end="end-$(openssl rand -hex 16)"
+          { echo "report<<$end"; cat "$report"; echo "$end"; } >> "$GITHUB_OUTPUT"
+      - name: Compare
+        if: github.event_name == 'pull_request'
+        # No fixed bar: only not less than before (ci/report.py has the rule).
+        run: python3 ci/report.py gate "$RUNNER_TEMP/now" "$RUNNER_TEMP/before"
+
+  comment:
+    name: Summary on the pull request
+    # A job of its own, so that the right to write to pull requests is not
+    # in the job that builds and runs the project and its dependencies.
+    # Not for pull requests from forks or from Dependabot: their runs get
+    # a token that may only read. The summary of the run has the same text.
+    needs: coverage
+    if: >-
+      ${{ !cancelled()
+      && needs.coverage.outputs.report != ''
+      && github.event_name == 'pull_request'
+      && github.event.pull_request.head.repo.full_name == github.repository
+      && github.actor != 'dependabot[bot]' }}
+    runs-on: ubuntu-24.04
+    permissions:
+      pull-requests: write
+    steps:
+      - name: Write or update the comment
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number }}
+          REPORT: ${{ needs.coverage.outputs.report }}
+        run: |
+          printf '%s\n' "$REPORT" > "$RUNNER_TEMP/report.md"
+          # One comment that is kept up to date, found by its first line.
+          marker=$(head -n 1 "$RUNNER_TEMP/report.md")
+          comments="repos/$GITHUB_REPOSITORY/issues/$PR/comments"
+          id=$(gh api "$comments" --paginate | MARKER="$marker" jq --slurp --raw-output '
+            [.[][] | select(.user.login == "github-actions[bot]" and (.body | startswith(env.MARKER)))][0].id // empty')
+          if [ -n "$id" ]; then
+            gh api --method PATCH "repos/$GITHUB_REPOSITORY/issues/comments/$id" --field body=@"$RUNNER_TEMP/report.md" > /dev/null
+          else
+            gh api --method POST "$comments" --field body=@"$RUNNER_TEMP/report.md" > /dev/null
+          fi
