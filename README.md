@@ -284,11 +284,11 @@ skipped without `-- --include-ignored`). Attaching to a real microphone
 is not tested automatically.
 
 Dependencies are kept up to date by Dependabot (`.github/dependabot.yml`):
-once a week it proposes newer crates, actions and the Rust toolchain as
-pull requests, a new version only after it has been out for a week (what
-that version pulls in can be newer). Fixes for known vulnerabilities in
-crates come at once; the actions, pinned by commit, get theirs with the
-weekly run.
+once a week it proposes newer crates (also the ones that only come in
+through others), actions and the Rust toolchain as pull requests, a new
+version only after it has been out for a week (what that version pulls in
+can be newer). Fixes for known vulnerabilities in crates come at once; the
+actions, pinned by commit, get theirs with the weekly run.
 
 ## Good to know
 

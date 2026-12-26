@@ -27,6 +27,12 @@ updates:
       default-days: 7
       semver-major-days: 14
     open-pull-requests-limit: 8
+    # Not only the crates named in the manifests, which is what Dependabot
+    # looks at unless told otherwise, but also the ones those bring along:
+    # they are most of Cargo.lock, and nothing else would move them on a
+    # regular basis. They move as far as the crates that need them allow.
+    allow:
+      - dependency-type: all
     ignore:
       # winit is listed in crates/deinklang/Cargo.toml only to switch on
       # the default features of the winit that eframe uses, so it has to
