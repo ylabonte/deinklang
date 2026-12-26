@@ -31,12 +31,11 @@ on Windows part of it runs inside the audio service. So these matter most:
 * the places where Deinklang takes something from other programs on the
   machine. On Windows that is the shared memory block between the effect and
   the tools: every user logged on to the machine can write it and so change
-  the settings, which is how the tools work without administrator rights,
-  and nothing read from it is trusted. What counts is getting more out of it
-  than that: crashing or taking over the audio engine, settings beyond their
-  limits, or audio that reaches somebody it was not meant for. The same goes
-  for the registry values the setup writes and the directory it keeps its
-  backup in;
+  the settings, by design, and nothing read from it is trusted. What counts
+  is getting more out of it than that: crashing or taking over the audio
+  engine, settings beyond their limits, or audio that reaches somebody it
+  was not meant for. The same goes for the registry values the setup writes
+  and the directory it keeps its backup in;
 * memory safety of the Windows effect, which Windows loads into its audio
   engine, and of everything else that uses `unsafe`;
 * the Windows setup tool, which runs with administrator rights: what it
