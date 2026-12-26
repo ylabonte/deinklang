@@ -26,7 +26,7 @@ latest one gets them.
 ## What is of particular interest
 
 Deinklang sits between a microphone and the programs that record from it, and
-on Windows part of it runs inside the audio service. So these matter most:
+on Windows part of it runs inside the audio engine. So these matter most:
 
 * the places where Deinklang takes something from other programs on the
   machine. On Windows that is the shared memory block between the effect and
@@ -34,8 +34,9 @@ on Windows part of it runs inside the audio service. So these matter most:
   the settings, by design, and nothing read from it is trusted. What counts
   is getting more out of it than that: crashing or taking over the audio
   engine, settings beyond their limits, or audio that reaches somebody it
-  was not meant for. The same goes for the registry values the setup writes
-  and the directory it keeps its backup in;
+  was not meant for. The registry values the setup writes and the directory
+  it keeps its backup in are different: only administrators should be able
+  to change those;
 * memory safety of the Windows effect, which Windows loads into its audio
   engine, and of everything else that uses `unsafe`;
 * the Windows setup tool, which runs with administrator rights: what it
@@ -48,8 +49,10 @@ on Windows part of it runs inside the audio service. So these matter most:
 Not a vulnerability in Deinklang: that the programs of a user can record the
 processed voice from Deinklang's microphone, which is what it is for; that
 every user logged on to a Windows machine can change the effect's settings;
-that installing the Windows effect needs administrator rights; and that
-Windows may refuse to load it because it is not signed.
+that installing the Windows effect needs administrator rights; that Windows
+may refuse to load it because it is not signed; and that `install
+--allow-unsigned`, when asked for, takes the audio engine out of its
+protected environment, as the README describes.
 
 ## What the project does on its own
 
