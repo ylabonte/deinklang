@@ -84,7 +84,10 @@ updates:
         patterns: ["*"]
 
   # The compiler in rust-toolchain.toml. A new one usually brings new
-  # lints, so its pull request shows what has to be fixed first.
+  # lints, so its pull request shows what has to be fixed first. No
+  # cooldown: Dependabot cannot apply one here, because it finds no date
+  # of publication for a toolchain, and says so in its pull request. How
+  # long a release has been out is looked at before merging.
   - package-ecosystem: rust-toolchain
     directory: /
     schedule:
@@ -92,5 +95,3 @@ updates:
       day: monday
       time: "06:00"
       timezone: Europe/Berlin
-    cooldown:
-      default-days: 7
