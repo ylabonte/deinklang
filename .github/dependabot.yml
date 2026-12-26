@@ -6,7 +6,7 @@
 # or for the cooldown: those are Dependabot's security updates, switched on
 # in the repository's settings. The actions get no such fixes, because
 # GitHub raises no alerts for actions pinned by commit; theirs come with
-# the weekly run.
+# the weekly run, which is why the actions wait two days only.
 #
 # Out of its reach, and moved by hand: the version of cargo-llvm-cov named
 # in .github/workflows/ci.yml, the runner images named there, and
@@ -21,12 +21,22 @@ updates:
       day: monday
       time: "06:00"
       timezone: Europe/Berlin
-    # A release has to be out for a while before it is proposed: time for a
-    # bad or a hijacked release to be noticed and withdrawn.
+    # Dependabot waits until a release has been out for a while before it
+    # aims for it: time for a bad or a hijacked release to be noticed and
+    # withdrawn. The lock file in its pull request is written by cargo and
+    # can still hold younger releases, of what that version pulls in and
+    # possibly of the crate itself, so the release dates of everything
+    # that changes in Cargo.lock are looked at before merging.
     cooldown:
       default-days: 7
       semver-major-days: 14
     open-pull-requests-limit: 8
+    # Not only the crates named in the manifests, which is what Dependabot
+    # looks at unless told otherwise, but also the ones those bring along:
+    # they are most of Cargo.lock, and nothing else would move them on a
+    # regular basis. They move as far as the crates that need them allow.
+    allow:
+      - dependency-type: all
     ignore:
       # winit is listed in crates/deinklang/Cargo.toml only to switch on
       # the default features of the winit that eframe uses, so it has to
@@ -61,8 +71,14 @@ updates:
       day: monday
       time: "06:00"
       timezone: Europe/Berlin
+    # Shorter than for the crates: a fix for a vulnerability in an action
+    # can only come this way (see the top of the file). The checks of
+    # Dependabot's pull request run the new version before anyone has
+    # looked at it, but with a token that may only read, without secrets,
+    # and with caches that main does not use. It gets to main only after
+    # review.
     cooldown:
-      default-days: 7
+      default-days: 2
     groups:
       actions:
         patterns: ["*"]
