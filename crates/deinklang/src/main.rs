@@ -10,6 +10,7 @@ mod theme;
 mod widgets;
 mod wizard;
 
+use std::ffi::OsString;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -40,13 +41,14 @@ Options:
 
 struct Arguments {
     command: Option<String>,
-    positional: Vec<String>,
+    /// File names, which need not be valid Unicode.
+    positional: Vec<OsString>,
     input: Option<String>,
     config: Option<PathBuf>,
     seconds: Option<u64>,
 }
 
-fn parse(args: impl Iterator<Item = String>) -> Result<Option<Arguments>, String> {
+fn parse(args: impl Iterator<Item = OsString>) -> Result<Option<Arguments>, String> {
     let mut parsed = Arguments {
         command: None,
         positional: Vec::new(),
@@ -57,19 +59,23 @@ fn parse(args: impl Iterator<Item = String>) -> Result<Option<Arguments>, String
     let mut args = args.skip(1);
     while let Some(arg) = args.next() {
         let mut value = |name: &str| args.next().ok_or_else(|| format!("{name} needs a value"));
-        match arg.as_str() {
+        let text = arg.to_string_lossy().into_owned();
+        match text.as_str() {
             "-h" | "--help" => return Ok(None),
-            "--input" => parsed.input = Some(value("--input")?),
+            "--input" => {
+                parsed.input = Some(value("--input")?.to_string_lossy().into_owned());
+            }
             "--config" => parsed.config = Some(value("--config")?.into()),
             "--seconds" => {
                 parsed.seconds = Some(
                     value("--seconds")?
-                        .parse()
-                        .map_err(|_| "--seconds needs a whole number".to_owned())?,
+                        .to_str()
+                        .and_then(|seconds| seconds.parse().ok())
+                        .ok_or_else(|| "--seconds needs a whole number".to_owned())?,
                 );
             }
             option if option.starts_with('-') => return Err(format!("unknown option {option}")),
-            _ if parsed.command.is_none() => parsed.command = Some(arg),
+            _ if parsed.command.is_none() => parsed.command = Some(text),
             _ => parsed.positional.push(arg),
         }
     }
@@ -101,7 +107,7 @@ fn run(arguments: Arguments) -> Result<(), String> {
 }
 
 fn main() -> ExitCode {
-    match parse(std::env::args()) {
+    match parse(std::env::args_os()) {
         Ok(Some(arguments)) => match run(arguments) {
             Ok(()) => ExitCode::SUCCESS,
             Err(message) => {
