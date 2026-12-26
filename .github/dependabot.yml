@@ -22,7 +22,11 @@ updates:
       time: "06:00"
       timezone: Europe/Berlin
     # A release has to be out for a while before it is proposed: time for a
-    # bad or a hijacked release to be noticed and withdrawn.
+    # bad or a hijacked release to be noticed and withdrawn. This decides
+    # which version Dependabot aims for. The lock file in its pull request
+    # is written by cargo and can still hold younger releases, of what
+    # that version pulls in and possibly of the crate itself, so the dates
+    # of what Cargo.lock changes are looked at before merging.
     cooldown:
       default-days: 7
       semver-major-days: 14

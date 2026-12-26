@@ -285,10 +285,11 @@ is not tested automatically.
 
 Dependencies are kept up to date by Dependabot (`.github/dependabot.yml`):
 once a week it proposes newer crates (also the ones that only come in
-through others), actions and the Rust toolchain as pull requests, a new
-version only after it has been out for a week (what that version pulls in
-can be newer). Fixes for known vulnerabilities in crates come at once; the
-actions, pinned by commit, get theirs with the weekly run.
+through others), actions and the Rust toolchain as pull requests. It aims
+for versions that have been out for a week; the lock file in such a pull
+request can still hold younger releases, so their dates are looked at
+before merging. Fixes for known vulnerabilities in crates come at once;
+the actions, pinned by commit, get theirs with the weekly run.
 
 ## Good to know
 
