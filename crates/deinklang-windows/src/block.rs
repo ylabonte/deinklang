@@ -24,7 +24,7 @@
 //! ones.
 //!
 //! Every local user can write the file. Nothing read from it is trusted:
-//! see [`crate::wire`] and [`Mode::from_word`].
+//! see [`crate::wire`] and `Mode::from_word`.
 
 use std::fmt;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -150,8 +150,9 @@ pub enum State {
     Bypassed,
     Probe,
     Chain,
-    /// The mode asks for the chain, but the microphone does not run at
-    /// 48 kHz: the audio passed untouched.
+    /// The mode asks for the chain, but the microphone runs at a sample
+    /// rate the chain does not work at (see
+    /// [`deinklang_dsp::SAMPLE_RATES`]): the audio passed untouched.
     WrongRate,
     /// The processing failed earlier in this stream: the audio passes
     /// untouched until the stream starts again.

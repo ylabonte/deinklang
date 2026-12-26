@@ -10,6 +10,30 @@ use crate::limiter::Limiter;
 use crate::settings::Settings;
 use crate::util::{Smoothed, db_to_lin};
 
+/// The sample rates the chain works at: those a microphone commonly runs
+/// at. The noise suppression is what limits them, its network only exists
+/// at 48 kHz, and the way there and back is prepared for each of these.
+pub const SAMPLE_RATES: [u32; 13] = [
+    8_000, 11_025, 12_000, 16_000, 22_050, 24_000, 32_000, 44_100, 48_000, 88_200, 96_000, 176_400,
+    192_000,
+];
+
+/// Whether the chain works at this sample rate. Whoever has audio at a
+/// rate of its own asks here before building a chain.
+pub fn supports(sample_rate: f32) -> bool {
+    SAMPLE_RATES
+        .iter()
+        .any(|&supported| supported as f32 == sample_rate)
+}
+
+/// The supported sample rates in Hz as words, for messages: "8000, 11025,
+/// ... or 192000".
+pub fn sample_rate_list() -> String {
+    let [others @ .., last] = &SAMPLE_RATES;
+    let others: Vec<String> = others.iter().map(u32::to_string).collect();
+    format!("{} or {last}", others.join(", "))
+}
+
 /// Time over which gain changes and the bypass switch are faded.
 const FADE_S: f32 = 0.02;
 /// Time over which a stage with a delay is faded into or out of the path.
@@ -109,7 +133,8 @@ pub struct VoiceChain {
     settings: Settings,
     input_gain: Smoothed,
     highpass: Highpass,
-    /// Only available at 48 kHz, the rate the network was trained for.
+    /// At every rate in [`SAMPLE_RATES`]. At any other there is none, and
+    /// the rest of the chain runs without it.
     denoiser: Option<Denoiser>,
     denoiser_insert: Insert,
     gate: Expander,
@@ -124,6 +149,9 @@ pub struct VoiceChain {
 }
 
 impl VoiceChain {
+    /// A chain for a signal at `sample_rate`, which is meant to be one of
+    /// [`SAMPLE_RATES`] (see [`supports`]). Everything the chain will ever
+    /// need is allocated here.
     pub fn new(sample_rate: f32, settings: &Settings) -> Self {
         let s = settings;
         let limiter = Limiter::new(sample_rate, &s.limiter);
@@ -132,8 +160,12 @@ impl VoiceChain {
             settings: *s,
             input_gain: Smoothed::new(db_to_lin(s.input_gain_db), FADE_S, sample_rate),
             highpass: Highpass::new(sample_rate, &s.highpass),
-            denoiser: (sample_rate == denoise::SAMPLE_RATE).then(|| Denoiser::new(&s.denoise)),
-            denoiser_insert: Insert::new(s.denoise.enabled, denoise::WARMUP_SAMPLES, sample_rate),
+            denoiser: Denoiser::new(sample_rate, &s.denoise),
+            denoiser_insert: Insert::new(
+                s.denoise.enabled,
+                denoise::warmup_samples(sample_rate),
+                sample_rate,
+            ),
             gate: Expander::new(sample_rate, &s.gate),
             eq: Equalizer::new(sample_rate, &s.eq),
             compressor: Compressor::new(sample_rate, &s.compressor),
@@ -256,7 +288,7 @@ mod tests {
     use super::*;
     use crate::biquad::test_util::{noise, peak, rms, sine};
     use crate::denoise::DenoiseSettings;
-    use crate::settings::{Calibration, Macros};
+    use crate::settings::{Calibration, Macros, Stage};
     use crate::util::lin_to_db;
 
     const FS: f32 = 48_000.0;
@@ -301,13 +333,23 @@ mod tests {
 
     /// The lag at which `output` matches `input` best within `range`.
     fn measured_delay(input: &[f32], output: &[f32], range: std::ops::Range<usize>) -> usize {
+        measured_delay_up_to(2_000, input, output, range)
+    }
+
+    /// The same for lags below `limit`.
+    fn measured_delay_up_to(
+        limit: usize,
+        input: &[f32],
+        output: &[f32],
+        range: std::ops::Range<usize>,
+    ) -> usize {
         let correlation = |lag: usize| -> f64 {
             range
                 .clone()
                 .map(|n| f64::from(output[n]) * f64::from(input[n - lag]))
                 .sum()
         };
-        (0..2_000)
+        (0..limit)
             .max_by(|&a, &b| correlation(a).total_cmp(&correlation(b)))
             .unwrap()
     }
@@ -692,21 +734,59 @@ mod tests {
     }
 
     #[test]
-    fn other_sample_rates_work_without_noise_suppression() {
+    fn the_chain_works_at_the_rates_microphones_commonly_have() {
+        for rate in [
+            8_000, 11_025, 12_000, 16_000, 22_050, 24_000, 32_000, 44_100, 48_000, 88_200, 96_000,
+            176_400, 192_000,
+        ] {
+            assert!(supports(rate as f32), "{rate} Hz");
+            assert!(SAMPLE_RATES.contains(&rate), "{rate} Hz");
+        }
+        assert_eq!(SAMPLE_RATES.len(), 13);
+        assert_eq!(
+            sample_rate_list(),
+            "8000, 11025, 12000, 16000, 22050, 24000, 32000, 44100, 48000, 88200, 96000, \
+             176400 or 192000"
+        );
+        for rate in [
+            0.0,
+            4_000.0,
+            44_099.0,
+            44_100.5,
+            50_000.0,
+            384_000.0,
+            f32::NAN,
+        ] {
+            assert!(!supports(rate), "{rate} Hz");
+        }
+    }
+
+    /// Nobody builds a chain for a rate that is not supported without
+    /// having asked; if it happens, everything works but the noise
+    /// suppression, which is tied to its rates.
+    #[test]
+    fn a_rate_outside_the_list_runs_without_noise_suppression() {
+        const RATE: f32 = 50_000.0;
+        assert!(!supports(RATE));
         let settings = Macros::default().to_settings(&Calibration::default());
-        let mut chain = VoiceChain::new(44_100.0, &settings);
-        assert!(chain.latency_samples() < 200);
-        let input = sine(300.0, 0.1, 44_100.0, 44_100);
-        let output = run(&mut chain, &input, 256);
-        assert!(rms(&output[22_050..]) > 0.01);
+        let mut chain = VoiceChain::new(RATE, &settings);
+        assert_eq!(
+            chain.latency_samples(),
+            crate::limiter::latency_samples(RATE)
+        );
+        let input = sine(300.0, 0.1, RATE, 50_000);
+        let mut output = vec![0.0; input.len()];
+        let meters = chain.process(&input, &mut output);
+        assert!(rms(&output[25_000..]) > 0.01);
+        assert_eq!(meters.voice, 0.0);
     }
 
     #[test]
-    fn new_parameters_apply_at_other_sample_rates_too() {
-        const RATE: f32 = 44_100.0;
+    fn new_parameters_apply_at_a_rate_outside_the_list_too() {
+        const RATE: f32 = 50_000.0;
         let mut settings = transparent();
         let mut chain = VoiceChain::new(RATE, &settings);
-        let input = sine(300.0, 0.1, RATE, 44_100);
+        let input = sine(300.0, 0.1, RATE, 50_000);
         let before = run(&mut chain, &input, 256);
 
         // Asking for the noise suppression, which this rate does not have,
@@ -716,8 +796,423 @@ mod tests {
         chain.set_settings(&settings);
         assert_eq!(chain.latency_samples(), 0);
         let after = run(&mut chain, &input, 256);
-        let gain = lin_to_db(rms(&after[22_050..]) / rms(&before[22_050..]));
+        let gain = lin_to_db(rms(&after[25_000..]) / rms(&before[25_000..]));
         assert!((gain - 6.0).abs() < 0.05, "{gain} dB");
+    }
+
+    /// Every supported rate but 48 kHz, which the tests above are about.
+    fn other_rates() -> impl Iterator<Item = f32> {
+        SAMPLE_RATES
+            .into_iter()
+            .map(|rate| rate as f32)
+            .filter(|&rate| rate != FS)
+    }
+
+    #[test]
+    fn the_delay_reported_is_the_delay_measured_at_every_rate() {
+        for rate in other_rates() {
+            let denoise = Stage::Denoise.latency_samples(rate);
+            let limiter = Stage::Limiter.latency_samples(rate);
+            // About 20 ms and 2.5 ms, as at 48 kHz.
+            assert!(
+                (0.020..0.026).contains(&(denoise as f32 / rate)),
+                "{rate} Hz"
+            );
+            assert!(
+                (0.002..0.0026).contains(&(limiter as f32 / rate)),
+                "{rate} Hz"
+            );
+
+            let window = 3 * denoise..3 * denoise + 10_000;
+            let input = noise(0.2, window.end, 5);
+            let delay = |settings: &Settings| {
+                let mut chain = VoiceChain::new(rate, settings);
+                let output = run(&mut chain, &input, 256);
+                (
+                    chain.latency_samples(),
+                    measured_delay_up_to(2 * denoise, &input, &output, window.clone()),
+                )
+            };
+            // With everything off what remains is the phase shift of the
+            // de-esser's band split, at most three samples.
+            let (reported, base) = delay(&transparent());
+            assert_eq!(reported, 0, "{rate} Hz");
+            assert!(base <= 3, "{rate} Hz: {base}");
+
+            let mut settings = transparent();
+            settings.denoise = DELAY_ONLY;
+            assert_eq!(delay(&settings), (denoise, base + denoise), "{rate} Hz");
+            settings.limiter.enabled = true;
+            assert_eq!(
+                delay(&settings),
+                (denoise + limiter, base + denoise + limiter),
+                "{rate} Hz"
+            );
+            settings.denoise.enabled = false;
+            assert_eq!(delay(&settings), (limiter, base + limiter), "{rate} Hz");
+        }
+    }
+
+    #[test]
+    fn switching_at_run_time_changes_the_delay_at_every_rate() {
+        for rate in other_rates() {
+            let delay = Stage::Denoise.latency_samples(rate);
+            // On for the first third, then off, then on again.
+            let third = 6 * delay + 10_000;
+            let input = noise(0.2, 3 * third, 5);
+            let mut settings = transparent();
+            settings.denoise = DELAY_ONLY;
+            let mut chain = VoiceChain::new(rate, &settings);
+            let mut output = vec![0.0; input.len()];
+            for (part, (i, o)) in input
+                .chunks(third)
+                .zip(output.chunks_mut(third))
+                .enumerate()
+            {
+                settings.denoise.enabled = part != 1;
+                chain.set_settings(&settings);
+                for (i, o) in i.chunks(441).zip(o.chunks_mut(441)) {
+                    chain.process(i, o);
+                }
+            }
+            // The last 10 000 samples of each third: long after the warm-up
+            // and the fade.
+            let measured = |part: usize| {
+                let end = (part + 1) * third;
+                measured_delay_up_to(2 * delay, &input, &output, end - 10_000..end)
+            };
+            let base = measured(1);
+            assert!(base <= 3, "{rate} Hz: {base}");
+            assert_eq!(measured(0), base + delay, "{rate} Hz");
+            assert_eq!(measured(2), base + delay, "{rate} Hz");
+        }
+    }
+
+    /// The warm-up is counted in samples of the stream: long enough at
+    /// every rate for nothing old to be left when the stage is heard again.
+    ///
+    /// (Nothing is less than 10^-20 here and not zero: a filter that rings
+    /// out can keep circling where its memory is cut off, at 10^-30, and
+    /// the de-esser's band split does at 44.1 kHz.)
+    #[test]
+    fn nothing_old_is_heard_when_the_noise_suppression_comes_back_at_another_rate() {
+        for rate in other_rates() {
+            let half_second = rate as usize / 2;
+            let mut settings = transparent();
+            settings.denoise = DELAY_ONLY;
+            let mut chain = VoiceChain::new(rate, &settings);
+            run(&mut chain, &sine(300.0, 0.4, rate, half_second), 256);
+
+            settings.denoise.enabled = false;
+            chain.set_settings(&settings);
+            let silence = vec![0.0; half_second];
+            let fading = run(&mut chain, &silence, 256);
+            assert!(peak(&fading[..rate as usize / 240]) > 0.1, "{rate} Hz");
+            assert!(peak(&fading[half_second / 2..]) < 1e-20, "{rate} Hz");
+
+            settings.denoise.enabled = true;
+            chain.set_settings(&settings);
+            let back = run(&mut chain, &silence, 256);
+            assert!(peak(&back) < 1e-20, "{rate} Hz: {}", peak(&back));
+        }
+    }
+
+    /// The same fade as at 48 kHz, with the delay and the warm-up of
+    /// another rate: no click at whatever moment the switch is thrown.
+    #[test]
+    fn switching_the_noise_suppression_is_smooth_at_another_rate() {
+        const HZ: f32 = 310.0;
+        const BLOCK: usize = 64;
+        for rate in [16_000.0, 44_100.0, 96_000.0] {
+            let mut settings = transparent();
+            settings.denoise = DELAY_ONLY;
+            let mut chain = VoiceChain::new(rate, &settings);
+            // Blocks to a tenth of a second.
+            let tenth = rate as usize / 10 / BLOCK;
+            let input = sine(HZ, 0.4, rate, 40 * tenth * BLOCK);
+            let mut output = vec![0.0; input.len()];
+            for (index, (i, o)) in input
+                .chunks(BLOCK)
+                .zip(output.chunks_mut(BLOCK))
+                .enumerate()
+            {
+                // Off and on with time to settle, back on in the middle of
+                // the fade out (10 ms), off again during the warm-up
+                // (about 60 ms) and in the middle of the fade in.
+                let (tenths, blocks) = (index / tenth, index % tenth);
+                match (tenths, blocks) {
+                    (5, 0) => settings.denoise.enabled = false,
+                    (5, 1) => settings.denoise.enabled = true,
+                    (10, 0) => settings.denoise.enabled = false,
+                    (15, 0) => settings.denoise.enabled = true,
+                    (15, 2) => settings.denoise.enabled = false,
+                    (20, 0) => settings.denoise.enabled = true,
+                    (20, b) if b == 7 * tenth / 10 => settings.denoise.enabled = false,
+                    (25, 0) => settings.denoise.enabled = true,
+                    _ => {}
+                }
+                chain.set_settings(&settings);
+                chain.process(i, o);
+            }
+            let start = 2 * Stage::Denoise.latency_samples(rate);
+            let natural = 0.4 * std::f32::consts::TAU * HZ / rate;
+            let steepest = output[start..]
+                .windows(2)
+                .map(|pair| (pair[1] - pair[0]).abs())
+                .fold(0.0, f32::max);
+            assert!(
+                steepest < 1.3 * natural,
+                "{rate} Hz: {} times the tone's own",
+                steepest / natural
+            );
+            let end = output.len() - rate as usize / 10;
+            assert!((peak(&output[end..]) - 0.4).abs() < 1e-3, "{rate} Hz");
+        }
+    }
+
+    /// Something like a voice at any rate: a fundamental of 140 Hz with
+    /// harmonics that fall off, up to 3.4 kHz, over a little noise.
+    fn voice_at(rate: f32, amplitude: f32, len: usize) -> Vec<f32> {
+        voice_of(140.0, rate, amplitude, len, 3)
+    }
+
+    /// The same with a fundamental and a noise of one's choice. Harmonics
+    /// stay below 3.9 kHz, which every rate holds.
+    fn voice_of(fundamental: f32, rate: f32, amplitude: f32, len: usize, seed: u32) -> Vec<f32> {
+        let mut signal = noise(amplitude * 0.02, len, seed);
+        for harmonic in (1..=24).take_while(|&h| fundamental * h as f32 <= 3_900.0) {
+            let level = amplitude / harmonic as f32;
+            let tone = sine(fundamental * harmonic as f32, level, rate, len);
+            for (x, t) in signal.iter_mut().zip(tone) {
+                *x += t;
+            }
+        }
+        signal
+    }
+
+    /// As at 48 kHz: what the network heard before a pause must not colour
+    /// what it does after it. The warm-up that sees to that is as long in
+    /// time at every rate, and longer by what the conversion holds.
+    #[test]
+    fn the_noise_suppression_comes_back_without_its_past_at_every_rate() {
+        for rate in SAMPLE_RATES.map(|rate| rate as f32) {
+            let half_second = rate as usize / 2;
+            let after = voice_of(140.0, rate, 0.1, half_second, 3);
+            let pause = voice_of(140.0, rate, 0.1, half_second, 4);
+            let run_after = |before: &[f32]| {
+                let mut settings = transparent();
+                settings.denoise = DenoiseSettings {
+                    enabled: true,
+                    reduction_db: 30.0,
+                };
+                let mut chain = VoiceChain::new(rate, &settings);
+                run(&mut chain, before, 256);
+                settings.denoise.enabled = false;
+                chain.set_settings(&settings);
+                run(&mut chain, &pause, 256);
+                settings.denoise.enabled = true;
+                chain.set_settings(&settings);
+                run(&mut chain, &after, 256)
+            };
+            let one = run_after(&voice_of(95.0, rate, 0.3, 2 * half_second, 1));
+            let other = run_after(&voice_of(260.0, rate, 0.03, 2 * half_second, 2));
+            // In pieces of ten milliseconds from the moment of switching
+            // on, as there.
+            let piece = rate as usize / 100;
+            let worst = one
+                .chunks(piece)
+                .zip(other.chunks(piece))
+                .take(20)
+                .map(|(a, b)| {
+                    let difference: Vec<f32> = a.iter().zip(b).map(|(x, y)| x - y).collect();
+                    lin_to_db(rms(&difference) / rms(a))
+                })
+                .fold(f32::NEG_INFINITY, f32::max);
+            // With these voices, which end at 3.9 kHz for the sake of the
+            // lowest rate, -24 dB remain at 48 kHz and no more at any
+            // other rate. A warm-up that only covered the delay of the
+            // stage, and not the network's memory, leaves -13 dB.
+            assert!(worst < -22.0, "{rate} Hz: {worst} dB");
+        }
+    }
+
+    #[test]
+    fn the_defaults_work_at_every_rate() {
+        let settings = Macros::default().to_settings(&Calibration::default());
+        let ceiling = db_to_lin(settings.limiter.ceiling_db);
+        for rate in other_rates() {
+            let second = rate as usize;
+            let input = voice_at(rate, 0.1, 2 * second);
+            let mut chain = VoiceChain::new(rate, &settings);
+            let mut output = vec![0.0; input.len()];
+            let mut voice = 0.0_f32;
+            for (i, o) in input.chunks(480).zip(output.chunks_mut(480)) {
+                let meters = chain.process(i, o);
+                assert!((0.0..=1.0).contains(&meters.voice), "{rate} Hz");
+                voice = voice.max(meters.voice);
+            }
+            assert!(output.iter().all(|y| y.is_finite()), "{rate} Hz");
+            assert!(peak(&output) <= ceiling, "{rate} Hz: {}", peak(&output));
+            // The voice comes through at a level of its own kind, and the
+            // network heard one.
+            let level = lin_to_db(rms(&output[second..]) / rms(&input[second..]));
+            assert!((-6.0..12.0).contains(&level), "{rate} Hz: {level} dB");
+            assert!(voice > 0.5, "{rate} Hz: {voice}");
+        }
+    }
+
+    #[test]
+    fn the_result_does_not_depend_on_block_size_at_another_rate() {
+        let settings = Macros::default().to_settings(&Calibration::default());
+        for rate in [11_025.0, 44_100.0, 96_000.0] {
+            let input = voice_at(rate, 0.2, rate as usize / 2);
+            let reference = run(&mut VoiceChain::new(rate, &settings), &input, input.len());
+            for block in [1, 64, 441, 480, 1_024] {
+                let output = run(&mut VoiceChain::new(rate, &settings), &input, block);
+                assert_eq!(output, reference, "{rate} Hz, block size {block}");
+            }
+        }
+    }
+
+    #[test]
+    fn broken_input_does_not_stick_at_another_rate() {
+        let settings = Macros::default().to_settings(&Calibration::default());
+        let ceiling = db_to_lin(settings.limiter.ceiling_db);
+        for rate in [8_000.0, 44_100.0, 192_000.0] {
+            let second = rate as usize;
+            for burst in [1.0e20, f32::MAX, f32::NAN, f32::NEG_INFINITY] {
+                let mut chain = VoiceChain::new(rate, &settings);
+                let mut input = noise(0.1, 2 * second, 9);
+                input[second / 10..second / 10 + second / 100].fill(burst);
+                let output = run(&mut chain, &input, 480);
+                assert!(output.iter().all(|y| y.is_finite()), "{rate} Hz, {burst}");
+                assert!(peak(&output) <= ceiling, "{rate} Hz, {burst}");
+                assert!(rms(&output[second..]) > 0.001, "{rate} Hz, {burst}");
+            }
+        }
+    }
+
+    /// Settings as far out as the Windows effect lets them get, with every
+    /// filter at `freq_hz`.
+    fn extreme(freq_hz: f32, gain_db: f32, q: f32) -> Settings {
+        let band = crate::eq::BandSettings {
+            freq_hz,
+            gain_db,
+            q,
+        };
+        let defaults = Settings::default();
+        Settings {
+            input_gain_db: 40.0,
+            highpass: crate::eq::HighpassSettings {
+                freq_hz,
+                ..defaults.highpass
+            },
+            eq: crate::eq::EqSettings {
+                enabled: true,
+                mud: band,
+                warmth: band,
+                presence: band,
+                air: band,
+            },
+            compressor: crate::compressor::CompressorSettings {
+                makeup_db: 40.0,
+                ..defaults.compressor
+            },
+            deesser: crate::deesser::DeEsserSettings {
+                enabled: true,
+                split_hz: freq_hz,
+                threshold_db: -120.0,
+                level_db: -120.0,
+                range_db: 120.0,
+            },
+            output_gain_db: 40.0,
+            ..defaults
+        }
+    }
+
+    /// At 8 and 16 kHz half the frequencies a control can be set to are
+    /// more than the signal holds. Whatever is set, what comes out is a
+    /// number under the limiter's ceiling, and the chain is itself again
+    /// when the settings are.
+    #[test]
+    fn extreme_settings_at_low_rates_leave_the_chain_working() {
+        // What the chain goes back to: the defaults without the noise
+        // suppression, whose network never quite forgets what it heard.
+        let defaults = tone_friendly();
+        for rate in [8_000.0, 16_000.0] {
+            let second = rate as usize;
+            let input = voice_at(rate, 0.5, second);
+            let expected = run(&mut VoiceChain::new(rate, &defaults), &input, 480);
+            let half = rate / 2.0;
+            for freq_hz in [20.0, half * 0.98, half.next_down(), half, 9_500.0, 20_000.0] {
+                for (gain_db, q) in [(24.0, 10.0), (-24.0, 0.1), (24.0, 0.1), (-24.0, 10.0)] {
+                    let settings = extreme(freq_hz, gain_db, q);
+                    let ceiling = db_to_lin(settings.limiter.ceiling_db);
+                    let mut chain = VoiceChain::new(rate, &settings);
+                    let output = run(&mut chain, &input, 480);
+                    let what = format!("{rate} Hz with {freq_hz} Hz, {gain_db} dB, Q {q}");
+                    assert!(output.iter().all(|y| y.is_finite()), "{what}");
+                    assert!(peak(&output) <= ceiling, "{what}");
+
+                    // Back to the defaults, and after what the narrowest
+                    // bands take to ring out the result is the one of a
+                    // chain that never had other settings.
+                    chain.set_settings(&defaults);
+                    let mut fresh = VoiceChain::new(rate, &defaults);
+                    for _ in 0..12 {
+                        run(&mut chain, &input, 480);
+                        run(&mut fresh, &input, 480);
+                    }
+                    let after = run(&mut chain, &input, 480);
+                    let reference = run(&mut fresh, &input, 480);
+                    let difference: Vec<f32> =
+                        after.iter().zip(&reference).map(|(a, r)| a - r).collect();
+                    let level = lin_to_db(rms(&difference) / rms(&reference));
+                    assert!(level < -80.0, "{what}: {level} dB apart");
+                }
+            }
+            // The defaults themselves did something to the voice.
+            assert!(rms(&expected[second / 2..]) > 0.01, "{rate} Hz");
+        }
+    }
+
+    /// At 8 kHz neither the "air" band (9.5 kHz) nor the de-esser's band
+    /// (from 4.8 kHz) exists. Switching them off changes nothing, because
+    /// they did nothing.
+    #[test]
+    fn stages_without_room_at_8_khz_do_nothing() {
+        const TELEPHONE: f32 = 8_000.0;
+        let mut with = Macros {
+            air: 1.0,
+            deess: 1.0,
+            ..Macros::default()
+        }
+        .to_settings(&Calibration::default());
+        with.denoise.enabled = false;
+        let mut without = with;
+        without.eq.air.gain_db = 0.0;
+        without.deesser.enabled = false;
+
+        let input = voice_at(TELEPHONE, 0.3, 16_000);
+        let mut chain = VoiceChain::new(TELEPHONE, &with);
+        let mut output = vec![0.0; input.len()];
+        let meters = chain.process(&input, &mut output);
+        assert_eq!(meters.deesser_db, 0.0);
+        assert_eq!(
+            output,
+            run(&mut VoiceChain::new(TELEPHONE, &without), &input, 16_000)
+        );
+
+        // At 16 kHz the de-esser has its band, and "air" still has not.
+        const WIDEBAND: f32 = 16_000.0;
+        let input = voice_at(WIDEBAND, 0.3, 32_000);
+        let both = run(&mut VoiceChain::new(WIDEBAND, &with), &input, 32_000);
+        let mut no_air = with;
+        no_air.eq.air.gain_db = 0.0;
+        assert_eq!(
+            both,
+            run(&mut VoiceChain::new(WIDEBAND, &no_air), &input, 32_000)
+        );
     }
 
     #[test]

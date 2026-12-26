@@ -146,19 +146,24 @@ fn block(report: &BlockReport, lines: &mut Vec<String>) {
                 .to_owned(),
         );
     } else {
-        lines.push(format!(
-            "  The effect is processing audio right now: {}",
-            match now.state {
-                State::Idle => "starting",
-                State::Bypassed => "bypassed, the signal passes untouched",
-                State::Probe => "probe mode, 12 dB quieter",
-                State::Chain => "the voice chain",
-                State::WrongRate =>
-                    "NOT the voice chain, because the microphone does not run at 48 kHz; the \
-                     signal passes untouched (set the microphone to 48000 Hz in its Windows \
-                     properties)",
-                State::Faulted => "after a failure in the processing, the signal passes untouched",
+        let doing = match now.state {
+            State::Idle => "starting".to_owned(),
+            State::Bypassed => "bypassed, the signal passes untouched".to_owned(),
+            State::Probe => "probe mode, 12 dB quieter".to_owned(),
+            State::Chain => "the voice chain".to_owned(),
+            State::WrongRate => format!(
+                "NOT the voice chain, because the microphone runs at {} Hz, which the chain \
+                 does not work at; the signal passes untouched (set the microphone to one of \
+                 {} Hz in its Windows properties)",
+                now.rate,
+                deinklang_dsp::chain::sample_rate_list()
+            ),
+            State::Faulted => {
+                "after a failure in the processing, the signal passes untouched".to_owned()
             }
+        };
+        lines.push(format!(
+            "  The effect is processing audio right now: {doing}"
         ));
         lines.push(format!(
             "  Levels: input peak {:.1} dBFS, output peak {:.1} dBFS; reduction by gate {:.1}, \
@@ -396,13 +401,25 @@ mod tests {
             (State::Idle, "starting"),
             (State::Bypassed, "bypassed"),
             (State::Probe, "12 dB quieter"),
-            (State::WrongRate, "does not run at 48 kHz"),
             (State::Faulted, "after a failure"),
         ] {
             block.beat(480, state);
             report.now = block.status();
             assert!(lines(&report)[1].contains(says), "{state:?}");
         }
+
+        // A microphone at a rate the chain does not work at: the line
+        // says which it is and which would do.
+        block.stream_started(4242, 50_000, 2, 500);
+        block.beat(500, State::WrongRate);
+        report.now = block.status();
+        assert_eq!(
+            lines(&report)[1],
+            "  The effect is processing audio right now: NOT the voice chain, because the \
+             microphone runs at 50000 Hz, which the chain does not work at; the signal passes \
+             untouched (set the microphone to one of 8000, 11025, 12000, 16000, 22050, 24000, \
+             32000, 44100, 48000, 88200, 96000, 176400 or 192000 Hz in its Windows properties)"
+        );
 
         block.set_error(0x887D_0003);
         report.now = block.status();

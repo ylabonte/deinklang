@@ -10,7 +10,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::biquad::{BUTTERWORTH_Q, Biquad, Coeffs};
+use crate::biquad::{BUTTERWORTH_Q, Biquad, Coeffs, in_band};
 use crate::util::{db_to_lin, power_to_db, smoothing_coeff};
 
 const DETECTOR_ATTACK_S: f32 = 0.001;
@@ -62,6 +62,10 @@ impl Default for DeEsserSettings {
 pub struct DeEsser {
     sample_rate: f32,
     settings: DeEsserSettings,
+    /// Whether there is an upper band at all: not if the split is at or
+    /// above half the sample rate (see [`in_band`]). Without one the stage
+    /// has nothing to turn down and passes the signal as it is.
+    has_band: bool,
     // Two cascaded Butterworth sections per band (Linkwitz-Riley, 24 dB per
     // octave): the bands add up to a flat response again.
     low: [Biquad; 2],
@@ -83,6 +87,7 @@ impl DeEsser {
         let mut deesser = Self {
             sample_rate,
             settings: *settings,
+            has_band: true,
             low: [Biquad::default(); 2],
             high: [Biquad::default(); 2],
             detector_attack: smoothing_coeff(DETECTOR_ATTACK_S, sample_rate),
@@ -102,6 +107,7 @@ impl DeEsser {
 
     pub fn set(&mut self, settings: &DeEsserSettings) {
         self.settings = *settings;
+        self.has_band = in_band(self.sample_rate, settings.split_hz);
         let low = Coeffs::lowpass(self.sample_rate, settings.split_hz, BUTTERWORTH_Q);
         let high = Coeffs::highpass(self.sample_rate, settings.split_hz, BUTTERWORTH_Q);
         for section in &mut self.low {
@@ -129,6 +135,10 @@ impl DeEsser {
 
     #[inline]
     pub fn process(&mut self, x: f32) -> f32 {
+        if !self.has_band {
+            self.reduction_db = 0.0;
+            return x;
+        }
         // The filters always run so that enabling the stage does not start
         // them from an empty state (which would click).
         let low = self.low[0].process(x);
@@ -302,5 +312,72 @@ mod tests {
         // 150 ms into the following vowel the treble is back.
         run(&mut deesser, &vowel(0.3, 7_200));
         assert!(deesser.reduction_db() < 0.5, "{}", deesser.reduction_db());
+    }
+
+    #[test]
+    fn without_room_for_the_upper_band_the_signal_passes_as_it_is() {
+        // As sharp as the stage can be set, so that it would work on
+        // anything it took for its band.
+        let eager = |split_hz: f32| DeEsserSettings {
+            enabled: true,
+            split_hz,
+            threshold_db: -120.0,
+            level_db: -120.0,
+            range_db: 120.0,
+        };
+        // 8 kHz holds nothing above 4 kHz; the band begins at 4.8 kHz as
+        // it comes.
+        let input = noise(0.5, 8_000, 3);
+        for split_hz in [4_000.0, DeEsserSettings::default().split_hz, 20_000.0] {
+            let mut deesser = DeEsser::new(8_000.0, &eager(split_hz));
+            assert_eq!(run(&mut deesser, &input), input, "{split_hz} Hz");
+            assert_eq!(deesser.reduction_db(), 0.0);
+        }
+
+        // A band there is room for is worked on, and one that is moved out
+        // of the signal at run time is let go of.
+        let mut deesser = DeEsser::new(8_000.0, &eager(2_000.0));
+        assert_ne!(run(&mut deesser, &input), input);
+        assert!(deesser.reduction_db() > 6.0);
+        deesser.set(&eager(4_800.0));
+        assert_eq!(run(&mut deesser, &input), input);
+        assert_eq!(deesser.reduction_db(), 0.0);
+    }
+
+    #[test]
+    fn a_split_right_below_half_the_sample_rate_stays_stable() {
+        for fs in [8_000.0_f32, 16_000.0] {
+            for split_hz in [fs * 0.45, fs * 0.49, (fs / 2.0).next_down()] {
+                let settings = DeEsserSettings {
+                    split_hz,
+                    range_db: 120.0,
+                    ..DeEsserSettings::default()
+                };
+                let mut deesser = DeEsser::new(fs, &settings);
+                let loud = run(&mut deesser, &noise(1.0, 2 * fs as usize, 5));
+                assert!(loud.iter().all(|y| y.abs() < 4.0), "{split_hz} Hz");
+                let silence = run(&mut deesser, &vec![0.0; 2 * fs as usize]);
+                assert!(rms(&silence[fs as usize..]) < 1e-6, "{split_hz} Hz");
+            }
+        }
+    }
+
+    #[test]
+    fn sibilants_are_reduced_at_16_khz_too() {
+        const WIDEBAND: f32 = 16_000.0;
+        let settings = DeEsserSettings::default();
+        let mut deesser = DeEsser::new(WIDEBAND, &settings);
+        // What is left of an "s" at this rate: noise from 5.5 kHz to 8 kHz.
+        let mut filter = [Biquad::new(Coeffs::highpass(WIDEBAND, 5_500.0, BUTTERWORTH_Q)); 2];
+        let input: Vec<f32> = noise(0.3, 16_000, 9)
+            .into_iter()
+            .map(|x| {
+                let x = filter[0].process(x);
+                filter[1].process(x)
+            })
+            .collect();
+        let output = run(&mut deesser, &input);
+        let gain = lin_to_db(rms(&output[8_000..]) / rms(&input[8_000..]));
+        assert!((gain + settings.range_db).abs() < 0.7, "{gain} dB");
     }
 }

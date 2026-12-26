@@ -13,8 +13,9 @@ pub mod denoise;
 pub mod eq;
 pub mod expander;
 pub mod limiter;
+pub mod resample;
 pub mod settings;
 pub mod util;
 
-pub use chain::{Meters, VoiceChain};
+pub use chain::{Meters, SAMPLE_RATES, VoiceChain, supports};
 pub use settings::{Calibration, Macros, Settings, Stage, Switches};

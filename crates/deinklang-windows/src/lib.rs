@@ -7,7 +7,7 @@
 //! belongs to the system, so settings go in and meters come out through a
 //! small file that both sides map into memory: [`block`].
 //!
-//! Everything here but [`mapping`] is plain logic and builds on every
+//! Everything here but `mapping` is plain logic and builds on every
 //! platform.
 
 pub mod block;

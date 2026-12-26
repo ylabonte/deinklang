@@ -29,7 +29,7 @@ Without a command the window opens.
 Commands:
   devices                     List the microphones that can be used
   headless [--seconds N]      Run without a window and print the meters
-  process IN.wav OUT.wav      Run a 48 kHz recording through the chain
+  process IN.wav OUT.wav      Run a recording through the chain
 
 Options:
   --input ID                  Use this microphone (see `devices`)
