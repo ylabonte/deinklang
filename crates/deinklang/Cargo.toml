@@ -27,7 +27,8 @@ deinklang-service = { version = "0.1.0", path = "../deinklang-service" }
 toml = "1.2.3"
 # Not used directly. eframe passes winit's default features on only through
 # its own defaults, and without them a window on Wayland has no title bar
-# under GNOME.
+# under GNOME. It has to be the winit eframe uses: deny.toml refuses a
+# second one, and Dependabot raises it only by patch releases.
 winit = "0.30.13"
 
 [lints]

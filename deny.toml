@@ -44,6 +44,11 @@ confidence-threshold = 0.9
 multiple-versions = "allow"
 wildcards = "deny"
 allow-wildcard-paths = true
+# With one exception. winit is listed in crates/deinklang/Cargo.toml only to
+# switch on the default features of the winit that eframe uses. If the two
+# drift apart there are two, eframe's without those features, and a window
+# on Wayland loses its title bar under GNOME without any test noticing.
+deny = [{ crate = "winit", deny-multiple-versions = true }]
 
 [sources]
 unknown-registry = "deny"

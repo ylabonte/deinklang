@@ -1,0 +1,80 @@
+# Keeps the dependencies up to date. Once a week Dependabot looks for newer
+# versions and opens pull requests, which go through the same checks as
+# every other change.
+#
+# Fixes for known vulnerabilities in crates do not wait for the weekly run
+# or for the cooldown: those are Dependabot's security updates, switched on
+# in the repository's settings. The actions get no such fixes, because
+# GitHub raises no alerts for actions pinned by commit; theirs come with
+# the weekly run.
+#
+# Out of its reach, and moved by hand: the version of cargo-llvm-cov named
+# in .github/workflows/ci.yml, the runner images named there, and
+# llvm-mingw for ci/build-windows.sh.
+version: 2
+
+updates:
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+      time: "06:00"
+      timezone: Europe/Berlin
+    # A release has to be out for a while before it is proposed: time for a
+    # bad or a hijacked release to be noticed and withdrawn.
+    cooldown:
+      default-days: 7
+      semver-major-days: 14
+    open-pull-requests-limit: 8
+    ignore:
+      # winit is listed in crates/deinklang/Cargo.toml only to switch on
+      # the default features of the winit that eframe uses, so it has to
+      # stay on a version eframe accepts. Patch releases do and still
+      # come; a new minor or major version moves by hand together with
+      # eframe. deny.toml refuses a second winit, which is what such a
+      # step on its own would bring.
+      - dependency-name: winit
+        update-types: ["version-update:semver-minor", "version-update:semver-major"]
+    groups:
+      # Crates that are released together and only work together go in
+      # one pull request each. The first group that matches takes a crate.
+      egui:
+        patterns: ["eframe", "egui*", "epaint*", "emath", "ecolor"]
+      windows:
+        patterns: ["windows", "windows-*"]
+      pipewire:
+        patterns: ["pipewire", "pipewire-*", "libspa", "libspa-*"]
+      # Every other minor and patch update, in one pull request. Below 1.0
+      # a minor step may break things; the checks show it. Major versions
+      # come one by one.
+      compatible:
+        patterns: ["*"]
+        update-types: ["minor", "patch"]
+
+  # The actions in .github/workflows are pinned by commit; Dependabot moves
+  # the commit and the version in the comment behind it.
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+      time: "06:00"
+      timezone: Europe/Berlin
+    cooldown:
+      default-days: 7
+    groups:
+      actions:
+        patterns: ["*"]
+
+  # The compiler in rust-toolchain.toml. A new one usually brings new
+  # lints, so its pull request shows what has to be fixed first.
+  - package-ecosystem: rust-toolchain
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+      time: "06:00"
+      timezone: Europe/Berlin
+    cooldown:
+      default-days: 7
