@@ -247,8 +247,30 @@ Every pull request is checked for formatting, lints (warnings count as
 errors), tests, and the licences and advisories of the dependencies
 (`deny.toml`). It also may not lower the share of lines the tests run:
 there is no fixed bar, the pull request is measured against the commit it
-is aimed at. `ci/coverage.sh` prints the number
-([cargo-llvm-cov](https://github.com/taiki-e/cargo-llvm-cov) required).
+is aimed at. Two lines are allowed for, because a few lines in the audio
+threads run or do not run depending on timing.
+
+The run leaves a summary as a comment on the pull request and keeps it up
+to date: how many tests passed and failed on Linux, by test program, and
+the share of lines, functions and regions the tests run, before and now;
+the same by crate; and the files with lines that are not run or whose
+share changed. The Windows tests have their summary on the page of the
+run, and pull requests from forks get all of it there only.
+
+What the numbers are a share of: the code that is compiled on Linux, the
+unit tests inside the source files included; code that exists only on
+Windows is not part of them. Lines are what the check goes by. Regions are
+the stretches of code between two points where the program can go one way
+or another, so a line can count as run although one of its regions was
+not; they stand in for branches, which stable Rust cannot count yet.
+
+To get the summary locally, without the comparison
+([cargo-llvm-cov](https://github.com/taiki-e/cargo-llvm-cov) and Python
+3.10 or later required):
+
+```sh
+ci/coverage.sh /tmp/coverage && ci/report.py coverage /tmp/coverage
+```
 
 The Windows crates are also built, linted and tested on Windows. There a
 test loads the built library, the debug build and the release build, and
