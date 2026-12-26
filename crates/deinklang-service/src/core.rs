@@ -598,7 +598,7 @@ mod tests {
     }
 
     #[test]
-    fn a_configuration_that_cannot_be_written_is_reported_once() {
+    fn every_write_that_fails_is_reported() {
         // A file where the directory should be.
         let blocker = temporary_file("not-a-directory");
         std::fs::write(&blocker, "").unwrap();
@@ -666,6 +666,9 @@ mod tests {
         let (mut core, audio) = core(Config::default(), None);
         core.handle(Request::Watch(true));
         core.handle(Request::StartCalibration);
+        // On display before the pause: a high tone.
+        audio.script().output = tone(5_000.0, 0.9, 8_192);
+        core.tick(0.0);
         core.handle(Request::Watch(false));
         let silence = noise(0.001, 3 * 48_000);
         let speech = tone(220.0, 0.05, 8 * 48_000);
@@ -677,9 +680,9 @@ mod tests {
         core.tick(1.0);
         // What arrives before the displays come back belongs to it too.
         audio.script().input = rest[..20_000].to_vec();
-        audio.script().output = tone(5_000.0, 0.9, 8_192);
         core.handle(Request::Watch(true));
         audio.script().input.extend_from_slice(&rest[20_000..]);
+        audio.script().output = tone(1_000.0, 0.5, 1_024);
         events(&mut core);
         core.tick(2.0);
         let reported = events(&mut core);
@@ -687,11 +690,21 @@ mod tests {
             phase: Phase::Finished(Ok(expected)),
             progress: 1.0
         }));
-        // The spectrum starts afresh: nothing from before the pause.
-        assert!(reported.contains(&Event::Live(Live {
-            meters: None,
-            bands: None
-        })));
+        // The spectrum starts afresh: nothing of the high tone is left.
+        let bands = reported
+            .iter()
+            .find_map(|event| match event {
+                Event::Live(live) => live.bands.as_deref(),
+                _ => None,
+            })
+            .unwrap();
+        let near = |hz: f32| {
+            let off = |i: usize| (frequency(i) / hz).log2().abs();
+            (0..POINTS)
+                .min_by(|&a, &b| off(a).total_cmp(&off(b)))
+                .unwrap()
+        };
+        assert!(bands[near(5_000.0)] < bands[near(1_000.0)] - 20.0);
     }
 
     #[test]
