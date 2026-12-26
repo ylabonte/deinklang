@@ -26,6 +26,14 @@ pub const WARMUP_SAMPLES: usize = 6 * FRAME;
 /// RNNoise expects samples scaled like 16-bit PCM.
 const PCM_SCALE: f32 = 32_768.0;
 
+/// The loudest sample the network is given: 60 dB over full scale. Its
+/// Fourier transform fails on numbers that overflow when squared and on
+/// what is not a number, and the library behind it does not check for that
+/// failure: it would be undefined behaviour. The chain keeps its input far
+/// below this; the limit is here as well because gains and filters sit
+/// between the chain's input and this stage.
+const INPUT_LIMIT: f32 = 1.0e3;
+
 /// From this reduction on, the original signal is no longer mixed in at all.
 pub const FULL_REDUCTION_DB: f32 = 40.0;
 
@@ -94,6 +102,11 @@ impl Denoiser {
 
     #[inline]
     pub fn process(&mut self, x: f32) -> f32 {
+        let x = if x.is_finite() {
+            x.clamp(-INPUT_LIMIT, INPUT_LIMIT)
+        } else {
+            0.0
+        };
         let cleaned = self.output[self.pos] * (1.0 / PCM_SCALE);
         let original = self.dry[self.dry_pos];
         self.dry[self.dry_pos] = x;
@@ -159,6 +172,19 @@ mod tests {
             .max_by(|&a, &b| correlation(a).total_cmp(&correlation(b)))
             .unwrap();
         assert_eq!(best, LATENCY_SAMPLES);
+    }
+
+    #[test]
+    fn numbers_the_network_cannot_take_do_not_reach_it() {
+        // Each of these, passed on as it is, ends the process in a debug
+        // build and is undefined behaviour in a release build.
+        for broken in [f32::MAX, -1.0e20, f32::INFINITY, f32::NAN] {
+            let mut input = noise(0.1, 48_000, 5);
+            input[2_000..2_480].fill(broken);
+            let output = run(DenoiseSettings::default(), &input);
+            assert!(output.iter().all(|y| y.is_finite()), "{broken}");
+            assert!(rms(&output[24_000..]) > 0.001, "{broken}");
+        }
     }
 
     /// Fan-like noise: most energy in the lows, as in a real room. (Loud noise

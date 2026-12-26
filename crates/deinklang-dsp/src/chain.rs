@@ -15,6 +15,12 @@ const FADE_S: f32 = 0.02;
 /// Time over which a stage with a delay is faded into or out of the path.
 const SWITCH_FADE_S: f32 = 0.01;
 
+/// The loudest sample the chain takes in: 36 dB over full scale, which no
+/// microphone delivers. Far above it the stages stop computing with numbers
+/// (a square overflows, a filter state becomes infinite) and do not come
+/// back from that by themselves.
+pub const INPUT_LIMIT: f32 = 64.0;
+
 /// Takes a stage that delays the signal into and out of the path. While the
 /// stage is off it does not run and the signal passes without its delay;
 /// switching is a short crossfade between the two paths.
@@ -192,8 +198,14 @@ impl VoiceChain {
         }
 
         for (&raw, out) in input.iter().zip(output.iter_mut()) {
-            // A broken driver must not poison the filter states for good.
-            let raw = if raw.is_finite() { raw } else { 0.0 };
+            // A broken driver must not poison the filter states for good:
+            // what is not a number counts as silence, and what is absurdly
+            // loud is cut off.
+            let raw = if raw.is_finite() {
+                raw.clamp(-INPUT_LIMIT, INPUT_LIMIT)
+            } else {
+                0.0
+            };
             meters.input_peak = meters.input_peak.max(raw.abs());
             meters.input_power += raw * raw;
 
@@ -634,6 +646,23 @@ mod tests {
         let output = run(&mut chain, &input, 128);
         assert!(output.iter().all(|y| y.is_finite()));
         assert!(rms(&output[24_000..]) > 0.01);
+    }
+
+    #[test]
+    fn a_burst_far_beyond_full_scale_does_not_stick() {
+        // With the noise suppression on: its transform is what such
+        // numbers break first.
+        let settings = Macros::default().to_settings(&Calibration::default());
+        let ceiling = db_to_lin(settings.limiter.ceiling_db);
+        for burst in [1.0e16, 1.0e20, f32::MAX, -f32::MAX] {
+            let mut chain = VoiceChain::new(FS, &settings);
+            let mut input = noise(0.1, 96_000, 9);
+            input[4_800..5_280].fill(burst);
+            let output = run(&mut chain, &input, 480);
+            assert!(output.iter().all(|y| y.is_finite()), "{burst}");
+            assert!(peak(&output) <= ceiling, "{burst}");
+            assert!(rms(&output[48_000..]) > 0.001, "{burst}");
+        }
     }
 
     #[test]
