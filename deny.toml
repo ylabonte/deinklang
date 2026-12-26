@@ -1,0 +1,50 @@
+# What the dependencies have to satisfy; checked by `cargo deny check`.
+
+[graph]
+all-features = true
+
+[advisories]
+# Also for crates we only depend on through others.
+unmaintained = "all"
+# Each of these is a crate that is no longer looked after and that we get
+# through the window toolkit, not by our own choice. None has a known
+# vulnerability. An entry goes when the crate between us and it has moved on.
+ignore = [
+    # eframe -> accesskit_unix -> atspi -> zbus 5. The successors exist in
+    # zbus 6; waiting for https://github.com/AccessKit/accesskit/issues/881
+    # and https://github.com/odilia-app/atspi/issues/391.
+    { id = "RUSTSEC-2026-0370", reason = "zvariant 5, through accesskit_unix; see above" },
+    { id = "RUSTSEC-2026-0371", reason = "zbus_names 4, through accesskit_unix; see above" },
+    { id = "RUSTSEC-2026-0372", reason = "zvariant_derive 5, through accesskit_unix; see above" },
+    # winit -> sctk-adwaita -> ab_glyph -> ttf-parser, for the title bar on
+    # Wayland without server-side decorations. Waiting for
+    # https://github.com/PolyMeilex/sctk-adwaita/issues/99 and
+    # https://github.com/alexheretic/ab-glyph/issues/125.
+    { id = "RUSTSEC-2026-0192", reason = "ttf-parser, through sctk-adwaita; see above" },
+]
+
+[licenses]
+# Everything here may be combined with GPL-3.0-or-later.
+allow = [
+    "GPL-3.0-or-later",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "BSL-1.0",
+    "ISC",
+    "MIT",
+    "Unicode-3.0",
+    "Zlib",
+]
+confidence-threshold = 0.9
+
+[bans]
+# The window toolkit brings several versions of some crates along.
+multiple-versions = "allow"
+wildcards = "deny"
+allow-wildcard-paths = true
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"

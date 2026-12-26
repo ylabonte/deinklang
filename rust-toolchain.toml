@@ -1,0 +1,5 @@
+# The compiler everybody and the CI builds with, so that a new release
+# with new lints arrives as a change of this file and not as a red build.
+[toolchain]
+channel = "1.100.1"
+components = ["rustfmt", "clippy", "llvm-tools"]

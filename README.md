@@ -86,6 +86,13 @@ cargo test -p deinklang render_views -- --ignored  # pictures of every view in t
 The interface tests run without a display. Rendering the pictures needs a
 graphics adapter.
 
+Every pull request is checked for formatting, lints (warnings count as
+errors), tests, and the licences and advisories of the dependencies
+(`deny.toml`). It also may not lower the share of lines the tests run:
+there is no fixed bar, the pull request is measured against the commit it
+is aimed at. `ci/coverage.sh` prints the number
+([cargo-llvm-cov](https://github.com/taiki-e/cargo-llvm-cov) required).
+
 ## Good to know
 
 * With every stage on, the processing delays the signal by 22.5 ms: 20 ms
