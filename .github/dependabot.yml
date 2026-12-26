@@ -1,11 +1,16 @@
 # Keeps the dependencies up to date. Once a week Dependabot looks for newer
 # versions and opens pull requests, which go through the same checks as
-# every other change. Fixes for known vulnerabilities do not wait for the
-# weekly run or for the cooldown: those are Dependabot's security updates,
-# switched on in the repository's settings.
+# every other change.
+#
+# Fixes for known vulnerabilities in crates do not wait for the weekly run
+# or for the cooldown: those are Dependabot's security updates, switched on
+# in the repository's settings. The actions get no such fixes, because
+# GitHub raises no alerts for actions pinned by commit; theirs come with
+# the weekly run.
 #
 # Out of its reach, and moved by hand: the version of cargo-llvm-cov named
-# in .github/workflows/ci.yml, and llvm-mingw for ci/build-windows.sh.
+# in .github/workflows/ci.yml, the runner images named there, and
+# llvm-mingw for ci/build-windows.sh.
 version: 2
 
 updates:
@@ -25,9 +30,10 @@ updates:
     ignore:
       # winit is listed in crates/deinklang/Cargo.toml only to switch on
       # the default features of the winit that eframe uses, so it has to
-      # stay on eframe's version and moves by hand together with eframe.
-      # deny.toml refuses a second winit, which is what a step on its own
-      # would bring.
+      # stay on a version eframe accepts. Patch releases do and still
+      # come; a new minor or major version moves by hand together with
+      # eframe. deny.toml refuses a second winit, which is what such a
+      # step on its own would bring.
       - dependency-name: winit
         update-types: ["version-update:semver-minor", "version-update:semver-major"]
     groups:
