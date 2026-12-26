@@ -286,10 +286,12 @@ is not tested automatically.
 Dependencies are kept up to date by Dependabot (`.github/dependabot.yml`):
 once a week it proposes newer crates (also the ones that only come in
 through others), actions and the Rust toolchain as pull requests. It aims
-for versions that have been out for a week; the lock file in such a pull
-request can still hold younger releases, so their dates are looked at
-before merging. Fixes for known vulnerabilities in crates come at once;
-the actions, pinned by commit, get theirs with the weekly run.
+for versions that have been out for a week, two days for actions; the lock
+file in a pull request for crates can still hold younger releases, so the
+release dates of everything that changes in it are looked at before
+merging. Fixes for known vulnerabilities in crates come at once; the
+actions, pinned by commit, get theirs with the weekly run, which is why
+they wait less.
 
 ## Good to know
 
