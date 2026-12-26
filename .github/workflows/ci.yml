@@ -1,7 +1,11 @@
 name: CI
 
+# Not on pushes to other branches: a commit in a pull request would then be
+# checked twice under the same names, and only the pull request's run
+# compares the coverage.
 on:
   push:
+    branches: [main]
   pull_request:
 
 permissions:
