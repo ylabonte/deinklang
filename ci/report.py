@@ -8,8 +8,9 @@ a summary in Markdown, and decides whether the coverage has fallen.
     ci/report.py coverage NOW [BEFORE]
         NOW and BEFORE are directories written by ci/coverage.sh. With
         BEFORE the summary compares the two. A directory without a
-        measurement (the tests failed, or it never got that far) is said
-        to be so instead of being an error.
+        measurement (the tests failed, it never got that far, or the
+        measurement could not be trusted) is said to be so instead of
+        being an error.
 
     ci/report.py gate NOW BEFORE
         Fails if the tests run a smaller share of the lines than before.
@@ -315,6 +316,9 @@ def coverage_report(now_dir, before_dir):
         out += tests_report(log.read_text(encoding="utf-8", errors="replace"), " on Linux") + [""]
     now = load(now_dir)
     if now is None:
+        problem = Path(now_dir) / "problem.txt"
+        if problem.is_file():
+            return out + [f"❌ **{problem.read_text(encoding='utf-8').strip()}**"]
         return out + ["❌ **Nothing was measured**, because the tests did not all pass or the run ended before them."]
     before = load(before_dir) if before_dir else None
     out += coverage_tables(now, before)

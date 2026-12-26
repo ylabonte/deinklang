@@ -104,10 +104,7 @@ jobs:
           # The commit a pull request is aimed at has to be there as well.
           fetch-depth: 0
       - run: sudo apt-get update && sudo apt-get install --yes --no-install-recommends $SYSTEM_PACKAGES
-      # No cache of earlier builds here: both measurements start from
-      # nothing, so that they are made under the same conditions. With a
-      # restored build, the same code came out three lines lower than
-      # without.
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - uses: taiki-e/install-action@fa9a24974447b01f323a039fb99616ba813a2037 # v2.91.10
         with:
           tool: cargo-llvm-cov@0.9.4
