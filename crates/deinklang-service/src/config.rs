@@ -3,8 +3,8 @@
 
 use std::path::{Path, PathBuf};
 
+use deinklang_dsp::{Calibration, Macros, Settings, Stage, Switches};
 use serde::{Deserialize, Serialize};
-use stimmwerk_dsp::{Calibration, Macros, Settings, Stage, Switches};
 
 use crate::paths;
 
@@ -152,7 +152,7 @@ mod tests {
     use super::*;
 
     fn temporary_file(name: &str) -> PathBuf {
-        let id = stimmwerk_engine::identity::ID;
+        let id = deinklang_engine::identity::ID;
         let dir = std::env::temp_dir().join(format!("{id}-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         dir.join(name)

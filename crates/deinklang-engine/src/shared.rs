@@ -3,8 +3,8 @@
 
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
-use stimmwerk_dsp::Meters;
-use stimmwerk_dsp::util::{lin_to_db, power_to_db};
+use deinklang_dsp::Meters;
+use deinklang_dsp::util::{lin_to_db, power_to_db};
 
 /// Holds the largest value written since it was last read.
 ///
@@ -116,7 +116,7 @@ mod tests {
         let idle = shared.snapshot();
         assert!(!idle.active);
         assert_eq!(idle.compressor_db, 0.0);
-        assert_eq!(idle.input_peak_db, stimmwerk_dsp::util::SILENCE_DB);
+        assert_eq!(idle.input_peak_db, deinklang_dsp::util::SILENCE_DB);
     }
 
     #[test]
@@ -128,7 +128,7 @@ mod tests {
             ..Meters::default()
         });
         let snapshot = shared.snapshot();
-        assert_eq!(snapshot.input_peak_db, stimmwerk_dsp::util::SILENCE_DB);
+        assert_eq!(snapshot.input_peak_db, deinklang_dsp::util::SILENCE_DB);
         assert_eq!(snapshot.limiter_db, 0.0);
     }
 }

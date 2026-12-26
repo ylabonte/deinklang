@@ -1,7 +1,7 @@
 //! The spectrum shown behind the tone curve: how the display follows what
 //! the service measures.
 
-pub use stimmwerk_service::analysis::{FLOOR_DB, MAX_HZ, MIN_HZ, POINTS, frequency};
+pub use deinklang_service::analysis::{FLOOR_DB, MAX_HZ, MIN_HZ, POINTS, frequency};
 
 /// How fast the display falls after the signal is gone.
 const FALL_DB_PER_S: f32 = 36.0;

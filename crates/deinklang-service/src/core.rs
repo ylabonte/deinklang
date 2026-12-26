@@ -4,8 +4,8 @@
 use std::collections::VecDeque;
 use std::path::PathBuf;
 
-use stimmwerk_dsp::Settings;
-use stimmwerk_engine::SAMPLE_RATE;
+use deinklang_dsp::Settings;
+use deinklang_engine::SAMPLE_RATE;
 
 use crate::analysis::Analyzer;
 use crate::audio::Audio;
@@ -240,8 +240,8 @@ impl<A: Audio> Drop for Core<A> {
 
 #[cfg(test)]
 mod tests {
-    use stimmwerk_dsp::calibration;
-    use stimmwerk_engine::{InputDevice, MeterSnapshot};
+    use deinklang_dsp::calibration;
+    use deinklang_engine::{InputDevice, MeterSnapshot};
 
     use super::*;
     use crate::analysis::{POINTS, frequency};
@@ -293,7 +293,7 @@ mod tests {
     }
 
     fn temporary_file(name: &str) -> PathBuf {
-        let id = stimmwerk_engine::identity::ID;
+        let id = deinklang_engine::identity::ID;
         let directory = std::env::temp_dir().join(format!("{id}-core-{}", std::process::id()));
         std::fs::create_dir_all(&directory).unwrap();
         let path = directory.join(name);

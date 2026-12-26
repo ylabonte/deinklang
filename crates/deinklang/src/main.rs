@@ -1,4 +1,4 @@
-//! Stimmwerk: makes a microphone sound good in voice chats.
+//! Deinklang: makes a microphone sound good in voice chats.
 
 mod app;
 mod cli;
@@ -13,9 +13,9 @@ mod wizard;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use stimmwerk_engine::identity::ID;
-use stimmwerk_service::config;
-use stimmwerk_service::config::Config;
+use deinklang_engine::identity::ID;
+use deinklang_service::config;
+use deinklang_service::config::Config;
 
 /// The help text.
 fn usage() -> String {

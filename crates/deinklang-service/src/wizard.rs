@@ -1,7 +1,7 @@
 //! The calibration assistant: records the silent room, then speech, and
 //! hands both to the analysis. Only the sequence lives here, not the looks.
 
-use stimmwerk_dsp::calibration::{self, Error, Report};
+use deinklang_dsp::calibration::{self, Error, Report};
 
 /// How long the room is recorded.
 pub const SILENCE_S: f32 = 3.0;

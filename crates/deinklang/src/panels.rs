@@ -2,15 +2,15 @@
 
 use std::ops::RangeInclusive;
 
+use deinklang_dsp::calibration::{Error as CalibrationError, Report};
+use deinklang_dsp::eq::response_db;
+use deinklang_dsp::{Macros, Settings, Stage};
+use deinklang_engine::SAMPLE_RATE;
+use deinklang_engine::identity::NAME;
 use eframe::egui::{
     self, Align, Align2, Color32, CursorIcon, Layout, Pos2, Rect, RichText, Role, Sense, Shape,
     Stroke, Ui, WidgetInfo, pos2, vec2,
 };
-use stimmwerk_dsp::calibration::{Error as CalibrationError, Report};
-use stimmwerk_dsp::eq::response_db;
-use stimmwerk_dsp::{Macros, Settings, Stage};
-use stimmwerk_engine::SAMPLE_RATE;
-use stimmwerk_engine::identity::NAME;
 
 use crate::app::{App, GAP, Level, place};
 use crate::spectrum::{self, MAX_HZ, MIN_HZ};

@@ -1,7 +1,7 @@
 //! The calibration assistant as the window knows it: where the service
 //! says the measurement stands. Only that lives here, not the looks.
 
-pub use stimmwerk_service::wizard::{Phase, SILENCE_S, SPEECH_S};
+pub use deinklang_service::wizard::{Phase, SILENCE_S, SPEECH_S};
 
 pub struct Wizard {
     phase: Phase,
@@ -36,7 +36,7 @@ impl Wizard {
     #[cfg(test)]
     pub fn finish_with(
         &mut self,
-        outcome: Result<stimmwerk_dsp::calibration::Report, stimmwerk_dsp::calibration::Error>,
+        outcome: Result<deinklang_dsp::calibration::Report, deinklang_dsp::calibration::Error>,
     ) {
         self.show(Phase::Finished(outcome), 1.0);
     }

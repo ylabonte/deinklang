@@ -4,10 +4,10 @@
 
 /// The name in lower case: the command, the directories, the window's
 /// application id and the virtual microphone's node name.
-pub const ID: &str = "stimmwerk";
+pub const ID: &str = "deinklang";
 
 /// The name as people read it.
-pub const NAME: &str = "Stimmwerk";
+pub const NAME: &str = "Deinklang";
 
 /// The virtual microphone as other programs list it.
-pub const VIRTUAL_MIC_NAME: &str = "Stimmwerk Mikrofon";
+pub const VIRTUAL_MIC_NAME: &str = "Deinklang Mikrofon";

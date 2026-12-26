@@ -4,7 +4,7 @@
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use stimmwerk_dsp::{Meters, Settings, VoiceChain};
+use deinklang_dsp::{Meters, Settings, VoiceChain};
 
 use crate::SAMPLE_RATE;
 use crate::backend::{self, AudioCallback, Error, StreamConfig, StreamState};
@@ -214,7 +214,7 @@ fn drain(consumer: &mut rtrb::Consumer<f32>, into: &mut Vec<f32>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use stimmwerk_dsp::{Calibration, Macros};
+    use deinklang_dsp::{Calibration, Macros};
 
     /// The realtime half with the other ends of its queues.
     struct Harness {

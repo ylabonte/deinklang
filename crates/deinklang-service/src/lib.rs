@@ -1,4 +1,4 @@
-//! Everything Stimmwerk does that needs no window: what is remembered
+//! Everything Deinklang does that needs no window: what is remembered
 //! between runs, the analysis behind the displays, the calibration, and
 //! the core that ties them to the audio side.
 

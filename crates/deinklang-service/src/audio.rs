@@ -4,9 +4,9 @@
 use std::cell::{RefCell, RefMut};
 use std::rc::Rc;
 
-use stimmwerk_dsp::Settings;
-use stimmwerk_engine::identity::VIRTUAL_MIC_NAME;
-use stimmwerk_engine::{Engine, EngineConfig, InputDevice, MeterSnapshot, StreamState};
+use deinklang_dsp::Settings;
+use deinklang_engine::identity::VIRTUAL_MIC_NAME;
+use deinklang_engine::{Engine, EngineConfig, InputDevice, MeterSnapshot, StreamState};
 
 use crate::proto::AudioState;
 
@@ -102,7 +102,7 @@ impl Audio for System {
     }
 
     fn inputs(&self) -> Option<Vec<InputDevice>> {
-        stimmwerk_engine::inputs().ok()
+        deinklang_engine::inputs().ok()
     }
 }
 

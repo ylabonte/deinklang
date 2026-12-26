@@ -1,12 +1,12 @@
 //! Runs the interface without a window, audio or disk: as a smoke test of
 //! every view, and to render pictures of them for looking at.
 
+use deinklang_dsp::calibration::{self, Hints, Report};
+use deinklang_dsp::{Calibration, Macros, Stage};
+use deinklang_engine::{InputDevice, MeterSnapshot, SAMPLE_RATE};
 use eframe::egui::{Pos2, Vec2, vec2};
 use egui_kittest::Harness;
 use egui_kittest::kittest::Queryable;
-use stimmwerk_dsp::calibration::{self, Hints, Report};
-use stimmwerk_dsp::{Calibration, Macros, Stage};
-use stimmwerk_engine::{InputDevice, MeterSnapshot, SAMPLE_RATE};
 
 use crate::app::{App, MIN_WINDOW_SIZE, Status, WINDOW_SIZE};
 use crate::config::Config;
@@ -206,7 +206,7 @@ fn every_view_draws() {
 /// once more as `NAME-small.png`: in the smallest window and with every
 /// stage working hard, which is when space is tightest. Needs a graphics
 /// adapter, so it only runs when asked for:
-/// `cargo test -p stimmwerk render_views -- --ignored`.
+/// `cargo test -p deinklang render_views -- --ignored`.
 #[test]
 #[ignore = "needs a graphics adapter"]
 fn render_views() {
@@ -621,7 +621,7 @@ fn a_failure_shows_and_the_microphone_can_be_opened_again() {
     let mut harness = started();
     assert!(harness.query_by_label("Neu verbinden").is_none());
 
-    harness.state().script().state = stimmwerk_service::proto::AudioState::Failed("gone".into());
+    harness.state().script().state = deinklang_service::proto::AudioState::Failed("gone".into());
     settle(&mut harness);
     assert_eq!(harness.state().status(), Status::Failed("gone".into()));
     let starts = harness.state().script().starts.len();
@@ -630,7 +630,7 @@ fn a_failure_shows_and_the_microphone_can_be_opened_again() {
     harness.step();
     assert_eq!(harness.state().script().starts.len(), starts + 1);
     // This time it works.
-    harness.state().script().state = stimmwerk_service::proto::AudioState::Running;
+    harness.state().script().state = deinklang_service::proto::AudioState::Running;
     settle(&mut harness);
     assert_eq!(harness.state().status(), Status::Running);
     assert!(harness.query_by_label("Neu verbinden").is_none());
@@ -660,7 +660,7 @@ fn the_microphones_come_from_the_service() {
 fn changes_are_on_disk_when_the_window_has_closed() {
     let path = std::env::temp_dir().join(format!(
         "{}-window-{}.toml",
-        stimmwerk_engine::identity::ID,
+        deinklang_engine::identity::ID,
         std::process::id()
     ));
     let _ = std::fs::remove_file(&path);

@@ -1,4 +1,4 @@
-//! The running side of Stimmwerk: the voice chain on a realtime thread, fed
+//! The running side of Deinklang: the voice chain on a realtime thread, fed
 //! by the platform's audio system and delivered as a virtual microphone.
 //!
 //! All operating-system specifics are confined to [`backend`].

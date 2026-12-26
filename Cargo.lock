@@ -814,6 +814,50 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f27ae1dd37df86211c42e150270f82743308803d90a6f6e6651cd730d5e1732f"
 
 [[package]]
+name = "deinklang"
+version = "0.1.0"
+dependencies = [
+ "deinklang-dsp",
+ "deinklang-engine",
+ "deinklang-service",
+ "eframe",
+ "egui_kittest",
+ "hound",
+ "serde",
+ "toml",
+ "winit",
+]
+
+[[package]]
+name = "deinklang-dsp"
+version = "0.1.0"
+dependencies = [
+ "hound",
+ "nnnoiseless",
+ "serde",
+]
+
+[[package]]
+name = "deinklang-engine"
+version = "0.1.0"
+dependencies = [
+ "deinklang-dsp",
+ "pipewire",
+ "rtrb",
+]
+
+[[package]]
+name = "deinklang-service"
+version = "0.1.0"
+dependencies = [
+ "deinklang-dsp",
+ "deinklang-engine",
+ "rustfft",
+ "serde",
+ "toml",
+]
+
+[[package]]
 name = "dify"
 version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3431,50 +3475,6 @@ name = "static_assertions"
 version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a2eb9349b6444b326872e140eb1cf5e7c522154d69e7a0ffb0fb81c06b37543f"
-
-[[package]]
-name = "stimmwerk"
-version = "0.1.0"
-dependencies = [
- "eframe",
- "egui_kittest",
- "hound",
- "serde",
- "stimmwerk-dsp",
- "stimmwerk-engine",
- "stimmwerk-service",
- "toml",
- "winit",
-]
-
-[[package]]
-name = "stimmwerk-dsp"
-version = "0.1.0"
-dependencies = [
- "hound",
- "nnnoiseless",
- "serde",
-]
-
-[[package]]
-name = "stimmwerk-engine"
-version = "0.1.0"
-dependencies = [
- "pipewire",
- "rtrb",
- "stimmwerk-dsp",
-]
-
-[[package]]
-name = "stimmwerk-service"
-version = "0.1.0"
-dependencies = [
- "rustfft",
- "serde",
- "stimmwerk-dsp",
- "stimmwerk-engine",
- "toml",
-]
 
 [[package]]
 name = "strength_reduce"

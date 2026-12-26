@@ -4,13 +4,13 @@ use std::io::Write;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use stimmwerk_dsp::VoiceChain;
-use stimmwerk_engine::SAMPLE_RATE;
-use stimmwerk_engine::identity::VIRTUAL_MIC_NAME;
-use stimmwerk_service::audio::System;
-use stimmwerk_service::config::Config;
-use stimmwerk_service::core::Core;
-use stimmwerk_service::proto::{AudioState, Event, Live, Request, Status};
+use deinklang_dsp::VoiceChain;
+use deinklang_engine::SAMPLE_RATE;
+use deinklang_engine::identity::VIRTUAL_MIC_NAME;
+use deinklang_service::audio::System;
+use deinklang_service::config::Config;
+use deinklang_service::core::Core;
+use deinklang_service::proto::{AudioState, Event, Live, Request, Status};
 
 /// Prints a line. `false` means nobody is reading any more (the output was
 /// piped into something that has exited), which is a reason to stop quietly
@@ -20,7 +20,7 @@ fn say(line: std::fmt::Arguments<'_>) -> bool {
 }
 
 pub fn devices() -> Result<(), String> {
-    let inputs = stimmwerk_engine::inputs().map_err(|e| e.to_string())?;
+    let inputs = deinklang_engine::inputs().map_err(|e| e.to_string())?;
     if inputs.is_empty() {
         say(format_args!("No microphones found."));
     }

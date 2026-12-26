@@ -1,6 +1,6 @@
-# Stimmwerk
+# Deinklang
 
-Makes a microphone sound good in voice chats. Stimmwerk takes the raw signal
+Makes a microphone sound good in voice chats. Deinklang takes the raw signal
 of an audio interface, runs it through the chain a sound engineer would set
 up for a voice, and offers the result to other programs as a microphone of
 its own.
@@ -43,32 +43,32 @@ Then:
 
 1. Pick the microphone at the top right.
 2. Click *Einmessen* and follow the two steps.
-3. Select **Stimmwerk Mikrofon** as the input device in the voice chat.
+3. Select **Deinklang Mikrofon** as the input device in the voice chat.
 
-The virtual microphone exists as long as Stimmwerk runs. Closing the window
-ends it; to keep it without a window, run `stimmwerk headless`, which uses
+The virtual microphone exists as long as Deinklang runs. Closing the window
+ends it; to keep it without a window, run `deinklang headless`, which uses
 the settings made in the window.
 
 ```
-stimmwerk                     open the window
-stimmwerk devices             list the microphones
-stimmwerk headless            run without a window and print the meters
-stimmwerk process IN OUT      run a 48 kHz WAV file through the chain
+deinklang                     open the window
+deinklang devices             list the microphones
+deinklang headless            run without a window and print the meters
+deinklang process IN OUT      run a 48 kHz WAV file through the chain
 ```
 
-Settings are stored in `~/.config/stimmwerk/config.toml`.
+Settings are stored in `~/.config/deinklang/config.toml`.
 
 ## How the code is organised
 
 | Crate | Contents |
 | --- | --- |
-| `stimmwerk-dsp` | The signal processing: plain arithmetic on samples, no devices, no threads, no operating system |
-| `stimmwerk-engine` | Runs the chain on the audio thread and talks to the audio system |
-| `stimmwerk-service` | What needs no window: the stored settings, the spectrum analysis, the calibration sequence |
-| `stimmwerk` | The window and the command line |
+| `deinklang-dsp` | The signal processing: plain arithmetic on samples, no devices, no threads, no operating system |
+| `deinklang-engine` | Runs the chain on the audio thread and talks to the audio system |
+| `deinklang-service` | What needs no window: the stored settings, the spectrum analysis, the calibration sequence |
+| `deinklang` | The window and the command line |
 
 Everything specific to an operating system is in
-`crates/stimmwerk-engine/src/backend`. A platform has to deliver the
+`crates/deinklang-engine/src/backend`. A platform has to deliver the
 microphone signal and offer the processed signal as a virtual microphone;
 the module documentation spells out the three items a new platform module
 provides. On Linux this takes no driver: a PipeWire node of the class
@@ -80,7 +80,7 @@ existing virtual cable to play into.
 
 ```sh
 cargo test                                         # everything
-cargo test -p stimmwerk render_views -- --ignored  # pictures of every view in target/preview
+cargo test -p deinklang render_views -- --ignored  # pictures of every view in target/preview
 ```
 
 The interface tests run without a display. Rendering the pictures needs a
@@ -96,9 +96,9 @@ graphics adapter.
 * The audio thread runs with realtime priority, which keeps the sound free
   of drop-outs while the machine is busy. PipeWire grants it from the
   user's limits or through RTKit. Before PipeWire 1.4 a client has to load
-  the module for that itself, which Stimmwerk does (PipeWire 0.3.57 or
+  the module for that itself, which Deinklang does (PipeWire 0.3.57 or
   later). To check, list the program's threads with
-  `ps -L -o cls,rtprio,comm -p "$(pgrep -x stimmwerk)"`: the data loop
+  `ps -L -o cls,rtprio,comm -p "$(pgrep -x deinklang)"`: the data loop
   (`pw-data-loop`, from PipeWire 1.2 on `data-loop.0`) has the class `RR`
   or `FF` when it worked.
 * The noise suppression expects 48 kHz; PipeWire converts if the interface
@@ -113,7 +113,7 @@ graphics adapter.
 
 ## Licence
 
-Stimmwerk is free software: you can redistribute it and modify it under the
+Deinklang is free software: you can redistribute it and modify it under the
 terms of the GNU General Public License as published by the Free Software
 Foundation, either version 3 of the License or, at your option, any later
 version. It comes without any warranty. The full text is in
@@ -122,6 +122,6 @@ version. It comes without any warranty. The full text is in
 ## Third-party material
 
 * [Inter](https://rsms.me/inter/) typeface, SIL Open Font License 1.1
-  (`crates/stimmwerk/assets/fonts/LICENSE.txt`).
+  (`crates/deinklang/assets/fonts/LICENSE.txt`).
 * RNNoise model and algorithm through
   [nnnoiseless](https://github.com/jneem/nnnoiseless), BSD 3-Clause.

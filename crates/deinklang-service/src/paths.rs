@@ -3,7 +3,7 @@
 use std::ffi::OsString;
 use std::path::PathBuf;
 
-use stimmwerk_engine::identity::ID;
+use deinklang_engine::identity::ID;
 
 /// A directory named by an environment variable. Relative paths do not
 /// count: what they point at depends on where the program was started.

@@ -1,6 +1,6 @@
 //! What the window and the service say to each other.
 
-use stimmwerk_engine::{InputDevice, MeterSnapshot};
+use deinklang_engine::{InputDevice, MeterSnapshot};
 
 use crate::analysis::POINTS;
 use crate::config::Config;

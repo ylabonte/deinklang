@@ -3,14 +3,14 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
+use deinklang_dsp::util::SILENCE_DB;
+use deinklang_engine::identity::{ID, NAME, VIRTUAL_MIC_NAME};
+use deinklang_engine::{InputDevice, MeterSnapshot, SAMPLE_RATE};
+use deinklang_service::audio::{Audio, System};
+use deinklang_service::core::Core;
+use deinklang_service::link::{Link, Local};
+use deinklang_service::proto::{AudioState, Event, Notice, Request};
 use eframe::egui::{self, Align, Align2, Layout, Rect, Sense, Ui, UiBuilder, pos2, vec2};
-use stimmwerk_dsp::util::SILENCE_DB;
-use stimmwerk_engine::identity::{ID, NAME, VIRTUAL_MIC_NAME};
-use stimmwerk_engine::{InputDevice, MeterSnapshot, SAMPLE_RATE};
-use stimmwerk_service::audio::{Audio, System};
-use stimmwerk_service::core::Core;
-use stimmwerk_service::link::{Link, Local};
-use stimmwerk_service::proto::{AudioState, Event, Notice, Request};
 
 use crate::config::Config;
 use crate::spectrum::Spectrum;
@@ -155,7 +155,7 @@ pub struct App {
     notice: Option<String>,
     /// The audio side of an instance made for looking at the interface.
     #[cfg(test)]
-    scripted: Option<stimmwerk_service::audio::Scripted>,
+    scripted: Option<deinklang_service::audio::Scripted>,
 }
 
 impl App {
@@ -191,7 +191,7 @@ impl App {
     /// what it is told to; it never touches audio or the disk.
     #[cfg(test)]
     pub fn preview(config: Config, status: Status) -> Self {
-        let scripted = stimmwerk_service::audio::Scripted::new(match status {
+        let scripted = deinklang_service::audio::Scripted::new(match status {
             Status::Running => AudioState::Running,
             Status::Connecting => AudioState::Connecting,
             Status::Failed(message) => AudioState::Failed(message),
@@ -205,7 +205,7 @@ impl App {
     /// configuration in a file.
     #[cfg(test)]
     pub fn preview_with_file(config: Config, path: PathBuf) -> Self {
-        let scripted = stimmwerk_service::audio::Scripted::new(AudioState::Running);
+        let scripted = deinklang_service::audio::Scripted::new(AudioState::Running);
         let mut app = Self::on(scripted.clone(), config, Some(path));
         app.scripted = Some(scripted);
         app
@@ -213,7 +213,7 @@ impl App {
 
     /// The script of a [`Self::preview`] instance's audio side.
     #[cfg(test)]
-    pub fn script(&self) -> std::cell::RefMut<'_, stimmwerk_service::audio::Script> {
+    pub fn script(&self) -> std::cell::RefMut<'_, deinklang_service::audio::Script> {
         self.scripted
             .as_ref()
             .expect("an instance made by preview()")

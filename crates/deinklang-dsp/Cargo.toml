@@ -1,16 +1,16 @@
 [package]
-name = "stimmwerk-service"
+name = "deinklang-dsp"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
 
 [dependencies]
-rustfft = "6.4.1"
+nnnoiseless = { version = "0.5.2", default-features = false }
 serde = { version = "1.0.230", features = ["derive"] }
-stimmwerk-dsp = { version = "0.1.0", path = "../stimmwerk-dsp" }
-stimmwerk-engine = { version = "0.1.0", path = "../stimmwerk-engine" }
-toml = "1.2.3"
 
 [lints]
 workspace = true
+
+[dev-dependencies]
+hound = "3.5.1"

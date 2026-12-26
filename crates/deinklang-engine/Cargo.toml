@@ -1,5 +1,5 @@
 [package]
-name = "stimmwerk-engine"
+name = "deinklang-engine"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -7,7 +7,7 @@ publish.workspace = true
 
 [dependencies]
 rtrb = "0.4.1"
-stimmwerk-dsp = { version = "0.1.0", path = "../stimmwerk-dsp" }
+deinklang-dsp = { version = "0.1.0", path = "../deinklang-dsp" }
 
 [lints]
 workspace = true
