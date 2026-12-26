@@ -154,15 +154,6 @@ impl Biquad {
         self.coeffs = coeffs;
     }
 
-    pub fn coeffs(&self) -> Coeffs {
-        self.coeffs
-    }
-
-    pub fn reset(&mut self) {
-        self.z1 = 0.0;
-        self.z2 = 0.0;
-    }
-
     #[inline]
     pub fn process(&mut self, x: f32) -> f32 {
         let c = &self.coeffs;
@@ -286,5 +277,24 @@ mod tests {
         }
         assert_eq!(filter.z1, 0.0);
         assert_eq!(filter.z2, 0.0);
+    }
+
+    #[test]
+    fn a_new_curve_carries_on_where_the_old_one_was() {
+        let lowpass = Coeffs::lowpass(FS, 1_000.0, BUTTERWORTH_Q);
+        let mut filter = Biquad::new(Coeffs::highpass(FS, 80.0, BUTTERWORTH_Q));
+        for x in sine(100.0, 0.5, FS, 1_000) {
+            filter.process(x);
+        }
+        // The new curve with everything the filter remembers.
+        let mut expected = Biquad {
+            coeffs: lowpass,
+            ..filter
+        };
+        assert!(filter.z1 != 0.0 && filter.z2 != 0.0);
+        filter.set_coeffs(lowpass);
+        for x in sine(300.0, 0.5, FS, 1_000) {
+            assert_eq!(filter.process(x), expected.process(x));
+        }
     }
 }

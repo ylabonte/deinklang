@@ -86,3 +86,18 @@ impl fmt::Display for Error {
 }
 
 impl std::error::Error for Error {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn errors_reach_the_user_in_the_words_of_the_audio_system() {
+        let error = Error::Backend("PipeWire: connection refused".into());
+        assert_eq!(error.to_string(), "PipeWire: connection refused");
+        assert_eq!(
+            Error::Unsupported.to_string(),
+            "audio is not supported on this platform yet"
+        );
+    }
+}

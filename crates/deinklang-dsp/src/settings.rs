@@ -505,4 +505,30 @@ mod tests {
         assert!(at(0.8).makeup_db > at(0.3).makeup_db);
         assert!(at(0.3).makeup_db >= 0.0);
     }
+
+    #[test]
+    fn every_switch_belongs_to_one_stage() {
+        type Switch = fn(&Switches) -> bool;
+        let switches: [(Stage, Switch); 7] = [
+            (Stage::Highpass, |s| s.highpass),
+            (Stage::Denoise, |s| s.denoise),
+            (Stage::Gate, |s| s.gate),
+            (Stage::Compressor, |s| s.compressor),
+            (Stage::Eq, |s| s.eq),
+            (Stage::DeEsser, |s| s.deesser),
+            (Stage::Limiter, |s| s.limiter),
+        ];
+        assert_eq!(switches.map(|(stage, _)| stage), Stage::ALL);
+
+        for (stage, _) in switches {
+            let mut thrown = Switches::default();
+            thrown.set(stage, false);
+            for (other, on) in switches {
+                assert_eq!(on(&thrown), other != stage, "{stage:?} / {other:?}");
+                assert_eq!(thrown.get(other), other != stage);
+            }
+            thrown.set(stage, true);
+            assert_eq!(thrown, Switches::default());
+        }
+    }
 }

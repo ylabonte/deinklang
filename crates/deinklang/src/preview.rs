@@ -2,9 +2,9 @@
 //! every view, and to render pictures of them for looking at.
 
 use deinklang_dsp::calibration::{self, Hints, Report};
-use deinklang_dsp::{Calibration, Macros, Stage};
+use deinklang_dsp::{Calibration, Macros, Settings, Stage};
 use deinklang_engine::{InputDevice, MeterSnapshot, SAMPLE_RATE};
-use eframe::egui::{Pos2, Vec2, vec2};
+use eframe::egui::{Event, Key, Modifiers, Pos2, Rect, Shape, Vec2, vec2};
 use egui_kittest::Harness;
 use egui_kittest::kittest::Queryable;
 
@@ -102,7 +102,12 @@ fn sized_harness(app: App, render: bool, size: [f32; 2]) -> Harness<'static, App
         .with_step_dt(1.0 / 30.0)
         .with_context_setup(theme::install);
     let builder = if render { builder.wgpu() } else { builder };
-    builder.build_ui_state(|ui, app: &mut App| app.draw(ui), app)
+    // Through the entry point the real window uses.
+    let mut frame = eframe::Frame::_new_kittest();
+    builder.build_ui_state(
+        move |ui, app: &mut App| eframe::App::ui(app, ui, &mut frame),
+        app,
+    )
 }
 
 fn report(hints: Hints) -> Report {
@@ -246,6 +251,27 @@ fn drag(harness: &mut Harness<'_, App>, from: Pos2, by: Vec2) {
     }
     harness.drop_at(from + by);
     settle(harness);
+}
+
+/// The texts on display with their places, also those that are only painted
+/// and that a search by label does not find.
+fn painted(harness: &Harness<'_, App>) -> Vec<(String, Rect)> {
+    harness
+        .output()
+        .shapes
+        .iter()
+        .filter_map(|clipped| match &clipped.shape {
+            Shape::Text(text) => Some((text.galley.text().to_owned(), text.visual_bounding_rect())),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Where a text containing `part` is on display.
+fn find_painted(harness: &Harness<'_, App>, part: &str) -> Option<Rect> {
+    painted(harness)
+        .into_iter()
+        .find_map(|(text, rect)| text.contains(part).then_some(rect))
 }
 
 fn started() -> Harness<'static, App> {
@@ -678,4 +704,238 @@ fn changes_are_on_disk_when_the_window_has_closed() {
     assert!(!saved.stages.limiter);
     assert_eq!(saved, harness.state().config);
     std::fs::remove_file(&path).unwrap();
+}
+
+#[test]
+fn shift_turns_a_control_in_fine_steps() {
+    type Value = fn(&Config) -> f32;
+    // The same movement with and without the key.
+    let turned = |label: &str, by: Vec2, modifiers: Modifiers, value: Value| {
+        let mut harness = started();
+        if label.contains(' ') {
+            harness.get_by_label("Experte").click();
+            settle(&mut harness);
+        }
+        let before = value(&harness.state().config);
+        let center = harness.get_by_label(label).rect().center();
+        harness.event(Event::ModifiersChanged(modifiers));
+        drag(&mut harness, center, by);
+        value(&harness.state().config) - before
+    };
+    let controls: [(&str, Vec2, Value); 2] = [
+        ("Rauschen", vec2(0.0, -40.0), |c| c.macros.denoise),
+        ("Pegel Ausgang", vec2(-20.0, 0.0), |c| {
+            c.settings.output_gain_db
+        }),
+    ];
+    for (label, by, value) in controls {
+        let coarse = turned(label, by, Modifiers::NONE, value);
+        let fine = turned(label, by, Modifiers::SHIFT, value);
+        assert!(coarse.abs() > 0.1, "{label}: {coarse}");
+        assert!((fine / coarse - 0.2).abs() < 0.01, "{label}: {fine}");
+    }
+}
+
+#[test]
+fn moving_across_a_control_leaves_it_alone() {
+    let mut harness = started();
+    let before = harness.state().config.clone();
+    let center = harness.get_by_label("Rauschen").rect().center();
+    drag(&mut harness, center, vec2(40.0, 0.0));
+    assert_eq!(harness.state().config, before);
+
+    harness.get_by_label("Experte").click();
+    settle(&mut harness);
+    // Values that do not survive a trip to a place on the track and back
+    // exactly, and one from a file that is beyond the end of the track.
+    type Set = fn(&mut Settings);
+    let cases: [(&str, Set); 3] = [
+        ("Hochpass Frequenz", |s| s.highpass.freq_hz = 87.3),
+        ("Pegel Ausgang", |s| s.output_gain_db = 3.3),
+        ("Pegel Ausgang", |s| s.output_gain_db = 25.0),
+    ];
+    for (label, set) in cases {
+        set(&mut harness.state_mut().config.settings);
+        settle(&mut harness);
+        let before = harness.state().config.clone();
+        let center = harness.get_by_label(label).rect().center();
+        drag(&mut harness, center, vec2(0.0, 8.0));
+        assert_eq!(harness.state().config, before, "{label}");
+        // The pointer does reach it: along the track it moves.
+        drag(&mut harness, center, vec2(-15.0, 0.0));
+        assert_ne!(harness.state().config, before, "{label}");
+    }
+}
+
+#[test]
+fn a_frequency_moves_in_ratios_and_resets_on_double_click() {
+    let mut harness = started();
+    harness.get_by_label("Experte").click();
+    settle(&mut harness);
+    let hz = |harness: &Harness<'_, App>| harness.state().config.settings.highpass.freq_hz;
+    let default = hz(&harness);
+    let center = harness.get_by_label("Hochpass Frequenz").rect().center();
+
+    // Twice the same way multiplies by the same factor twice.
+    drag(&mut harness, center, vec2(12.0, 0.0));
+    let once = hz(&harness);
+    drag(&mut harness, center, vec2(12.0, 0.0));
+    let twice = hz(&harness);
+    assert!(once > default * 1.05, "{default} -> {once}");
+    assert!(
+        ((twice / once) / (once / default) - 1.0).abs() < 1e-3,
+        "{default} -> {once} -> {twice}"
+    );
+
+    harness.get_by_label("Hochpass Frequenz").click();
+    harness.step();
+    harness.get_by_label("Hochpass Frequenz").click();
+    settle(&mut harness);
+    assert_eq!(hz(&harness), default);
+}
+
+#[test]
+fn the_status_says_when_the_microphone_is_not_there_yet() {
+    let mut harness = harness(App::preview(Config::default(), Status::Connecting), false);
+    settle(&mut harness);
+    assert_eq!(harness.state().status(), Status::Connecting);
+    assert!(find_painted(&harness, "Verbinde").is_some());
+    // Waiting is not a failure.
+    assert!(find_painted(&harness, "Kein Ton").is_none());
+
+    harness.state().script().state = deinklang_service::proto::AudioState::Running;
+    settle(&mut harness);
+    assert!(find_painted(&harness, "Verbinde").is_none());
+    assert!(find_painted(&harness, "Aktiv · 22,5 ms").is_some());
+}
+
+#[test]
+fn a_message_about_saving_can_be_put_away_and_comes_back() {
+    const MESSAGE: &str = "Einstellungen konnten nicht gespeichert werden";
+    // A file where the directory should be.
+    let blocker = std::env::temp_dir().join(format!(
+        "{}-blocker-{}",
+        deinklang_engine::identity::ID,
+        std::process::id()
+    ));
+    std::fs::write(&blocker, "").unwrap();
+    let path = blocker.join("config.toml");
+    let mut harness = harness(
+        App::preview_with_file(Config::default(), path.clone()),
+        false,
+    );
+    settle(&mut harness);
+    // Every change is written after a moment; two seconds are plenty.
+    let change = |harness: &mut Harness<'_, App>| {
+        harness.get_by_label("Stufe Limiter").click();
+        for _ in 0..60 {
+            harness.step();
+        }
+    };
+    assert!(find_painted(&harness, MESSAGE).is_none());
+    change(&mut harness);
+    let banner = find_painted(&harness, MESSAGE).unwrap();
+    // Opening the microphone again would not help.
+    assert!(harness.query_by_label("Neu verbinden").is_none());
+
+    // A click puts it away ...
+    harness.drag_at(banner.left_center() + vec2(5.0, 0.0));
+    harness.drop_at(banner.left_center() + vec2(5.0, 0.0));
+    settle(&mut harness);
+    assert!(find_painted(&harness, MESSAGE).is_none());
+    // ... until the next change is lost as well.
+    change(&mut harness);
+    assert!(find_painted(&harness, MESSAGE).is_some());
+
+    // Once saving works, it goes by itself.
+    std::fs::remove_file(&blocker).unwrap();
+    change(&mut harness);
+    assert!(find_painted(&harness, MESSAGE).is_none());
+    assert_eq!(Config::load(&path).unwrap(), harness.state().config);
+    drop(harness);
+    std::fs::remove_dir_all(&blocker).unwrap();
+}
+
+#[test]
+fn the_curve_names_its_bands_only_while_the_equaliser_runs() {
+    let mut harness = started();
+    let named = |harness: &Harness<'_, App>, name: &str| {
+        painted(harness)
+            .iter()
+            .filter(|(text, _)| text == name)
+            .count()
+    };
+    // Once on the curve and once on the control.
+    for band in ["Wärme", "Präsenz", "Luft"] {
+        assert_eq!(named(&harness, band), 2, "{band}");
+    }
+    harness.get_by_label("Stufe Klang").click();
+    settle(&mut harness);
+    for band in ["Wärme", "Präsenz", "Luft"] {
+        assert_eq!(named(&harness, band), 1, "{band}");
+    }
+}
+
+#[test]
+fn escape_closes_the_calibration() {
+    let mut harness = started();
+    // The microphone delivers a quarter of a second.
+    let listen = |harness: &mut Harness<'_, App>| {
+        harness.state().script().input = vec![0.001; SAMPLE_RATE as usize / 4];
+        settle(harness);
+    };
+    let measurement = |harness: &Harness<'_, App>| {
+        let wizard = harness.state().wizard.as_ref().unwrap();
+        (wizard.phase().clone(), wizard.progress())
+    };
+    harness.get_by_label("Einmessen").click();
+    settle(&mut harness);
+    harness.get_by_label("Messung starten").click();
+    settle(&mut harness);
+    listen(&mut harness);
+    let (phase, progress) = measurement(&harness);
+    assert_eq!(phase, Phase::Silence);
+    assert!(progress > 0.0);
+
+    harness.key_press(Key::Escape);
+    settle(&mut harness);
+    assert!(harness.state().wizard.is_none());
+
+    // The measurement ended with it: opened again, the assistant waits.
+    harness.get_by_label("Einmessen").click();
+    settle(&mut harness);
+    listen(&mut harness);
+    assert_eq!(measurement(&harness), (Phase::Intro, 0.0));
+}
+
+#[test]
+fn a_recording_that_was_too_short_says_so_and_can_be_repeated() {
+    let mut app = speaking(Config::default());
+    let mut wizard = Wizard::new();
+    wizard.finish_with(Err(calibration::Error::TooShort));
+    app.wizard = Some(wizard);
+    let mut harness = harness(app, false);
+    settle(&mut harness);
+    assert!(harness.query_by_label_contains("zu kurz").is_some());
+    // Not the advice for a microphone that hears nobody.
+    assert!(harness.query_by_label_contains("keine Stimme").is_none());
+
+    harness.get_by_label("Wiederholen").click();
+    settle(&mut harness);
+    assert_eq!(
+        harness.state().wizard.as_ref().map(|w| w.phase().clone()),
+        Some(Phase::Silence)
+    );
+}
+
+#[test]
+fn a_late_report_does_not_open_a_closed_calibration() {
+    let mut harness = started();
+    let app = harness.state_mut();
+    app.wizard = Some(Wizard::new());
+    // Both before the window gets to read what the start had to report.
+    app.start_calibration();
+    app.close_calibration();
+    settle(&mut harness);
+    assert!(harness.state().wizard.is_none());
 }

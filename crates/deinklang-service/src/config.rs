@@ -153,9 +153,7 @@ mod tests {
 
     fn temporary_file(name: &str) -> PathBuf {
         let id = deinklang_engine::identity::ID;
-        let dir = std::env::temp_dir().join(format!("{id}-test-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        dir.join(name)
+        std::env::temp_dir().join(format!("{id}-test-{}-{name}", std::process::id()))
     }
 
     #[test]
@@ -175,6 +173,10 @@ mod tests {
             let error = Config::parse(text).unwrap_err();
             assert!(error.starts_with(key), "{text:?} gave {error:?}");
         }
+        // Also in keys the program does not know, down to the place in a list.
+        let error = Config::parse("[future]\nbands = [1.0, 2.0, nan]").unwrap_err();
+        assert!(error.starts_with("future.bands[2] "), "{error:?}");
+        assert!(Config::parse("[future]\nbands = [1.0, 2.0]").is_ok());
         // Ordinary numbers pass, whole ones included.
         let config = Config::parse("[settings]\ninput_gain_db = 6").unwrap();
         assert_eq!(config.settings.input_gain_db, 6.0);
@@ -338,5 +340,32 @@ mod tests {
         assert_eq!(config.effective_settings().compressor.ratio, 8.0);
         config.set_expert(false);
         assert_eq!(config.effective_settings().input_gain_db, 14.0);
+    }
+
+    #[test]
+    fn the_file_is_named_in_the_directory_of_the_program() {
+        let directory = paths::config_dir();
+        assert_eq!(
+            Config::path(),
+            directory.map(|directory| directory.join("config.toml"))
+        );
+    }
+
+    #[test]
+    fn a_place_that_cannot_hold_the_file_is_an_error_that_names_it() {
+        // A directory where the file should be.
+        let path = temporary_file("in-the-way").join("config.toml");
+        std::fs::create_dir_all(&path).unwrap();
+        // Unlike a file that is missing, one that cannot be read must not
+        // pass for the defaults: they would be written over it.
+        let error = Config::load(&path).unwrap_err();
+        assert!(error.starts_with(path.to_str().unwrap()), "{error:?}");
+        let error = Config::default().save(&path).unwrap_err();
+        assert!(error.starts_with(path.to_str().unwrap()), "{error:?}");
+        assert!(path.is_dir());
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+
+        // No file name at all.
+        assert!(Config::default().save(Path::new("")).is_err());
     }
 }

@@ -145,10 +145,6 @@ impl VoiceChain {
         }
     }
 
-    pub fn sample_rate(&self) -> f32 {
-        self.sample_rate
-    }
-
     pub fn settings(&self) -> &Settings {
         &self.settings
     }
@@ -703,5 +699,40 @@ mod tests {
         let input = sine(300.0, 0.1, 44_100.0, 44_100);
         let output = run(&mut chain, &input, 256);
         assert!(rms(&output[22_050..]) > 0.01);
+    }
+
+    #[test]
+    fn new_parameters_apply_at_other_sample_rates_too() {
+        const RATE: f32 = 44_100.0;
+        let mut settings = transparent();
+        let mut chain = VoiceChain::new(RATE, &settings);
+        let input = sine(300.0, 0.1, RATE, 44_100);
+        let before = run(&mut chain, &input, 256);
+
+        // Asking for the noise suppression, which this rate does not have,
+        // costs nothing; everything else follows.
+        settings.denoise.enabled = true;
+        settings.output_gain_db = 6.0;
+        chain.set_settings(&settings);
+        assert_eq!(chain.latency_samples(), 0);
+        let after = run(&mut chain, &input, 256);
+        let gain = lin_to_db(rms(&after[22_050..]) / rms(&before[22_050..]));
+        assert!((gain - 6.0).abs() < 0.05, "{gain} dB");
+    }
+
+    #[test]
+    fn an_empty_block_is_no_block() {
+        let settings = tone_friendly();
+        let mut chain = VoiceChain::new(FS, &settings);
+        // Not a number would come out of averaging over nothing.
+        assert_eq!(chain.process(&[], &mut []), Meters::default());
+        let input = sine(300.0, 0.1, FS, 4_800);
+        let mut output = run(&mut chain, &input[..2_400], 480);
+        chain.process(&[], &mut []);
+        output.extend(run(&mut chain, &input[2_400..], 480));
+        assert_eq!(
+            output,
+            run(&mut VoiceChain::new(FS, &settings), &input, 480)
+        );
     }
 }

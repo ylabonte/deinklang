@@ -214,6 +214,11 @@ mod tests {
         let silence = room(-65.0, 96_000);
         assert_eq!(analyze(FS, &silence, &silence), Err(Error::NoSpeech));
         assert_eq!(analyze(FS, &silence[..100], &silence), Err(Error::TooShort));
+        // Too short to tell is not the same as nobody speaking.
+        // Three frames, one or none.
+        for len in [2_880, 960, 100] {
+            assert_eq!(analyze(FS, &silence, &silence[..len]), Err(Error::TooShort));
+        }
     }
 
     #[test]
@@ -233,5 +238,14 @@ mod tests {
         assert!(report.hints.clipping && !report.hints.too_quiet);
         // The gain stays within what software should correct.
         assert!(report.calibration.input_gain_db >= INPUT_GAIN_RANGE_DB.0);
+    }
+
+    #[test]
+    fn errors_say_what_is_wrong_with_the_recording() {
+        assert_eq!(Error::TooShort.to_string(), "recording too short");
+        assert_eq!(
+            Error::NoSpeech.to_string(),
+            "no speech found in the recording"
+        );
     }
 }
