@@ -71,10 +71,12 @@ updates:
       day: monday
       time: "06:00"
       timezone: Europe/Berlin
-    # Shorter than for the crates. A fix for a vulnerability in an action
-    # can only come this way (see the top of the file), and an action is
-    # pinned by commit and its update reviewed, so a bad release does not
-    # run here just because it exists.
+    # Shorter than for the crates: a fix for a vulnerability in an action
+    # can only come this way (see the top of the file). The checks of
+    # Dependabot's pull request run the new version before anyone has
+    # looked at it, but with a token that may only read, without secrets,
+    # and with caches that main does not use. It gets to main only after
+    # review.
     cooldown:
       default-days: 2
     groups:
