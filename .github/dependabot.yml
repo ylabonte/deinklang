@@ -3,6 +3,9 @@
 # every other change. Fixes for known vulnerabilities do not wait for the
 # weekly run or for the cooldown: those are Dependabot's security updates,
 # switched on in the repository's settings.
+#
+# Out of its reach, and moved by hand: the version of cargo-llvm-cov named
+# in .github/workflows/ci.yml, and llvm-mingw for ci/build-windows.sh.
 version: 2
 
 updates:
@@ -19,11 +22,19 @@ updates:
       default-days: 7
       semver-major-days: 14
     open-pull-requests-limit: 8
+    ignore:
+      # winit is listed in crates/deinklang/Cargo.toml only to switch on
+      # the default features of the winit that eframe uses, so it has to
+      # stay on eframe's version and moves by hand together with eframe.
+      # deny.toml refuses a second winit, which is what a step on its own
+      # would bring.
+      - dependency-name: winit
+        update-types: ["version-update:semver-minor", "version-update:semver-major"]
     groups:
       # Crates that are released together and only work together go in
       # one pull request each. The first group that matches takes a crate.
-      window:
-        patterns: ["eframe", "egui", "egui*", "epaint*", "emath", "ecolor"]
+      egui:
+        patterns: ["eframe", "egui*", "epaint*", "emath", "ecolor"]
       windows:
         patterns: ["windows", "windows-*"]
       pipewire:

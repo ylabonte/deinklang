@@ -255,7 +255,8 @@ to date: how many tests passed and failed on Linux, by test program, and
 the share of lines, functions and regions the tests run, before and now;
 the same by crate; and the files with lines that are not run or whose
 share changed. The Windows tests have their summary on the page of the
-run, and pull requests from forks get all of it there only.
+run, and pull requests from forks and from Dependabot get all of it there
+only.
 
 What the numbers are a share of: the code that is compiled on Linux, the
 unit tests inside the source files included; code that exists only on
@@ -284,8 +285,9 @@ is not tested automatically.
 
 Dependencies are kept up to date by Dependabot (`.github/dependabot.yml`):
 once a week it proposes newer crates, actions and the Rust toolchain as
-pull requests, each release only after it has been out for a week. Fixes
-for known vulnerabilities come at once.
+pull requests, a new version only after it has been out for a week (what
+that version pulls in can be newer). Fixes for known vulnerabilities come
+at once.
 
 ## Good to know
 
