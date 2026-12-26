@@ -5,6 +5,7 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use deinklang_dsp::VoiceChain;
+use deinklang_dsp::chain::sample_rate_list;
 use deinklang_engine::SAMPLE_RATE;
 use deinklang_engine::identity::VIRTUAL_MIC_NAME;
 use deinklang_service::audio::System;
@@ -91,16 +92,19 @@ pub fn headless(config: &Config, seconds: Option<u64>) -> Result<(), String> {
 }
 
 /// Runs a recording through the chain, for comparing settings on the same
-/// material.
+/// material. The chain runs at the rate of the recording, and the result
+/// has that rate too.
 pub fn process(config: &Config, input: &Path, output: &Path) -> Result<(), String> {
     let mut reader =
         hound::WavReader::open(input).map_err(|e| format!("{}: {e}", input.display()))?;
     let spec = reader.spec();
-    if spec.sample_rate != SAMPLE_RATE {
+    let rate = spec.sample_rate as f32;
+    if !deinklang_dsp::supports(rate) {
         return Err(format!(
-            "{}: the recording has {} Hz, but {SAMPLE_RATE} Hz is needed",
+            "{}: the recording has {} Hz, but the chain works at {} Hz",
             input.display(),
-            spec.sample_rate
+            spec.sample_rate,
+            sample_rate_list()
         ));
     }
     let samples: Vec<f32> = match spec.sample_format {
@@ -121,7 +125,7 @@ pub fn process(config: &Config, input: &Path, output: &Path) -> Result<(), Strin
         .map(|frame| frame.iter().sum::<f32>() / channels as f32)
         .collect();
 
-    let mut chain = VoiceChain::new(SAMPLE_RATE as f32, &config.effective_settings());
+    let mut chain = VoiceChain::new(rate, &config.effective_settings());
     // Feed silence at the end and cut the start, so that the result lines up
     // with the original.
     let latency = chain.latency_samples();
@@ -133,7 +137,7 @@ pub fn process(config: &Config, input: &Path, output: &Path) -> Result<(), Strin
         output,
         hound::WavSpec {
             channels: 1,
-            sample_rate: SAMPLE_RATE,
+            sample_rate: spec.sample_rate,
             bits_per_sample: 32,
             sample_format: hound::SampleFormat::Float,
         },

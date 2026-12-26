@@ -95,6 +95,44 @@ fn a_running_stream_does_not_allocate() {
     .unwrap();
 }
 
+/// At another rate than 48 kHz the noise suppression converts the rate
+/// there and back, with filters and a queue of its own. All of that is
+/// allocated with the stream as well: from 16 kHz, where a sample in makes
+/// three for the network, to 192 kHz, where four make one.
+#[test]
+fn a_running_stream_at_another_rate_does_not_allocate() {
+    for rate in [16_000.0_f32, 44_100.0, 192_000.0] {
+        std::thread::spawn(move || {
+            let block = Block::in_memory(&chain(true));
+            let mut core = Core::new(Some(block));
+            let frames = rate as u32 / 100;
+            core.lock(&Format { rate, ..STEREO_48K }, frames, 1)
+                .unwrap();
+            let mut buffer = vec![0.0_f32; frames as usize * 2];
+
+            // The first block warms the thread up; that may allocate, once.
+            allocations_while_processing(&mut core, &mut buffer, 1);
+            assert_eq!(
+                allocations_while_processing(&mut core, &mut buffer, 500),
+                0,
+                "{rate} Hz"
+            );
+            assert_eq!(block.status().state, deinklang_windows::State::Chain);
+
+            // Switching the noise suppression off and on again, in blocks
+            // that line up with nothing.
+            let mut odd = vec![0.0_f32; 333 * 2];
+            block.write_control(&chain(false));
+            assert_eq!(allocations_while_processing(&mut core, &mut odd, 200), 0);
+            block.write_control(&chain(true));
+            assert_eq!(allocations_while_processing(&mut core, &mut odd, 200), 0);
+            assert_eq!(block.status().state, deinklang_windows::State::Chain);
+        })
+        .join()
+        .unwrap();
+    }
+}
+
 #[test]
 fn switching_the_noise_suppression_on_in_a_running_stream_does_not_allocate() {
     std::thread::spawn(|| {
@@ -120,6 +158,55 @@ fn switching_the_noise_suppression_on_in_a_running_stream_does_not_allocate() {
     })
     .join()
     .unwrap();
+}
+
+/// The same at other rates, each on a thread of its own that has never
+/// run the noise suppression. A stream that starts with it on would hide
+/// a missing warm-up in its first block, where allocating is allowed;
+/// this one first meets the network many blocks later.
+#[test]
+fn switching_the_noise_suppression_on_at_another_rate_does_not_allocate() {
+    for rate in [8_000.0_f32, 44_100.0, 96_000.0] {
+        std::thread::spawn(move || {
+            let mut control = chain(false);
+            control.mode = Mode::Probe;
+            let block = Block::in_memory(&control);
+            let mut core = Core::new(Some(block));
+            let frames = rate as u32 / 100;
+            core.lock(&Format { rate, ..STEREO_48K }, frames, 1)
+                .unwrap();
+            let mut buffer = vec![0.0_f32; frames as usize * 2];
+            allocations_while_processing(&mut core, &mut buffer, 1);
+            assert_eq!(
+                allocations_while_processing(&mut core, &mut buffer, 50),
+                0,
+                "{rate} Hz"
+            );
+
+            let mut odd = vec![0.0_f32; 333 * 2];
+            block.write_control(&chain(false));
+            assert_eq!(
+                allocations_while_processing(&mut core, &mut odd, 50),
+                0,
+                "{rate} Hz"
+            );
+            block.write_control(&chain(true));
+            assert_eq!(
+                allocations_while_processing(&mut core, &mut odd, 200),
+                0,
+                "{rate} Hz"
+            );
+            assert_eq!(block.status().state, deinklang_windows::State::Chain);
+            block.write_control(&chain(false));
+            assert_eq!(
+                allocations_while_processing(&mut core, &mut odd, 200),
+                0,
+                "{rate} Hz"
+            );
+        })
+        .join()
+        .unwrap();
+    }
 }
 
 #[test]
@@ -150,7 +237,7 @@ fn without_the_warm_up_the_first_frame_would_allocate() {
     // ever stops being true, the warm-up can go.
     std::thread::spawn(|| {
         use deinklang_dsp::denoise::{DenoiseSettings, Denoiser};
-        let mut denoiser = Denoiser::new(&DenoiseSettings::default());
+        let mut denoiser = Denoiser::new(48_000.0, &DenoiseSettings::default()).unwrap();
         let before = ALLOCATIONS.get();
         for _ in 0..479 {
             denoiser.process(0.1);

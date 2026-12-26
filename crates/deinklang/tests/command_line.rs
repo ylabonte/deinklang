@@ -146,7 +146,15 @@ const MONO: WavSpec = WavSpec {
 };
 
 fn write_wav(path: &Path, samples: &[f32]) {
-    let mut writer = WavWriter::create(path, MONO).unwrap();
+    write_wav_at(RATE, path, samples);
+}
+
+fn write_wav_at(sample_rate: u32, path: &Path, samples: &[f32]) {
+    let spec = WavSpec {
+        sample_rate,
+        ..MONO
+    };
+    let mut writer = WavWriter::create(path, spec).unwrap();
     for &sample in samples {
         writer.write_sample(sample).unwrap();
     }
@@ -155,8 +163,17 @@ fn write_wav(path: &Path, samples: &[f32]) {
 
 /// Reads a result, which is always in the same format.
 fn read_wav(path: &Path) -> Vec<f32> {
+    read_wav_at(RATE, path)
+}
+
+/// Reads a result that has to have the rate of its recording.
+fn read_wav_at(sample_rate: u32, path: &Path) -> Vec<f32> {
     let reader = WavReader::open(path).unwrap();
-    assert_eq!(reader.spec(), MONO);
+    let spec = WavSpec {
+        sample_rate,
+        ..MONO
+    };
+    assert_eq!(reader.spec(), spec);
     reader.into_samples().map(Result::unwrap).collect()
 }
 
@@ -426,22 +443,170 @@ fn an_empty_recording_gives_an_empty_result() {
     assert_eq!(sandbox.process(&[], &[]), []);
 }
 
+/// The rates a recording can have besides 48 kHz.
+const OTHER_RATES: [u32; 12] = [
+    8_000, 11_025, 12_000, 16_000, 22_050, 24_000, 32_000, 44_100, 88_200, 96_000, 176_400, 192_000,
+];
+
 #[test]
-fn a_recording_at_another_rate_is_refused() {
+fn a_recording_at_another_rate_comes_back_at_that_rate_and_lines_up() {
     let sandbox = Sandbox::new();
-    let spec = WavSpec {
-        sample_rate: 44_100,
-        ..MONO
-    };
-    WavWriter::create(sandbox.path("in.wav"), spec)
-        .unwrap()
-        .finalize()
-        .unwrap();
-    assert_eq!(
-        failed(&sandbox.run(&["process", "in.wav", "out.wav"])),
-        "in.wav: the recording has 44100 Hz, but 48000 Hz is needed\n"
+    // As in `the_result_lines_up_with_the_original`: the two stages that
+    // delay the signal, set so that they do nothing else. The delay is
+    // another number of samples at every rate.
+    let delaying = NOTHING_ON
+        .replace(
+            "denoise.enabled = false",
+            "denoise = { enabled = true, reduction_db = 0.0 }",
+        )
+        .replace("limiter.enabled = false", "limiter.enabled = true");
+    sandbox.write("delaying.toml", &delaying);
+    sandbox.write("plain.toml", NOTHING_ON);
+
+    for rate in OTHER_RATES {
+        // Half a second of silence with a tone in the middle and another
+        // one up to the very end.
+        let twentieth = rate as usize / 20;
+        let tone: Vec<f32> = (0..twentieth)
+            .map(|n| 0.3 * (TAU * 440.0 * n as f32 / rate as f32).sin())
+            .collect();
+        let mut input = vec![0.0; 10 * twentieth];
+        input[4 * twentieth..5 * twentieth].copy_from_slice(&tone);
+        input[9 * twentieth..].copy_from_slice(&tone);
+        let process = |config: &str| {
+            write_wav_at(rate, &sandbox.path("in.wav"), &input);
+            succeeded(&sandbox.run(&["--config", config, "process", "in.wav", "out.wav"]));
+            read_wav_at(rate, &sandbox.path("out.wav"))
+        };
+        let plain = process("plain.toml");
+        let delayed = process("delaying.toml");
+
+        let start = |samples: &[f32]| samples.iter().position(|&x| x != 0.0);
+        assert_eq!(plain.len(), input.len(), "{rate} Hz");
+        assert_eq!(start(&plain), start(&input), "{rate} Hz");
+        assert_eq!(delayed.len(), input.len(), "{rate} Hz");
+        let difference = largest_difference(&delayed, &plain);
+        assert!(difference < 1e-4, "{rate} Hz: {difference}");
+        assert_close(peak(&delayed[input.len() - twentieth / 2..]), 0.3, 0.01);
+    }
+}
+
+/// A filter is where the rate of the chain shows: the low cut takes 3 dB
+/// off a tone at the frequency it is set to, and that is another number of
+/// samples to a cycle at every rate.
+#[test]
+fn the_chain_runs_at_the_rate_of_the_recording() {
+    let sandbox = Sandbox::new();
+    let low_cut = NOTHING_ON.replace(
+        "highpass.enabled = false",
+        "highpass = { enabled = true, freq_hz = 440.0 }",
     );
-    assert!(!sandbox.path("out.wav").exists());
+    sandbox.write("low-cut.toml", &low_cut);
+    for rate in OTHER_RATES {
+        let input: Vec<f32> = (0..rate as usize)
+            .map(|n| 0.3 * (TAU * 440.0 * n as f32 / rate as f32).sin())
+            .collect();
+        write_wav_at(rate, &sandbox.path("in.wav"), &input);
+        succeeded(&sandbox.run(&["--config", "low-cut.toml", "process", "in.wav", "out.wav"]));
+        let output = read_wav_at(rate, &sandbox.path("out.wav"));
+        let gain = gain_db(&input, &output);
+        assert!((gain + 3.0).abs() < 0.2, "{rate} Hz: {gain} dB");
+    }
+}
+
+/// With the noise suppression at work, which converts the rate on its way
+/// to the network and back: what it lets through is still in step with the
+/// original.
+#[test]
+fn what_the_noise_suppression_lets_through_at_another_rate_is_in_step() {
+    let sandbox = Sandbox::new();
+    // Nothing but the noise suppression, without a limit to what it may
+    // take out, so that the result is what came back from the network.
+    let suppressing = NOTHING_ON.replace(
+        "denoise.enabled = false",
+        "denoise = { enabled = true, reduction_db = 40.0 }",
+    );
+    sandbox.write("suppressing.toml", &suppressing);
+    sandbox.write("plain.toml", NOTHING_ON);
+
+    for rate in OTHER_RATES {
+        // A hiss as loud as speech, which the network takes for an "s"
+        // and lets pass. No two moments of it are alike, so it shows
+        // every sample of a shift.
+        let len = rate as usize;
+        let input = hiss(0.2, len);
+        let process = |config: &str| {
+            write_wav_at(rate, &sandbox.path("in.wav"), &input);
+            succeeded(&sandbox.run(&["--config", config, "process", "in.wav", "out.wav"]));
+            read_wav_at(rate, &sandbox.path("out.wav"))
+        };
+        let plain = process("plain.toml");
+        let cleaned = process("suppressing.toml");
+        assert_eq!(cleaned.len(), input.len(), "{rate} Hz");
+
+        // The second half, where the network has settled: shifted against
+        // the unprocessed result by `shift` samples, how alike are they?
+        let alike = |shift: isize| -> f64 {
+            (len / 2..len - 8)
+                .map(|n| f64::from(cleaned[n]) * f64::from(plain[(n as isize + shift) as usize]))
+                .sum()
+        };
+        let best = (-8..=8)
+            .max_by(|&a, &b| alike(a).total_cmp(&alike(b)))
+            .unwrap();
+        assert_eq!(best, 0, "{rate} Hz");
+        // No fraction of a sample either: it falls off alike to both sides.
+        let lopsided = (alike(1) - alike(-1)) / alike(0);
+        assert!(lopsided.abs() < 0.05, "{rate} Hz: {lopsided}");
+    }
+}
+
+#[test]
+fn the_noise_of_a_fan_is_turned_down_at_another_rate_too() {
+    let sandbox = Sandbox::new();
+    for rate in [16_000, 44_100, 96_000] {
+        // The fan of `the_noise_of_a_fan_is_turned_down`, as low at this
+        // rate as there.
+        let weight = 0.05 * RATE as f32 / rate as f32;
+        let mut lows = [0.0; 2];
+        let input: Vec<f32> = hiss(0.1 * (rate as f32 / RATE as f32).sqrt(), 2 * rate as usize)
+            .into_iter()
+            .map(|x| {
+                lows[0] += weight * (x - lows[0]);
+                lows[1] += weight * (lows[0] - lows[1]);
+                lows[1]
+            })
+            .collect();
+        write_wav_at(rate, &sandbox.path("in.wav"), &input);
+        succeeded(&sandbox.run(&["process", "in.wav", "out.wav"]));
+        let output = read_wav_at(rate, &sandbox.path("out.wav"));
+        let everything = gain_db(&input, &output);
+        assert!(everything < -8.0, "{rate} Hz: {everything} dB");
+    }
+}
+
+#[test]
+fn a_recording_at_a_rate_the_chain_does_not_work_at_is_refused() {
+    let sandbox = Sandbox::new();
+    for rate in [4_000, 44_101, 50_000, 384_000] {
+        let spec = WavSpec {
+            sample_rate: rate,
+            ..MONO
+        };
+        WavWriter::create(sandbox.path("in.wav"), spec)
+            .unwrap()
+            .finalize()
+            .unwrap();
+        assert_eq!(
+            failed(&sandbox.run(&["process", "in.wav", "out.wav"])),
+            format!(
+                "in.wav: the recording has {rate} Hz, but the chain works at 8000, 11025, \
+                 12000, 16000, 22050, 24000, 32000, 44100, 48000, 88200, 96000, 176400 or \
+                 192000 Hz\n"
+            )
+        );
+        assert!(!sandbox.path("out.wav").exists());
+    }
 }
 
 #[test]

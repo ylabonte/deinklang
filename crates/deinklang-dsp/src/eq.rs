@@ -27,6 +27,8 @@ impl Default for HighpassSettings {
 }
 
 impl HighpassSettings {
+    /// A low cut set to half the sample rate or more does nothing (see
+    /// [`crate::biquad::in_band`]).
     pub fn coeffs(&self, sample_rate: f32) -> [Coeffs; 2] {
         if self.enabled {
             BUTTERWORTH_4_Q.map(|q| Coeffs::highpass(sample_rate, self.freq_hz, q))
@@ -87,7 +89,10 @@ impl Default for EqSettings {
 }
 
 impl EqSettings {
-    /// Coefficients in the order mud, warmth, presence, air.
+    /// Coefficients in the order mud, warmth, presence, air. A band set to
+    /// half the sample rate or more does nothing (see
+    /// [`crate::biquad::in_band`]): at 16 kHz and below that is "air" as
+    /// it comes.
     pub fn coeffs(&self, sample_rate: f32) -> [Coeffs; 4] {
         if !self.enabled {
             return [Coeffs::IDENTITY; 4];
@@ -108,7 +113,10 @@ impl EqSettings {
 }
 
 /// Gain of low cut and equaliser together at one frequency, in dB. This is
-/// the curve shown in the user interface.
+/// the curve shown in the user interface. It is what the filters do at this
+/// sample rate, so a band that has no room in it shows as flat. (Above half
+/// the sample rate there is no signal; asked for a frequency there, this
+/// answers for the one it would be taken for.)
 pub fn response_db(
     highpass: &HighpassSettings,
     eq: &EqSettings,
@@ -260,5 +268,155 @@ mod tests {
         settings.presence.gain_db = 6.0;
         settings.enabled = false;
         assert!(settings.coeffs(FS).iter().all(|c| *c == Coeffs::IDENTITY));
+    }
+
+    #[test]
+    fn each_band_works_where_its_name_says() {
+        let highpass = HighpassSettings {
+            enabled: false,
+            ..HighpassSettings::default()
+        };
+        let gain = |eq: &EqSettings, freq: f32| response_db(&highpass, eq, FS, freq);
+
+        // The two shelves: everything on one side of them, nothing on the
+        // other.
+        let mut eq = EqSettings::default();
+        eq.air.gain_db = 6.0;
+        assert!((gain(&eq, 20_000.0) - 6.0).abs() < 0.1);
+        assert!(gain(&eq, 200.0).abs() < 0.1);
+        let mut eq = EqSettings::default();
+        eq.warmth.gain_db = 4.0;
+        assert!((gain(&eq, 30.0) - 4.0).abs() < 0.1);
+        assert!(gain(&eq, 5_000.0).abs() < 0.1);
+
+        // The two bells: around their frequency, nothing far from it.
+        let mut eq = EqSettings::default();
+        eq.mud.gain_db = -5.0;
+        assert!((gain(&eq, 300.0) + 5.0).abs() < 0.1);
+        assert!(gain(&eq, 30.0).abs() < 0.2 && gain(&eq, 10_000.0).abs() < 0.1);
+        let mut eq = EqSettings::default();
+        eq.presence.gain_db = 5.0;
+        assert!((gain(&eq, 3_600.0) - 5.0).abs() < 0.1);
+        assert!(gain(&eq, 100.0).abs() < 0.1 && gain(&eq, 22_000.0).abs() < 0.2);
+    }
+
+    /// Every band and the low cut as far from neutral as the Windows
+    /// effect lets settings get, at frequencies from far below to far
+    /// above what a low sample rate holds.
+    fn extreme_settings() -> Vec<(HighpassSettings, EqSettings)> {
+        let mut all = Vec::new();
+        for freq_hz in [20.0, 3_900.0, 3_999.9, 4_000.0, 7_999.0, 8_000.0, 20_000.0] {
+            for (gain_db, q) in [(24.0, 10.0), (-24.0, 0.1), (24.0, 0.1), (-24.0, 10.0)] {
+                let band = BandSettings {
+                    freq_hz,
+                    gain_db,
+                    q,
+                };
+                all.push((
+                    HighpassSettings {
+                        enabled: true,
+                        freq_hz,
+                    },
+                    EqSettings {
+                        enabled: true,
+                        mud: band,
+                        warmth: band,
+                        presence: band,
+                        air: band,
+                    },
+                ));
+            }
+        }
+        all
+    }
+
+    #[test]
+    fn a_band_above_what_the_sample_rate_holds_does_nothing() {
+        // The defaults at 8 kHz, where "air" (9.5 kHz) has no room.
+        let mut eq = EqSettings::default();
+        eq.air.gain_db = 6.0;
+        eq.presence.gain_db = 6.0;
+        let coeffs = eq.coeffs(8_000.0);
+        assert_eq!(coeffs[3], Coeffs::IDENTITY);
+        assert_ne!(coeffs[2], Coeffs::IDENTITY);
+        // At 22.05 kHz it has.
+        assert_ne!(eq.coeffs(22_050.0)[3], Coeffs::IDENTITY);
+
+        // The low cut and every band right at half the sample rate, and
+        // beyond.
+        for (highpass, eq) in extreme_settings() {
+            for fs in [8_000.0, 16_000.0] {
+                let gone = highpass.freq_hz >= fs / 2.0;
+                let identity = |c: &Coeffs| *c == Coeffs::IDENTITY;
+                assert_eq!(highpass.coeffs(fs).iter().all(identity), gone);
+                assert_eq!(eq.coeffs(fs).iter().all(identity), gone);
+                if gone {
+                    for freq in [50.0, 1_000.0, 3_000.0] {
+                        assert_eq!(response_db(&highpass, &eq, fs, freq), 0.0);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_response_is_a_number_at_low_sample_rates_whatever_the_settings() {
+        let mut all = extreme_settings();
+        all.push((HighpassSettings::default(), EqSettings::default()));
+        for (highpass, eq) in all {
+            for fs in [8_000.0, 16_000.0] {
+                // The frequencies the interface draws, to its right edge.
+                for step in 0..=200 {
+                    let freq = 20.0 * 1_000.0_f32.powf(step as f32 / 200.0);
+                    let response = response_db(&highpass, &eq, fs, freq);
+                    assert!(
+                        response.is_finite() && response.abs() < 400.0,
+                        "{freq} Hz at {fs} Hz: {response} dB with {eq:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn extreme_settings_at_low_sample_rates_filter_without_running_away() {
+        for (highpass, eq_settings) in extreme_settings() {
+            for fs in [8_000.0, 16_000.0] {
+                let mut hp = Highpass::new(fs, &highpass);
+                let mut eq = Equalizer::new(fs, &eq_settings);
+                let mut process = |x: f32| {
+                    let x = hp.process(x);
+                    let x = eq.process_corrective(x);
+                    eq.process_tone(x)
+                };
+                // The level settles where the response says, which it
+                // would not if a section were unstable ...
+                // (A tone that is exact: eight samples to a cycle. The
+                // rounding of any other is a noise that the narrow bands
+                // would bring up.)
+                let freq = fs / 8.0;
+                let input: Vec<f32> = (0..4 * fs as usize)
+                    .map(|n| 0.25 * (std::f64::consts::FRAC_PI_4 * (n % 8) as f64).sin() as f32)
+                    .collect();
+                let output: Vec<f32> = input.iter().map(|&x| process(x)).collect();
+                let tail = 3 * fs as usize;
+                let measured = lin_to_db(rms(&output[tail..]) / rms(&input[tail..]));
+                let predicted = response_db(&highpass, &eq_settings, fs, freq);
+                // (Where next to nothing is left of the tone, what is
+                // measured is the rounding of the tone itself.)
+                assert!(
+                    (measured - predicted).abs() < 0.1 || predicted < -60.0,
+                    "at {fs} Hz: {measured} dB, not {predicted} dB, with {eq_settings:?}"
+                );
+                // ... and it dies away when the signal ends. (The
+                // narrowest bands at 20 Hz ring for seconds.)
+                let silence: Vec<f32> = (0..12 * fs as usize).map(|_| process(0.0)).collect();
+                let end = rms(&silence[11 * fs as usize..]);
+                assert!(
+                    end < 1e-3 * rms(&output[tail..]).max(1e-3),
+                    "at {fs} Hz: {end} is left with {eq_settings:?}"
+                );
+            }
+        }
     }
 }

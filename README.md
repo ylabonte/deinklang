@@ -53,7 +53,7 @@ the settings made in the window.
 deinklang                     open the window
 deinklang devices             list the microphones
 deinklang headless            run without a window and print the meters
-deinklang process IN OUT      run a 48 kHz WAV file through the chain
+deinklang process IN OUT      run a WAV file through the chain
 ```
 
 Settings are stored in `~/.config/deinklang/config.toml`.
@@ -179,9 +179,12 @@ was; `uninstall` puts that back.
 
 ### Known limits
 
-* The chain runs at 48 kHz only. A microphone set to another rate passes
-  through unprocessed, and `status` says so; set its format to 48 kHz in
-  the sound settings.
+* The chain runs at the sample rate the microphone is set to, if that is
+  one of 8, 11.025, 12, 16, 22.05, 24, 32, 44.1, 48, 88.2, 96, 176.4 and
+  192 kHz. A microphone at any other rate passes through unprocessed, and
+  `status` says so and names the rates; set its format to one of them in
+  the sound settings. What the rate means for the delay and the sound is
+  under "Good to know".
 * The effect takes 32-bit float audio, which is what the audio engine
   works with. Asked for anything else, it suggests float in the same
   shape.
@@ -301,6 +304,38 @@ weekly run, which is why they wait less.
   limiter, which looks ahead. The other stages add nothing, and a stage that
   is switched off costs nothing either, so switching those two off brings
   the delay down to zero. The audio system adds one block, typically 5 ms.
+  (At 48 kHz. At another sample rate the noise suppression takes a little
+  longer, see the next point.)
+* Sample rates. On Linux the chain always runs at 48 kHz: Deinklang asks
+  PipeWire for that, and PipeWire converts if the interface runs at another
+  rate. The Windows effect and `deinklang process` run the chain at the rate
+  of the microphone or the recording, which has to be one of 8, 11.025, 12,
+  16, 22.05, 24, 32, 44.1, 48, 88.2, 96, 176.4 and 192 kHz; the result of
+  `process` has the rate of the recording. The network of the noise
+  suppression only exists at 48 kHz, so at the other rates the signal is
+  converted to 48 kHz in front of it and back behind it, and only there.
+  That has three consequences:
+  * The noise suppression delays by more than its 20 ms: by 20.9 ms at
+    44.1 kHz and 20.8 ms from 88.2 kHz on, and by more the lower the rate
+    is (21.2 ms at 32 kHz, 21.6 ms at 24 kHz, 21.8 ms at 22.05 kHz, 22.4 ms
+    at 16 kHz, 23.3 ms at 12 kHz, 23.7 ms at 11.025 kHz, 24.9 ms at 8 kHz).
+    The two conversions are what adds to it: together, 41 sample periods of
+    the lower of the two rates.
+  * Above 48 kHz the cleaned signal has nothing above 24 kHz. What is left
+    up there is the share of the original that the limit on the reduction
+    mixes back in; with the reduction at its maximum that is more than
+    70 dB below the original.
+  * Just below the top the cleaned signal loses a little: up to 0.8 of the
+    highest frequency the lower rate holds it loses about 0.1 dB, up to
+    18 kHz at 44.1 kHz and 19.6 kHz from 48 kHz on (0.816 of it) less
+    than 0.5 dB, and from there it falls off. At 8 kHz that is 3.2 kHz and
+    just under 3.3 kHz. What a conversion adds at frequencies that were
+    not in the signal is 70 dB below it.
+* A filter that is set to half the sample rate or more does nothing,
+  because the signal holds nothing there. At the low rates of telephony
+  that happens with the settings as they come: at 8 kHz the "air" band
+  (9.5 kHz) and the de-esser (which works from 4.8 kHz up) do nothing; at
+  11.025, 12 and 16 kHz only the "air" band does nothing.
 * The audio thread runs with realtime priority, which keeps the sound free
   of drop-outs while the machine is busy. PipeWire grants it from the
   user's limits or through RTKit. Before PipeWire 1.4 a client has to load
@@ -309,8 +344,6 @@ weekly run, which is why they wait less.
   `ps -L -o cls,rtprio,comm -p "$(pgrep -x deinklang)"`: the data loop
   (`pw-data-loop`, from PipeWire 1.2 on `data-loop.0`) has the class `RR`
   or `FF` when it worked.
-* The noise suppression expects 48 kHz; PipeWire converts if the interface
-  runs at another rate.
 * Only one instance can run at a time.
 * Loud noise with a flat spectrum (a hiss as loud as speech) sounds like a
   sustained "s" to the noise suppression and is let through.

@@ -64,12 +64,11 @@ impl Stage {
     ];
 
     /// Delay the stage adds while it is switched on, in samples. Only the
-    /// noise suppression (it works on frames) and the limiter (it looks
-    /// ahead) have one.
+    /// noise suppression (it works on frames, and away from 48 kHz converts
+    /// the rate) and the limiter (it looks ahead) have one.
     pub fn latency_samples(self, sample_rate: f32) -> usize {
         match self {
-            // At other rates the noise suppression does not run at all.
-            Self::Denoise if sample_rate == denoise::SAMPLE_RATE => denoise::LATENCY_SAMPLES,
+            Self::Denoise => denoise::latency_samples(sample_rate),
             Self::Limiter => limiter::latency_samples(sample_rate),
             _ => 0,
         }
@@ -389,8 +388,15 @@ mod tests {
             let free = !matches!(stage, Stage::Denoise | Stage::Limiter);
             assert_eq!(stage.latency_samples(48_000.0) == 0, free, "{stage:?}");
         }
-        // No noise suppression at other rates, so no delay from it either.
-        assert_eq!(Stage::Denoise.latency_samples(44_100.0), 0);
+        // At another rate it is the same time in other samples, and a
+        // little more for converting the rate there and back.
+        assert_eq!(Stage::Denoise.latency_samples(44_100.0), 921);
+        assert_eq!(Stage::Limiter.latency_samples(44_100.0), 109);
+        settings.limiter.enabled = true;
+        assert_eq!(settings.latency_samples(44_100.0), 921 + 109);
+        // At a rate the chain does not work at there is no noise
+        // suppression, so no delay from it either.
+        assert_eq!(Stage::Denoise.latency_samples(50_000.0), 0);
     }
 
     #[test]

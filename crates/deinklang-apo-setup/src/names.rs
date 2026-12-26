@@ -77,7 +77,7 @@ pub const MODE_COMMUNICATIONS: &str = "{98951333-B9CD-48B1-A0A3-FF40682D73F7}";
 /// `AUDIO_SIGNALPROCESSINGMODE_SPEECH`.
 pub const MODE_SPEECH: &str = "{FC1CFC9B-B9D6-4CFA-B5E0-4BB2166878B2}";
 
-/// Property ids of the format [`FX`]. Source: `audioenginebaseapo.h`.
+/// Property ids of the format `FX`. Source: `audioenginebaseapo.h`.
 pub mod pid {
     /// `PKEY_FX_PreMixEffectClsid` (LFX).
     pub const PRE_MIX: u32 = 1;

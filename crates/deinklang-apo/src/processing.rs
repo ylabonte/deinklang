@@ -12,9 +12,10 @@
 //!   the microphone on its first input, and a program that takes "the
 //!   microphone" from a stereo endpoint should find the voice on both
 //!   sides rather than processed on one and raw on the other.
-//! * The chain runs at 48 kHz only, the rate its noise suppression was
-//!   trained for. At any other rate the audio passes untouched and the
-//!   shared block says so; converting the rate is a later step.
+//! * The chain runs at the microphone's own rate if that is one of the
+//!   common ones ([`deinklang_dsp::SAMPLE_RATES`]); only its noise
+//!   suppression converts to 48 kHz and back for itself. At any other rate
+//!   the audio passes untouched and the shared block says so.
 //! * Without a shared block (not installed properly, or the audio engine
 //!   may not open it) the object runs in probe mode: the microphone gets
 //!   12 dB quieter, which shows that the object runs although it cannot
@@ -41,8 +42,9 @@ pub const MAX_CHANNELS: u32 = 64;
 /// for what gets allocated.
 pub const MAX_FRAMES: u32 = 1 << 20;
 
-/// The rate the chain runs at.
-pub const CHAIN_RATE: u32 = denoise::SAMPLE_RATE as u32;
+/// The rate the delay is worked out for while no stream runs: the one a
+/// microphone most often has.
+const USUAL_RATE: u32 = 48_000;
 
 /// The loudest sample the chain is allowed to put out: the bound it holds
 /// its own input to, 36 dB over full scale. With the limiter on (as it is
@@ -228,8 +230,9 @@ struct Stream {
     max_frames: usize,
     /// The chain, where the rate allows it.
     chain: Option<VoiceChain>,
-    /// A noise suppression that is never heard: one frame through it makes
-    /// a thread ready for the real one (see [`WARM`]).
+    /// A noise suppression that is never heard, at the rate of its network:
+    /// one frame through it makes a thread ready for the real one (see
+    /// [`WARM`]).
     warmup: Option<Denoiser>,
     /// The first channel of a block, and what the chain made of it.
     input: Vec<f32>,
@@ -270,7 +273,7 @@ impl Stream {
             && !WARM.get()
         {
             // One frame of the network: half its delay.
-            for _ in 0..denoise::LATENCY_SAMPLES / 2 {
+            for _ in 0..denoise::latency_samples(denoise::SAMPLE_RATE) / 2 {
                 warmup.process(0.0);
             }
             WARM.set(true);
@@ -393,12 +396,14 @@ impl Core {
 
         let read = self.block.and_then(|block| block.read_control());
         let control = read.map_or_else(initial_control, |(_, control)| control);
-        let runs_chain = rate == CHAIN_RATE;
+        let runs_chain = deinklang_dsp::supports(format.rate);
         self.stream = Some(Stream {
             channels: format.channels as usize,
             max_frames: frames,
             chain: runs_chain.then(|| VoiceChain::new(format.rate, &control.settings)),
-            warmup: runs_chain.then(|| Denoiser::new(&DenoiseSettings::default())),
+            warmup: runs_chain
+                .then(|| Denoiser::new(denoise::SAMPLE_RATE, &DenoiseSettings::default()))
+                .flatten(),
             input: scratch()?,
             output: scratch()?,
             control,
@@ -425,7 +430,7 @@ impl Core {
     }
 
     /// Processes one block of interleaved samples in place. Realtime: does
-    /// not allocate (after the first block on a thread, see [`WARM`]) and
+    /// not allocate (after the first block on a thread, see `WARM`) and
     /// does not wait. A panic inside, or a result that is not a number,
     /// ends the processing for this stream: from then on the audio passes
     /// through as it comes, and the shared block says so. (What neither
@@ -476,14 +481,16 @@ impl Core {
 /// nanoseconds, for a stream at `rate` frames per second (0 if there is no
 /// stream yet).
 pub fn latency(block: Option<Block>, rate: u32) -> i64 {
-    let rate = if rate == 0 { CHAIN_RATE } else { rate };
+    let rate = if rate == 0 { USUAL_RATE } else { rate };
     match block.and_then(|block| block.read_control()) {
-        Some((_, control)) if control.mode == Mode::Chain && rate == CHAIN_RATE => {
+        Some((_, control))
+            if control.mode == Mode::Chain && deinklang_dsp::supports(rate as f32) =>
+        {
             let frames = control.settings.latency_samples(rate as f32) as i64;
             frames * 10_000_000 / i64::from(rate)
         }
-        // Probe and bypass do not delay, and at another rate the audio
-        // passes straight through.
+        // Probe and bypass do not delay, and at a rate the chain does not
+        // work at the audio passes straight through.
         _ => 0,
     }
 }
@@ -626,19 +633,77 @@ mod tests {
     }
 
     #[test]
-    fn at_another_rate_the_chain_lets_the_audio_pass_and_says_so() {
+    fn the_chain_runs_at_the_rate_the_microphone_has() {
+        for rate in deinklang_dsp::SAMPLE_RATES {
+            let block = block(Mode::Chain);
+            let format = Format {
+                rate: rate as f32,
+                ..STEREO_48K
+            };
+            // Ten milliseconds to a block, as the audio engine does it.
+            let frames = rate as usize / 100;
+            let mut core = locked(Some(block), &format, frames as u32);
+            let second: Vec<f32> = (0..rate as usize)
+                .flat_map(|n| {
+                    let phase = n as f32 * 440.0 * std::f32::consts::TAU / rate as f32;
+                    [0.2 * phase.sin(), 0.123]
+                })
+                .collect();
+            let mut buffer = [second.clone(), second.clone()].concat();
+            for chunk in buffer.chunks_mut(2 * frames) {
+                assert_eq!(core.process(chunk), Some(State::Chain), "{rate} Hz");
+            }
+            // Both channels carry the processed first channel, and the
+            // tone made it through.
+            assert!(buffer.chunks(2).all(|frame| frame[0] == frame[1]));
+            let processed = &buffer[2 * rate as usize..];
+            assert_ne!(processed, second, "{rate} Hz");
+            let peak = processed.iter().fold(0.0_f32, |m, x| m.max(x.abs()));
+            assert!(peak > 0.001, "{rate} Hz: {peak}");
+
+            let status = block.status();
+            assert_eq!(status.state, State::Chain);
+            assert_eq!(status.rate, rate);
+            assert_eq!(status.counter(Counter::Faults), 0);
+
+            // And it is a chain for this rate: with nothing on but the low
+            // cut, set to the frequency of the tone, 3 dB of it are gone.
+            let mut settings = Settings::default();
+            for stage in deinklang_dsp::Stage::ALL {
+                settings.set_stage_enabled(stage, false);
+            }
+            settings.highpass.enabled = true;
+            settings.highpass.freq_hz = 440.0;
+            block.write_control(&Control {
+                mode: Mode::Chain,
+                settings,
+            });
+            let mut buffer = [second.clone(), second.clone()].concat();
+            for chunk in buffer.chunks_mut(2 * frames) {
+                core.process(chunk);
+            }
+            let power = |samples: &[f32]| samples.iter().step_by(2).map(|x| x * x).sum::<f32>();
+            let gain = 10.0 * (power(&buffer[2 * rate as usize..]) / power(&second)).log10();
+            assert!((gain + 3.0).abs() < 0.2, "{rate} Hz: {gain} dB");
+        }
+    }
+
+    #[test]
+    fn at_a_rate_the_chain_does_not_work_at_the_audio_passes_and_the_block_says_so() {
         let block = block(Mode::Chain);
-        let cd = Format {
-            rate: 44_100.0,
+        let odd = Format {
+            rate: 50_000.0,
             ..STEREO_48K
         };
-        let mut core = locked(Some(block), &cd, 441);
-        let input = stereo_tone(441, 0.5);
+        assert!(odd.supported());
+        assert!(!deinklang_dsp::supports(odd.rate));
+        let mut core = locked(Some(block), &odd, 500);
+        let input = stereo_tone(500, 0.5);
         let mut buffer = input.clone();
         core.process(&mut buffer);
         assert_eq!(buffer, input);
         assert_eq!(block.status().state, State::WrongRate);
-        assert_eq!(block.status().rate, 44_100);
+        assert_eq!(block.status().rate, 50_000);
 
         // The probe needs no particular rate.
         block.write_control(&Control {
@@ -863,6 +928,22 @@ mod tests {
 
     #[test]
     fn no_words_in_the_shared_block_make_the_chain_fail() {
+        any_words_leave_the_chain_running(48_000.0);
+    }
+
+    /// At lower rates more of the frequencies that can be written are
+    /// above what the signal holds, and the lowest are further from the
+    /// highest. (Before filters out of range did nothing and filter
+    /// sections had a bound, this found results that are no numbers at
+    /// 22.05, 24 and 32 kHz.)
+    #[test]
+    fn no_words_in_the_shared_block_make_the_chain_fail_at_another_rate() {
+        for rate in [8_000.0, 22_050.0, 24_000.0, 32_000.0, 44_100.0, 192_000.0] {
+            any_words_leave_the_chain_running(rate);
+        }
+    }
+
+    fn any_words_leave_the_chain_running(rate: f32) {
         // Every user of the machine can write the block. Whatever is in
         // it, and whatever came before, the chain keeps running and what
         // leaves it is a number within bounds.
@@ -874,7 +955,8 @@ mod tests {
                 settings: Settings::default(),
             },
         );
-        let mut core = locked(Some(block), &STEREO_48K, 480);
+        let format = Format { rate, ..STEREO_48K };
+        let mut core = locked(Some(block), &format, 480);
         let mut seed = 0x00C0_FFEE_u32;
         let mut next = move || {
             seed ^= seed << 13;
@@ -913,10 +995,14 @@ mod tests {
             };
             let state = core.process(&mut buffer);
             let settings = block.read_control().unwrap().1.settings;
-            assert_eq!(state, Some(State::Chain), "round {round}: {settings:?}");
+            assert_eq!(
+                state,
+                Some(State::Chain),
+                "{rate} Hz, round {round}: {settings:?}"
+            );
             assert!(
                 buffer.iter().all(|y| y.abs() <= OUTPUT_LIMIT),
-                "round {round}: {settings:?}"
+                "{rate} Hz, round {round}: {settings:?}"
             );
         }
         assert_eq!(block.status().counter(Counter::Faults), 0);
@@ -1076,11 +1162,26 @@ mod tests {
 
     #[test]
     fn the_delay_reported_is_that_of_the_chain_as_it_is_set() {
-        // 1079 samples (noise suppression and limiter) at 48 kHz.
+        // 1079 samples (noise suppression and limiter) at 48 kHz, which
+        // is also the answer while no stream says what the rate is.
         let chain = block(Mode::Chain);
         assert_eq!(latency(Some(chain), 48_000), 224_791);
         assert_eq!(latency(Some(chain), 0), 224_791);
-        assert_eq!(latency(Some(chain), 44_100), 0);
+        // 1030 samples at 44.1 kHz: the same and the conversion of the
+        // rate around the noise suppression.
+        assert_eq!(latency(Some(chain), 44_100), 233_560);
+        for rate in deinklang_dsp::SAMPLE_RATES {
+            let settings = chain.read_control().unwrap().1.settings;
+            let samples = settings.latency_samples(rate as f32) as i64;
+            assert_eq!(
+                latency(Some(chain), rate),
+                samples * 10_000_000 / i64::from(rate)
+            );
+            // Between 22.4 and 28 milliseconds everywhere.
+            assert!((224_000..280_000).contains(&latency(Some(chain), rate)));
+        }
+        // At a rate the chain does not work at the audio is not delayed.
+        assert_eq!(latency(Some(chain), 50_000), 0);
 
         let mut control = chain.read_control().unwrap().1;
         control.settings.denoise.enabled = false;

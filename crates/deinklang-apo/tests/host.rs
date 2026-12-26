@@ -941,11 +941,24 @@ fn chain_mode_runs_the_voice_chain_and_keeps_a_loud_tone_under_the_ceiling() {
     assert!(silence.iter().any(|&sample| sample != 0.0));
     assert_eq!(unlock(&object), S_OK);
 
-    // At another rate the chain does not run, and the block says so.
+    // At 44.1 kHz, which a microphone is as likely to run at, the chain
+    // runs as well. The limiter looks 109 samples ahead there.
     assert_eq!(lock(&object, &float(2, 44_100.0), 441), S_OK);
-    let mut untouched = input[..882].to_vec();
-    process(&object, &mut untouched, None, 441, false);
-    assert_eq!(untouched, input[..882]);
+    // SAFETY: a plain COM call.
+    assert_eq!(unsafe { object.GetLatency() }.unwrap(), 24_716);
+    let mut processed = input[..882].to_vec();
+    process(&object, &mut processed, None, 441, false);
+    assert_ne!(processed, input[..882]);
+    assert!(processed.chunks(2).all(|frame| frame[0] == frame[1]));
+    assert_eq!(block.status().state, State::Chain);
+    assert_eq!(unlock(&object), S_OK);
+
+    // At a rate the chain does not work at it does not run, and the block
+    // says so.
+    assert_eq!(lock(&object, &float(2, 50_000.0), 500), S_OK);
+    let mut untouched = input[..1_000].to_vec();
+    process(&object, &mut untouched, None, 500, false);
+    assert_eq!(untouched, input[..1_000]);
     assert_eq!(block.status().state, State::WrongRate);
     // SAFETY: a plain COM call.
     assert_eq!(unsafe { object.GetLatency() }.unwrap(), 0);

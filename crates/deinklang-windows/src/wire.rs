@@ -41,12 +41,18 @@ const LEVEL: RangeInclusive<f32> = -120.0..=0.0;
 const REDUCTION: RangeInclusive<f32> = 0.0..=120.0;
 /// Width of the compressor's knee in dB (the control: 0 to 18).
 const KNEE: RangeInclusive<f32> = 0.0..=48.0;
-/// Frequencies in Hz: what can be heard (the controls: 40 to 14 000). The
-/// upper end matters: with a filter set next to half the 48 kHz the chain
-/// runs at, which the stages themselves accept, the chain was seen to end
-/// up with results that are not numbers
-/// (`no_words_in_the_shared_block_make_the_chain_fail` in the object's
-/// tests finds it again if this range grows to 24 000).
+/// Frequencies in Hz: what can be heard (the controls: 40 to 14 000).
+/// What a frequency does depends on the sample rate the chain runs at,
+/// which is not known here: a filter set to half the sample rate or more
+/// does nothing (`deinklang_dsp::biquad::in_band`). Settings that jump
+/// between the two ends of this range were what made filters end up with
+/// results that are not numbers, most easily with the upper end next to
+/// half the sample rate. The filters now bound what they remember, which
+/// `jumping_settings_do_not_let_a_section_grow_without_bound` in
+/// deinklang-dsp checks. The object's tests put random words through the
+/// whole chain: at 48 kHz
+/// `no_words_in_the_shared_block_make_the_chain_fail`, at several other
+/// rates `no_words_in_the_shared_block_make_the_chain_fail_at_another_rate`.
 const FREQUENCY: RangeInclusive<f32> = 20.0..=20_000.0;
 /// Steepness of a filter (the controls: 0.3 to 4).
 const Q: RangeInclusive<f32> = 0.1..=10.0;
