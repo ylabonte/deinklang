@@ -296,15 +296,16 @@ impl App {
         app
     }
 
-    /// An instance on `link`, with a script that is `scripted`'s to
-    /// look at.
+    /// An instance on `link` that was asked to use the microphone
+    /// `input`, with a script that is `scripted`'s to look at.
     #[cfg(test)]
     pub fn on_line(
         link: Box<dyn Link>,
         config: Config,
+        input: Option<String>,
         scripted: deinklang_service::audio::Scripted,
     ) -> Self {
-        let mut app = Self::new(link, config, None, Vec::new());
+        let mut app = Self::new(link, config, input, Vec::new());
         app.scripted = Some(scripted);
         app
     }

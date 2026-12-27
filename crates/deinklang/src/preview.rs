@@ -2660,12 +2660,23 @@ mod with_a_service {
         launcher: Option<Box<dyn Launcher>>,
         config: Config,
     ) -> Harness<'static, App> {
+        window_with(host, launcher, config, None)
+    }
+
+    /// The same, started with `--input`.
+    fn window_with(
+        host: &Memory,
+        launcher: Option<Box<dyn Launcher>>,
+        config: Config,
+        input: Option<&str>,
+    ) -> Harness<'static, App> {
         let hello = line::hello(Role::Window);
         let patience = Patience::default();
         let link = Remote::new(host.clone(), launcher, hello, None, patience, nobody());
         // Nothing plays this script: the audio side is the service's.
         let unheard = Scripted::new(AudioState::Connecting);
-        harness(App::on_line(Box::new(link), config, unheard), false)
+        let input = input.map(str::to_owned);
+        harness(App::on_line(Box::new(link), config, input, unheard), false)
     }
 
     /// Draws frames until `look` finds what the test waits for.
@@ -2780,13 +2791,17 @@ mod with_a_service {
             (windows_of(&host) == "Windows: 0").then_some(())
         });
         assert!(serving.audio.script().bypass);
-        // Also what the last frame of a window changed.
-        let mut later = window_on(&host, None, Config::default());
-        frames_until(&mut later, "a later window", |app| {
-            (app.status() == Status::Running).then_some(())
+        // Also what the last frame of a window changed. A window that
+        // is started with a microphone to use has the service switch to
+        // it, and leaves the rest as it finds it.
+        let asked_for = Some("usb-mic".to_owned());
+        let mut later = window_with(&host, None, Config::default(), Some("usb-mic"));
+        frames_until(&mut later, "a later window", |_| {
+            (serving.audio.script().starts.last() == Some(&asked_for)).then_some(())
         });
-        let found = &later.state().config.macros;
-        assert_eq!((found.air, found.presence), (0.9, 0.7));
+        let found = &later.state().config;
+        assert_eq!((found.macros.air, found.macros.presence), (0.9, 0.7));
+        assert_eq!(found.input, asked_for);
         assert!(later.state().bypass);
     }
 
