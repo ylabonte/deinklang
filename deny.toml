@@ -6,9 +6,11 @@ all-features = true
 [advisories]
 # Also for crates we only depend on through others.
 unmaintained = "all"
-# Each of these is a crate that is no longer looked after and that we get
-# through the window toolkit, not by our own choice. None has a known
-# vulnerability. An entry goes when the crate between us and it has moved on.
+# Each of these comes through the window toolkit, not by our own choice,
+# and the crate between us and it accepts no version that would settle it.
+# All but one are crates that are no longer looked after and have no known
+# vulnerability; the one that has says so. An entry goes when the crate
+# between us and it has moved on.
 ignore = [
     # eframe -> accesskit_unix -> atspi -> zbus 5. The successors exist in
     # zbus 6; waiting for https://github.com/AccessKit/accesskit/issues/881
@@ -16,6 +18,20 @@ ignore = [
     { id = "RUSTSEC-2026-0370", reason = "zvariant 5, through accesskit_unix; see above" },
     { id = "RUSTSEC-2026-0371", reason = "zbus_names 4, through accesskit_unix; see above" },
     { id = "RUSTSEC-2026-0372", reason = "zvariant_derive 5, through accesskit_unix; see above" },
+    # A vulnerability, and the same wait: it is corrected in zbus 6.9.0,
+    # and accesskit_unix 0.24.2, the newest there is, asks for zbus 5. One
+    # message with a header field or flag that zbus 5 does not know, on a
+    # bus that passes it on, cuts a program off from that bus. The window
+    # uses zbus only for screen readers: on the user's session bus, to
+    # learn whether one is wanted, and on the accessibility bus, over
+    # which it reads the window. Any program of the same user can send on
+    # both. What it gains is that the screen reader loses this window
+    # until the window is started anew (where the window does the
+    # processing itself, that interrupts the virtual microphone). The
+    # sound does not go over D-Bus and the attack does not touch it.
+    # Giving up screen readers to be rid of the entry would cost more than
+    # it guards against.
+    { id = "RUSTSEC-2026-0724", reason = "zbus 5, through accesskit_unix; costs only the window's link to screen readers; see above" },
     # winit -> sctk-adwaita -> ab_glyph -> ttf-parser, for the title bar on
     # Wayland without server-side decorations. Waiting for
     # https://github.com/PolyMeilex/sctk-adwaita/issues/99 and
