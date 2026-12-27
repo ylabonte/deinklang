@@ -1,0 +1,1546 @@
+//! The client's side of the line to the service: finding a service or
+//! starting one, saying hello, and from then on requests one way and
+//! reports the other.
+//!
+//! [`Remote`] is that line as a window uses it ([`Link`]). It looks after
+//! itself on a thread of its own, so that neither connecting nor a service
+//! that goes away depends on the window being drawn: a window that is
+//! minimised during a call gets its microphone back all the same. The
+//! commands use [`establish`] and [`quit`] directly.
+//!
+//! Like the service's loop, nothing here knows what a connection is made
+//! of ([`crate::host`]).
+
+use std::io::Write;
+use std::path::PathBuf;
+use std::sync::mpsc::{Receiver, SyncSender, channel, sync_channel};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
+
+use crate::host::{Dial, Dialer, Fault, Halves, Launched, Launcher, Stream};
+use crate::link::{Line, Link, Outage};
+use crate::mailbox::Latest;
+use crate::proto::{Event, Lifetime, Request, Welcome};
+use crate::wire::{
+    self, Closing, FromClient, FromService, Hello, Lines, Next, PROTOCOL, Refusal, Refused,
+};
+
+/// How long a client waits for what.
+#[derive(Clone, Copy, Debug)]
+pub struct Patience {
+    /// For a service that was started to listen. Also for one that is
+    /// just ending to be gone.
+    pub appear: Duration,
+    /// For the answer to a hello. Opening the microphone comes before it
+    /// and can take a while.
+    pub welcome: Duration,
+    /// Between two tries to connect.
+    pub again: Duration,
+    /// How many times a service is started before that is given up.
+    pub launches: u32,
+    /// For what was asked last to be handed over when the line is closed.
+    pub farewell: Duration,
+    /// For a service that was asked to end to be gone.
+    pub quit: Duration,
+    /// How long a service that is watched may say nothing before it is
+    /// taken for stuck. The displays are reported thirty times a second.
+    pub silence: Duration,
+    /// How long a service that was started in place of one that went
+    /// without a word has to last, for the next one to be started
+    /// without asking.
+    pub steady: Duration,
+}
+
+impl Default for Patience {
+    fn default() -> Self {
+        Self {
+            appear: Duration::from_secs(10),
+            welcome: Duration::from_secs(10),
+            again: Duration::from_millis(50),
+            launches: 3,
+            farewell: Duration::from_secs(1),
+            quit: Duration::from_secs(5),
+            silence: Duration::from_secs(10),
+            steady: Duration::from_secs(30),
+        }
+    }
+}
+
+/// Called whenever something has arrived or changed, from whichever
+/// thread noticed.
+pub type Notify = Arc<dyn Fn() + Send + Sync>;
+
+/// A [`Notify`] for whoever needs none.
+pub fn nobody() -> Notify {
+    Arc::new(|| {})
+}
+
+fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// What the service has said that is not a report.
+struct Said {
+    refused: Option<Refused>,
+    closing: Option<Closing>,
+    /// Nothing more will come.
+    ended: bool,
+    /// When it was last heard from.
+    heard: Instant,
+}
+
+/// What the two threads of a connection share with its owner.
+struct Heard {
+    events: Latest<Event>,
+    said: Mutex<Said>,
+    news: Condvar,
+}
+
+/// The first thing the service says.
+enum First {
+    Welcome(Box<Welcome>),
+    Refused(Refused),
+    Closing(Closing),
+    /// It hung up without a word.
+    Ended,
+    /// A report before the welcome, which is no line of the protocol.
+    Other,
+    /// Nothing in time.
+    Nothing,
+}
+
+/// One connection to the service. Dropping it hangs up.
+pub struct Connection {
+    heard: Arc<Heard>,
+    /// What is to be written; `None` says that this was all.
+    requests: SyncSender<Option<FromClient>>,
+    /// Closed by the thread that writes when it is done.
+    written: Receiver<()>,
+    hang_up: Arc<dyn Fn() + Send + Sync>,
+}
+
+impl Connection {
+    /// Takes a stream into service. `notify` is called after everything
+    /// that arrives, and at the end.
+    fn open(stream: impl Stream, notify: &Notify) -> std::io::Result<Self> {
+        let Halves {
+            reader,
+            mut writer,
+            hang_up,
+        } = stream.split()?;
+        let hang_up: Arc<dyn Fn() + Send + Sync> = Arc::from(hang_up);
+        let heard = Arc::new(Heard {
+            events: Latest::new(),
+            said: Mutex::new(Said {
+                refused: None,
+                closing: None,
+                ended: false,
+                heard: Instant::now(),
+            }),
+            news: Condvar::new(),
+        });
+
+        let reading = {
+            let (heard, hang_up, notify) = (heard.clone(), hang_up.clone(), notify.clone());
+            move || {
+                let mut lines = Lines::new(reader);
+                let breach = loop {
+                    let line = match lines.read() {
+                        Next::Line(line) => line,
+                        Next::TooLong => break true,
+                        Next::End => break false,
+                    };
+                    match wire::decode_service(&line) {
+                        Ok(FromService::Event(event)) => heard.events.put(event),
+                        Ok(FromService::Refused(refused)) => {
+                            locked(&heard.said).refused = Some(refused);
+                        }
+                        Ok(FromService::Closing(closing)) => {
+                            locked(&heard.said).closing = Some(closing);
+                        }
+                        Ok(FromService::Unknown) => {}
+                        Err(_) => break true,
+                    }
+                    locked(&heard.said).heard = Instant::now();
+                    heard.news.notify_all();
+                    notify();
+                };
+                hang_up();
+                heard.events.close();
+                let mut said = locked(&heard.said);
+                said.ended = true;
+                if breach {
+                    // What it said was not the protocol: the line is
+                    // closed for a reason that is nobody's wish.
+                    said.closing = Some(Closing::Unknown);
+                }
+                drop(said);
+                heard.news.notify_all();
+                notify();
+            }
+        };
+        // If the service does not read, this fills up, and the service is
+        // taken for gone: requests are not thinned out, because the count
+        // of changes relies on every one of them arriving.
+        let (requests, to_write) = sync_channel::<Option<FromClient>>(256);
+        let (done, written) = channel::<()>();
+        let writing = {
+            let hang_up = hang_up.clone();
+            move || {
+                while let Ok(Some(said)) = to_write.recv() {
+                    if writer.write_all(&wire::encode_client(&said)).is_err() {
+                        hang_up();
+                        break;
+                    }
+                }
+                drop(done);
+            }
+        };
+        let builder = |part: &str| std::thread::Builder::new().name(format!("deinklang-{part}"));
+        let started = builder("hear")
+            .spawn(reading)
+            .and_then(|_| builder("say").spawn(writing));
+        if let Err(error) = started {
+            hang_up();
+            return Err(error);
+        }
+        Ok(Self {
+            heard,
+            requests,
+            written,
+            hang_up,
+        })
+    }
+
+    /// Queues a line. `false` if the queue is full or the line is closed:
+    /// the service does not read.
+    fn say(&self, said: FromClient) -> bool {
+        self.requests.try_send(Some(said)).is_ok()
+    }
+
+    /// The next report, if one is waiting.
+    fn next_event(&self) -> Option<Event> {
+        self.heard.events.try_take()
+    }
+
+    /// Waits for the first thing the service says, until `deadline`.
+    fn first(&self, deadline: Instant) -> First {
+        let mut said = locked(&self.heard.said);
+        loop {
+            match self.heard.events.try_take() {
+                Some(Event::Welcome(welcome)) => return First::Welcome(welcome),
+                Some(_) => return First::Other,
+                None => {}
+            }
+            if let Some(refused) = said.refused.take() {
+                return First::Refused(refused);
+            }
+            if let Some(closing) = said.closing {
+                return First::Closing(closing);
+            }
+            if said.ended {
+                return First::Ended;
+            }
+            let Some(left) = deadline.checked_duration_since(Instant::now()) else {
+                return First::Nothing;
+            };
+            let waited = self.heard.news.wait_timeout(said, left);
+            said = waited.unwrap_or_else(PoisonError::into_inner).0;
+        }
+    }
+
+    /// Waits for the service to hang up, until `deadline`. Whether it did.
+    fn wait_for_the_end(&self, deadline: Instant) -> bool {
+        let mut said = locked(&self.heard.said);
+        while !said.ended {
+            let Some(left) = deadline.checked_duration_since(Instant::now()) else {
+                return false;
+            };
+            let waited = self.heard.news.wait_timeout(said, left);
+            said = waited.unwrap_or_else(PoisonError::into_inner).0;
+        }
+        true
+    }
+
+    fn ended(&self) -> bool {
+        locked(&self.heard.said).ended
+    }
+
+    /// Why the service hung up, if it said so.
+    fn closing(&self) -> Option<Closing> {
+        locked(&self.heard.said).closing
+    }
+
+    /// How long nothing has been heard.
+    fn silent_for(&self) -> Duration {
+        locked(&self.heard.said).heard.elapsed()
+    }
+
+    /// Hangs up once everything that was said is handed over, or after
+    /// `patience` if that takes longer.
+    fn finish(self, patience: Duration) {
+        let _ = self.requests.try_send(None);
+        // An answer, or its end, is all this can hear: the thread is done.
+        let _ = self.written.recv_timeout(patience);
+    }
+}
+
+impl Drop for Connection {
+    fn drop(&mut self) {
+        (self.hang_up)();
+    }
+}
+
+/// What a connection that is not welcome amounts to.
+enum Greeting {
+    Welcome(Connection, Box<Welcome>),
+    /// The service was on its way out. The next one may be different.
+    Again,
+    Failed(Outage),
+}
+
+fn system_fault(error: &std::io::Error) -> Outage {
+    Outage::Fault(Fault::System {
+        path: PathBuf::new(),
+        words: error.to_string(),
+    })
+}
+
+/// Says hello on a stream and waits for the answer.
+fn greet(stream: impl Stream, hello: &Hello, patience: &Patience, notify: &Notify) -> Greeting {
+    let connection = match Connection::open(stream, notify) {
+        Ok(connection) => connection,
+        Err(error) => return Greeting::Failed(system_fault(&error)),
+    };
+    connection.say(FromClient::Hello(hello.clone()));
+    Greeting::Failed(match connection.first(Instant::now() + patience.welcome) {
+        First::Welcome(welcome) => return Greeting::Welcome(connection, welcome),
+        // It is ending, of its own accord or not: what matters is what
+        // is there afterwards.
+        First::Ended | First::Closing(Closing::Unused) => return Greeting::Again,
+        First::Refused(refused) => match refused.reason {
+            Refusal::Protocol => Outage::OtherVersion {
+                protocol: refused.protocol,
+                program: refused.program,
+                process: refused.process,
+                lifetime: refused.lifetime,
+            },
+            Refusal::Full => Outage::Full,
+            Refusal::HelloFirst | Refusal::Late | Refusal::Unknown => Outage::Dropped,
+        },
+        First::Closing(Closing::Asked | Closing::Signal) => Outage::Ended,
+        First::Closing(Closing::Violation(_) | Closing::Unknown) | First::Other => Outage::Dropped,
+        First::Nothing => Outage::Silent,
+    })
+}
+
+/// Connects to the service of this user and says hello. If none is
+/// running and there is a `launcher`, one is started that goes on for
+/// `lifetime`, and waited for.
+pub fn establish<D: Dialer>(
+    dialer: &D,
+    launcher: Option<&dyn Launcher>,
+    hello: &Hello,
+    lifetime: Lifetime,
+    patience: &Patience,
+    notify: &Notify,
+) -> Result<(Connection, Welcome), Outage> {
+    let give_up = Instant::now() + patience.appear;
+    let mut launched: Option<Box<dyn Launched>> = None;
+    let mut launches = 0;
+    let mut met = false;
+    loop {
+        match dialer.dial() {
+            Ok(stream) => match greet(stream, hello, patience, notify) {
+                Greeting::Welcome(connection, welcome) => return Ok((connection, *welcome)),
+                Greeting::Failed(outage) => return Err(outage),
+                Greeting::Again => met = true,
+            },
+            Err(Dial::Stranger) => return Err(Outage::Stranger),
+            Err(Dial::Fault(fault)) => return Err(Outage::Fault(fault)),
+            Err(Dial::Nobody) => {
+                let Some(launcher) = launcher else {
+                    return Err(Outage::NoService);
+                };
+                // One at a time: a service that is on its way is waited
+                // for, and one that ended without ever listening is
+                // followed by the next.
+                if launched.as_mut().is_none_or(|launched| launched.ended()) {
+                    if launches == patience.launches {
+                        return Err(Outage::NotStarted(None));
+                    }
+                    launches += 1;
+                    let started = launcher.launch(lifetime);
+                    launched = Some(started.map_err(|words| Outage::NotStarted(Some(words)))?);
+                }
+            }
+        }
+        if Instant::now() >= give_up {
+            return Err(match (met, launched) {
+                (true, _) => Outage::Lost,
+                (false, Some(_)) => Outage::NotStarted(None),
+                (false, None) => Outage::NoService,
+            });
+        }
+        std::thread::sleep(patience.again);
+    }
+}
+
+/// How asking the service to end went.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Quit {
+    /// It has ended.
+    Ended,
+    /// There was none.
+    Nobody,
+}
+
+/// Asks the service to end, whatever version it is, and waits until it
+/// has.
+pub fn quit<D: Dialer>(dialer: &D, hello: &Hello, patience: &Patience) -> Result<Quit, Outage> {
+    let stream = match dialer.dial() {
+        Ok(stream) => stream,
+        Err(Dial::Nobody) => return Ok(Quit::Nobody),
+        Err(Dial::Stranger) => return Err(Outage::Stranger),
+        Err(Dial::Fault(fault)) => return Err(Outage::Fault(fault)),
+    };
+    let connection = Connection::open(stream, &nobody()).map_err(|e| system_fault(&e))?;
+    connection.say(FromClient::Hello(hello.clone()));
+    match connection.first(Instant::now() + patience.welcome) {
+        // Whether it takes this client or not: it takes this request.
+        First::Welcome(_) => connection.say(FromClient::Request(Request::Quit)),
+        First::Refused(refused) if matches!(refused.reason, Refusal::Protocol | Refusal::Full) => {
+            connection.say(FromClient::Request(Request::Quit))
+        }
+        // It is ending already.
+        First::Ended | First::Closing(Closing::Asked | Closing::Signal | Closing::Unused) => true,
+        First::Refused(_) | First::Closing(_) | First::Other => return Err(Outage::Dropped),
+        First::Nothing => return Err(Outage::Silent),
+    };
+    if connection.wait_for_the_end(Instant::now() + patience.quit) {
+        Ok(Quit::Ended)
+    } else {
+        Err(Outage::NotEnded)
+    }
+}
+
+/// What the owner of a [`Remote`] wants of the thread that looks after
+/// it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Command {
+    Retry,
+    Close,
+}
+
+struct State {
+    line: Line,
+    connection: Option<Connection>,
+    /// The welcome of a connection that has just come up, until it is
+    /// handed out as its first report.
+    welcome: Option<Box<Welcome>>,
+    command: Option<Command>,
+    /// Whether the displays are being reported, which makes silence mean
+    /// something.
+    watching: bool,
+}
+
+struct Shared {
+    state: Mutex<State>,
+    changed: Condvar,
+    /// Tells the window that there is something to look at.
+    wake: Notify,
+}
+
+impl Shared {
+    fn set_line(&self, line: Line) {
+        locked(&self.state).line = line;
+        (self.wake)();
+    }
+
+    fn closed(&self) -> bool {
+        locked(&self.state).command == Some(Command::Close)
+    }
+}
+
+/// How a connection that was up came to its end.
+enum Up {
+    /// The window has gone.
+    Closed,
+    /// The service hung up, with these last words if it had any.
+    Ended(Option<Closing>),
+    /// The service is there and says nothing.
+    Silent,
+}
+
+/// What it takes to look after a line.
+struct Supervisor<D: Dialer> {
+    shared: Arc<Shared>,
+    dialer: D,
+    launcher: Option<Box<dyn Launcher>>,
+    hello: Hello,
+    /// The configuration file the service has to be using, if the window
+    /// was told one.
+    config_file: Option<String>,
+    patience: Patience,
+}
+
+impl<D: Dialer> Supervisor<D> {
+    /// Keeps the line up for as long as the window is there.
+    fn run(self) {
+        let shared = &self.shared;
+        let notify: Notify = {
+            let shared = shared.clone();
+            Arc::new(move || {
+                // With the state in hand, so that whoever is about to
+                // wait for a change does not miss this one.
+                drop(locked(&shared.state));
+                shared.changed.notify_all();
+                (shared.wake)();
+            })
+        };
+        // What the next service is started as, and whether one of an
+        // older version has to be ended before.
+        let mut lifetime = Lifetime::WithWindows;
+        let mut replace = false;
+        // When a service was last started in place of one that had gone
+        // without a word.
+        let mut restarted: Option<Instant> = None;
+        while !shared.closed() {
+            let outage = match self.connect(lifetime, replace, &notify) {
+                Err(outage) => outage,
+                Ok(theirs) => {
+                    // The next one goes on the way this one does.
+                    lifetime = theirs;
+                    match self.while_up() {
+                        Up::Closed => return,
+                        Up::Silent => Outage::Silent,
+                        Up::Ended(Some(Closing::Asked | Closing::Signal)) => Outage::Ended,
+                        Up::Ended(Some(Closing::Violation(_) | Closing::Unknown)) => {
+                            Outage::Dropped
+                        }
+                        // It gave up while this window was arriving.
+                        Up::Ended(Some(Closing::Unused)) => {
+                            shared.set_line(Line::Connecting);
+                            continue;
+                        }
+                        // A crash. The next one is started without
+                        // asking, unless it is the second in a row.
+                        Up::Ended(None) => {
+                            let again =
+                                restarted.is_some_and(|at| at.elapsed() < self.patience.steady);
+                            if !again {
+                                restarted = Some(Instant::now());
+                                shared.set_line(Line::Connecting);
+                                continue;
+                            }
+                            Outage::Lost
+                        }
+                    }
+                }
+            };
+            replace = false;
+            if let Outage::OtherVersion {
+                protocol,
+                lifetime: theirs,
+                ..
+            } = &outage
+            {
+                // Only an older one is ended for this window. A newer one
+                // is what the user has installed.
+                replace = *protocol < PROTOCOL;
+                lifetime = *theirs;
+            }
+            shared.set_line(Line::Down(outage));
+            let mut state = locked(&shared.state);
+            while state.command.is_none() {
+                let waited = shared.changed.wait(state);
+                state = waited.unwrap_or_else(PoisonError::into_inner);
+            }
+            if state.command == Some(Command::Retry) {
+                state.command = None;
+            }
+        }
+    }
+
+    /// Brings the line up, and says how long the service it found goes
+    /// on.
+    fn connect(
+        &self,
+        lifetime: Lifetime,
+        replace: bool,
+        notify: &Notify,
+    ) -> Result<Lifetime, Outage> {
+        if replace {
+            quit(&self.dialer, &self.hello, &self.patience)?;
+        }
+        let launcher = self.launcher.as_deref();
+        let (hello, patience) = (&self.hello, &self.patience);
+        let (connection, welcome) =
+            establish(&self.dialer, launcher, hello, lifetime, patience, notify)?;
+        if let Some(wanted) = &self.config_file
+            && welcome.service.config_file.as_ref() != Some(wanted)
+        {
+            let theirs = welcome.service.config_file.unwrap_or_default();
+            return Err(Outage::OtherConfiguration(theirs));
+        }
+        let lifetime = welcome.service.lifetime;
+        let mut state = locked(&self.shared.state);
+        // A window that went meanwhile gets no line.
+        if state.command != Some(Command::Close) {
+            state.connection = Some(connection);
+            state.welcome = Some(Box::new(welcome));
+            state.watching = false;
+            state.line = Line::Up;
+        }
+        drop(state);
+        (self.shared.wake)();
+        Ok(lifetime)
+    }
+
+    /// Waits for the end of the connection that is up.
+    fn while_up(&self) -> Up {
+        let shared = &self.shared;
+        let mut state = locked(&shared.state);
+        loop {
+            let Some(connection) = &state.connection else {
+                return Up::Closed;
+            };
+            // With the connection goes a welcome that nobody has taken
+            // yet: it is of a line that is no more.
+            if connection.ended() {
+                let closing = connection.closing();
+                state.connection = None;
+                state.welcome = None;
+                return Up::Ended(closing);
+            }
+            if state.watching && connection.silent_for() >= self.patience.silence {
+                state.connection = None;
+                state.welcome = None;
+                return Up::Silent;
+            }
+            let look_again = self.patience.silence / 4;
+            let waited = shared.changed.wait_timeout(state, look_again);
+            state = waited.unwrap_or_else(PoisonError::into_inner).0;
+        }
+    }
+}
+
+/// The line from a window to the service of its user.
+pub struct Remote {
+    shared: Arc<Shared>,
+    patience: Patience,
+}
+
+impl Remote {
+    /// A line that starts connecting at once, on a thread of its own.
+    /// `launcher` starts a service if none is running. `config_file` is
+    /// the file the service has to keep its configuration in, if that
+    /// matters to the window. `wake` is called whenever there is
+    /// something new for the window.
+    pub fn new<D: Dialer>(
+        dialer: D,
+        launcher: Option<Box<dyn Launcher>>,
+        hello: Hello,
+        config_file: Option<String>,
+        patience: Patience,
+        wake: Notify,
+    ) -> Self {
+        let shared = Arc::new(Shared {
+            state: Mutex::new(State {
+                line: Line::Connecting,
+                connection: None,
+                welcome: None,
+                command: None,
+                watching: false,
+            }),
+            changed: Condvar::new(),
+            wake,
+        });
+        let supervisor = Supervisor {
+            shared: shared.clone(),
+            dialer,
+            launcher,
+            hello,
+            config_file,
+            patience,
+        };
+        let builder = std::thread::Builder::new().name("deinklang-line".into());
+        if let Err(error) = builder.spawn(move || supervisor.run()) {
+            let words = Some(error.to_string());
+            shared.set_line(Line::Down(Outage::NotStarted(words)));
+        }
+        Self { shared, patience }
+    }
+}
+
+impl Link for Remote {
+    fn send(&mut self, request: Request) {
+        let mut state = locked(&self.shared.state);
+        if let Request::Watch(watching) = request {
+            state.watching = watching;
+        }
+        if let Some(connection) = &state.connection
+            && !connection.say(FromClient::Request(request))
+        {
+            // The service does not read. Hanging up is what makes the
+            // thread that looks after the line notice.
+            (connection.hang_up)();
+        }
+    }
+
+    fn advance(&mut self, _now: f64) {}
+
+    fn next_event(&mut self) -> Option<Event> {
+        let mut state = locked(&self.shared.state);
+        match state.welcome.take() {
+            Some(welcome) => Some(Event::Welcome(welcome)),
+            None => state.connection.as_ref()?.next_event(),
+        }
+    }
+
+    fn close(&mut self) {
+        let mut state = locked(&self.shared.state);
+        state.command = Some(Command::Close);
+        let connection = state.connection.take();
+        drop(state);
+        self.shared.changed.notify_all();
+        if let Some(connection) = connection {
+            connection.finish(self.patience.farewell);
+        }
+    }
+
+    fn line(&self) -> Line {
+        locked(&self.shared.state).line.clone()
+    }
+
+    fn retry(&mut self) {
+        let mut state = locked(&self.shared.state);
+        if matches!(state.line, Line::Down(_)) && state.command.is_none() {
+            state.command = Some(Command::Retry);
+            state.line = Line::Connecting;
+        }
+        drop(state);
+        self.shared.changed.notify_all();
+    }
+}
+
+impl Drop for Remote {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::*;
+    use crate::config::Config;
+    use crate::host::memory::{self, Memory};
+    use crate::proto::{AudioState, Role, Status};
+    use crate::server::testing::{Raw, Service, Setup, eventually, impostor};
+    use crate::server::{Ended, Limits};
+    use crate::wire::{PROGRAM, Violation};
+
+    fn hello(role: Role) -> Hello {
+        Hello {
+            protocol: PROTOCOL,
+            program: PROGRAM.into(),
+            role,
+        }
+    }
+
+    /// Patience for tests: what is waited for comes within moments or
+    /// not at all.
+    fn brief() -> Patience {
+        Patience {
+            appear: Duration::from_millis(400),
+            welcome: Duration::from_millis(400),
+            again: Duration::from_millis(5),
+            quit: Duration::from_millis(400),
+            silence: Duration::from_millis(200),
+            ..Patience::default()
+        }
+    }
+
+    fn connect(host: &Memory, role: Role) -> Result<(Connection, Welcome), Outage> {
+        let lifetime = Lifetime::WithWindows;
+        establish(host, None, &hello(role), lifetime, &brief(), &nobody())
+    }
+
+    fn warmer(warmth: f32) -> Config {
+        let mut config = Config::default();
+        config.macros.warmth = warmth;
+        config
+    }
+
+    /// The services a launcher has started, and how each was asked to go
+    /// on.
+    #[derive(Clone, Default)]
+    struct Started {
+        services: Arc<Mutex<Vec<Service>>>,
+        asked: Arc<Mutex<Vec<Lifetime>>>,
+    }
+
+    impl Started {
+        fn count(&self) -> usize {
+            locked(&self.asked).len()
+        }
+    }
+
+    /// A launcher that starts real services on `host`, the way the
+    /// program does: one that finds the claim taken ends at once.
+    fn launching(host: &Memory, started: &Started) -> Box<dyn Launcher> {
+        let (host, started) = (host.clone(), started.clone());
+        Box::new(memory::launcher(move |lifetime| {
+            locked(&started.asked).push(lifetime);
+            let setup = Setup {
+                lifetime,
+                ..Setup::default()
+            };
+            if let Some(service) = Service::start_with(&host, setup) {
+                locked(&started.services).push(service);
+            }
+            Ok(memory::on_thread(|| {}))
+        }))
+    }
+
+    fn remote(host: &Memory, launcher: Option<Box<dyn Launcher>>) -> Remote {
+        let patience = brief();
+        Remote::new(
+            host.clone(),
+            launcher,
+            hello(Role::Window),
+            None,
+            patience,
+            nobody(),
+        )
+    }
+
+    /// Waits for the line to be up and takes the welcome off it.
+    #[track_caller]
+    fn welcomed(link: &mut Remote) -> Welcome {
+        eventually("a welcome", || match link.next_event() {
+            Some(Event::Welcome(welcome)) => Some(*welcome),
+            Some(other) => panic!("{other:?} before the welcome"),
+            None => None,
+        })
+    }
+
+    #[track_caller]
+    fn down(link: &Remote) -> Outage {
+        eventually("the line to be down", || match link.line() {
+            Line::Down(outage) => Some(outage),
+            _ => None,
+        })
+    }
+
+    #[track_caller]
+    fn heard(link: &mut Remote, wanted: &Event) {
+        eventually("a report", || {
+            link.next_event().filter(|event| event == wanted)
+        });
+    }
+
+    fn status(bypass: bool) -> Event {
+        Event::Status(Status {
+            audio: AudioState::Running,
+            bypass,
+        })
+    }
+
+    #[test]
+    fn a_client_finds_the_service_that_runs() {
+        let host = Memory::new();
+        let _service = Service::start(&host);
+        let (connection, welcome) = connect(&host, Role::Tool).unwrap();
+        assert_eq!(welcome.service.windows, 0);
+        assert_eq!(welcome.service.lifetime, Lifetime::Stays);
+        assert_eq!(connection.closing(), None);
+        assert!(!connection.ended());
+        let (_window, welcome) = connect(&host, Role::Window).unwrap();
+        assert_eq!(welcome.service.windows, 1);
+    }
+
+    #[test]
+    fn without_a_service_and_without_a_way_to_start_one_there_is_none() {
+        let host = Memory::new();
+        assert_eq!(connect(&host, Role::Tool).err(), Some(Outage::NoService));
+        host.listen_as_a_stranger();
+        let _service = Service::start(&host);
+        assert_eq!(connect(&host, Role::Tool).err(), Some(Outage::Stranger));
+        assert_eq!(
+            quit(&host, &hello(Role::Tool), &brief()),
+            Err(Outage::Stranger)
+        );
+    }
+
+    #[test]
+    fn a_service_is_started_if_none_runs_and_waited_for() {
+        let host = Memory::new();
+        let started = Started::default();
+        let launcher = launching(&host, &started);
+        for lifetime in [Lifetime::WithWindows, Lifetime::Stays] {
+            let outcome = establish(
+                &host,
+                Some(launcher.as_ref()),
+                &hello(Role::Window),
+                lifetime,
+                &brief(),
+                &nobody(),
+            );
+            let (_connection, welcome) = outcome.unwrap();
+            // The one that runs is the one there is: it is not replaced
+            // by one that goes on for longer.
+            assert_eq!(welcome.service.lifetime, Lifetime::WithWindows);
+        }
+        assert_eq!(started.count(), 1);
+    }
+
+    #[test]
+    fn a_service_that_cannot_be_started_is_said_to_be() {
+        let host = Memory::new();
+        // The system refuses.
+        let refusing = memory::launcher(|_| Err("no such file".into()));
+        let lifetime = Lifetime::WithWindows;
+        let window = hello(Role::Window);
+        let outcome = establish(
+            &host,
+            Some(&refusing),
+            &window,
+            lifetime,
+            &brief(),
+            &nobody(),
+        );
+        assert_eq!(
+            outcome.err(),
+            Some(Outage::NotStarted(Some("no such file".into())))
+        );
+
+        // It starts and ends without ever listening, every time.
+        let tries = Arc::new(AtomicUsize::new(0));
+        let counted = tries.clone();
+        let failing = memory::launcher(move |_| {
+            counted.fetch_add(1, Ordering::SeqCst);
+            Ok(memory::on_thread(|| {}))
+        });
+        let outcome = establish(
+            &host,
+            Some(&failing),
+            &window,
+            lifetime,
+            &brief(),
+            &nobody(),
+        );
+        assert_eq!(outcome.err(), Some(Outage::NotStarted(None)));
+        assert_eq!(tries.load(Ordering::SeqCst), 3);
+
+        // It starts and never gets as far as listening: it is not
+        // started a second time next to itself.
+        let tries = Arc::new(AtomicUsize::new(0));
+        let counted = tries.clone();
+        let (release, held) = channel::<()>();
+        let held = Mutex::new(Some(held));
+        let hanging = memory::launcher(move |_| {
+            counted.fetch_add(1, Ordering::SeqCst);
+            let held = locked(&held).take();
+            Ok(memory::on_thread(move || {
+                let _ = held.map(|held| held.recv());
+            }))
+        });
+        let outcome = establish(
+            &host,
+            Some(&hanging),
+            &window,
+            lifetime,
+            &brief(),
+            &nobody(),
+        );
+        assert_eq!(outcome.err(), Some(Outage::NotStarted(None)));
+        assert_eq!(tries.load(Ordering::SeqCst), 1);
+        drop(release);
+    }
+
+    #[test]
+    fn two_windows_that_start_at_once_end_up_on_one_service() {
+        let host = Memory::new();
+        let started = Started::default();
+        let windows: Vec<_> = (0..2)
+            .map(|_| {
+                let (host, started) = (host.clone(), started.clone());
+                std::thread::spawn(move || {
+                    let launcher = launching(&host, &started);
+                    let lifetime = Lifetime::WithWindows;
+                    let window = hello(Role::Window);
+                    let patience = Patience::default();
+                    establish(
+                        &host,
+                        Some(launcher.as_ref()),
+                        &window,
+                        lifetime,
+                        &patience,
+                        &nobody(),
+                    )
+                })
+            })
+            .collect();
+        let welcomes: Vec<_> = windows
+            .into_iter()
+            .map(|window| window.join().unwrap().unwrap())
+            .collect();
+        // However many were started, one holds the claim, and both
+        // windows are its clients.
+        assert_eq!(locked(&started.services).len(), 1);
+        let (_tool, welcome) = connect(&host, Role::Tool).unwrap();
+        assert_eq!(welcome.service.windows, 2);
+        drop(welcomes);
+    }
+
+    #[test]
+    fn the_answer_to_a_hello_decides_what_becomes_of_the_line() {
+        let refused = |reason, protocol| {
+            FromService::Refused(Refused {
+                reason,
+                protocol,
+                program: "0.0.9".into(),
+                process: 77,
+                lifetime: Lifetime::Stays,
+            })
+        };
+        let answers = [
+            (
+                refused(Refusal::Protocol, 0),
+                Outage::OtherVersion {
+                    protocol: 0,
+                    program: "0.0.9".into(),
+                    process: 77,
+                    lifetime: Lifetime::Stays,
+                },
+            ),
+            (refused(Refusal::Full, PROTOCOL), Outage::Full),
+            (refused(Refusal::HelloFirst, PROTOCOL), Outage::Dropped),
+            (refused(Refusal::Late, PROTOCOL), Outage::Dropped),
+            (refused(Refusal::Unknown, PROTOCOL), Outage::Dropped),
+            (FromService::Closing(Closing::Asked), Outage::Ended),
+            (FromService::Closing(Closing::Signal), Outage::Ended),
+            (
+                FromService::Closing(Closing::Violation(Violation::Malformed)),
+                Outage::Dropped,
+            ),
+            (FromService::Closing(Closing::Unknown), Outage::Dropped),
+            // A report before the welcome.
+            (FromService::Event(status(false)), Outage::Dropped),
+        ];
+        for (answer, outage) in answers {
+            let host = Memory::new();
+            let said = answer.clone();
+            let service = impostor(&host, move |client| {
+                assert_eq!(client.heard(), FromClient::Hello(hello(Role::Window)));
+                client.answer(&said);
+                // Until the client has made up its mind.
+                let _ = client.line();
+            });
+            assert_eq!(
+                connect(&host, Role::Window).err(),
+                Some(outage),
+                "{answer:?}"
+            );
+            service.join().unwrap();
+        }
+
+        // What is no line of the protocol, or too long to be one.
+        for garbage in ["welcome!".to_owned(), "x".repeat(wire::MAX_LINE)] {
+            let host = Memory::new();
+            let service = impostor(&host, move |client| {
+                client.say(&garbage);
+                let _ = client.line();
+            });
+            assert_eq!(connect(&host, Role::Tool).err(), Some(Outage::Dropped));
+            service.join().unwrap();
+        }
+        // Nothing at all, for longer than a welcome may take.
+        let host = Memory::new();
+        let service = impostor(&host, |client| {
+            let _ = client.heard();
+            let _ = client.line();
+        });
+        assert_eq!(connect(&host, Role::Tool).err(), Some(Outage::Silent));
+        service.join().unwrap();
+        // Lines of a type that is not known are skipped on the way.
+        let host = Memory::new();
+        let service = impostor(&host, |client| {
+            client.say("{\"type\":\"motd\",\"text\":\"hi\"}");
+            client.answer(&FromService::Closing(Closing::Asked));
+            let _ = client.line();
+        });
+        assert_eq!(connect(&host, Role::Tool).err(), Some(Outage::Ended));
+        service.join().unwrap();
+    }
+
+    #[test]
+    fn a_service_that_is_on_its_way_out_is_followed_by_the_next() {
+        // It gives up for want of windows just as one arrives, or goes
+        // without a word: what counts is what is there afterwards.
+        for last_words in [Some(Closing::Unused), None] {
+            let host = Memory::new();
+            let leaving = impostor(&host, move |client| {
+                let _ = client.heard();
+                if let Some(closing) = last_words {
+                    client.answer(&FromService::Closing(closing));
+                }
+            });
+            let started = Started::default();
+            let launcher = launching(&host, &started);
+            let lifetime = Lifetime::WithWindows;
+            let window = hello(Role::Window);
+            let patience = Patience::default();
+            let outcome = establish(
+                &host,
+                Some(launcher.as_ref()),
+                &window,
+                lifetime,
+                &patience,
+                &nobody(),
+            );
+            let (_connection, welcome) = outcome.unwrap();
+            assert_eq!(welcome.service.windows, 1);
+            leaving.join().unwrap();
+            assert!(started.count() >= 1);
+        }
+
+        // Without anything that could follow, the line is lost.
+        let host = Memory::new();
+        let leaving = impostor(&host, |client| {
+            let _ = client.heard();
+        });
+        let outcome = connect(&host, Role::Tool);
+        leaving.join().unwrap();
+        assert!(
+            matches!(outcome, Err(Outage::Lost | Outage::NoService)),
+            "{:?}",
+            outcome.err()
+        );
+    }
+
+    #[test]
+    fn the_line_of_a_window_is_welcomed_first_and_carries_requests_and_reports() {
+        let host = Memory::new();
+        let service = Service::start(&host);
+        let woken = Arc::new(AtomicUsize::new(0));
+        let wake = {
+            let woken = woken.clone();
+            Arc::new(move || {
+                woken.fetch_add(1, Ordering::SeqCst);
+            })
+        };
+        let window = hello(Role::Window);
+        let mut link = Remote::new(host.clone(), None, window, None, brief(), wake);
+        let welcome = welcomed(&mut link);
+        assert_eq!(link.line(), Line::Up);
+        assert_eq!(welcome.service.windows, 1);
+        // The window was told that there is something to look at.
+        assert!(woken.load(Ordering::SeqCst) > 0);
+
+        link.send(Request::SetBypass(true));
+        heard(&mut link, &status(true));
+        assert!(service.audio.script().bypass);
+        // What somebody else does arrives as well.
+        let (mut other, _) = Raw::welcomed(&host, Role::Window);
+        other.ask(Request::SetConfig(Box::new(warmer(0.3))));
+        let config = Event::Config {
+            config: Box::new(warmer(0.3)),
+            answered: 0,
+        };
+        heard(&mut link, &config);
+
+        // The time is the service's own, and there is nothing to retry.
+        link.advance(1.0);
+        link.retry();
+        assert_eq!(link.line(), Line::Up);
+        link.close();
+        eventually("the service to notice", || {
+            let (_tool, welcome) = connect(&host, Role::Tool).ok()?;
+            (welcome.service.windows == 1).then_some(())
+        });
+    }
+
+    #[test]
+    fn what_was_asked_last_is_handed_over_before_the_line_is_closed() {
+        // A line that takes little at a time.
+        let host = Memory::with_pipes(64, Duration::from_secs(10));
+        let service = Service::start(&host);
+        let mut link = remote(&host, None);
+        welcomed(&mut link);
+        // The last frame of a window: a change, and the end.
+        for warmth in [0.1, 0.2, 0.3] {
+            link.send(Request::SetConfig(Box::new(warmer(warmth))));
+        }
+        link.close();
+        // Everything was written when `close` came back. The service has
+        // it as soon as it has read it.
+        eventually("the last change to arrive", || {
+            let settings = service.audio.script().settings;
+            (settings == warmer(0.3).effective_settings()).then_some(())
+        });
+        // Nothing is said on a line that is closed.
+        link.send(Request::SetBypass(true));
+        assert_eq!(link.next_event(), None);
+    }
+
+    #[test]
+    fn a_service_that_went_without_a_word_is_started_again_once() {
+        let host = Memory::new();
+        let started = Started::default();
+        // The first is one that was started to stay.
+        let first = Service::start(&host);
+        let mut link = remote(&host, Some(launching(&host, &started)));
+        assert_eq!(welcomed(&mut link).service.lifetime, Lifetime::Stays);
+        link.send(Request::SetBypass(true));
+        heard(&mut link, &status(true));
+
+        // It crashes. Nobody draws the window, and nobody has to: the
+        // next one is there when somebody looks.
+        host.kill();
+        eventually("another service", || (started.count() == 1).then_some(()));
+        let welcome = welcomed(&mut link);
+        // Started the way the one before was: it stays.
+        assert_eq!(*locked(&started.asked), [Lifetime::Stays]);
+        assert_eq!(welcome.service.lifetime, Lifetime::Stays);
+        // It knows nothing of what the first one was told.
+        assert!(welcome.service.untouched && !welcome.status.bypass);
+        assert_eq!(link.line(), Line::Up);
+        drop(first);
+
+        // A second crash right after is not answered the same way: what
+        // is wrong would be wrong again.
+        host.kill();
+        assert_eq!(down(&link), Outage::Lost);
+        assert_eq!(started.count(), 1);
+        assert_eq!(link.next_event(), None);
+
+        // Asked to, the line tries again.
+        link.retry();
+        welcomed(&mut link);
+        assert_eq!(started.count(), 2);
+    }
+
+    #[test]
+    fn a_service_that_was_asked_to_end_is_not_started_again_unasked() {
+        let host = Memory::new();
+        let started = Started::default();
+        let mut link = remote(&host, Some(launching(&host, &started)));
+        welcomed(&mut link);
+        assert_eq!(started.count(), 1);
+
+        assert_eq!(quit(&host, &hello(Role::Tool), &brief()), Ok(Quit::Ended));
+        assert_eq!(down(&link), Outage::Ended);
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(started.count(), 1);
+        assert_eq!(link.line(), Line::Down(Outage::Ended));
+
+        link.retry();
+        assert_ne!(link.line(), Line::Down(Outage::Ended));
+        welcomed(&mut link);
+        assert_eq!(started.count(), 2);
+    }
+
+    #[test]
+    fn a_service_that_closes_the_line_for_a_breach_is_not_started_again() {
+        let host = Memory::new();
+        let service = impostor(&host, |client| {
+            let _ = client.heard();
+            let welcome = Service::welcome_of_a_test();
+            client.answer(&FromService::Event(Event::Welcome(Box::new(welcome))));
+            client.answer(&FromService::Closing(Closing::Violation(
+                Violation::Unusable,
+            )));
+        });
+        let started = Started::default();
+        let mut link = remote(&host, Some(launching(&host, &started)));
+        assert_eq!(down(&link), Outage::Dropped);
+        service.join().unwrap();
+        assert_eq!(started.count(), 0);
+        // The welcome of a line that is gone is not handed out.
+        assert_eq!(link.next_event(), None);
+    }
+
+    #[test]
+    fn an_older_service_is_ended_and_replaced_when_asked_and_a_newer_one_is_left_alone() {
+        let other_version = |protocol: u32, to_be_asked: bool| {
+            move |client: &mut Raw| {
+                let _ = client.heard();
+                client.answer(&FromService::Refused(Refused {
+                    reason: Refusal::Protocol,
+                    protocol,
+                    program: "0.0.9".into(),
+                    process: 77,
+                    lifetime: Lifetime::Stays,
+                }));
+                // Whether it is asked to end, before the client goes.
+                let asked = client.line().is_some_and(|line| {
+                    wire::decode_client(&line) == Ok(FromClient::Request(Request::Quit))
+                });
+                assert_eq!(asked, to_be_asked);
+            }
+        };
+        let outage = |protocol| Outage::OtherVersion {
+            protocol,
+            program: "0.0.9".into(),
+            process: 77,
+            lifetime: Lifetime::Stays,
+        };
+
+        // An older one: the window says so. Asked to, it ends that one
+        // and starts its own, which goes on the way the old one did.
+        let host = Memory::new();
+        let old = impostor(&host, other_version(0, false));
+        let started = Started::default();
+        let mut link = remote(&host, Some(launching(&host, &started)));
+        assert_eq!(down(&link), outage(0));
+        old.join().unwrap();
+        let old = impostor(&host, other_version(0, true));
+        link.retry();
+        let welcome = welcomed(&mut link);
+        old.join().unwrap();
+        assert_eq!(welcome.service.lifetime, Lifetime::Stays);
+        assert_eq!(*locked(&started.asked), [Lifetime::Stays]);
+
+        // A newer one is what the user has installed since. Trying again
+        // is asking again, and nothing else.
+        let host = Memory::new();
+        let newer = impostor(&host, other_version(PROTOCOL + 1, false));
+        let started = Started::default();
+        let mut link = remote(&host, Some(launching(&host, &started)));
+        assert_eq!(down(&link), outage(PROTOCOL + 1));
+        newer.join().unwrap();
+        let newer = impostor(&host, other_version(PROTOCOL + 1, false));
+        link.retry();
+        eventually("the second try", || newer.is_finished().then_some(()));
+        newer.join().unwrap();
+        assert_eq!(down(&link), outage(PROTOCOL + 1));
+        assert_eq!(started.count(), 0);
+    }
+
+    #[test]
+    fn an_older_service_that_does_not_end_when_asked_is_not_replaced() {
+        let host = Memory::new();
+        let (release, held) = channel::<()>();
+        let stubborn = impostor(&host, move |client| {
+            let _ = client.heard();
+            client.answer(&FromService::Refused(Refused {
+                reason: Refusal::Protocol,
+                protocol: 0,
+                program: "0.0.9".into(),
+                process: 77,
+                lifetime: Lifetime::WithWindows,
+            }));
+            let _ = held.recv();
+        });
+        assert_eq!(
+            quit(&host, &hello(Role::Tool), &brief()),
+            Err(Outage::NotEnded)
+        );
+        drop(release);
+        stubborn.join().unwrap();
+    }
+
+    #[test]
+    fn a_service_that_keeps_another_configuration_file_is_not_the_one_asked_for() {
+        let host = Memory::new();
+        let path = std::env::temp_dir().join("deinklang-client-test-unwritten.toml");
+        let file = path.display().to_string();
+        let setup = Setup {
+            path: Some(path),
+            ..Setup::default()
+        };
+        let _service = Service::start_with(&host, setup).unwrap();
+        let line = |wanted: Option<&str>| {
+            let wanted = wanted.map(str::to_owned);
+            Remote::new(
+                host.clone(),
+                None,
+                hello(Role::Window),
+                wanted,
+                brief(),
+                nobody(),
+            )
+        };
+        // The one it has, or none in particular.
+        welcomed(&mut line(Some(&file)));
+        welcomed(&mut line(None));
+        let other = line(Some("/elsewhere/config.toml"));
+        assert_eq!(down(&other), Outage::OtherConfiguration(file));
+        assert!(!other.shared.closed());
+    }
+
+    #[test]
+    fn a_window_that_does_not_look_piles_nothing_up() {
+        let host = Memory::new();
+        let service = Service::start(&host);
+        let mut link = remote(&host, None);
+        welcomed(&mut link);
+        link.send(Request::Watch(true));
+        // The displays are reported thirty times a second. Nobody takes
+        // them for a while, and other things happen too.
+        let meters_before = service.audio.script().meter_readings;
+        let (mut other, _) = Raw::welcomed(&host, Role::Window);
+        for round in 0..20 {
+            other.ask(Request::SetBypass(round % 2 == 0));
+            other.ask(Request::SetConfig(Box::new(warmer(0.01 * round as f32))));
+        }
+        eventually("many moments of the displays", || {
+            (service.audio.script().meter_readings > meters_before + 10).then_some(())
+        });
+        heard(&mut link, &status(false));
+        let waiting: Vec<Event> = std::iter::from_fn(|| link.next_event()).collect();
+        assert!(waiting.len() <= 4, "{}", waiting.len());
+    }
+
+    #[test]
+    fn a_service_that_is_watched_and_says_nothing_is_taken_for_stuck() {
+        let host = Memory::new();
+        let (release, held) = channel::<()>();
+        let stuck = impostor(&host, move |client| {
+            let _ = client.heard();
+            let welcome = Service::welcome_of_a_test();
+            client.answer(&FromService::Event(Event::Welcome(Box::new(welcome))));
+            let _ = held.recv();
+        });
+        let mut link = remote(&host, None);
+        welcomed(&mut link);
+        // While nobody watches, silence means nothing.
+        std::thread::sleep(brief().silence * 2);
+        assert_eq!(link.line(), Line::Up);
+        link.send(Request::Watch(true));
+        assert_eq!(down(&link), Outage::Silent);
+        drop(release);
+        stuck.join().unwrap();
+    }
+
+    #[test]
+    fn a_service_that_does_not_read_is_taken_for_gone() {
+        // A line that holds next to nothing, to a service that reads
+        // nothing after the hello.
+        let host = Memory::with_pipes(256, Duration::from_millis(50));
+        let (release, held) = channel::<()>();
+        let deaf = impostor(&host, move |client| {
+            let _ = client.heard();
+            let welcome = Service::welcome_of_a_test();
+            client.answer(&FromService::Event(Event::Welcome(Box::new(welcome))));
+            let _ = held.recv();
+        });
+        let mut link = remote(&host, None);
+        welcomed(&mut link);
+        for _ in 0..600 {
+            link.send(Request::RestartAudio);
+        }
+        // The line is given up, and looked for anew. Nobody is there who
+        // would answer, and nothing to start somebody with.
+        let outage = down(&link);
+        assert!(
+            matches!(outage, Outage::NoService | Outage::Lost | Outage::Silent),
+            "{outage:?}"
+        );
+        drop(release);
+        deaf.join().unwrap();
+    }
+
+    #[test]
+    fn the_service_can_be_asked_to_end_and_is_waited_for() {
+        let host = Memory::new();
+        let tool = hello(Role::Tool);
+        assert_eq!(quit(&host, &tool, &brief()), Ok(Quit::Nobody));
+        let service = Service::start(&host);
+        assert_eq!(quit(&host, &tool, &brief()), Ok(Quit::Ended));
+        assert!(!host.claimed());
+        assert_eq!(service.ended().0, Ended::Asked);
+
+        // One that has no room for another client takes this all the
+        // same, and so does one of another version.
+        let limits = Limits {
+            clients: 0,
+            ..Limits::default()
+        };
+        let setup = Setup {
+            limits,
+            ..Setup::default()
+        };
+        let full = Service::start_with(&host, setup).unwrap();
+        assert_eq!(connect(&host, Role::Tool).err(), Some(Outage::Full));
+        assert_eq!(quit(&host, &tool, &brief()), Ok(Quit::Ended));
+        assert_eq!(full.ended().0, Ended::Asked);
+        let service = Service::start(&host);
+        let newer = Hello {
+            protocol: PROTOCOL + 7,
+            ..tool.clone()
+        };
+        assert_eq!(quit(&host, &newer, &brief()), Ok(Quit::Ended));
+        assert_eq!(service.ended().0, Ended::Asked);
+
+        // One that is just ending anyway has ended when this returns.
+        for last_words in [Some(Closing::Signal), None] {
+            let leaving = impostor(&host, move |client| {
+                let _ = client.heard();
+                if let Some(closing) = last_words {
+                    client.answer(&FromService::Closing(closing));
+                }
+            });
+            assert_eq!(quit(&host, &tool, &brief()), Ok(Quit::Ended));
+            leaving.join().unwrap();
+        }
+        // What cannot be talked to cannot be asked.
+        let answers: [(Option<FromService>, Outage); 3] = [
+            (None, Outage::Silent),
+            (
+                Some(FromService::Closing(Closing::Unknown)),
+                Outage::Dropped,
+            ),
+            (Some(FromService::Event(status(false))), Outage::Dropped),
+        ];
+        for (answer, outage) in answers {
+            let odd = impostor(&host, move |client| {
+                let _ = client.heard();
+                if let Some(answer) = &answer {
+                    client.answer(answer);
+                }
+                let _ = client.line();
+            });
+            assert_eq!(quit(&host, &tool, &brief()), Err(outage));
+            odd.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn a_window_that_goes_while_its_line_is_coming_up_gets_none() {
+        let host = Memory::new();
+        let (release, held) = channel::<()>();
+        let (greeted, hello_heard) = channel::<()>();
+        // A service that takes its time with the welcome.
+        let slow = impostor(&host, move |client| {
+            let _ = client.heard();
+            let _ = greeted.send(());
+            let _ = held.recv();
+            let welcome = Service::welcome_of_a_test();
+            client.answer(&FromService::Event(Event::Welcome(Box::new(welcome))));
+            let _ = client.line();
+        });
+        let mut link = remote(&host, None);
+        assert_eq!(link.line(), Line::Connecting);
+        // Nothing is handed on while the line is not up.
+        link.send(Request::SetBypass(true));
+        assert_eq!(link.next_event(), None);
+        hello_heard.recv().unwrap();
+        link.close();
+        release.send(()).unwrap();
+        slow.join().unwrap();
+        assert_eq!(link.next_event(), None);
+        assert_eq!(link.line(), Line::Connecting);
+
+        // One that goes before its line has even looked for a service
+        // leaves nothing behind that would.
+        let host = Memory::new();
+        let mut link = remote(&host, None);
+        link.close();
+        assert_eq!(link.next_event(), None);
+    }
+}

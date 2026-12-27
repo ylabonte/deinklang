@@ -1,0 +1,1249 @@
+//! The service's loop: a [`Hub`] behind a [`Listener`].
+//!
+//! One thread, the caller's, owns the hub and does everything that changes
+//! it. Around it, a thread accepts connections, and each connection has a
+//! thread that reads lines and one that writes them. The readers decode,
+//! so the loop only moves typed values; the writers empty a mailbox that
+//! keeps the newest of each kind of report ([`crate::mailbox`]), so the
+//! loop never waits for a client. Nothing here knows what a connection is
+//! made of: that is the platform's part ([`crate::host`]).
+//!
+//! What a client can do to the service is bounded by construction: a line
+//! has a largest length, the connections have a largest number (those
+//! that have not said hello yet included), what waits for a client is one
+//! report of each kind, and what clients say waits in a queue of fixed
+//! length that makes those wait who say too much.
+
+use std::collections::BTreeMap;
+use std::io::Write;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{SyncSender, sync_channel};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::time::{Duration, Instant};
+
+use crate::audio::Audio;
+use crate::host::{Halves, Listener, Stream};
+use crate::hub::{ClientId, Ending, Hub};
+use crate::mailbox::Latest;
+use crate::proto::{Notice, Request};
+use crate::wire::{
+    self, Closing, FromClient, FromService, Lines, Next, PROGRAM, PROTOCOL, Refusal, Refused,
+    Violation,
+};
+
+/// How much the service takes on.
+#[derive(Clone, Copy, Debug)]
+pub struct Limits {
+    /// How many clients are served at a time.
+    pub clients: usize,
+    /// How many connections more may be saying hello, or goodbye.
+    pub waiting: usize,
+    /// How long a connection has to say hello, and how long one that
+    /// speaks another protocol has to say `quit`.
+    pub hello: Duration,
+    /// How long the last lines to the clients may take when the service
+    /// ends.
+    pub farewell: Duration,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            clients: 16,
+            waiting: 8,
+            hello: Duration::from_secs(5),
+            farewell: Duration::from_millis(500),
+        }
+    }
+}
+
+/// Why the service ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Ended {
+    /// A client asked it to.
+    Asked,
+    /// The system or the user told the process to.
+    Signal,
+    /// Its last window has gone.
+    Unused,
+}
+
+/// What the service has to say for itself while it runs, for whoever
+/// keeps its log.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Note {
+    /// It listens.
+    Started,
+    /// A problem with saving came up, or is gone. Nobody may be connected
+    /// who would show it.
+    Notice(Option<Notice>),
+    Ending(Ended),
+}
+
+/// The request to end, which reaches the loop past everything that waits
+/// in front of it.
+#[derive(Clone, Default)]
+pub struct Stop(Arc<StopState>);
+
+#[derive(Default)]
+struct StopState {
+    asked: AtomicBool,
+    /// Wakes the loop, while there is one.
+    wake: Mutex<Option<Box<dyn Fn() + Send>>>,
+}
+
+impl Stop {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Asks the service to end. It does, after what it is doing right
+    /// now.
+    pub fn ask(&self) {
+        self.0.asked.store(true, Ordering::SeqCst);
+        let wake = self.0.wake.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(wake) = wake.as_ref() {
+            wake();
+        }
+    }
+
+    pub fn asked(&self) -> bool {
+        self.0.asked.load(Ordering::SeqCst)
+    }
+
+    fn wake_with(&self, wake: Option<Box<dyn Fn() + Send>>) {
+        *self.0.wake.lock().unwrap_or_else(PoisonError::into_inner) = wake;
+    }
+}
+
+/// What reaches the loop.
+enum Input<S> {
+    Arrived(S),
+    Said(u64, FromClient),
+    Violated(u64, Violation),
+    Gone(u64),
+    /// Nothing, but a reason to look up.
+    Wake,
+}
+
+/// How far a connection has come.
+enum Phase {
+    /// It has not said hello yet.
+    Awaiting,
+    /// It is no client: it speaks another protocol, or there is no room
+    /// for it. It may still say `quit`.
+    Refused,
+    Greeted(ClientId),
+}
+
+struct Connection {
+    phase: Phase,
+    mailbox: Arc<Latest<FromService>>,
+    hang_up: Arc<dyn Fn() + Send + Sync>,
+    /// When it is given up on, while it is not a client.
+    deadline: Option<Instant>,
+}
+
+/// Counts the threads that write, so that the end can wait for them.
+#[derive(Default)]
+struct Writers {
+    at_work: Mutex<usize>,
+    changed: Condvar,
+}
+
+impl Writers {
+    /// Waits until none is at work, at the longest for `patience`.
+    fn wait(&self, patience: Duration) {
+        let at_work = self.at_work.lock().unwrap_or_else(PoisonError::into_inner);
+        let done = self
+            .changed
+            .wait_timeout_while(at_work, patience, |at_work| *at_work > 0);
+        drop(done);
+    }
+}
+
+/// A thread that writes, for as long as this exists.
+struct AtWork(Arc<Writers>);
+
+impl AtWork {
+    fn new(writers: &Arc<Writers>) -> Self {
+        let mut at_work = writers
+            .at_work
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        *at_work += 1;
+        Self(writers.clone())
+    }
+}
+
+impl Drop for AtWork {
+    fn drop(&mut self) {
+        let mut at_work = self
+            .0
+            .at_work
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        *at_work -= 1;
+        self.0.changed.notify_all();
+    }
+}
+
+/// The threads of one connection. Nothing if the system has no thread
+/// left for it: then it is hung up on.
+fn attend<S: Stream>(
+    id: u64,
+    stream: S,
+    inbox: &SyncSender<Input<S>>,
+    writers: &Arc<Writers>,
+) -> Option<Connection> {
+    let Halves {
+        reader,
+        mut writer,
+        hang_up,
+    } = stream.split().ok()?;
+    let hang_up: Arc<dyn Fn() + Send + Sync> = Arc::from(hang_up);
+    let mailbox = Arc::new(Latest::new());
+
+    let reading = {
+        let inbox = inbox.clone();
+        move || {
+            let mut lines = Lines::new(reader);
+            let last = loop {
+                match lines.read() {
+                    Next::Line(line) => match wire::decode_client(&line) {
+                        Ok(FromClient::Unknown) => {}
+                        // Waits while the loop is behind, which slows
+                        // down whoever says so much and nobody else.
+                        Ok(said) => {
+                            if inbox.send(Input::Said(id, said)).is_err() {
+                                return;
+                            }
+                        }
+                        Err(violation) => break Input::Violated(id, violation),
+                    },
+                    Next::TooLong => break Input::Violated(id, Violation::TooLong),
+                    Next::End => break Input::Gone(id),
+                }
+            };
+            let _ = inbox.send(last);
+        }
+    };
+    let writing = {
+        let (mailbox, hang_up) = (mailbox.clone(), hang_up.clone());
+        let at_work = AtWork::new(writers);
+        move || {
+            // Until the mailbox is closed and empty, or the client does
+            // not take what it is sent.
+            while let Some(said) = mailbox.take(None) {
+                if writer.write_all(&wire::encode_service(&said)).is_err() {
+                    break;
+                }
+            }
+            hang_up();
+            drop(at_work);
+        }
+    };
+    let builder = |part: &str| std::thread::Builder::new().name(format!("deinklang-{part}-{id}"));
+    let started = builder("read")
+        .spawn(reading)
+        .and_then(|_| builder("write").spawn(writing));
+    match started {
+        Ok(_) => Some(Connection {
+            phase: Phase::Awaiting,
+            mailbox,
+            hang_up,
+            deadline: None,
+        }),
+        // No thread to be had. One that reads, if that one is there,
+        // ends with the line.
+        Err(_) => {
+            hang_up();
+            None
+        }
+    }
+}
+
+/// The answer to a hello that is not welcome.
+fn refused<A: Audio>(hub: &Hub<A>, reason: Refusal) -> FromService {
+    FromService::Refused(Refused {
+        reason,
+        protocol: PROTOCOL,
+        program: PROGRAM.to_owned(),
+        process: std::process::id(),
+        lifetime: hub.lifetime(),
+    })
+}
+
+/// Runs the service until it is to end, and says why it did.
+///
+/// `claim` is what makes this the one service of its user; it is given
+/// back after the listener is closed, the configuration saved and the
+/// microphone let go of, and before the clients are hung up on. So for a
+/// client the end of its line means that the next service can start.
+pub fn serve<A: Audio, L: Listener, C>(
+    mut hub: Hub<A>,
+    listener: L,
+    claim: C,
+    stop: &Stop,
+    limits: Limits,
+    note: &mut dyn FnMut(Note),
+) -> std::io::Result<Ended> {
+    let (inbox, inputs) = sync_channel::<Input<L::Stream>>(64);
+    let close = listener.closer();
+    let accepting = {
+        let inbox = inbox.clone();
+        let accept = move || {
+            while let Ok(stream) = listener.accept() {
+                if inbox.send(Input::Arrived(stream)).is_err() {
+                    break;
+                }
+            }
+            // The listener goes here, and with it what it put in place.
+        };
+        let builder = std::thread::Builder::new().name("deinklang-accept".into());
+        builder.spawn(accept)?
+    };
+    let wake = inbox.clone();
+    stop.wake_with(Some(Box::new(move || {
+        // If the queue is full, the loop is at work and looks at the
+        // request before it takes the next input.
+        let _ = wake.try_send(Input::Wake);
+    })));
+
+    let writers = Arc::new(Writers::default());
+    let mut connections: BTreeMap<u64, Connection> = BTreeMap::new();
+    let mut next_connection = 0_u64;
+    let started = Instant::now();
+    let mut next_tick = started;
+    let mut noticed: Option<Notice> = None;
+    note(Note::Started);
+
+    let ended = loop {
+        // Looked at before every input, so that it is not held up by
+        // whatever waits in the queue.
+        if stop.asked() {
+            break Ended::Signal;
+        }
+        match hub.ending() {
+            Some(Ending::Asked) => break Ended::Asked,
+            Some(Ending::Unused) => break Ended::Unused,
+            None => {}
+        }
+
+        let deadlines = connections.values().filter_map(|c| c.deadline);
+        let wake_at = deadlines.fold(next_tick, Instant::min);
+        let patience = wake_at.saturating_duration_since(Instant::now());
+        match inputs.recv_timeout(patience).ok() {
+            Some(Input::Arrived(stream)) => {
+                let id = next_connection;
+                next_connection += 1;
+                // More than this many at a time are not attended to: the
+                // stream is let go of, which closes it without a word.
+                if connections.len() < limits.clients + limits.waiting
+                    && let Some(mut connection) = attend(id, stream, &inbox, &writers)
+                {
+                    connection.deadline = Some(Instant::now() + limits.hello);
+                    connections.insert(id, connection);
+                }
+            }
+            Some(Input::Said(id, said)) => {
+                let is_client = |c: &Connection| matches!(c.phase, Phase::Greeted(_));
+                let clients = connections.values().filter(|c| is_client(c)).count();
+                // What it is told before it is hung up on, if it is.
+                let mut goodbye = None;
+                if let Some(connection) = connections.get_mut(&id) {
+                    match (&connection.phase, said) {
+                        (Phase::Awaiting, FromClient::Hello(hello)) => {
+                            if hello.protocol != PROTOCOL {
+                                connection.mailbox.put(refused(&hub, Refusal::Protocol));
+                                connection.phase = Phase::Refused;
+                                connection.deadline = Some(Instant::now() + limits.hello);
+                            } else if clients >= limits.clients {
+                                connection.mailbox.put(refused(&hub, Refusal::Full));
+                                connection.phase = Phase::Refused;
+                                connection.deadline = Some(Instant::now() + limits.hello);
+                            } else {
+                                connection.phase = Phase::Greeted(hub.connect(hello.role));
+                                connection.deadline = None;
+                            }
+                        }
+                        (Phase::Awaiting, _) => {
+                            goodbye = Some(Some(refused(&hub, Refusal::HelloFirst)));
+                        }
+                        // Whatever version it is: it can end the service.
+                        (Phase::Refused, FromClient::Request(Request::Quit)) => hub.quit(),
+                        (Phase::Refused, _) => goodbye = Some(None),
+                        (Phase::Greeted(client), FromClient::Request(request)) => {
+                            hub.handle(*client, request);
+                        }
+                        // A second hello is no line of the protocol.
+                        (Phase::Greeted(_), _) => {
+                            let breach = Closing::Violation(Violation::Malformed);
+                            goodbye = Some(Some(FromService::Closing(breach)));
+                        }
+                    }
+                }
+                if let Some(last_words) = goodbye {
+                    finish(&mut connections, &mut hub, id, last_words);
+                }
+            }
+            Some(Input::Violated(id, violation)) => {
+                let closing = FromService::Closing(Closing::Violation(violation));
+                finish(&mut connections, &mut hub, id, Some(closing));
+            }
+            Some(Input::Gone(id)) => finish(&mut connections, &mut hub, id, None),
+            Some(Input::Wake) | None => {}
+        }
+
+        // Who has not said hello in time is not waited for any longer.
+        let now = Instant::now();
+        let late = |c: &Connection| c.deadline.is_some_and(|deadline| deadline <= now);
+        let overdue = connections.iter().filter(|(_, c)| late(c));
+        let overdue: Vec<u64> = overdue.map(|(&id, _)| id).collect();
+        for id in overdue {
+            let awaiting = matches!(connections[&id].phase, Phase::Awaiting);
+            let last_words = awaiting.then(|| refused(&hub, Refusal::Late));
+            finish(&mut connections, &mut hub, id, last_words);
+        }
+
+        if now >= next_tick {
+            hub.tick(started.elapsed().as_secs_f64());
+            next_tick = Instant::now() + hub.due_in();
+        }
+        // What was asked for may want its next tick sooner.
+        next_tick = next_tick.min(Instant::now() + hub.due_in());
+        deliver(&mut hub, &connections);
+        if hub.notice() != noticed.as_ref() {
+            noticed = hub.notice().cloned();
+            note(Note::Notice(noticed.clone()));
+        }
+    };
+
+    // First of all, what is to be remembered is written.
+    hub.close();
+    deliver(&mut hub, &connections);
+    if hub.notice() != noticed.as_ref() {
+        note(Note::Notice(hub.notice().cloned()));
+    }
+    let closing = match ended {
+        Ended::Asked => Closing::Asked,
+        Ended::Signal => Closing::Signal,
+        Ended::Unused => Closing::Unused,
+    };
+    for connection in connections.values() {
+        connection.mailbox.put(FromService::Closing(closing));
+    }
+    // Nobody new comes in, and nothing is left where clients look.
+    stop.wake_with(None);
+    close();
+    drop(inputs);
+    let _ = accepting.join();
+    // The microphone goes, then the claim. Only now the clients are let
+    // go of: for them the end of the line means the service is gone.
+    drop(hub);
+    drop(claim);
+    for connection in connections.values() {
+        connection.mailbox.close();
+    }
+    writers.wait(limits.farewell);
+    for connection in connections.values() {
+        (connection.hang_up)();
+    }
+    note(Note::Ending(ended));
+    Ok(ended)
+}
+
+/// Hands what the hub reports to the mailboxes of whom it is for.
+fn deliver<A: Audio>(hub: &mut Hub<A>, connections: &BTreeMap<u64, Connection>) {
+    while let Some((client, event)) = hub.next_event() {
+        let of_client = |c: &&Connection| matches!(c.phase, Phase::Greeted(id) if id == client);
+        if let Some(connection) = connections.values().find(of_client) {
+            connection.mailbox.put(FromService::Event(event));
+        }
+    }
+}
+
+/// Lets go of a connection: it is told `last_words` if there are any, and
+/// hung up on once it has them. Nothing if it is gone already.
+fn finish<A: Audio>(
+    connections: &mut BTreeMap<u64, Connection>,
+    hub: &mut Hub<A>,
+    id: u64,
+    last_words: Option<FromService>,
+) {
+    let Some(connection) = connections.remove(&id) else {
+        return;
+    };
+    if let Phase::Greeted(client) = connection.phase {
+        hub.disconnect(client);
+    }
+    match last_words {
+        Some(last_words) => {
+            // What is still waiting for it is of no use to it now.
+            while connection.mailbox.try_take().is_some() {}
+            connection.mailbox.put(last_words);
+            connection.mailbox.close();
+        }
+        None => {
+            connection.mailbox.close();
+            (connection.hang_up)();
+        }
+    }
+}
+
+/// What the tests of the service and of its clients have in common: a
+/// service on a thread, on a host in memory, with a scripted audio side;
+/// and an end of a connection that says and hears lines one by one.
+#[cfg(test)]
+pub(crate) mod testing {
+    use std::io::Read;
+    use std::path::PathBuf;
+    use std::sync::mpsc::{Receiver, channel};
+    use std::thread::JoinHandle;
+
+    use super::*;
+    use crate::audio::Scripted;
+    use crate::config::Config;
+    use crate::core::Core;
+    use crate::host::memory::{Memory, MemoryStream};
+    use crate::host::{Dialer, Host};
+    use crate::proto::{AudioState, Event, Lifetime, Role, Welcome};
+    use crate::wire::Hello;
+
+    /// How long anything may take before a test gives up. Nothing waits
+    /// this long unless something is broken.
+    pub const PATIENCE: Duration = Duration::from_secs(30);
+
+    /// Waits until `look` finds what the test is waiting for.
+    #[track_caller]
+    pub fn eventually<T>(what: &str, mut look: impl FnMut() -> Option<T>) -> T {
+        let give_up = Instant::now() + PATIENCE;
+        loop {
+            if let Some(found) = look() {
+                return found;
+            }
+            assert!(Instant::now() < give_up, "gave up waiting for {what}");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    /// What a service is started with.
+    pub struct Setup {
+        pub lifetime: Lifetime,
+        pub config: Config,
+        pub path: Option<PathBuf>,
+        pub limits: Limits,
+        pub audio: Scripted,
+    }
+
+    impl Default for Setup {
+        fn default() -> Self {
+            Self {
+                lifetime: Lifetime::Stays,
+                config: Config::default(),
+                path: None,
+                limits: Limits::default(),
+                audio: Scripted::new(AudioState::Running),
+            }
+        }
+    }
+
+    /// A service on a thread of its own.
+    pub struct Service {
+        pub audio: Scripted,
+        pub stop: Stop,
+        thread: Option<JoinHandle<(Ended, Vec<Note>)>>,
+    }
+
+    impl Service {
+        /// A service that stays, with the configuration as it comes.
+        pub fn start(host: &Memory) -> Self {
+            Self::start_with(host, Setup::default()).expect("the claim is free")
+        }
+
+        /// Nothing if another service holds the claim.
+        pub fn start_with(host: &Memory, setup: Setup) -> Option<Self> {
+            let claim = host.claim().ok()?;
+            let listener = host.listen(&claim).ok()?;
+            let stop = Stop::new();
+            let ask = stop.clone();
+            host.on_stop(Box::new(move || ask.ask())).ok()?;
+            let audio = setup.audio.clone();
+            let thread = {
+                let stop = stop.clone();
+                std::thread::spawn(move || {
+                    let file = setup.path.as_ref().map(|path| path.display().to_string());
+                    let core = Core::new(setup.audio, setup.config, setup.path);
+                    let hub = Hub::new(core, "Microphone of a test".into(), file, setup.lifetime);
+                    let mut notes = Vec::new();
+                    let mut note = |said| notes.push(said);
+                    let ended = serve(hub, listener, claim, &stop, setup.limits, &mut note);
+                    (ended.expect("a thread to accept on"), notes)
+                })
+            };
+            Some(Self {
+                audio,
+                stop,
+                thread: Some(thread),
+            })
+        }
+
+        /// What a service of the tests says to somebody who arrives,
+        /// for a stand-in to say.
+        pub fn welcome_of_a_test() -> Welcome {
+            let core = Core::new(Scripted::new(AudioState::Running), Config::default(), None);
+            let mut hub = Hub::new(core, "Microphone of a test".into(), None, Lifetime::Stays);
+            hub.connect(Role::Window);
+            match hub.next_event() {
+                Some((_, Event::Welcome(welcome))) => *welcome,
+                other => panic!("{other:?} instead of a welcome"),
+            }
+        }
+
+        /// Whether it has ended by itself.
+        pub fn has_ended(&self) -> bool {
+            self.thread.as_ref().is_none_or(JoinHandle::is_finished)
+        }
+
+        /// Waits for it to end by itself: how it ended and what it noted.
+        pub fn ended(mut self) -> (Ended, Vec<Note>) {
+            let thread = self.thread.take().expect("it is asked once");
+            eventually("the service to end", || thread.is_finished().then_some(()));
+            thread.join().expect("the service not to panic")
+        }
+    }
+
+    impl Drop for Service {
+        fn drop(&mut self) {
+            self.stop.ask();
+            if let Some(thread) = self.thread.take() {
+                let _ = thread.join();
+            }
+        }
+    }
+
+    /// One end of a connection, line by line.
+    pub struct Raw {
+        lines: Receiver<Option<Vec<u8>>>,
+        writer: Box<dyn Write + Send>,
+    }
+
+    impl Raw {
+        pub fn on(stream: MemoryStream) -> Self {
+            let Halves { reader, writer, .. } = stream.split().expect("pipes in memory");
+            let (heard, lines) = channel();
+            std::thread::spawn(move || {
+                let mut reader = Lines::new(reader);
+                loop {
+                    let line = match reader.read() {
+                        Next::Line(line) => Some(line),
+                        Next::End | Next::TooLong => None,
+                    };
+                    let last = line.is_none();
+                    if heard.send(line).is_err() || last {
+                        break;
+                    }
+                }
+            });
+            Self { lines, writer }
+        }
+
+        /// A client's end of a new connection to the service on `host`.
+        pub fn dial(host: &Memory) -> Self {
+            Self::on(host.dial().expect("a service that listens"))
+        }
+
+        /// A client that has said hello and was welcomed.
+        pub fn welcomed(host: &Memory, role: Role) -> (Self, Welcome) {
+            let mut client = Self::dial(host);
+            client.hello(role);
+            match client.hear() {
+                FromService::Event(Event::Welcome(welcome)) => (client, *welcome),
+                other => panic!("{other:?} instead of a welcome"),
+            }
+        }
+
+        /// Writes a line as it stands, with its line feed. Whether the
+        /// other end took it.
+        pub fn say(&mut self, line: &str) -> bool {
+            let line = format!("{line}\n");
+            self.writer.write_all(line.as_bytes()).is_ok()
+        }
+
+        pub fn hello(&mut self, role: Role) {
+            self.send(&FromClient::Hello(Hello {
+                protocol: PROTOCOL,
+                program: PROGRAM.into(),
+                role,
+            }));
+        }
+
+        pub fn send(&mut self, said: &FromClient) {
+            let line = wire::encode_client(said);
+            self.writer.write_all(&line).expect("a line that is open");
+        }
+
+        pub fn ask(&mut self, request: Request) {
+            self.send(&FromClient::Request(request));
+        }
+
+        pub fn answer(&mut self, said: &FromService) {
+            let line = wire::encode_service(said);
+            self.writer.write_all(&line).expect("a line that is open");
+        }
+
+        /// The next line; nothing at the end of the stream.
+        #[track_caller]
+        pub fn line(&mut self) -> Option<Vec<u8>> {
+            // If the thread that reads is gone, so is the stream.
+            self.lines.recv_timeout(PATIENCE).unwrap_or_else(|error| {
+                assert!(
+                    error == std::sync::mpsc::RecvTimeoutError::Disconnected,
+                    "nothing was said in time"
+                );
+                None
+            })
+        }
+
+        /// The next thing the service says. This end is a client's.
+        #[track_caller]
+        pub fn hear(&mut self) -> FromService {
+            let line = self.line().expect("the service hung up");
+            wire::decode_service(&line).expect("a line of the protocol")
+        }
+
+        /// The next report that `wanted` picks.
+        #[track_caller]
+        pub fn hear_some<T>(&mut self, mut wanted: impl FnMut(Event) -> Option<T>) -> T {
+            loop {
+                if let FromService::Event(event) = self.hear()
+                    && let Some(found) = wanted(event)
+                {
+                    return found;
+                }
+            }
+        }
+
+        /// The next thing a client says. This end is a service's.
+        #[track_caller]
+        pub fn heard(&mut self) -> FromClient {
+            let line = self.line().expect("the client hung up");
+            wire::decode_client(&line).expect("a line of the protocol")
+        }
+
+        /// Waits for the other end to hang up, and says what it said
+        /// before it did.
+        #[track_caller]
+        pub fn rest(&mut self) -> Vec<FromService> {
+            let lines = std::iter::from_fn(|| self.line());
+            lines
+                .map(|line| wire::decode_service(&line).expect("a line of the protocol"))
+                .collect()
+        }
+    }
+
+    /// A stand-in for a service of which only the conversation matters:
+    /// it holds the claim, takes one connection, and does with it what
+    /// `script` says. Then it is gone.
+    pub fn impostor(
+        host: &Memory,
+        script: impl FnOnce(&mut Raw) + Send + 'static,
+    ) -> JoinHandle<()> {
+        let claim = host.claim().expect("the claim is free");
+        let listener = host.listen(&claim).expect("a place to listen");
+        std::thread::spawn(move || {
+            let stream = listener.accept().expect("a client");
+            let mut service = Raw::on(stream);
+            script(&mut service);
+            // Gone in the order a service goes.
+            drop(listener);
+            drop(claim);
+            drop(service);
+        })
+    }
+
+    /// Reads from `reader` until it ends.
+    pub fn drain(mut reader: impl Read) {
+        let mut sink = Vec::new();
+        let _ = reader.read_to_end(&mut sink);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use super::testing::{PATIENCE, Raw, Service, Setup, eventually};
+    use super::*;
+    use crate::audio::Scripted;
+    use crate::config::Config;
+    use crate::host::memory::Memory;
+    use crate::host::{Dialer, Host};
+    use crate::proto::{AudioState, Event, Lifetime, Role, Status};
+    use crate::wire::Hello;
+
+    fn warmer(warmth: f32) -> Config {
+        let mut config = Config::default();
+        config.macros.warmth = warmth;
+        config
+    }
+
+    fn set(config: &Config) -> Request {
+        Request::SetConfig(Box::new(config.clone()))
+    }
+
+    fn status(bypass: bool) -> FromService {
+        FromService::Event(Event::Status(Status {
+            audio: AudioState::Running,
+            bypass,
+        }))
+    }
+
+    fn refusal(reason: Refusal, lifetime: Lifetime) -> FromService {
+        FromService::Refused(Refused {
+            reason,
+            protocol: PROTOCOL,
+            program: PROGRAM.into(),
+            process: std::process::id(),
+            lifetime,
+        })
+    }
+
+    fn violation(violation: Violation) -> FromService {
+        FromService::Closing(Closing::Violation(violation))
+    }
+
+    fn temporary_file(name: &str) -> PathBuf {
+        let id = deinklang_engine::identity::ID;
+        let path = std::env::temp_dir().join(format!("{id}-server-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        path
+    }
+
+    #[test]
+    fn a_client_says_hello_is_welcomed_and_served() {
+        let host = Memory::new();
+        let service = Service::start(&host);
+        let (mut window, welcome) = Raw::welcomed(&host, Role::Window);
+        assert_eq!(*welcome.config, Config::default());
+        assert_eq!(welcome.status.audio, AudioState::Running);
+        assert_eq!(welcome.microphone, "Microphone of a test");
+        assert_eq!(welcome.service.process, std::process::id());
+        assert_eq!(welcome.service.lifetime, Lifetime::Stays);
+        assert_eq!(welcome.service.windows, 1);
+        assert!(welcome.service.untouched);
+
+        window.ask(Request::SetBypass(true));
+        assert_eq!(window.hear(), status(true));
+        assert!(service.audio.script().bypass);
+
+        // A command that looks in is told the same, and is no window.
+        let (_tool, welcome) = Raw::welcomed(&host, Role::Tool);
+        assert!(welcome.status.bypass);
+        assert_eq!(welcome.service.windows, 1);
+        assert!(!welcome.service.untouched);
+        // What it is told of a type it does not know, it ignores.
+        assert!(window.say("{\"type\":\"dance\"}"));
+        window.ask(Request::SetBypass(false));
+        assert_eq!(window.hear(), status(false));
+    }
+
+    #[test]
+    fn whoever_does_not_say_hello_first_is_refused() {
+        let host = Memory::new();
+        let limits = Limits {
+            hello: Duration::from_millis(50),
+            ..Limits::default()
+        };
+        let setup = Setup {
+            limits,
+            lifetime: Lifetime::WithWindows,
+            ..Setup::default()
+        };
+        let _service = Service::start_with(&host, setup).unwrap();
+
+        // Something else first.
+        let mut hasty = Raw::dial(&host);
+        hasty.ask(Request::SetBypass(true));
+        let reason = refusal(Refusal::HelloFirst, Lifetime::WithWindows);
+        assert_eq!(hasty.rest(), [reason]);
+        // Nothing at all.
+        let mut silent = Raw::dial(&host);
+        let started = Instant::now();
+        assert_eq!(
+            silent.rest(),
+            [refusal(Refusal::Late, Lifetime::WithWindows)]
+        );
+        assert!(started.elapsed() >= Duration::from_millis(50));
+        // Not a line of the protocol.
+        let mut rude = Raw::dial(&host);
+        assert!(rude.say("GET / HTTP/1.1"));
+        assert_eq!(rude.rest(), [violation(Violation::Malformed)]);
+
+        // The service goes on for everybody else.
+        let (_window, welcome) = Raw::welcomed(&host, Role::Window);
+        assert!(welcome.service.untouched);
+    }
+
+    #[test]
+    fn a_client_of_another_version_is_refused_and_can_still_end_the_service() {
+        let host = Memory::new();
+        let limits = Limits {
+            hello: Duration::from_millis(100),
+            ..Limits::default()
+        };
+        let setup = Setup {
+            limits,
+            ..Setup::default()
+        };
+        let service = Service::start_with(&host, setup).unwrap();
+        let other = FromClient::Hello(Hello {
+            protocol: PROTOCOL + 1,
+            program: "9.9.9".into(),
+            role: Role::Window,
+        });
+        let refused = refusal(Refusal::Protocol, Lifetime::Stays);
+
+        // Anything but `quit` ends the conversation ...
+        let mut curious = Raw::dial(&host);
+        curious.send(&other);
+        assert_eq!(curious.hear(), refused);
+        curious.ask(Request::SetBypass(true));
+        assert_eq!(curious.rest(), []);
+        assert!(!service.audio.script().bypass);
+        // ... and so does saying nothing for too long.
+        let mut slow = Raw::dial(&host);
+        slow.send(&other);
+        assert_eq!(slow.rest(), std::slice::from_ref(&refused));
+        assert!(!service.has_ended());
+
+        // It was no client: no window was ever counted.
+        let (mut window, welcome) = Raw::welcomed(&host, Role::Window);
+        assert_eq!(welcome.service.windows, 1);
+
+        let mut newer = Raw::dial(&host);
+        newer.send(&other);
+        assert_eq!(newer.hear(), refused);
+        newer.ask(Request::Quit);
+        assert_eq!(newer.rest(), [FromService::Closing(Closing::Asked)]);
+        assert_eq!(window.rest(), [FromService::Closing(Closing::Asked)]);
+        let (ended, _) = service.ended();
+        assert_eq!(ended, Ended::Asked);
+    }
+
+    #[test]
+    fn no_more_clients_are_taken_than_there_is_room_for() {
+        let host = Memory::new();
+        let limits = Limits {
+            clients: 2,
+            waiting: 2,
+            hello: Duration::from_millis(200),
+            ..Limits::default()
+        };
+        let setup = Setup {
+            limits,
+            ..Setup::default()
+        };
+        let service = Service::start_with(&host, setup).unwrap();
+        let (_one, _) = Raw::welcomed(&host, Role::Window);
+        let (other, _) = Raw::welcomed(&host, Role::Tool);
+
+        let mut third = Raw::dial(&host);
+        third.hello(Role::Window);
+        assert_eq!(third.hear(), refusal(Refusal::Full, Lifetime::Stays));
+        // Connections that say nothing take the rest of the room.
+        let mut idle = Raw::dial(&host);
+        // Beyond that, a connection is closed without a word.
+        let mut beyond = Raw::dial(&host);
+        assert_eq!(beyond.rest(), []);
+        assert_eq!(idle.rest(), [refusal(Refusal::Late, Lifetime::Stays)]);
+        assert_eq!(third.rest(), []);
+
+        // When a client goes, there is room for the next.
+        drop(other);
+        let welcomed = eventually("room for another client", || {
+            let mut next = Raw::dial(&host);
+            next.hello(Role::Tool);
+            matches!(next.hear(), FromService::Event(Event::Welcome(_))).then_some(next)
+        });
+        drop(welcomed);
+
+        // A service that is full can still be ended.
+        let (_other, _) = Raw::welcomed(&host, Role::Tool);
+        let mut last = Raw::dial(&host);
+        last.hello(Role::Tool);
+        assert_eq!(last.hear(), refusal(Refusal::Full, Lifetime::Stays));
+        last.ask(Request::Quit);
+        assert_eq!(last.rest(), [FromService::Closing(Closing::Asked)]);
+        assert_eq!(service.ended().0, Ended::Asked);
+    }
+
+    #[test]
+    fn a_breach_of_the_protocol_ends_that_connection_and_no_other() {
+        let host = Memory::new();
+        let service = Service::start(&host);
+        let (mut steady, _) = Raw::welcomed(&host, Role::Window);
+
+        let breaches = [
+            ("{\"type\":\"set_bypass\"}".to_owned(), Violation::Malformed),
+            ("not json".to_owned(), Violation::Malformed),
+            (
+                "{\"type\":\"set_config\",\"config\":{\"macros\":{\"air\":1e60}}}".to_owned(),
+                Violation::Unusable,
+            ),
+            ("x".repeat(wire::MAX_LINE), Violation::TooLong),
+            // Hello a second time.
+            (
+                "{\"type\":\"hello\",\"protocol\":1}".to_owned(),
+                Violation::Malformed,
+            ),
+        ];
+        for (line, breach) in breaches {
+            let (mut client, _) = Raw::welcomed(&host, Role::Window);
+            client.ask(Request::Watch(true));
+            // Whether the whole of a line that is too long is taken does
+            // not matter.
+            client.say(&line);
+            let said = client.rest();
+            assert_eq!(said.last(), Some(&violation(breach)), "{line:.40}");
+        }
+        // Nothing of it reached the chain, and nobody else was let down.
+        assert_eq!(service.audio.script().settings_changes, 0);
+        steady.ask(Request::SetBypass(true));
+        assert_eq!(steady.hear(), status(true));
+        // The displays stopped with those who watched.
+        eventually("the displays to be left alone", || {
+            let readings = service.audio.script().meter_readings;
+            std::thread::sleep(Duration::from_millis(80));
+            (service.audio.script().meter_readings == readings).then_some(())
+        });
+    }
+
+    #[test]
+    fn two_clients_see_and_change_the_same_state() {
+        let host = Memory::new();
+        let service = Service::start(&host);
+        let (mut one, _) = Raw::welcomed(&host, Role::Window);
+        let (mut other, welcome) = Raw::welcomed(&host, Role::Window);
+        assert_eq!(welcome.service.windows, 2);
+
+        one.ask(set(&warmer(0.3)));
+        let config = FromService::Event(Event::Config {
+            config: Box::new(warmer(0.3)),
+            answered: 0,
+        });
+        assert_eq!(other.hear(), config);
+        assert_eq!(
+            service.audio.script().settings,
+            warmer(0.3).effective_settings()
+        );
+        other.ask(Request::SetBypass(true));
+        assert_eq!(one.hear(), status(true));
+        assert_eq!(other.hear(), status(true));
+
+        // One that arrives later finds what the two have made of it.
+        let (_late, welcome) = Raw::welcomed(&host, Role::Window);
+        assert_eq!(*welcome.config, warmer(0.3));
+        assert!(welcome.status.bypass && !welcome.service.untouched);
+        assert_eq!(welcome.service.windows, 3);
+    }
+
+    #[test]
+    fn a_client_that_does_not_read_holds_nobody_up_and_is_let_go_of() {
+        // Lines of the displays fill a pipe of this size within moments.
+        let host = Memory::with_pipes(4_096, Duration::from_millis(300));
+        let service = Service::start(&host);
+        let stuck = host.dial().unwrap().split().unwrap();
+        let mut stuck_writer = stuck.writer;
+        let hello = FromClient::Hello(Hello {
+            protocol: PROTOCOL,
+            program: PROGRAM.into(),
+            role: Role::Window,
+        });
+        stuck_writer
+            .write_all(&wire::encode_client(&hello))
+            .unwrap();
+        let watch = FromClient::Request(Request::Watch(true));
+        stuck_writer
+            .write_all(&wire::encode_client(&watch))
+            .unwrap();
+
+        // Meanwhile another client is answered as if nothing were wrong,
+        // again and again.
+        let (mut lively, _) = Raw::welcomed(&host, Role::Window);
+        let started = Instant::now();
+        let mut answers = 0;
+        while started.elapsed() < Duration::from_millis(600) {
+            let asked = Instant::now();
+            lively.ask(Request::SetBypass(answers % 2 == 0));
+            assert_eq!(lively.hear(), status(answers % 2 == 0));
+            assert!(asked.elapsed() < Duration::from_millis(250), "held up");
+            answers += 1;
+        }
+        assert!(answers > 3);
+
+        // The one that does not read is given up on after the time a
+        // write may stall, and then it is no client any more: nobody
+        // watches, and the audio side is left alone.
+        eventually("the stuck client to be let go of", || {
+            let readings = service.audio.script().meter_readings;
+            std::thread::sleep(Duration::from_millis(80));
+            (service.audio.script().meter_readings == readings).then_some(())
+        });
+        // What it finds when it reads after all: some lines, and the end.
+        super::testing::drain(stuck.reader);
+        let (_late, welcome) = Raw::welcomed(&host, Role::Window);
+        assert_eq!(welcome.service.windows, 2);
+    }
+
+    #[test]
+    fn asked_to_stop_it_saves_tells_its_clients_and_lets_go_of_the_claim() {
+        let host = Memory::new();
+        let path = temporary_file("stop.toml");
+        let setup = Setup {
+            path: Some(path.clone()),
+            ..Setup::default()
+        };
+        let service = Service::start_with(&host, setup).unwrap();
+        assert!(host.claimed());
+        let (mut window, welcome) = Raw::welcomed(&host, Role::Window);
+        let file = path.display().to_string();
+        assert_eq!(welcome.service.config_file, Some(file));
+        let (mut tool, _) = Raw::welcomed(&host, Role::Tool);
+
+        // A change that the service has taken in: the other client has
+        // heard of it. It has not been written yet.
+        window.ask(set(&warmer(0.7)));
+        tool.hear_some(|event| matches!(event, Event::Config { .. }).then_some(()));
+        assert!(!path.exists());
+
+        host.stop();
+        assert_eq!(window.rest(), [FromService::Closing(Closing::Signal)]);
+        assert_eq!(tool.rest(), [FromService::Closing(Closing::Signal)]);
+        // For a client, the end of its line means the service is gone:
+        // the change is in the file, nobody listens, the claim is free.
+        assert_eq!(Config::load(&path).unwrap(), warmer(0.7));
+        assert!(!host.claimed());
+        assert!(host.dial().is_err());
+        let (ended, notes) = service.ended();
+        assert_eq!(ended, Ended::Signal);
+        assert_eq!(notes, [Note::Started, Note::Ending(Ended::Signal)]);
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn a_stop_is_not_held_up_by_what_waits_in_front_of_it() {
+        let host = Memory::new();
+        let audio = Scripted::new(AudioState::Running);
+        let setup = Setup {
+            audio: audio.clone(),
+            ..Setup::default()
+        };
+        let service = Service::start_with(&host, setup).unwrap();
+        let (mut client, _) = Raw::welcomed(&host, Role::Window);
+        // A sound system that takes its time, and a client that has the
+        // microphone opened over and over.
+        audio.script().start_takes = Duration::from_millis(100);
+        let before = audio.script().starts.len();
+        for _ in 0..200 {
+            client.ask(Request::RestartAudio);
+        }
+        eventually("the service to be at it", || {
+            (audio.script().starts.len() > before).then_some(())
+        });
+        let asked = Instant::now();
+        host.stop();
+        let (ended, _) = service.ended();
+        assert_eq!(ended, Ended::Signal);
+        // It ended after the one opening it was at, not after all that
+        // were asked for, which would have taken twenty seconds.
+        assert!(
+            asked.elapsed() < Duration::from_secs(5),
+            "{:?}",
+            asked.elapsed()
+        );
+        assert!(audio.script().starts.len() < before + 40);
+    }
+
+    #[test]
+    fn a_service_of_a_window_ends_when_its_last_window_has_gone() {
+        let host = Memory::new();
+        let setup = Setup {
+            lifetime: Lifetime::WithWindows,
+            ..Setup::default()
+        };
+        let service = Service::start_with(&host, setup).unwrap();
+        let (window, welcome) = Raw::welcomed(&host, Role::Window);
+        assert_eq!(welcome.service.lifetime, Lifetime::WithWindows);
+        let (mut tool, _) = Raw::welcomed(&host, Role::Tool);
+        let left = Instant::now();
+        drop(window);
+        // A command that is still looking does not keep it alive, and is
+        // told why it ends.
+        assert_eq!(tool.rest(), [FromService::Closing(Closing::Unused)]);
+        assert!(left.elapsed() >= Duration::from_secs_f64(crate::hub::LINGER_S));
+        let (ended, notes) = service.ended();
+        assert_eq!(ended, Ended::Unused);
+        assert_eq!(notes.last(), Some(&Note::Ending(Ended::Unused)));
+    }
+
+    #[test]
+    fn a_problem_with_saving_is_noted_for_the_log() {
+        // A file where the directory should be.
+        let blocker = temporary_file("not-a-directory");
+        std::fs::write(&blocker, "").unwrap();
+        let host = Memory::new();
+        let setup = Setup {
+            path: Some(blocker.join("config.toml")),
+            ..Setup::default()
+        };
+        let service = Service::start_with(&host, setup).unwrap();
+        let (mut window, _) = Raw::welcomed(&host, Role::Window);
+        window.ask(set(&warmer(0.2)));
+        let notice = window.hear_some(|event| match event {
+            Event::Notice(notice) => notice,
+            _ => None,
+        });
+        // The way is clear again: the end writes it after all.
+        std::fs::remove_file(&blocker).unwrap();
+        window.ask(Request::Quit);
+        let said = window.rest();
+        assert_eq!(said.last(), Some(&FromService::Closing(Closing::Asked)));
+        let (ended, notes) = service.ended();
+        assert_eq!(ended, Ended::Asked);
+        assert_eq!(
+            notes,
+            [
+                Note::Started,
+                Note::Notice(Some(notice)),
+                Note::Notice(None),
+                Note::Ending(Ended::Asked)
+            ]
+        );
+        assert_eq!(
+            Config::load(&blocker.join("config.toml")).unwrap(),
+            warmer(0.2)
+        );
+        std::fs::remove_dir_all(&blocker).unwrap();
+    }
+
+    #[test]
+    fn a_stop_can_be_asked_for_before_anybody_listens_for_it() {
+        let stop = Stop::new();
+        assert!(!stop.asked());
+        stop.ask();
+        assert!(stop.asked());
+        // A service that is started with it ends at once, and in order.
+        let host = Memory::new();
+        let claim = host.claim().unwrap();
+        let listener = host.listen(&claim).unwrap();
+        let core =
+            crate::core::Core::new(Scripted::new(AudioState::Running), Config::default(), None);
+        let hub = Hub::new(core, "Microphone".into(), None, Lifetime::Stays);
+        let started = Instant::now();
+        let ended = serve(hub, listener, claim, &stop, Limits::default(), &mut |_| {});
+        assert_eq!(ended.unwrap(), Ended::Signal);
+        assert!(started.elapsed() < PATIENCE);
+        assert!(!host.claimed());
+    }
+}

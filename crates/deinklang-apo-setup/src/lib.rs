@@ -65,6 +65,8 @@ fn in_words(error: config::Error) -> String {
         Fault::UnusableNumber(key) => {
             format!("{file}: {key} is not a number that can be used")
         }
+        Fault::TooLong(key) => format!("{file}: {key} is too long"),
+        Fault::ControlCharacter(key) => format!("{file}: {key} contains a control character"),
     }
 }
 
@@ -169,5 +171,15 @@ mod tests {
             no_number.ends_with("config.toml: macros.denoise is not a number that can be used"),
             "{no_number}"
         );
+        // Nothing that could not name a microphone.
+        std::fs::write(&file, "input = \"usb\\u0000mic\"\n").unwrap();
+        let odd = chain_settings(Some(&file)).unwrap_err();
+        assert!(
+            odd.ends_with("config.toml: input contains a control character"),
+            "{odd}"
+        );
+        std::fs::write(&file, format!("input = \"{}\"\n", "x".repeat(2000))).unwrap();
+        let long = chain_settings(Some(&file)).unwrap_err();
+        assert!(long.ends_with("config.toml: input is too long"), "{long}");
     }
 }

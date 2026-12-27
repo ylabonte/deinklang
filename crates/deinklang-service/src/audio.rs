@@ -1,8 +1,8 @@
 //! The audio side as the service sees it, so that everything above it can
 //! run without a sound system.
 
-use std::cell::{RefCell, RefMut};
-use std::rc::Rc;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 
 use deinklang_dsp::Settings;
 use deinklang_engine::{Engine, EngineConfig, InputDevice, MeterSnapshot, Names, StreamState};
@@ -136,16 +136,21 @@ pub struct Script {
     pub bypass: bool,
     pub meter_readings: usize,
     pub signal_readings: usize,
+    /// How long every opening of the microphone takes: a sound system
+    /// that is slow to answer.
+    pub start_takes: Duration,
 }
 
 /// Stands in for the sound system where there is none: in tests, and for
-/// looking at the interface with canned content. Copies share one script.
+/// looking at the interface with canned content. Copies share one script,
+/// also across threads: a test keeps one while a service on a thread of
+/// its own runs on the other.
 #[derive(Clone)]
-pub struct Scripted(Rc<RefCell<Script>>);
+pub struct Scripted(Arc<Mutex<Script>>);
 
 impl Scripted {
     pub fn new(state: AudioState) -> Self {
-        Self(Rc::new(RefCell::new(Script {
+        Self(Arc::new(Mutex::new(Script {
             state,
             meters: None,
             input: Vec::new(),
@@ -157,17 +162,22 @@ impl Scripted {
             bypass: false,
             meter_readings: 0,
             signal_readings: 0,
+            start_takes: Duration::ZERO,
         })))
     }
 
     /// For setting up what is reported and for looking at what was asked.
-    pub fn script(&self) -> RefMut<'_, Script> {
-        self.0.borrow_mut()
+    /// Let go of it before the service is asked for anything: it waits
+    /// for the script.
+    pub fn script(&self) -> MutexGuard<'_, Script> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
 impl Audio for Scripted {
     fn start(&mut self, input: Option<&str>, settings: &Settings) {
+        let takes = self.script().start_takes;
+        std::thread::sleep(takes);
         let mut script = self.script();
         script.starts.push(input.map(str::to_owned));
         script.settings = *settings;

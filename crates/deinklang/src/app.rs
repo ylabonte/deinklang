@@ -1,15 +1,15 @@
 //! The window: state, per-frame housekeeping and the overall layout.
 
+#[cfg(test)]
 use std::path::PathBuf;
 use std::time::Duration;
 
 use deinklang_dsp::util::SILENCE_DB;
 use deinklang_engine::identity::{ID, NAME};
-use deinklang_engine::{InputDevice, MeterSnapshot, Names, SAMPLE_RATE};
-use deinklang_service::audio::{Audio, System};
-use deinklang_service::core::Core;
-use deinklang_service::link::{Link, Local};
-use deinklang_service::proto::{AudioState, Event, Notice, Request};
+use deinklang_engine::{InputDevice, MeterSnapshot, SAMPLE_RATE};
+use deinklang_service::client::Notify;
+use deinklang_service::link::{Line, Link, Outage};
+use deinklang_service::proto::{AudioState, Event, Notice, Request, Welcome};
 use deinklang_text::{Amount, Language, Message, Preference, Texts};
 use eframe::egui::{self, Align, Align2, Layout, Rect, Sense, Ui, UiBuilder, pos2, vec2};
 
@@ -141,8 +141,11 @@ impl MeterView {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Status {
     Running,
+    /// The microphone is being opened, or the service looked for.
     Connecting,
     Failed(deinklang_engine::Error),
+    /// There is no line to the service that does the processing.
+    Offline(Outage),
 }
 
 pub struct App {
@@ -153,6 +156,14 @@ pub struct App {
     sent: Config,
     changes: u64,
     link: Box<dyn Link>,
+    /// Whether the service has ever said how things stand.
+    welcomed: bool,
+    /// The microphone that was asked for when the window was started,
+    /// until the service has been told.
+    input: Option<String>,
+    /// The number of the measurement the assistant shows. Reports of an
+    /// earlier one are not for it.
+    measurement: u64,
     audio: AudioState,
     pub devices: Vec<InputDevice>,
     pub meters: MeterView,
@@ -175,39 +186,32 @@ pub struct App {
     /// What the audio side of such an instance was told other programs
     /// are to call it.
     #[cfg(test)]
-    pub named: Option<Names>,
+    pub named: Option<deinklang_engine::Names>,
 }
 
 impl App {
-    /// A window on a service core of its own, which opens the microphone
-    /// and keeps the configuration at `config_path`. `wanted` are the
-    /// languages the system says its user wants.
-    pub fn new(config: Config, config_path: Option<PathBuf>, wanted: Vec<String>) -> Self {
-        Self::on(System::new, config, config_path, wanted)
-    }
-
-    /// A window on the audio side that `audio` makes of the names other
-    /// programs are to list it under. The names are made here, once, so
-    /// that the window cannot tell the user to pick another name than
-    /// the one the sound system was given.
-    fn on<Side: Audio + 'static>(
-        audio: impl FnOnce(Names) -> Side,
+    /// A window on the service at the other end of `link`. Until that
+    /// says how things stand, the window shows `config`. `input` is the
+    /// microphone to switch to, if one was asked for, and `wanted` are
+    /// the languages the system says its user wants.
+    pub fn new(
+        link: Box<dyn Link>,
         config: Config,
-        config_path: Option<PathBuf>,
+        input: Option<String>,
         wanted: Vec<String>,
     ) -> Self {
         let texts = Texts::new(config.language.resolve(&wanted));
-        let names = names::in_the_language_of_the_system(&wanted);
-        let microphone = names.microphone.clone();
-        let core = Core::new(audio(names), config.clone(), config_path);
-        let mut link: Box<dyn Link> = Box::new(Local::new(core));
-        link.send(Request::Watch(true));
-        link.send(Request::ListInputs);
-        Self {
+        // What a service on this system calls it. The service says so
+        // itself as soon as there is one.
+        let microphone = names::in_the_language_of_the_system(&wanted).microphone;
+        let mut app = Self {
             sent: config.clone(),
             changes: 0,
             config,
             link,
+            welcomed: false,
+            input,
+            measurement: 0,
             audio: AudioState::Connecting,
             devices: Vec::new(),
             meters: MeterView::default(),
@@ -222,7 +226,34 @@ impl App {
             scripted: None,
             #[cfg(test)]
             named: None,
+        };
+        // A service in the same process has said how things stand
+        // already. Any other is heard from once it is found.
+        if let Some(Event::Welcome(welcome)) = app.link.next_event() {
+            app.arrive(*welcome);
         }
+        app
+    }
+
+    /// An instance on a service of its own, in the same process, whose
+    /// audio side is `scripted`.
+    #[cfg(test)]
+    fn scripted(
+        scripted: deinklang_service::audio::Scripted,
+        config: Config,
+        path: Option<PathBuf>,
+        wanted: Vec<String>,
+    ) -> Self {
+        let mut named = None;
+        let audio = |names| {
+            named = Some(names);
+            scripted.clone()
+        };
+        let link = crate::line::local(audio, &config, path, &wanted);
+        let mut app = Self::new(link, config, None, wanted);
+        app.scripted = Some(scripted);
+        app.named = named;
+        app
     }
 
     /// An instance whose audio side shows the given status and plays back
@@ -230,14 +261,35 @@ impl App {
     /// does not say which language its user wants.
     #[cfg(test)]
     pub fn preview(config: Config, status: Status) -> Self {
-        let scripted = deinklang_service::audio::Scripted::new(match status {
+        let state = match status {
             Status::Running => AudioState::Running,
             Status::Connecting => AudioState::Connecting,
             Status::Failed(error) => AudioState::Failed(error),
-        });
-        let mut app = Self::on(|_| scripted.clone(), config, None, Vec::new());
-        app.scripted = Some(scripted);
-        app
+            Status::Offline(outage) => return Self::offline(config, outage),
+        };
+        let scripted = deinklang_service::audio::Scripted::new(state);
+        Self::scripted(scripted, config, None, Vec::new())
+    }
+
+    /// An instance whose line to the service is down for good.
+    #[cfg(test)]
+    fn offline(config: Config, outage: Outage) -> Self {
+        struct Down(Outage);
+
+        impl Link for Down {
+            fn send(&mut self, _request: Request) {}
+            fn advance(&mut self, _now: f64) {}
+            fn next_event(&mut self) -> Option<Event> {
+                None
+            }
+            fn close(&mut self) {}
+            fn line(&self) -> Line {
+                Line::Down(self.0.clone())
+            }
+            fn retry(&mut self) {}
+        }
+
+        Self::new(Box::new(Down(outage)), config, None, Vec::new())
     }
 
     /// Like [`Self::preview`] with audio running, but keeping its
@@ -245,9 +297,7 @@ impl App {
     #[cfg(test)]
     pub fn preview_with_file(config: Config, path: PathBuf) -> Self {
         let scripted = deinklang_service::audio::Scripted::new(AudioState::Running);
-        let mut app = Self::on(|_| scripted.clone(), config, Some(path), Vec::new());
-        app.scripted = Some(scripted);
-        app
+        Self::scripted(scripted, config, Some(path), Vec::new())
     }
 
     /// Like [`Self::preview`] with audio running, on a system that says
@@ -256,20 +306,12 @@ impl App {
     pub fn preview_on_system(config: Config, wanted: &[&str]) -> Self {
         let scripted = deinklang_service::audio::Scripted::new(AudioState::Running);
         let wanted = wanted.iter().map(|tag| (*tag).to_owned()).collect();
-        let mut named = None;
-        let audio = |names| {
-            named = Some(names);
-            scripted.clone()
-        };
-        let mut app = Self::on(audio, config, None, wanted);
-        app.scripted = Some(scripted);
-        app.named = named;
-        app
+        Self::scripted(scripted, config, None, wanted)
     }
 
     /// The script of a [`Self::preview`] instance's audio side.
     #[cfg(test)]
-    pub fn script(&self) -> std::cell::RefMut<'_, deinklang_service::audio::Script> {
+    pub fn script(&self) -> std::sync::MutexGuard<'_, deinklang_service::audio::Script> {
         self.scripted
             .as_ref()
             .expect("an instance made by preview()")
@@ -277,10 +319,11 @@ impl App {
     }
 
     pub fn status(&self) -> Status {
-        match &self.audio {
-            AudioState::Running => Status::Running,
-            AudioState::Connecting => Status::Connecting,
-            AudioState::Failed(error) => Status::Failed(error.clone()),
+        match (self.link.line(), &self.audio) {
+            (Line::Down(outage), _) => Status::Offline(outage),
+            (Line::Connecting, _) | (Line::Up, AudioState::Connecting) => Status::Connecting,
+            (Line::Up, AudioState::Running) => Status::Running,
+            (Line::Up, AudioState::Failed(error)) => Status::Failed(error.clone()),
         }
     }
 
@@ -310,19 +353,56 @@ impl App {
     pub fn start_calibration(&mut self) {
         if let Some(wizard) = &mut self.wizard {
             wizard.show(Phase::Silence, 0.0);
-            self.link.send(Request::StartCalibration);
+            self.measurement += 1;
+            let id = self.measurement;
+            self.link.send(Request::StartCalibration { id });
         }
     }
 
     pub fn close_calibration(&mut self) {
         if self.wizard.take().is_some() {
-            self.link.send(Request::EndCalibration);
+            let id = self.measurement;
+            self.link.send(Request::EndCalibration { id });
         }
     }
 
-    /// Hands the service what the controls have changed.
+    /// Takes in what the service says when a line to it has come up.
+    fn arrive(&mut self, welcome: Welcome) {
+        let first = !self.welcomed;
+        self.welcomed = true;
+        // The first time, the service knows best: it may have been running
+        // for days. Later this window knows something too: what a service
+        // that has only just started was never told, and what was changed
+        // here while there was no line.
+        let fresh = !first && welcome.service.untouched;
+        let ours = fresh || (!first && self.config != self.sent);
+        self.sent = *welcome.config;
+        // The service counts the changes of this line, from none.
+        self.changes = 0;
+        if !ours {
+            self.config = self.sent.clone();
+        }
+        if let Some(input) = self.input.take() {
+            self.config.input = Some(input);
+        }
+        if fresh && self.bypass {
+            self.link.send(Request::SetBypass(true));
+        } else {
+            self.bypass = welcome.status.bypass;
+        }
+        self.audio = welcome.status.audio;
+        self.notice = welcome.notice;
+        self.microphone = welcome.microphone;
+        self.link.send(Request::Watch(true));
+        self.link.send(Request::ListInputs);
+    }
+
+    /// Hands the service what the controls have changed. Not before it
+    /// has said how things stand, and not while there is no line: what is
+    /// changed meanwhile is handed over when there is one again.
     fn send_changes(&mut self) {
-        if self.config != self.sent {
+        let up = self.welcomed && self.link.line() == Line::Up;
+        if up && self.config != self.sent {
             self.sent = self.config.clone();
             self.changes += 1;
             self.link
@@ -334,12 +414,12 @@ impl App {
     fn tick(&mut self, ctx: &egui::Context) {
         let (dt, now) = ctx.input(|i| (i.stable_dt.min(0.1), i.time));
 
-        self.send_changes();
         self.link.advance(now);
 
         let mut metered = false;
         while let Some(event) = self.link.next_event() {
             match event {
+                Event::Welcome(welcome) => self.arrive(*welcome),
                 Event::Config { config, answered } => {
                     // Not if it is older than a change made here, whether
                     // that change is still to be sent or on its way.
@@ -363,12 +443,25 @@ impl App {
                         self.spectrum.set_bands(*bands);
                     }
                 }
-                Event::Calibration { phase, progress } => {
-                    if let Some(wizard) = &mut self.wizard {
+                Event::Calibration {
+                    id,
+                    phase,
+                    progress,
+                } => {
+                    if let Some(wizard) = &mut self.wizard
+                        && id == self.measurement
+                    {
                         wizard.show(phase, progress);
                     }
                 }
             }
+        }
+        // After what has arrived, so that a line that has just come up is
+        // not told anything before its welcome was taken in.
+        self.send_changes();
+        if self.link.line() != Line::Up {
+            // A measurement does not outlast the line it runs on.
+            self.wizard = None;
         }
         if !metered {
             self.meters.decay(dt);
@@ -395,6 +488,9 @@ impl App {
 
         let texts = self.texts;
         let problem = match (self.status(), &self.notice) {
+            (Status::Offline(outage), _) => Some(texts.say(Message::NoConnection {
+                reason: &explain::outage(texts, &outage),
+            })),
             (Status::Failed(error), _) => Some(texts.say(Message::NoSound {
                 reason: &explain::audio(texts, &error),
             })),
@@ -584,7 +680,7 @@ impl App {
                 },
             ),
             Status::Connecting => (theme::WARN, Message::StatusConnecting),
-            Status::Failed(_) => (theme::BAD, Message::StatusFailed),
+            Status::Failed(_) | Status::Offline(_) => (theme::BAD, Message::StatusFailed),
         };
         let galley =
             ui.painter()
@@ -614,7 +710,16 @@ impl App {
             egui::Stroke::new(1.0, theme::fade(theme::BAD, 0.5)),
             egui::StrokeKind::Inside,
         );
-        let retry = matches!(self.status(), Status::Failed(_));
+        // What can be done about it, if anything.
+        let status = self.status();
+        let remedy = match &status {
+            Status::Offline(outage) if explain::replaceable(outage) => {
+                Some(Message::RestartService)
+            }
+            Status::Offline(_) | Status::Failed(_) => Some(Message::Reconnect),
+            Status::Running | Status::Connecting => None,
+        };
+        let retry = remedy.is_some();
         let button = Rect::from_min_max(
             pos2(rect.right() - 138.0, rect.top() + 4.0),
             pos2(rect.right() - 4.0, rect.bottom() - 4.0),
@@ -656,11 +761,15 @@ impl App {
         if shortened {
             response = response.on_hover_text(message);
         }
-        if retry {
-            let text = self.texts.say(Message::Reconnect);
+        if let Some(remedy) = remedy {
+            let text = self.texts.say(remedy);
             if widgets::button(ui, button, &text, ButtonKind::Secondary).clicked() {
-                self.refresh_devices();
-                self.link.send(Request::RestartAudio);
+                if matches!(status, Status::Offline(_)) {
+                    self.link.retry();
+                } else {
+                    self.refresh_devices();
+                    self.link.send(Request::RestartAudio);
+                }
             }
         } else if response.clicked() {
             self.notice = None;
@@ -712,11 +821,15 @@ fn viewport() -> egui::ViewportBuilder {
 }
 
 /// Opens the window and returns when it has been closed, or with what the
-/// window system said if it could not be opened. `wanted` are the
-/// languages the system says its user wants.
+/// window system said if it could not be opened. `line` makes the line to
+/// the service once there is a window, and is handed what tells the window
+/// that there is something new to show. `input` is the microphone to
+/// switch to, if one was asked for, and `wanted` are the languages the
+/// system says its user wants.
 pub fn run(
+    line: impl FnOnce(Notify) -> Box<dyn Link> + 'static,
     config: Config,
-    config_path: Option<PathBuf>,
+    input: Option<String>,
     wanted: Vec<String>,
 ) -> Result<(), String> {
     let options = eframe::NativeOptions {
@@ -728,7 +841,9 @@ pub fn run(
         options,
         Box::new(move |context| {
             theme::install(&context.egui_ctx);
-            Ok(Box::new(App::new(config, config_path, wanted)))
+            let window = context.egui_ctx.clone();
+            let link = line(std::sync::Arc::new(move || window.request_repaint()));
+            Ok(Box::new(App::new(link, config, input, wanted)))
         }),
     )
     .map_err(|e| e.to_string())

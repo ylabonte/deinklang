@@ -19,16 +19,13 @@
 //!
 //! Every local user may write the block. Decoding therefore trusts nothing:
 //! a number that is not finite becomes the default, and every number is
-//! brought into its range below. The ranges are wider than what the
-//! program's controls offer, so that settings made there cross unchanged,
-//! and narrow enough that the chain's arithmetic stays within what an `f32`
-//! holds whichever of them come together: at the most, input gain, the
-//! leveller with its bass, four equaliser bands, make-up and output gain
-//! add up to 240 dB, a factor of 10^12. That is no promise of a sensible
-//! sound. The level of what leaves the object is bounded where it leaves
-//! (`deinklang_apo::processing`).
-
-use std::ops::RangeInclusive;
+//! brought into its range (`deinklang_dsp::settings::limits`, the same
+//! ranges every other way into the chain goes by). They are wider than what
+//! the program's controls offer, so that settings made there cross
+//! unchanged, and narrow enough that the chain's arithmetic stays within
+//! what an `f32` holds whichever of them come together. That is no promise
+//! of a sensible sound. The level of what leaves the object is bounded
+//! where it leaves (`deinklang_apo::processing`).
 
 use deinklang_dsp::Settings;
 use deinklang_dsp::compressor::CompressorSettings;
@@ -36,48 +33,11 @@ use deinklang_dsp::deesser::DeEsserSettings;
 use deinklang_dsp::denoise::DenoiseSettings;
 use deinklang_dsp::eq::{BandSettings, EqSettings, HighpassSettings};
 use deinklang_dsp::expander::GateSettings;
-use deinklang_dsp::leveller::{LevellerSettings, MAX_BASS_DB, MAX_GAIN_DB};
+use deinklang_dsp::leveller::LevellerSettings;
 use deinklang_dsp::limiter::LimiterSettings;
 
 /// Number of words the settings take.
 pub const WORDS: usize = 44;
-
-/// Input, output and make-up gain in dB (the controls: -20 to 30).
-const GAIN: RangeInclusive<f32> = -40.0..=40.0;
-/// Gain of an equaliser band in dB (the controls: -12 to 12).
-const BAND_GAIN: RangeInclusive<f32> = -24.0..=24.0;
-/// Thresholds and other levels in dBFS.
-const LEVEL: RangeInclusive<f32> = -120.0..=0.0;
-/// How far a stage may turn the signal down, in dB.
-const REDUCTION: RangeInclusive<f32> = 0.0..=120.0;
-/// Width of the compressor's knee in dB (the control: 0 to 18).
-const KNEE: RangeInclusive<f32> = 0.0..=48.0;
-/// Frequencies in Hz: what can be heard (the controls: 40 to 14 000).
-/// What a frequency does depends on the sample rate the chain runs at,
-/// which is not known here: a filter set to half the sample rate or more
-/// does nothing (`deinklang_dsp::biquad::in_band`). Settings that jump
-/// between the two ends of this range were what made filters end up with
-/// results that are not numbers, most easily with the upper end next to
-/// half the sample rate. The filters now bound what they remember, which
-/// `jumping_settings_do_not_let_a_section_grow_without_bound` in
-/// deinklang-dsp checks. The object's tests put random words through the
-/// whole chain: at 48 kHz
-/// `no_words_in_the_shared_block_make_the_chain_fail`, at several other
-/// rates `no_words_in_the_shared_block_make_the_chain_fail_at_another_rate`.
-const FREQUENCY: RangeInclusive<f32> = 20.0..=20_000.0;
-/// Steepness of a filter (the controls: 0.3 to 4).
-const Q: RangeInclusive<f32> = 0.1..=10.0;
-const RATIO: RangeInclusive<f32> = 1.0..=100.0;
-/// Attack and release times in milliseconds: never nothing (the controls:
-/// 0.5 to 1000).
-const TIME: RangeInclusive<f32> = 0.01..=10_000.0;
-/// The gate's hold time in milliseconds, which may be none.
-const HOLD: RangeInclusive<f32> = 0.0..=10_000.0;
-/// The most the leveller turns up and the bass it brings back, in dB: what
-/// the stage itself takes, which is what the controls offer. A gain that
-/// sets itself gets no room beyond that.
-const LEVELLER_GAIN: RangeInclusive<f32> = 0.0..=MAX_GAIN_DB;
-const LEVELLER_BASS: RangeInclusive<f32> = 0.0..=MAX_BASS_DB;
 
 struct Writer {
     words: [u32; WORDS],
@@ -118,21 +78,17 @@ impl Reader<'_> {
         self.words[self.at - 1] != 0
     }
 
-    fn number(&mut self, range: RangeInclusive<f32>, fallback: f32) -> f32 {
+    /// The number as it stands there, whatever it is.
+    fn number(&mut self) -> f32 {
         self.at += 1;
-        let value = f32::from_bits(self.words[self.at - 1]);
-        if value.is_finite() {
-            value.clamp(*range.start(), *range.end())
-        } else {
-            fallback
-        }
+        f32::from_bits(self.words[self.at - 1])
     }
 
-    fn band(&mut self, fallback: &BandSettings) -> BandSettings {
+    fn band(&mut self) -> BandSettings {
         BandSettings {
-            freq_hz: self.number(FREQUENCY, fallback.freq_hz),
-            gain_db: self.number(BAND_GAIN, fallback.gain_db),
-            q: self.number(Q, fallback.q),
+            freq_hz: self.number(),
+            gain_db: self.number(),
+            q: self.number(),
         }
     }
 }
@@ -264,68 +220,69 @@ pub fn encode(settings: &Settings) -> [u32; WORDS] {
 
 /// Settings from words, whatever the words contain.
 pub fn decode(words: &[u32; WORDS]) -> Settings {
-    let d = Settings::default();
     let mut r = Reader { words, at: 0 };
 
     // The fields are read in the order they are written here, which is the
     // order of the words: the leveller's come last.
     let settings = Settings {
-        input_gain_db: r.number(GAIN, d.input_gain_db),
+        input_gain_db: r.number(),
         highpass: HighpassSettings {
             enabled: r.switch(),
-            freq_hz: r.number(FREQUENCY, d.highpass.freq_hz),
+            freq_hz: r.number(),
         },
         denoise: DenoiseSettings {
             enabled: r.switch(),
-            reduction_db: r.number(REDUCTION, d.denoise.reduction_db),
+            reduction_db: r.number(),
         },
         gate: GateSettings {
             enabled: r.switch(),
-            threshold_db: r.number(LEVEL, d.gate.threshold_db),
-            ratio: r.number(RATIO, d.gate.ratio),
-            range_db: r.number(REDUCTION, d.gate.range_db),
-            attack_ms: r.number(TIME, d.gate.attack_ms),
-            hold_ms: r.number(HOLD, d.gate.hold_ms),
-            release_ms: r.number(TIME, d.gate.release_ms),
+            threshold_db: r.number(),
+            ratio: r.number(),
+            range_db: r.number(),
+            attack_ms: r.number(),
+            hold_ms: r.number(),
+            release_ms: r.number(),
         },
         eq: EqSettings {
             enabled: r.switch(),
-            mud: r.band(&d.eq.mud),
-            warmth: r.band(&d.eq.warmth),
-            presence: r.band(&d.eq.presence),
-            air: r.band(&d.eq.air),
+            mud: r.band(),
+            warmth: r.band(),
+            presence: r.band(),
+            air: r.band(),
         },
         compressor: CompressorSettings {
             enabled: r.switch(),
-            threshold_db: r.number(LEVEL, d.compressor.threshold_db),
-            ratio: r.number(RATIO, d.compressor.ratio),
-            knee_db: r.number(KNEE, d.compressor.knee_db),
-            attack_ms: r.number(TIME, d.compressor.attack_ms),
-            release_ms: r.number(TIME, d.compressor.release_ms),
-            makeup_db: r.number(GAIN, d.compressor.makeup_db),
+            threshold_db: r.number(),
+            ratio: r.number(),
+            knee_db: r.number(),
+            attack_ms: r.number(),
+            release_ms: r.number(),
+            makeup_db: r.number(),
         },
         deesser: DeEsserSettings {
             enabled: r.switch(),
-            split_hz: r.number(FREQUENCY, d.deesser.split_hz),
-            threshold_db: r.number(LEVEL, d.deesser.threshold_db),
-            level_db: r.number(LEVEL, d.deesser.level_db),
-            range_db: r.number(REDUCTION, d.deesser.range_db),
+            split_hz: r.number(),
+            threshold_db: r.number(),
+            level_db: r.number(),
+            range_db: r.number(),
         },
-        output_gain_db: r.number(GAIN, d.output_gain_db),
+        output_gain_db: r.number(),
         limiter: LimiterSettings {
             enabled: r.switch(),
-            ceiling_db: r.number(LEVEL, d.limiter.ceiling_db),
-            release_ms: r.number(TIME, d.limiter.release_ms),
+            ceiling_db: r.number(),
+            release_ms: r.number(),
         },
         leveller: LevellerSettings {
             enabled: r.switch(),
-            max_gain_db: r.number(LEVELLER_GAIN, d.leveller.max_gain_db),
-            bass_db: r.number(LEVELLER_BASS, d.leveller.bass_db),
+            max_gain_db: r.number(),
+            bass_db: r.number(),
         },
     };
 
     debug_assert_eq!(r.at, WORDS);
-    settings
+    // Nothing of it is trusted: every number is brought into its range,
+    // and one that is not a number becomes the default.
+    settings.within_limits()
 }
 
 #[cfg(test)]

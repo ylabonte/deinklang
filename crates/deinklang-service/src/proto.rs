@@ -43,9 +43,64 @@ pub enum Request {
     /// Report the microphones that can be used.
     ListInputs,
     /// Record the room and then the voice, and work out the calibration.
-    StartCalibration,
-    /// Drop a calibration, running or finished.
-    EndCalibration,
+    /// Whoever asks chooses `id`, counting up, and every report about this
+    /// measurement carries it: a report that is still on its way when the
+    /// next measurement starts cannot be taken for one of the new.
+    StartCalibration { id: u64 },
+    /// Drop that calibration, running or finished. An `id` that is not
+    /// the one in force does nothing: it was overtaken.
+    EndCalibration { id: u64 },
+    /// End the service, and the virtual microphone with it.
+    Quit,
+}
+
+/// What a program that talks to the service is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Role {
+    /// Somebody sits in front of it: the service is in use while there is
+    /// one.
+    Window,
+    /// A command that looks or says something and goes again.
+    Tool,
+}
+
+/// How long a service goes on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Lifetime {
+    /// Until it is asked to end.
+    Stays,
+    /// Until its last window has gone: a window started it for itself.
+    WithWindows,
+}
+
+/// What a service says about itself.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ServiceInfo {
+    /// Its process, as the operating system numbers it.
+    pub process: u32,
+    /// The version of the program it is.
+    pub program: String,
+    pub lifetime: Lifetime,
+    /// How many windows are connected, the one that is told included.
+    pub windows: u32,
+    /// Where it keeps the configuration, as text for showing and
+    /// comparing; nothing if it keeps it nowhere.
+    pub config_file: Option<String>,
+    /// Whether nobody has changed anything since it started: what it has
+    /// is what was in its file. A window that comes back to such a
+    /// service knows more than the service does.
+    pub untouched: bool,
+}
+
+/// Everything somebody who has just arrived needs to know.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Welcome {
+    pub config: Box<Config>,
+    pub status: Status,
+    pub notice: Option<Notice>,
+    /// What other programs call the virtual microphone.
+    pub microphone: String,
+    pub service: ServiceInfo,
 }
 
 /// What does not change by itself.
@@ -64,27 +119,127 @@ pub struct Live {
     pub bands: Option<Box<[f32; POINTS]>>,
 }
 
-/// What the service reports.
+/// What the service reports. Every report says how something stands now,
+/// so whoever falls behind may skip to the newest of each kind
+/// ([`crate::mailbox`]).
 #[derive(Clone, Debug, PartialEq)]
 pub enum Event {
-    /// The configuration in force. Reported to a window that arrives, not
-    /// in answer to its own changes.
+    /// The first report on every line to the service.
+    Welcome(Box<Welcome>),
+    /// The configuration in force, after somebody else has changed it.
+    /// Not reported in answer to a window's own changes.
     Config {
         config: Box<Config>,
         /// How many of this window's own changes it includes. A report
         /// that includes fewer than the window has made is out of date.
         answered: u64,
     },
-    /// Reported on arrival and whenever it changes.
+    /// Reported whenever it changes.
     Status(Status),
     /// A problem that came up, or the news that it is gone.
     Notice(Option<Notice>),
     Inputs(Vec<InputDevice>),
     /// Reported at every tick while watched.
     Live(Live),
-    /// Where the calibration stands, whenever that changes.
+    /// Where the calibration with this `id` stands, whenever that
+    /// changes. [`Phase::Intro`] means it is over without a result:
+    /// somebody else has started one.
     Calibration {
+        id: u64,
         phase: Phase,
         progress: f32,
     },
+}
+
+impl Live {
+    /// Takes in a later moment, so that the two read as one: the meters
+    /// hold the extremes since the previous reading, and a peak must not
+    /// be lost because nobody looked in between.
+    pub fn absorb(&mut self, later: Self) {
+        self.meters = match (self.meters, later.meters) {
+            (Some(earlier), Some(later)) => Some(MeterSnapshot {
+                input_peak_db: earlier.input_peak_db.max(later.input_peak_db),
+                input_rms_db: earlier.input_rms_db.max(later.input_rms_db),
+                output_peak_db: earlier.output_peak_db.max(later.output_peak_db),
+                output_rms_db: earlier.output_rms_db.max(later.output_rms_db),
+                gate_db: earlier.gate_db.max(later.gate_db),
+                compressor_db: earlier.compressor_db.max(later.compressor_db),
+                deesser_db: earlier.deesser_db.max(later.deesser_db),
+                limiter_db: earlier.limiter_db.max(later.limiter_db),
+                leveller_db: earlier.leveller_db.max(later.leveller_db),
+                // Not an extreme: how sure the noise filter is right now.
+                voice: later.voice,
+                active: true,
+            }),
+            (earlier, later) => later.or(earlier),
+        };
+        // The spectrum is only sent when it has moved on.
+        if later.bands.is_some() {
+            self.bands = later.bands;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn two_moments_of_the_displays_read_as_one() {
+        let quiet = MeterSnapshot {
+            input_peak_db: -40.0,
+            input_rms_db: -50.0,
+            output_peak_db: -30.0,
+            output_rms_db: -40.0,
+            gate_db: 12.0,
+            compressor_db: 0.0,
+            deesser_db: 0.0,
+            limiter_db: 0.0,
+            leveller_db: 6.0,
+            voice: 0.1,
+            active: true,
+        };
+        let loud = MeterSnapshot {
+            input_peak_db: -1.0,
+            input_rms_db: -12.0,
+            output_peak_db: -3.0,
+            output_rms_db: -14.0,
+            gate_db: 0.0,
+            compressor_db: 9.0,
+            deesser_db: 2.0,
+            limiter_db: 1.5,
+            leveller_db: 0.0,
+            voice: 0.9,
+            active: true,
+        };
+        let moment = |meters, bands: Option<f32>| Live {
+            meters,
+            bands: bands.map(|level| Box::new([level; POINTS])),
+        };
+        // A peak that came between two looks is still there, whichever
+        // of the two moments it was in.
+        for (first, second) in [(loud, quiet), (quiet, loud)] {
+            let mut live = moment(Some(first), Some(-60.0));
+            live.absorb(moment(Some(second), None));
+            let meters = live.meters.unwrap();
+            assert_eq!(meters.input_peak_db, -1.0);
+            assert_eq!(meters.output_rms_db, -14.0);
+            assert_eq!((meters.gate_db, meters.compressor_db), (12.0, 9.0));
+            assert_eq!((meters.deesser_db, meters.limiter_db), (2.0, 1.5));
+            assert_eq!(meters.leveller_db, 6.0);
+            assert_eq!(meters.voice, second.voice);
+            // A spectrum is not taken back by a moment without a new one.
+            assert_eq!(live.bands, Some(Box::new([-60.0; POINTS])));
+        }
+
+        // The newest spectrum wins, and meters outlast a moment without.
+        let mut live = moment(Some(loud), Some(-60.0));
+        live.absorb(moment(None, Some(-20.0)));
+        assert_eq!(live, moment(Some(loud), Some(-20.0)));
+        let mut live = moment(None, None);
+        live.absorb(moment(Some(quiet), None));
+        assert_eq!(live, moment(Some(quiet), None));
+        live.absorb(moment(None, None));
+        assert_eq!(live, moment(Some(quiet), None));
+    }
 }

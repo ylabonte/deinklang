@@ -1,47 +1,244 @@
 //! The line between a window and the service.
 
+use std::cell::RefCell;
+use std::collections::{BTreeMap, VecDeque};
+use std::rc::Rc;
+
 use crate::audio::Audio;
-use crate::core::Core;
-use crate::proto::{Event, Request};
+use crate::host;
+use crate::hub::{ClientId, Hub};
+use crate::proto::{Event, Lifetime, Request, Role};
 
 pub trait Link {
-    /// Hands a request to the service.
+    /// Hands a request to the service. While the line is not up, nothing
+    /// is handed on.
     fn send(&mut self, request: Request);
     /// Tells the service what time it is: seconds on a steady clock. Call
     /// once per frame.
     fn advance(&mut self, now: f64);
-    /// What the service has reported, oldest first.
+    /// What the service has reported, oldest first. After the line has
+    /// come up, the first is always [`Event::Welcome`].
     fn next_event(&mut self) -> Option<Event>;
-    /// The window is going away and will ask nothing more.
+    /// The window is going away and will ask nothing more. What it has
+    /// asked so far is handed over before this returns.
     fn close(&mut self);
+    /// How the line to the service is doing.
+    fn line(&self) -> Line;
+    /// Try again after an outage.
+    fn retry(&mut self);
 }
 
-/// The service's core in the same process, run by the caller's own thread.
+/// How the line to the service is doing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Line {
+    Up,
+    /// Looking for the service, or starting it.
+    Connecting,
+    Down(Outage),
+}
+
+/// Why there is no line to the service.
+///
+/// A reason, not a sentence: whoever shows it knows the language.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Outage {
+    /// The service said that it ends: it was asked to.
+    Ended,
+    /// It went without a word, and so did the one started in its place.
+    Lost,
+    /// It could not be started; what the system said, if it said anything.
+    NotStarted(Option<String>),
+    /// What runs is another version of the program and speaks another
+    /// protocol.
+    OtherVersion {
+        protocol: u32,
+        program: String,
+        process: u32,
+        /// How long it goes on, for starting its replacement the same way.
+        lifetime: Lifetime,
+    },
+    /// The service keeps its configuration in this file, and not in the
+    /// one that was asked for.
+    OtherConfiguration(String),
+    /// The service closed the line: it took something for a breach of
+    /// the protocol, or said something that was one.
+    Dropped,
+    /// It has no room for another client.
+    Full,
+    /// What answers does not belong to this user.
+    Stranger,
+    /// Nothing is running, and nothing was to be started.
+    NoService,
+    /// The service is there and does not answer.
+    Silent,
+    /// It was asked to end and has not.
+    NotEnded,
+    /// The platform's part of the line failed.
+    Fault(host::Fault),
+}
+
+struct Shared<A: Audio> {
+    hub: Hub<A>,
+    /// What is waiting for each client of this hub.
+    waiting: BTreeMap<ClientId, VecDeque<Event>>,
+}
+
+impl<A: Audio> Shared<A> {
+    /// Sorts what the hub reports by who it is for.
+    fn sort(&mut self) {
+        while let Some((client, event)) = self.hub.next_event() {
+            self.waiting.entry(client).or_default().push_back(event);
+        }
+    }
+}
+
+/// The service's hub in the same process, run by the caller's own thread:
+/// for a window where no service can run, and for looking at the window
+/// without one.
 pub struct Local<A: Audio> {
-    core: Core<A>,
+    shared: Rc<RefCell<Shared<A>>>,
+    client: ClientId,
+    /// Whether this is the client that tells the hub the time.
+    drives: bool,
 }
 
 impl<A: Audio> Local<A> {
-    pub fn new(mut core: Core<A>) -> Self {
-        core.attach();
-        Self { core }
+    /// The first window on `hub`, which runs it.
+    pub fn new(mut hub: Hub<A>) -> Self {
+        let client = hub.connect(Role::Window);
+        let waiting = BTreeMap::new();
+        Self {
+            shared: Rc::new(RefCell::new(Shared { hub, waiting })),
+            client,
+            drives: true,
+        }
+    }
+
+    /// Another window on the same hub. It leaves the time to the first.
+    pub fn guest(&self) -> Self {
+        let client = self.shared.borrow_mut().hub.connect(Role::Window);
+        Self {
+            shared: self.shared.clone(),
+            client,
+            drives: false,
+        }
     }
 }
 
 impl<A: Audio> Link for Local<A> {
     fn send(&mut self, request: Request) {
-        self.core.handle(request);
+        self.shared.borrow_mut().hub.handle(self.client, request);
     }
 
     fn advance(&mut self, now: f64) {
-        self.core.tick(now);
+        if self.drives {
+            self.shared.borrow_mut().hub.tick(now);
+        }
     }
 
     fn next_event(&mut self) -> Option<Event> {
-        self.core.next_event()
+        let mut shared = self.shared.borrow_mut();
+        shared.sort();
+        shared.waiting.get_mut(&self.client)?.pop_front()
     }
 
     fn close(&mut self) {
-        self.core.save();
+        let mut shared = self.shared.borrow_mut();
+        shared.hub.disconnect(self.client);
+        shared.waiting.remove(&self.client);
+        if self.drives {
+            shared.hub.close();
+        }
+    }
+
+    fn line(&self) -> Line {
+        Line::Up
+    }
+
+    fn retry(&mut self) {}
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::audio::Scripted;
+    use crate::config::Config;
+    use crate::core::Core;
+    use crate::proto::{AudioState, Status};
+
+    fn local() -> (Local<Scripted>, Scripted) {
+        let audio = Scripted::new(AudioState::Running);
+        let core = Core::new(audio.clone(), Config::default(), None);
+        let hub = Hub::new(core, "Microphone".into(), None, Lifetime::Stays);
+        (Local::new(hub), audio)
+    }
+
+    fn events(link: &mut impl Link) -> Vec<Event> {
+        std::iter::from_fn(|| link.next_event()).collect()
+    }
+
+    #[test]
+    fn a_window_on_a_hub_of_its_own_is_welcomed_and_served() {
+        let (mut link, audio) = local();
+        assert_eq!(link.line(), Line::Up);
+        let first = events(&mut link);
+        let [Event::Welcome(welcome)] = first.as_slice() else {
+            panic!("{first:?}");
+        };
+        assert_eq!(welcome.service.windows, 1);
+        assert_eq!(welcome.service.lifetime, Lifetime::Stays);
+
+        link.send(Request::SetBypass(true));
+        assert!(audio.script().bypass);
+        let status = Status {
+            audio: AudioState::Running,
+            bypass: true,
+        };
+        assert_eq!(events(&mut link), [Event::Status(status)]);
+
+        // The time it is told is the hub's.
+        audio.script().state = AudioState::Connecting;
+        link.advance(1.0);
+        assert_eq!(events(&mut link).len(), 1);
+        // There is nothing to try again.
+        link.retry();
+        assert_eq!(link.line(), Line::Up);
+    }
+
+    #[test]
+    fn a_second_window_on_the_same_hub_sees_and_changes_the_same_state() {
+        let (mut first, audio) = local();
+        let mut second = first.guest();
+        events(&mut first);
+        let welcomed = events(&mut second);
+        let [Event::Welcome(welcome)] = welcomed.as_slice() else {
+            panic!("{welcomed:?}");
+        };
+        assert_eq!(welcome.service.windows, 2);
+
+        let mut config = Config::default();
+        config.macros.warmth = 0.4;
+        second.send(Request::SetConfig(Box::new(config.clone())));
+        assert_eq!(audio.script().settings, config.effective_settings());
+        assert_eq!(
+            events(&mut first),
+            [Event::Config {
+                config: Box::new(config),
+                answered: 0
+            }]
+        );
+        assert_eq!(events(&mut second), []);
+
+        // The second leaves the time to the first ...
+        audio.script().state = AudioState::Connecting;
+        second.advance(1.0);
+        assert_eq!(events(&mut second), []);
+        first.advance(1.0);
+        assert_eq!(events(&mut second).len(), 1);
+        // ... and when it goes, the first is still served.
+        second.close();
+        first.send(Request::SetBypass(true));
+        assert_eq!(events(&mut first).len(), 2);
+        first.close();
     }
 }

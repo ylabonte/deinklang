@@ -5,18 +5,23 @@
 //! print.
 
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use deinklang_dsp::{SAMPLE_RATES, VoiceChain};
 use deinklang_engine::{InputDevice, Names, SAMPLE_RATE};
 use deinklang_service::audio::{Audio, System};
+use deinklang_service::client::{self, Patience, Quit, establish, nobody};
 use deinklang_service::config::Config;
-use deinklang_service::core::Core;
-use deinklang_service::proto::{AudioState, Event, Live, Request, Status};
+use deinklang_service::core::{Core, Report};
+use deinklang_service::host::{Fault, Host};
+use deinklang_service::hub::Hub;
+use deinklang_service::link::Outage;
+use deinklang_service::proto::{AudioState, Lifetime, Live, Notice, Role};
+use deinklang_service::server::{Ended, Limits, Note, Stop, serve};
 use deinklang_text::{Column, Message, OrList, Texts};
 
-use crate::explain;
+use crate::{explain, line};
 
 /// How often `headless` prints the meters.
 const REPORT_INTERVAL: Duration = Duration::from_secs(1);
@@ -80,8 +85,7 @@ fn headless_on(
 ) -> Result<(), String> {
     // Without a place to write to: this command only reads the configuration.
     let mut core = Core::new(audio, config.clone(), None);
-    core.attach();
-    core.handle(Request::Watch(true));
+    core.watch(true);
 
     let rate = SAMPLE_RATE as f32;
     let delay_ms = config.effective_settings().latency_samples(rate) as f32 * 1000.0 / rate;
@@ -95,13 +99,12 @@ fn headless_on(
     let mut announced = false;
     let mut ticked = false;
     loop {
-        while let Some(event) = core.next_event() {
-            let heard = match event {
-                Event::Status(Status {
-                    audio: AudioState::Failed(error),
-                    ..
-                }) => return Err(explain::audio(texts, &error)),
-                Event::Live(Live {
+        if let AudioState::Failed(error) = core.status().audio {
+            return Err(explain::audio(texts, &error));
+        }
+        while let Some(report) = core.next_report() {
+            let heard = match report {
+                Report::Live(Live {
                     meters: Some(m), ..
                 }) => say(
                     out,
@@ -120,7 +123,7 @@ fn headless_on(
                         voice: column(m.voice * 100.0, 3, 0),
                     }),
                 ),
-                Event::Live(Live { meters: None, .. }) => {
+                Report::Live(Live { meters: None, .. }) => {
                     say(out, &texts.say(Message::WaitingForAudio))
                 }
                 _ => true,
@@ -146,6 +149,183 @@ fn headless_on(
         core.tick(started.elapsed().as_secs_f64());
         ticked = true;
     }
+}
+
+/// What a service is started with.
+pub struct ServiceStart {
+    /// What other programs are to call the virtual microphone.
+    pub microphone: String,
+    pub config: Config,
+    /// Where the configuration is kept.
+    pub path: Option<PathBuf>,
+    pub lifetime: Lifetime,
+}
+
+/// Does the processing for the windows of this user until it is told to
+/// end: by `quit`, by the system, or, if a window started it for itself,
+/// by its last window going. What it has to say for itself goes to `log`.
+pub fn service<H: Host, A: Audio>(
+    texts: Texts,
+    host: &H,
+    audio: impl FnOnce() -> A,
+    start: ServiceStart,
+    log: &mut dyn Write,
+) -> Result<(), String> {
+    let place = |fault: Fault| explain::place(texts, &fault);
+    // First of all, so that being told to end while starting is ending in
+    // order, like at any other time.
+    let stop = Stop::new();
+    let ask = stop.clone();
+    host.on_stop(Box::new(move || ask.ask())).map_err(place)?;
+    let claim = match host.claim() {
+        Ok(claim) => claim,
+        Err(Fault::Taken) => return taken(texts, host, start.lifetime),
+        Err(fault) => return Err(place(fault)),
+    };
+    let listener = host.listen(&claim).map_err(place)?;
+    if start.lifetime == Lifetime::WithWindows {
+        // It is the window's, not the terminal's the window was started
+        // from: what ends it is the window going.
+        host.detach();
+    }
+    let file = start.path.as_ref().map(|path| path.display().to_string());
+    // The service before this one may have gone a moment ago, and the
+    // sound system not have noticed yet.
+    let core = Core::new(audio(), start.config, start.path).expecting_a_predecessor();
+    let hub = Hub::new(core, start.microphone, file, start.lifetime);
+    let mut note = |note: Note| {
+        let line = match note {
+            Note::Started => Message::ServiceStarted {
+                process: std::process::id(),
+            },
+            Note::Notice(Some(Notice::NotSaved(error))) => {
+                let reason = explain::configuration(texts, &error);
+                say(log, &texts.say(Message::NotSaved { reason: &reason }));
+                return;
+            }
+            Note::Notice(None) => return,
+            Note::Ending(Ended::Asked) => Message::ServiceEndsAsked,
+            Note::Ending(Ended::Signal) => Message::ServiceEndsSignal,
+            Note::Ending(Ended::Unused) => Message::ServiceEndsUnused,
+        };
+        say(log, &texts.say(line));
+    };
+    let ended = serve(hub, listener, claim, &stop, Limits::default(), &mut note);
+    ended.map(drop).map_err(|error| {
+        let detail = &error.to_string();
+        texts.say(Message::ServiceNotStartedBecause { detail })
+    })
+}
+
+/// What becomes of a service that finds another one running.
+fn taken<H: Host>(texts: Texts, host: &H, lifetime: Lifetime) -> Result<(), String> {
+    // Two windows that open at the same moment both find no service and
+    // both start one. The second has nothing to do, and nothing to
+    // complain about.
+    if lifetime == Lifetime::WithWindows {
+        return Ok(());
+    }
+    let theirs = host.dialer().ok().and_then(|dialer| {
+        let tool = line::hello(Role::Tool);
+        establish(
+            &dialer,
+            None,
+            &tool,
+            lifetime,
+            &Patience::default(),
+            &nobody(),
+        )
+        .ok()
+    });
+    Err(texts.say(match theirs {
+        Some((_, welcome)) if welcome.service.lifetime == Lifetime::WithWindows => {
+            Message::ServiceOfAWindowRuns
+        }
+        _ => Message::ServiceAlreadyRuns,
+    }))
+}
+
+/// Says whether a service is running, and how it is doing. Whether one
+/// is.
+pub fn status<H: Host>(texts: Texts, host: &H, out: &mut dyn Write) -> Result<bool, String> {
+    let dialer = host
+        .dialer()
+        .map_err(|fault| explain::place(texts, &fault))?;
+    let tool = line::hello(Role::Tool);
+    let patience = Patience::default();
+    let welcome = match establish(&dialer, None, &tool, Lifetime::Stays, &patience, &nobody()) {
+        Ok((_connection, welcome)) => welcome,
+        Err(Outage::NoService) => {
+            say(out, &texts.say(Message::NoService));
+            return Ok(false);
+        }
+        Err(Outage::OtherVersion {
+            program, process, ..
+        }) => {
+            let program = &program;
+            say(
+                out,
+                &texts.say(Message::StatusOtherVersion { process, program }),
+            );
+            return Ok(true);
+        }
+        Err(outage) => return Err(explain::outage(texts, &outage)),
+    };
+    let service = &welcome.service;
+    let failed;
+    let lines = [
+        Message::StatusService {
+            process: service.process,
+            program: &service.program,
+        },
+        Message::StatusWindows {
+            windows: service.windows,
+        },
+        match &welcome.status.audio {
+            AudioState::Running => Message::StatusSoundRunning {
+                microphone: &welcome.microphone,
+            },
+            AudioState::Connecting => Message::StatusSoundConnecting,
+            AudioState::Failed(error) => {
+                failed = explain::audio(texts, error);
+                Message::StatusSoundFailed { reason: &failed }
+            }
+        },
+        if welcome.status.bypass {
+            Message::StatusProcessingOff
+        } else {
+            Message::StatusProcessingOn
+        },
+        match service.lifetime {
+            Lifetime::WithWindows => Message::StatusEndsWithWindows,
+            Lifetime::Stays => Message::StatusEndsWhenAsked,
+        },
+        match &service.config_file {
+            Some(file) => Message::StatusConfiguration { file },
+            None => Message::StatusNoConfiguration,
+        },
+    ];
+    for line in lines {
+        if !say(out, &texts.say(line)) {
+            break;
+        }
+    }
+    Ok(true)
+}
+
+/// Asks the service to end and waits until it has.
+pub fn quit<H: Host>(texts: Texts, host: &H, out: &mut dyn Write) -> Result<(), String> {
+    let dialer = host
+        .dialer()
+        .map_err(|fault| explain::place(texts, &fault))?;
+    let tool = line::hello(Role::Tool);
+    let said = match client::quit(&dialer, &tool, &Patience::default()) {
+        Ok(Quit::Ended) => Message::ServiceHasEnded,
+        Ok(Quit::Nobody) => Message::NoService,
+        Err(outage) => return Err(explain::outage(texts, &outage)),
+    };
+    say(out, &texts.say(said));
+    Ok(())
 }
 
 /// Runs a recording through the chain, for comparing settings on the same

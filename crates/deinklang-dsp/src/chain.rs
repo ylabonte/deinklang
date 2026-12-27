@@ -1214,6 +1214,68 @@ mod tests {
         }
     }
 
+    /// A number that is finite and absurd is as bad for the chain as one
+    /// that is not a number: a gain of 10 000 dB leaves results behind
+    /// that are not numbers, and the stages remember them. Within the
+    /// limits, whatever is set, numbers come out, and the chain is
+    /// audible again when the settings are sensible again.
+    #[test]
+    fn settings_brought_within_their_limits_do_not_poison_the_chain() {
+        let input = voice_at(FS, 0.3, 48_000);
+        let defaults = Settings::default();
+        for absurd in [1e4, -1e4, f32::MAX, f32::MIN, f32::NAN, f32::INFINITY] {
+            let band = crate::eq::BandSettings {
+                freq_hz: absurd,
+                gain_db: absurd,
+                q: absurd,
+            };
+            let mut settings = Settings {
+                input_gain_db: absurd,
+                output_gain_db: absurd,
+                ..defaults
+            };
+            settings.highpass.freq_hz = absurd;
+            settings.denoise.reduction_db = absurd;
+            settings.gate.threshold_db = absurd;
+            settings.gate.ratio = absurd;
+            settings.gate.range_db = absurd;
+            settings.gate.attack_ms = absurd;
+            settings.gate.hold_ms = absurd;
+            settings.gate.release_ms = absurd;
+            settings.eq.mud = band;
+            settings.eq.warmth = band;
+            settings.eq.presence = band;
+            settings.eq.air = band;
+            settings.compressor.threshold_db = absurd;
+            settings.compressor.ratio = absurd;
+            settings.compressor.knee_db = absurd;
+            settings.compressor.attack_ms = absurd;
+            settings.compressor.release_ms = absurd;
+            settings.compressor.makeup_db = absurd;
+            settings.deesser.split_hz = absurd;
+            settings.deesser.threshold_db = absurd;
+            settings.deesser.level_db = absurd;
+            settings.deesser.range_db = absurd;
+            settings.limiter.ceiling_db = absurd;
+            settings.limiter.release_ms = absurd;
+            settings.leveller.enabled = true;
+            settings.leveller.max_gain_db = absurd;
+            settings.leveller.bass_db = absurd;
+
+            let mut chain = VoiceChain::new(FS, &defaults);
+            run(&mut chain, &input, 480);
+            chain.set_settings(&settings.within_limits());
+            let output = run(&mut chain, &input, 480);
+            assert!(output.iter().all(|y| y.is_finite()), "{absurd}");
+
+            chain.set_settings(&defaults);
+            run(&mut chain, &input, 480);
+            let output = run(&mut chain, &input, 480);
+            assert!(output.iter().all(|y| y.is_finite()), "{absurd}");
+            assert!(rms(&output[24_000..]) > 0.01, "{absurd}");
+        }
+    }
+
     /// At 8 kHz neither the "air" band (9.5 kHz) nor the de-esser's band
     /// (from 4.8 kHz) exists. Switching them off changes nothing, because
     /// they did nothing.

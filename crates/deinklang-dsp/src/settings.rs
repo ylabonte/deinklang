@@ -118,6 +118,229 @@ impl Settings {
     }
 }
 
+/// What every number of the [`Settings`] may be at the most and at the
+/// least. The ranges are wider than what the program's controls offer, so
+/// that settings made there pass unchanged, and narrow enough that the
+/// chain's arithmetic stays within what an `f32` holds whichever of them
+/// come together: at the most, input gain, the leveller with its bass, four
+/// equaliser bands, make-up and output gain add up to 240 dB, a factor of
+/// 10^12. That is no promise of a sensible sound.
+///
+/// Settings reach the chain from places that others can write: a file, a
+/// socket, a block of shared memory. A number that is finite and absurd
+/// (a gain of 10 000 dB) is as harmful there as one that is not a number:
+/// the chain remembers what it computed, so one such value leaves results
+/// that are not numbers behind even after the settings are sensible again.
+pub mod limits {
+    use std::ops::RangeInclusive;
+
+    use crate::leveller::{MAX_BASS_DB, MAX_GAIN_DB};
+
+    /// Input, output and make-up gain in dB (the controls: -20 to 30).
+    pub const GAIN: RangeInclusive<f32> = -40.0..=40.0;
+    /// Gain of an equaliser band in dB (the controls: -12 to 12).
+    pub const BAND_GAIN: RangeInclusive<f32> = -24.0..=24.0;
+    /// Thresholds and other levels in dBFS.
+    pub const LEVEL: RangeInclusive<f32> = -120.0..=0.0;
+    /// How far a stage may turn the signal down, in dB.
+    pub const REDUCTION: RangeInclusive<f32> = 0.0..=120.0;
+    /// Width of the compressor's knee in dB (the control: 0 to 18).
+    pub const KNEE: RangeInclusive<f32> = 0.0..=48.0;
+    /// Frequencies in Hz: what can be heard (the controls: 40 to 14 000).
+    /// What a frequency does depends on the sample rate the chain runs at,
+    /// which is not known here: a filter set to half the sample rate or
+    /// more does nothing (`crate::biquad::in_band`). Settings that jump
+    /// between the two ends of this range were what made filters end up
+    /// with results that are not numbers, most easily with the upper end
+    /// next to half the sample rate. The filters now bound what they
+    /// remember, which
+    /// `jumping_settings_do_not_let_a_section_grow_without_bound` checks.
+    /// The tests of the Windows effect put random words through the whole
+    /// chain: at 48 kHz `no_words_in_the_shared_block_make_the_chain_fail`,
+    /// at several other rates
+    /// `no_words_in_the_shared_block_make_the_chain_fail_at_another_rate`.
+    pub const FREQUENCY: RangeInclusive<f32> = 20.0..=20_000.0;
+    /// Steepness of a filter (the controls: 0.3 to 4).
+    pub const Q: RangeInclusive<f32> = 0.1..=10.0;
+    pub const RATIO: RangeInclusive<f32> = 1.0..=100.0;
+    /// Attack and release times in milliseconds: never nothing (the
+    /// controls: 0.5 to 1000).
+    pub const TIME: RangeInclusive<f32> = 0.01..=10_000.0;
+    /// The gate's hold time in milliseconds, which may be none.
+    pub const HOLD: RangeInclusive<f32> = 0.0..=10_000.0;
+    /// The most the leveller turns up and the bass it brings back, in dB:
+    /// what the stage itself takes, which is what the controls offer. A
+    /// gain that sets itself gets no room beyond that.
+    pub const LEVELLER_GAIN: RangeInclusive<f32> = 0.0..=MAX_GAIN_DB;
+    pub const LEVELLER_BASS: RangeInclusive<f32> = 0.0..=MAX_BASS_DB;
+}
+
+/// `value` within `range`, or `fallback` if it is not a number at all.
+fn within(value: f32, range: &std::ops::RangeInclusive<f32>, fallback: f32) -> f32 {
+    if value.is_finite() {
+        value.clamp(*range.start(), *range.end())
+    } else {
+        fallback
+    }
+}
+
+impl Settings {
+    /// These settings with every number inside its range ([`limits`]): one
+    /// that is out of it is brought to the nearest end, one that is not a
+    /// number becomes the default. The switches stay as they are.
+    ///
+    /// Every struct is taken apart by name and without `..`, so that a new
+    /// parameter does not compile until it has a range here.
+    pub fn within_limits(&self) -> Self {
+        use limits::{
+            BAND_GAIN, FREQUENCY, GAIN, HOLD, KNEE, LEVEL, LEVELLER_BASS, LEVELLER_GAIN, Q, RATIO,
+            REDUCTION, TIME,
+        };
+        let d = Self::default();
+        let Self {
+            input_gain_db,
+            highpass,
+            denoise,
+            leveller,
+            gate,
+            eq,
+            compressor,
+            deesser,
+            output_gain_db,
+            limiter,
+        } = *self;
+        let band = |band: BandSettings, d: BandSettings| {
+            let BandSettings {
+                freq_hz,
+                gain_db,
+                q,
+            } = band;
+            BandSettings {
+                freq_hz: within(freq_hz, &FREQUENCY, d.freq_hz),
+                gain_db: within(gain_db, &BAND_GAIN, d.gain_db),
+                q: within(q, &Q, d.q),
+            }
+        };
+        Self {
+            input_gain_db: within(input_gain_db, &GAIN, d.input_gain_db),
+            highpass: {
+                let HighpassSettings { enabled, freq_hz } = highpass;
+                HighpassSettings {
+                    enabled,
+                    freq_hz: within(freq_hz, &FREQUENCY, d.highpass.freq_hz),
+                }
+            },
+            denoise: {
+                let DenoiseSettings {
+                    enabled,
+                    reduction_db,
+                } = denoise;
+                DenoiseSettings {
+                    enabled,
+                    reduction_db: within(reduction_db, &REDUCTION, d.denoise.reduction_db),
+                }
+            },
+            leveller: {
+                let LevellerSettings {
+                    enabled,
+                    max_gain_db,
+                    bass_db,
+                } = leveller;
+                LevellerSettings {
+                    enabled,
+                    max_gain_db: within(max_gain_db, &LEVELLER_GAIN, d.leveller.max_gain_db),
+                    bass_db: within(bass_db, &LEVELLER_BASS, d.leveller.bass_db),
+                }
+            },
+            gate: {
+                let GateSettings {
+                    enabled,
+                    threshold_db,
+                    ratio,
+                    range_db,
+                    attack_ms,
+                    hold_ms,
+                    release_ms,
+                } = gate;
+                GateSettings {
+                    enabled,
+                    threshold_db: within(threshold_db, &LEVEL, d.gate.threshold_db),
+                    ratio: within(ratio, &RATIO, d.gate.ratio),
+                    range_db: within(range_db, &REDUCTION, d.gate.range_db),
+                    attack_ms: within(attack_ms, &TIME, d.gate.attack_ms),
+                    hold_ms: within(hold_ms, &HOLD, d.gate.hold_ms),
+                    release_ms: within(release_ms, &TIME, d.gate.release_ms),
+                }
+            },
+            eq: {
+                let EqSettings {
+                    enabled,
+                    mud,
+                    warmth,
+                    presence,
+                    air,
+                } = eq;
+                EqSettings {
+                    enabled,
+                    mud: band(mud, d.eq.mud),
+                    warmth: band(warmth, d.eq.warmth),
+                    presence: band(presence, d.eq.presence),
+                    air: band(air, d.eq.air),
+                }
+            },
+            compressor: {
+                let CompressorSettings {
+                    enabled,
+                    threshold_db,
+                    ratio,
+                    knee_db,
+                    attack_ms,
+                    release_ms,
+                    makeup_db,
+                } = compressor;
+                CompressorSettings {
+                    enabled,
+                    threshold_db: within(threshold_db, &LEVEL, d.compressor.threshold_db),
+                    ratio: within(ratio, &RATIO, d.compressor.ratio),
+                    knee_db: within(knee_db, &KNEE, d.compressor.knee_db),
+                    attack_ms: within(attack_ms, &TIME, d.compressor.attack_ms),
+                    release_ms: within(release_ms, &TIME, d.compressor.release_ms),
+                    makeup_db: within(makeup_db, &GAIN, d.compressor.makeup_db),
+                }
+            },
+            deesser: {
+                let DeEsserSettings {
+                    enabled,
+                    split_hz,
+                    threshold_db,
+                    level_db,
+                    range_db,
+                } = deesser;
+                DeEsserSettings {
+                    enabled,
+                    split_hz: within(split_hz, &FREQUENCY, d.deesser.split_hz),
+                    threshold_db: within(threshold_db, &LEVEL, d.deesser.threshold_db),
+                    level_db: within(level_db, &LEVEL, d.deesser.level_db),
+                    range_db: within(range_db, &REDUCTION, d.deesser.range_db),
+                }
+            },
+            output_gain_db: within(output_gain_db, &GAIN, d.output_gain_db),
+            limiter: {
+                let LimiterSettings {
+                    enabled,
+                    ceiling_db,
+                    release_ms,
+                } = limiter;
+                LimiterSettings {
+                    enabled,
+                    ceiling_db: within(ceiling_db, &LEVEL, d.limiter.ceiling_db),
+                    release_ms: within(release_ms, &TIME, d.limiter.release_ms),
+                }
+            },
+        }
+    }
+}
+
 /// What calibration found out about microphone, gain setting and room.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -365,6 +588,138 @@ impl Macros {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Settings in which every number is `value` and every stage is on.
+    fn all_numbers(value: f32) -> Settings {
+        let band = BandSettings {
+            freq_hz: value,
+            gain_db: value,
+            q: value,
+        };
+        Settings {
+            input_gain_db: value,
+            highpass: HighpassSettings {
+                enabled: true,
+                freq_hz: value,
+            },
+            denoise: DenoiseSettings {
+                enabled: true,
+                reduction_db: value,
+            },
+            leveller: LevellerSettings {
+                enabled: true,
+                max_gain_db: value,
+                bass_db: value,
+            },
+            gate: GateSettings {
+                enabled: true,
+                threshold_db: value,
+                ratio: value,
+                range_db: value,
+                attack_ms: value,
+                hold_ms: value,
+                release_ms: value,
+            },
+            eq: EqSettings {
+                enabled: true,
+                mud: band,
+                warmth: band,
+                presence: band,
+                air: band,
+            },
+            compressor: CompressorSettings {
+                enabled: true,
+                threshold_db: value,
+                ratio: value,
+                knee_db: value,
+                attack_ms: value,
+                release_ms: value,
+                makeup_db: value,
+            },
+            deesser: DeEsserSettings {
+                enabled: true,
+                split_hz: value,
+                threshold_db: value,
+                level_db: value,
+                range_db: value,
+            },
+            output_gain_db: value,
+            limiter: LimiterSettings {
+                enabled: true,
+                ceiling_db: value,
+                release_ms: value,
+            },
+        }
+    }
+
+    #[test]
+    fn numbers_out_of_range_are_brought_to_the_nearest_end() {
+        let high = all_numbers(1e6).within_limits();
+        assert_eq!(high.input_gain_db, 40.0);
+        assert_eq!(high.output_gain_db, 40.0);
+        assert_eq!(high.compressor.makeup_db, 40.0);
+        assert_eq!(high.highpass.freq_hz, 20_000.0);
+        assert_eq!(high.denoise.reduction_db, 120.0);
+        assert_eq!(high.gate.threshold_db, 0.0);
+        assert_eq!(high.gate.ratio, 100.0);
+        assert_eq!(high.gate.hold_ms, 10_000.0);
+        assert_eq!(high.eq.presence.gain_db, 24.0);
+        assert_eq!(high.eq.presence.q, 10.0);
+        assert_eq!(high.compressor.knee_db, 48.0);
+        assert_eq!(high.deesser.range_db, 120.0);
+        assert_eq!(high.limiter.ceiling_db, 0.0);
+        assert_eq!(high.leveller.max_gain_db, MAX_GAIN_DB);
+        assert_eq!(high.leveller.bass_db, crate::leveller::MAX_BASS_DB);
+        assert_eq!(all_numbers(f32::MAX).within_limits(), high);
+
+        let low = all_numbers(-1e6).within_limits();
+        assert_eq!(low.input_gain_db, -40.0);
+        assert_eq!(low.eq.mud.gain_db, -24.0);
+        assert_eq!(low.eq.air.q, 0.1);
+        assert_eq!(low.deesser.split_hz, 20.0);
+        assert_eq!(low.deesser.level_db, -120.0);
+        assert_eq!(low.compressor.ratio, 1.0);
+        assert_eq!(low.gate.hold_ms, 0.0);
+        // A time of nothing is not passed on.
+        assert_eq!(low.limiter.release_ms, 0.01);
+        assert_eq!(low.leveller.max_gain_db, 0.0);
+        assert_eq!(all_numbers(f32::MIN).within_limits(), low);
+
+        // The switches are nobody's to change.
+        for stage in Stage::ALL {
+            assert!(high.stage_enabled(stage) && low.stage_enabled(stage));
+        }
+    }
+
+    #[test]
+    fn what_is_not_a_number_becomes_the_default_and_what_is_in_range_stays() {
+        let mut expected = Settings::default();
+        for stage in Stage::ALL {
+            expected.set_stage_enabled(stage, true);
+        }
+        for odd in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(all_numbers(odd).within_limits(), expected);
+        }
+
+        // What the controls can be set to passes untouched: the defaults
+        // of both views, and the controls of the simple view at each end.
+        let calibration = Calibration::default();
+        for value in [0.0, 1.0] {
+            let macros = Macros {
+                denoise: value,
+                deess: value,
+                density: value,
+                levelling_db: value * MAX_GAIN_DB,
+                warmth: value * 2.0 - 1.0,
+                presence: value * 2.0 - 1.0,
+                air: value * 2.0 - 1.0,
+            };
+            let settings = macros.to_settings(&calibration);
+            assert_eq!(settings.within_limits(), settings, "{macros:?}");
+        }
+        let defaults = Settings::default();
+        assert_eq!(defaults.within_limits(), defaults);
+    }
 
     #[test]
     fn everything_at_zero_switches_the_stages_off() {
