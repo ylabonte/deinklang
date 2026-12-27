@@ -352,6 +352,11 @@ weekly run, which is why they wait less.
   allocates memory. That falls into the first quarter of a second, in which
   the output is still held silent.
 
+## Security
+
+How to report a vulnerability, and what is of particular interest, is in
+[SECURITY.md](SECURITY.md). Please do not open a public issue for one.
+
 ## Licence
 
 Deinklang is free software: you can redistribute it and modify it under the

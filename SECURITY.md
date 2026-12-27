@@ -1,0 +1,64 @@
+# Security
+
+## Reporting a vulnerability
+
+Please report it privately, not as a public issue: on GitHub, open this
+repository's **Security and quality** tab and choose **Report a
+vulnerability**, or go straight to
+<https://github.com/ylabonte/deinklang/security/advisories/new>. Only you and
+the maintainer can see the report.
+
+What helps: what you did and what happened, the version or commit, the
+operating system, and whether anybody else knows about it yet.
+
+## What to expect
+
+Deinklang is maintained in spare time. Reports are read and answered as soon
+as time allows. A confirmed problem is fixed on `main`, and published as a
+security advisory of this repository once the fix is out, with credit to
+whoever reported it unless they would rather not be named.
+
+## Which versions get fixes
+
+There is no release yet, so fixes go to `main`. Once there are releases, the
+latest one gets them.
+
+## What is of particular interest
+
+Deinklang sits between a microphone and the programs that record from it, and
+on Windows part of it runs inside the audio engine. So these matter most:
+
+* the places where Deinklang takes something from other programs on the
+  machine. On Windows that is the shared memory block between the effect and
+  the tools: every user logged on to the machine can write it and so change
+  the settings, by design, and nothing read from it is trusted. What counts
+  is getting more out of it than that: crashing or taking over the audio
+  engine, settings beyond their limits, or audio that reaches somebody it
+  was not meant for. The registry values the setup writes and the directory
+  it keeps its backup in are different: only administrators should be able
+  to change those;
+* memory safety of the Windows effect, which Windows loads into its audio
+  engine, and of everything else that uses `unsafe`;
+* the Windows setup tool, which runs with administrator rights: what it
+  writes, what it trusts when it runs again, and what it leaves behind;
+* files the program reads: a recording given to `deinklang process` or a
+  configuration file that makes it crash, hang or do worse;
+* the way the project is built: the workflows in `.github/workflows` and the
+  dependencies.
+
+Not a vulnerability in Deinklang: that the programs of a user can record the
+processed voice from Deinklang's microphone, which is what it is for; that
+every user logged on to a Windows machine can change the effect's settings;
+that installing the Windows effect needs administrator rights; that Windows
+may refuse to load it because it is not signed; and that `install
+--allow-unsigned`, when asked for, takes the audio engine out of its
+protected environment, as the README describes.
+
+## What the project does on its own
+
+Every pull request is checked against the RustSec advisory database
+(`cargo deny`). GitHub's code scanning analyses the workflows, the Python
+script and the Rust code as it is built on Linux; the parts that exist only
+on Windows are not covered by it. Dependabot proposes updates and raises
+fixes for known vulnerabilities in crates without the usual wait, and GitHub
+refuses pushes in which it recognises a secret.
