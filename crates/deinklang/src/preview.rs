@@ -2063,6 +2063,26 @@ fn the_virtual_microphone_is_named_in_the_language_of_the_system() {
     });
     assert!(hint.starts_with("Select “Deinklang Mikrofon” as the microphone"));
     assert_eq!(harness.state().microphone, "Deinklang Mikrofon");
+
+    // And it is the name the sound system was given.
+    let given = |wanted: &[&str], config: Config| {
+        let names = App::preview_on_system(config, wanted).named.unwrap();
+        (names.microphone, names.capture)
+    };
+    assert_eq!(
+        given(&["de_DE"], speaks(Language::En)),
+        (
+            "Deinklang Mikrofon".to_owned(),
+            "Deinklang Mikrofon (Eingang)".to_owned()
+        )
+    );
+    assert_eq!(
+        given(&["en_GB"], speaks(Language::De)),
+        (
+            "Deinklang Microphone".to_owned(),
+            "Deinklang Microphone (input)".to_owned()
+        )
+    );
 }
 
 #[test]

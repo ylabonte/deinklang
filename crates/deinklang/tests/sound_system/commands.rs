@@ -356,8 +356,8 @@ fn headless_announces_itself_in_german_and_prints_the_meters_with_a_comma() {
         let (program, mut lines) = listen(&mut headless, GERMAN_ANNOUNCEMENT);
         assert_eq!(lines.next().as_deref(), Some("warte auf Ton ..."));
 
-        // Other programs list the microphone under its German name, and
-        // know it by an identifier that is the same in every language.
+        // Other programs list the microphone under its German name. Its
+        // identifier is the same in every language.
         let microphone = session.awaited(VIRTUAL_MIC_ID);
         assert_eq!(
             microphone.property("node.description"),
@@ -388,16 +388,28 @@ fn headless_speaks_the_language_set_in_its_configuration() {
         std::fs::write(&configuration, "language = \"de\"\n").unwrap();
         let mut headless = session.deinklang();
         headless
-            .args(["headless", "--seconds", "0", "--config"])
+            .args(["headless", "--seconds", "3", "--config"])
             .arg(&configuration);
         // The system names no language here, and it is the system that
         // names the microphone: other programs list it.
         let announcement =
             GERMAN_ANNOUNCEMENT.replace("Deinklang Mikrofon", "Deinklang Microphone");
+        let (program, mut lines) = listen(&mut headless, &announcement);
+        assert_eq!(lines.next().as_deref(), Some("warte auf Ton ..."));
+        // It is also the name the sound system was given.
+        let microphone = session.awaited(VIRTUAL_MIC_ID);
         assert_eq!(
-            run(&mut headless),
-            outcome(0, &format!("{announcement}\nwarte auf Ton ...\n"), "")
+            microphone.property("node.description"),
+            Some("Deinklang Microphone")
         );
+        let capture = session.awaited("deinklang_capture");
+        assert_eq!(
+            capture.property("node.description"),
+            Some("Deinklang Microphone (input)")
+        );
+        // Nothing is connected to it, so it says nothing else to its end.
+        assert!(lines.all(|line| line == "warte auf Ton ..."));
+        assert_eq!(ended(program), outcome(0, "", ""));
     });
 }
 

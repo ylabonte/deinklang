@@ -168,6 +168,10 @@ pub struct App {
     /// The audio side of an instance made for looking at the interface.
     #[cfg(test)]
     scripted: Option<deinklang_service::audio::Scripted>,
+    /// What the audio side of such an instance was told other programs
+    /// are to call it.
+    #[cfg(test)]
+    pub named: Option<Names>,
 }
 
 impl App {
@@ -212,6 +216,8 @@ impl App {
             microphone,
             #[cfg(test)]
             scripted: None,
+            #[cfg(test)]
+            named: None,
         }
     }
 
@@ -246,8 +252,14 @@ impl App {
     pub fn preview_on_system(config: Config, wanted: &[&str]) -> Self {
         let scripted = deinklang_service::audio::Scripted::new(AudioState::Running);
         let wanted = wanted.iter().map(|tag| (*tag).to_owned()).collect();
-        let mut app = Self::on(|_| scripted.clone(), config, None, wanted);
+        let mut named = None;
+        let audio = |names| {
+            named = Some(names);
+            scripted.clone()
+        };
+        let mut app = Self::on(audio, config, None, wanted);
         app.scripted = Some(scripted);
+        app.named = named;
         app
     }
 
