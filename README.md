@@ -48,6 +48,15 @@ turns the control to 15 dB. While the leveller is on, its stage shows the
 gain it adds right now, and so does the column `level` of
 `deinklang headless` (`Leveller` in German).
 
+In short: the leveller is for one speaker who moves about in a fairly
+quiet room. Where a steady noise comes within 10 dB of the voice it does
+less or nothing. It can take another voice, music with short notes, a
+beeping tone or keys that thump for the speaker and turn them up while
+the speaker is silent, and any loud sound in a pause costs the voice its
+gain for some seconds. It has been measured on generated speech and a few
+recorded phrases and has not been heard on a real microphone yet, which
+is why it is off as it comes. The details follow.
+
 In the configuration file the control is `levelling_db` under `[macros]`.
 A file saved in the expert view (`expert = true`) goes by `enabled` and
 `max_gain_db` under `[settings.leveller]` instead, and by nothing under
@@ -115,9 +124,10 @@ stage in the simple view: `false` switches the leveller off there, and
   the noise suppression is on; with the fan 5 dB under it, nothing is, and
   the voice stays 7 to 9 dB quieter than from close by. These are the
   figures of the tests' fan, a low rush. With less than 10 dB between
-  them the kind of noise decides: in the review, 5 dB under the voice, a
-  fan with a blade tone left that voice anything from nothing to 9.6 dB
-  of gain, and pink noise 8.7 to 14.5 dB.
+  them the kind of noise and the voice decide: in the review, with a
+  hiss, pink noise or a fan 5 dB under voices 13 dB away, anything from
+  nothing to 13 dB was made up (with a fan that has a blade tone, nothing
+  to 9.6 dB), and never more than 2.5 dB over what the voice gets alone.
 * **Coming back.** When the speaker comes close again, the first loud
   syllable takes back at once as much of the gain as it proves to be too
   much, and the next second of speech most of the rest: of 12.4 dB, 7.9 dB
@@ -137,6 +147,10 @@ stage in the simple view: `false` switches the leveller off there, and
   arrives takes gain back in the same way, whatever the network makes of
   it: somebody leans back and types, coughs, or puts a cup down, and the
   voice is quieter again for the seconds it takes to earn the gain anew.
+  Loud means loud behind the noise suppression, which takes away some of
+  every click and much of a hiss or a bang: with it switched on, such a
+  sound can be far louder than the voice at the microphone and take
+  little or nothing.
   A second of typing in a pause of a voice 13 dB away, its level taken
   over the second (the clicks stand far above it), took nothing back
   while it was 6 dB quieter than the voice or as loud; 3 dB louder, it
@@ -144,7 +158,11 @@ stage in the simple view: `false` switches the leveller off there, and
   9.4 dB. With the noise suppression switched off, which otherwise takes
   some of every click away, it took 2.4 to 3.5 dB when as loud as the
   voice, 8.4 to 9.5 dB when 6 dB louder and 10.6 to 11.7 dB when 10 dB
-  louder: all but 2.5 dB, which is the most a sound in a pause takes.
+  louder: all but 2.5 dB, which is the most a sound takes that the
+  network does not take for speech. One that it does take for speech can
+  take all of the gain: in a later review, a second of another voice
+  13 dB louder than the voice did, to within 0.2 dB, and so did keys
+  that thump, 13 to 15 dB louder.
   Where more than 2.5 dB had gone, the voice had its gain within 2.5 dB
   again after 5 to 8 s of talking on (up to 14 s in a longer trial of the
   same voices). The review, with other signals, lost 3.3 to 10.1 dB to
@@ -276,9 +294,12 @@ stage in the simple view: `false` switches the leveller off there, and
 
 The numbers are printed by
 `cargo test -p deinklang-dsp --lib leveller -- --nocapture --test-threads 1`,
-but for those of the reviews, which were measured independently on
-signals that are not in the repository, and those of the trials named
-as such, which were made once.
+but for three kinds. Those of the reviews were measured independently on
+signals that are not in the repository. Those of the trials named as
+such were made once. And those of the long sweeps were made once while
+the rule was written, and the tests hear a part of them: the 846 and
+2682 runs of sounds alone, the 216 kinds of keys, the beeping tone, and
+the held notes and chords.
 
 ## Building and running
 

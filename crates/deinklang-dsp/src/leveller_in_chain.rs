@@ -2,9 +2,11 @@
 //! the settings as they come, for a voice that moves away from the
 //! microphone and back.
 //!
-//! These tests print what they measure. The numbers in the README are
-//! theirs: `cargo test -p deinklang-dsp --lib leveller_in_chain --
-//! --nocapture --test-threads 1`.
+//! These tests print what they measure: `cargo test -p deinklang-dsp
+//! --lib leveller_in_chain -- --nocapture --test-threads 1`. The README's
+//! numbers for the whole chain are theirs, but for those it names as a
+//! review's, as a trial's or as one of the long sweeps made once while
+//! the rule was written, of which these tests hear a part.
 
 use std::sync::LazyLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
