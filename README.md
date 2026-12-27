@@ -83,8 +83,9 @@ stage in the simple view: `false` switches the leveller off there, and
   gain through pauses, through silence and through noise that stays
   under the voice as it arrives. What is still clearly louder than that
   voice behind the noise suppression takes gain back, whoever makes it
-  and whatever the network takes it for (see *Coming back*). It never turns a voice down; a voice that is
-  louder than the calibrated level is the compressor's business.
+  and whatever the network takes it for (see *Coming back*). It never
+  turns a voice down; a voice that is louder than the calibrated level
+  is the compressor's business.
 * **Words, not sounds.** That a voice has become quieter it believes only
   of words: of a sound that has come up out of quiet and gone back to it,
   to a tenth of its power (10 dB), within two seconds. The two seconds run
