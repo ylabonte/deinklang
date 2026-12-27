@@ -12,10 +12,10 @@ use crate::session::{
     CAPTURE_PORT, MICROPHONE_PORT, MICROPHONES, Running, SPARE_MICROPHONE, SPARE_MICROPHONE_PORT,
     eventually, with_sound_server, without_sound_server,
 };
-use crate::signal::{is_from_pipewire, turned_by};
+use crate::signal::{are_from_pipewire, turned_by};
 
-const ANNOUNCEMENT: &str = "Running. Select \"Deinklang Mikrofon\" as microphone in your voice \
-     chat. Processing delay: 22.5 ms. Ctrl+C stops.";
+const ANNOUNCEMENT: &str = "Running. Select \"Deinklang Mikrofon\" as the microphone in your \
+     voice chat. Processing delay: 22.5 ms. Press Ctrl+C to stop.";
 const WAITING: &str = "waiting for audio ...\n";
 const SECOND_INSTANCE: &str = "deinklang: another instance of Deinklang is already running\n";
 
@@ -52,7 +52,7 @@ fn failed_with_the_words_of_pipewire(outcome: &Outcome) -> bool {
         .stderr
         .strip_prefix("deinklang: ")
         .and_then(|reason| reason.strip_suffix('\n'));
-    outcome.code == Some(1) && outcome.stdout.is_empty() && reason.is_some_and(is_from_pipewire)
+    outcome.code == Some(1) && outcome.stdout.is_empty() && reason.is_some_and(are_from_pipewire)
 }
 
 /// Everything that is left to read from an output of a program.
@@ -148,7 +148,11 @@ fn devices_gives_up_on_a_sound_server_that_does_not_answer() {
         let _mute = UnixListener::bind(session.file("runtime/pipewire-0")).unwrap();
         assert_eq!(
             run(session.deinklang().arg("devices")),
-            outcome(1, "", "deinklang: PipeWire did not answer in time\n")
+            outcome(
+                1,
+                "",
+                "deinklang: the audio system did not answer in time\n"
+            )
         );
     });
 }
@@ -250,7 +254,7 @@ fn headless_prints_the_meters_of_the_chosen_microphone() {
         // microphone was connected, or from the silence of the start; then
         // it is the hum, which has its peak at -20 dBFS.
         let meters = "in  -20.0 dBFS | out  -26.0 dBFS | gate  0.0 | comp  0.0 | \
-                      de-ess  0.0 | limit  0.0 | voice   0 %";
+                      de-ess  0.0 | limit  0.0 | voice   0%";
         eventually("the meters to show the hum", || {
             let line = lines.next().expect("the program has ended");
             println!("{line}");
@@ -323,5 +327,93 @@ fn headless_ends_with_the_reason_when_the_sound_server_goes_away() {
         session.stop_server();
         let outcome = ended(program);
         assert!(failed_with_the_words_of_pipewire(&outcome), "{outcome:?}");
+    });
+}
+
+/// What a German desktop sets `LANG` to.
+const GERMAN: &str = "de_DE.UTF-8";
+const GERMAN_ANNOUNCEMENT: &str = "Läuft. Wähle im Voice-Chat „Deinklang Mikrofon“ als \
+     Mikrofon. Verzögerung durch die Bearbeitung: 22,5 ms. Beenden mit Strg+C.";
+
+#[test]
+fn devices_says_in_german_that_there_is_no_microphone() {
+    with_sound_server(|session| {
+        for microphone in MICROPHONES {
+            session.remove(microphone);
+        }
+        assert_eq!(
+            run(session.deinklang().env("LANG", GERMAN).arg("devices")),
+            outcome(0, "Keine Mikrofone gefunden.\n", "")
+        );
+    });
+}
+
+#[test]
+fn headless_announces_itself_in_german_and_prints_the_meters_with_a_comma() {
+    with_sound_server(|session| {
+        let mut headless = session.deinklang();
+        headless.env("LANG", GERMAN).arg("headless");
+        let (program, mut lines) = listen(&mut headless, GERMAN_ANNOUNCEMENT);
+        assert_eq!(lines.next().as_deref(), Some("warte auf Ton ..."));
+
+        // Before long it is the hum, which has its peak at -20 dBFS.
+        session.connect(MICROPHONE_PORT, CAPTURE_PORT);
+        eventually("the meters to show the hum", || {
+            let line = lines.next().expect("the program has ended");
+            println!("{line}");
+            line.starts_with("In  -20,0 dBFS | Out ").then_some(())
+        });
+        drop(lines);
+        assert_eq!(ended(program), outcome(0, "", ""));
+    });
+}
+
+#[test]
+fn headless_speaks_the_language_set_in_its_configuration() {
+    with_sound_server(|session| {
+        let configuration = session.file("config.toml");
+        std::fs::write(&configuration, "language = \"de\"\n").unwrap();
+        let mut headless = session.deinklang();
+        headless
+            .args(["headless", "--seconds", "0", "--config"])
+            .arg(&configuration);
+        assert_eq!(
+            run(&mut headless),
+            outcome(
+                0,
+                &format!("{GERMAN_ANNOUNCEMENT}\nwarte auf Ton ...\n"),
+                ""
+            )
+        );
+    });
+}
+
+#[test]
+fn headless_refuses_in_german_to_run_next_to_another_instance() {
+    with_sound_server(|session| {
+        let mut first = session.deinklang();
+        first.arg("headless").stdout(Stdio::null());
+        let _first = Running(first.spawn().unwrap());
+        eventually("the first instance", || session.node(VIRTUAL_MIC_ID));
+
+        let mut second = session.deinklang();
+        second
+            .env("LANG", GERMAN)
+            .args(["headless", "--seconds", "1"]);
+        let complaint = "deinklang: es läuft schon eine andere Instanz von Deinklang\n";
+        assert_eq!(run(&mut second), outcome(1, "", complaint));
+    });
+}
+
+#[test]
+fn devices_gives_up_in_german_on_a_sound_server_that_does_not_answer() {
+    without_sound_server(|session| {
+        // Takes the connection and then says nothing.
+        let _mute = UnixListener::bind(session.file("runtime/pipewire-0")).unwrap();
+        let complaint = "deinklang: das Audiosystem hat nicht rechtzeitig geantwortet\n";
+        assert_eq!(
+            run(session.deinklang().env("LANG", GERMAN).arg("devices")),
+            outcome(1, "", complaint)
+        );
     });
 }

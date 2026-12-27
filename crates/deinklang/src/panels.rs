@@ -7,6 +7,7 @@ use deinklang_dsp::eq::response_db;
 use deinklang_dsp::{Macros, Settings, Stage};
 use deinklang_engine::SAMPLE_RATE;
 use deinklang_engine::identity::NAME;
+use deinklang_text::{Amount, Message, Texts, Unit};
 use eframe::egui::{
     self, Align, Align2, Color32, CursorIcon, Layout, Pos2, Rect, RichText, Role, Sense, Shape,
     Stroke, Ui, WidgetInfo, pos2, vec2,
@@ -15,7 +16,7 @@ use eframe::egui::{
 use crate::app::{App, GAP, Level, place};
 use crate::spectrum::{self, MAX_HZ, MIN_HZ};
 use crate::theme;
-use crate::widgets::{self, ButtonKind, Knob, MINUS, Slider};
+use crate::widgets::{self, ButtonKind, Knob, Slider};
 use crate::wizard::{Phase, SILENCE_S, SPEECH_S};
 
 const CARD_PADDING: f32 = 16.0;
@@ -36,19 +37,20 @@ fn card_caption(ui: &Ui, rect: Rect, text: &str) {
 pub fn meters(app: &mut App, ui: &mut Ui) {
     let rect = ui.max_rect();
     widgets::card(ui, rect);
-    card_caption(ui, rect, "Pegel");
+    let texts = app.texts;
+    card_caption(ui, rect, &texts.say(Message::Levels));
 
     let button = Rect::from_min_max(
         pos2(rect.left() + 12.0, rect.bottom() - 12.0 - 34.0),
         pos2(rect.right() - 12.0, rect.bottom() - 12.0),
     );
     let (text, kind) = if app.bypass {
-        ("Original aktiv", ButtonKind::Engaged)
+        (Message::OriginalOn, ButtonKind::Engaged)
     } else {
-        ("Original hören", ButtonKind::Secondary)
+        (Message::HearOriginal, ButtonKind::Secondary)
     };
-    if widgets::button(ui, button, text, kind)
-        .on_hover_text("Schaltet zum Vergleich auf das unbearbeitete Mikrofonsignal um.")
+    if widgets::button(ui, button, &texts.say(text), kind)
+        .on_hover_text(texts.say(Message::OriginalHint))
         .clicked()
     {
         app.set_bypass(!app.bypass);
@@ -66,12 +68,12 @@ pub fn meters(app: &mut App, ui: &mut Ui) {
         (
             Rect::from_min_max(area.min, pos2(area.left() + bar_width, area.bottom())),
             app.meters.input,
-            "IN",
+            Message::MeterIn,
         ),
         (
             Rect::from_min_max(pos2(area.right() - bar_width, area.top()), area.max),
             app.meters.output,
-            "OUT",
+            Message::MeterOut,
         ),
     ];
     for (bar, level, name) in bars {
@@ -79,14 +81,14 @@ pub fn meters(app: &mut App, ui: &mut Ui) {
         ui.painter().text(
             pos2(bar.center().x, bar.bottom() + 10.0),
             Align2::CENTER_TOP,
-            name,
+            texts.say(name),
             theme::medium(11.0),
             theme::TEXT_MUTED,
         );
         ui.painter().text(
             pos2(bar.center().x, bar.bottom() + 27.0),
             Align2::CENTER_TOP,
-            level_text(&level),
+            level_text(texts, &level),
             theme::semibold(12.5),
             level_color(level.hold),
         );
@@ -99,18 +101,19 @@ pub fn meters(app: &mut App, ui: &mut Ui) {
         ui.painter().text(
             pos2(area.center().x, y),
             Align2::CENTER_CENTER,
-            widgets::number(db, 0),
+            texts.amount(Amount::new(db, 0, Unit::None)),
             theme::regular(10.5),
             theme::TEXT_MUTED,
         );
     }
 }
 
-fn level_text(level: &Level) -> String {
+/// The highest recent peak as a number, or a dash while there is none.
+fn level_text(texts: Texts, level: &Level) -> String {
     if level.hold <= widgets::METER_FLOOR_DB {
         "–".to_owned()
     } else {
-        widgets::number(level.hold, 0)
+        texts.amount(Amount::new(level.hold, 0, Unit::None))
     }
 }
 
@@ -134,15 +137,19 @@ const SPECTRUM_RANGE_DB: (f32, f32) = (-100.0, -10.0);
 pub fn tone(app: &App, ui: &mut Ui, settings: &Settings) {
     let rect = ui.max_rect();
     widgets::card(ui, rect);
-    card_caption(ui, rect, "Klang");
+    let texts = app.texts;
+    card_caption(ui, rect, &texts.say(Message::Tone));
 
     // Legend, right-aligned in the caption row.
     let mut x = rect.right() - CARD_PADDING;
-    for (color, text) in [(theme::GOOD, "Ausgang"), (theme::ACCENT, "Klangkurve")] {
+    for (color, text) in [
+        (theme::GOOD, Message::LegendOutput),
+        (theme::ACCENT, Message::LegendCurve),
+    ] {
         let label = ui.painter().text(
             pos2(x, rect.top() + 20.0),
             Align2::RIGHT_CENTER,
-            text,
+            texts.say(text),
             theme::regular(11.5),
             theme::TEXT_MUTED,
         );
@@ -170,11 +177,11 @@ pub fn tone(app: &App, ui: &mut Ui, settings: &Settings) {
             grid,
         );
     }
-    for (hz, label) in [(100.0, "100 Hz"), (1_000.0, "1 kHz"), (10_000.0, "10 kHz")] {
+    for hz in [100.0, 1_000.0, 10_000.0] {
         painter.text(
             pos2(x_of(hz) + 6.0, plot.bottom() - 6.0),
             Align2::LEFT_BOTTOM,
-            label,
+            texts.amount(Amount::frequency(hz)),
             theme::regular(10.5),
             theme::TEXT_MUTED,
         );
@@ -192,7 +199,7 @@ pub fn tone(app: &App, ui: &mut Ui, settings: &Settings) {
         painter.text(
             pos2(plot.left() + 8.0, y_of(db) - 3.0),
             Align2::LEFT_BOTTOM,
-            format!("{} dB", widgets::signed(db, 0)),
+            texts.amount(Amount::decibels(db, 0).signed()),
             theme::regular(10.5),
             theme::TEXT_MUTED,
         );
@@ -249,12 +256,12 @@ pub fn tone(app: &App, ui: &mut Ui, settings: &Settings) {
     if settings.eq.enabled {
         let eq = &settings.eq;
         let mut bands = vec![
-            ("Wärme", eq.warmth),
-            ("Präsenz", eq.presence),
-            ("Luft", eq.air),
+            (Message::Warmth, eq.warmth),
+            (Message::Presence, eq.presence),
+            (Message::Air, eq.air),
         ];
         if app.config.expert {
-            bands.push(("Mulm", eq.mud));
+            bands.push((Message::Mud, eq.mud));
         }
         for (name, band) in bands {
             let point = pos2(x_of(band.freq_hz), y_of(response(band.freq_hz)));
@@ -268,7 +275,7 @@ pub fn tone(app: &App, ui: &mut Ui, settings: &Settings) {
             painter.text(
                 point + vec2(0.0, offset),
                 anchor,
-                name,
+                texts.say(name),
                 theme::medium(11.0),
                 theme::TEXT_DIM,
             );
@@ -291,9 +298,9 @@ fn smoothed(levels: &[f32; spectrum::POINTS]) -> [f32; spectrum::POINTS] {
 
 struct Chip {
     stage: Stage,
-    name: &'static str,
+    name: Message<'static>,
     /// What the stage is for, in a sentence or two.
-    purpose: &'static str,
+    purpose: Message<'static>,
     value: String,
     /// How hard the stage works right now (0..1) and in which colour.
     activity: Option<(f32, Color32)>,
@@ -301,14 +308,14 @@ struct Chip {
 
 /// A gain reduction for the narrow space of a chip: one decimal while it
 /// is small, whole decibels from ten on.
-fn reduction_text(db: f32) -> String {
-    if db < 0.05 {
-        "0 dB".to_owned()
+fn reduction_text(texts: Texts, db: f32) -> String {
+    texts.amount(if db < 0.05 {
+        Amount::decibels(0.0, 0)
     } else if db < 9.95 {
-        format!("{MINUS}{} dB", widgets::number(db, 1))
+        Amount::decibels(-db, 1)
     } else {
-        format!("{MINUS}{} dB", widgets::number(db, 0))
-    }
+        Amount::decibels(-db, 0)
+    })
 }
 
 /// Delay a stage adds while it runs, in milliseconds.
@@ -321,58 +328,59 @@ fn stage_delay_ms(stage: Stage) -> f32 {
 pub fn chain(app: &mut App, ui: &mut Ui, s: &Settings) {
     let rect = ui.max_rect();
     widgets::card(ui, rect);
+    let texts = app.texts;
     let m = &app.meters;
     let chips = [
         Chip {
             stage: Stage::Highpass,
-            name: "Hochpass",
-            purpose: "Entfernt Rumpeln und Trittschall unterhalb der Stimme.",
-            value: format!("{:.0} Hz", s.highpass.freq_hz),
+            name: Message::LowCut,
+            purpose: Message::LowCutPurpose,
+            value: texts.amount(Amount::new(s.highpass.freq_hz, 0, Unit::Hertz)),
             activity: None,
         },
         Chip {
             stage: Stage::Denoise,
-            name: "Rauschfilter",
-            purpose: "Nimmt Lüfter, Tastatur und Raumrauschen heraus. \
-                      Arbeitet dafür in Blöcken von 10 ms.",
+            name: Message::NoiseFilter,
+            purpose: Message::NoiseFilterPurpose,
             // A limit, not what is being removed right now.
-            value: format!("bis {} dB", widgets::number(s.denoise.reduction_db, 0)),
+            value: texts.say(Message::UpTo {
+                amount: Amount::decibels(s.denoise.reduction_db, 0),
+            }),
             activity: None,
         },
         Chip {
             stage: Stage::Gate,
-            name: "Gate",
-            purpose: "Dreht das Mikrofon leiser, solange niemand spricht.",
-            value: reduction_text(m.gate_db),
+            name: Message::Gate,
+            purpose: Message::GatePurpose,
+            value: reduction_text(texts, m.gate_db),
             activity: Some((m.gate_db / s.gate.range_db.max(1.0), theme::ACCENT)),
         },
         Chip {
             stage: Stage::Compressor,
-            name: "Kompressor",
-            purpose: "Gleicht laute und leise Stellen einander an.",
-            value: reduction_text(m.compressor_db),
+            name: Message::Compressor,
+            purpose: Message::CompressorPurpose,
+            value: reduction_text(texts, m.compressor_db),
             activity: Some((m.compressor_db / 12.0, theme::ACCENT)),
         },
         Chip {
             stage: Stage::Eq,
-            name: "Klang",
-            purpose: "Vier Bänder für Mulm, Wärme, Präsenz und Luft.",
-            value: "EQ".to_owned(),
+            name: Message::Tone,
+            purpose: Message::EqualiserPurpose,
+            value: texts.say(Message::Equaliser),
             activity: None,
         },
         Chip {
             stage: Stage::DeEsser,
-            name: "De-Esser",
-            purpose: "Senkt die Höhen nur während scharfer S-Laute ab.",
-            value: reduction_text(m.deesser_db),
+            name: Message::DeEsser,
+            purpose: Message::DeEsserPurpose,
+            value: reduction_text(texts, m.deesser_db),
             activity: Some((m.deesser_db / s.deesser.range_db.max(1.0), theme::ACCENT)),
         },
         Chip {
             stage: Stage::Limiter,
-            name: "Limiter",
-            purpose: "Fängt Spitzen ab, damit nichts übersteuert. \
-                      Schaut dafür ein Stück voraus.",
-            value: reduction_text(m.limiter_db),
+            name: Message::Limiter,
+            purpose: Message::LimiterPurpose,
+            value: reduction_text(texts, m.limiter_db),
             activity: Some((m.limiter_db / 6.0, theme::BAD)),
         },
     ];
@@ -387,31 +395,36 @@ pub fn chain(app: &mut App, ui: &mut Ui, s: &Settings) {
             vec2(width, inner.height()),
         );
         let on = s.stage_enabled(chip.stage);
-        let delay_ms = stage_delay_ms(chip.stage);
+        let delay = Amount::delay(stage_delay_ms(chip.stage));
+        let delays = stage_delay_ms(chip.stage) > 0.0;
+        let name = texts.say(chip.name);
 
         let response = ui
             .allocate_rect(cell, Sense::click())
             .on_hover_cursor(CursorIcon::PointingHand);
         response.widget_info(|| {
-            WidgetInfo::selected(Role::Switch, true, on, format!("Stufe {}", chip.name))
+            let switch = texts.say(Message::StageSwitch { name: &name });
+            WidgetInfo::selected(Role::Switch, true, on, switch)
         });
         if response.clicked() {
             clicked = Some(chip.stage);
         }
         let hovered = response.hovered();
-        response.on_hover_text(format!(
-            "{}\n{}\nEin Klick schaltet die Stufe {}.",
+        // Three lines: what it is for, what it costs, what a click does.
+        let lines = [
             chip.purpose,
-            if delay_ms > 0.0 {
-                format!(
-                    "Verzögert das Signal um {}.",
-                    widgets::milliseconds(delay_ms)
-                )
+            if delays {
+                Message::StageDelays { delay }
             } else {
-                "Verzögert das Signal nicht.".to_owned()
+                Message::StageDoesNotDelay
             },
-            if on { "aus" } else { "ein" },
-        ));
+            if on {
+                Message::ClickSwitchesOff
+            } else {
+                Message::ClickSwitchesOn
+            },
+        ];
+        response.on_hover_text(lines.map(|line| texts.say(line)).join("\n"));
 
         let painter = ui.painter().with_clip_rect(cell);
         let (fill, track) = if hovered {
@@ -428,7 +441,7 @@ pub fn chain(app: &mut App, ui: &mut Ui, s: &Settings) {
         painter.text(
             cell.left_top() + vec2(11.0, 8.0),
             Align2::LEFT_TOP,
-            chip.name,
+            name,
             theme::medium(12.5),
             name_color,
         );
@@ -444,7 +457,11 @@ pub fn chain(app: &mut App, ui: &mut Ui, s: &Settings) {
         painter.text(
             pos2(cell.left() + 11.0, second_row),
             Align2::LEFT_TOP,
-            if on { chip.value.as_str() } else { "aus" },
+            if on {
+                chip.value.clone()
+            } else {
+                texts.say(Message::Off)
+            },
             theme::regular(11.5),
             value_color,
         );
@@ -453,9 +470,9 @@ pub fn chain(app: &mut App, ui: &mut Ui, s: &Settings) {
             painter.text(
                 pos2(cell.right() - 10.0, second_row),
                 Align2::RIGHT_TOP,
-                widgets::milliseconds(delay_ms),
+                texts.amount(delay),
                 theme::regular(11.5),
-                if delay_ms > 0.0 {
+                if delays {
                     theme::WARN
                 } else {
                     theme::TEXT_MUTED
@@ -499,14 +516,16 @@ pub fn chain(app: &mut App, ui: &mut Ui, s: &Settings) {
 pub fn controls(app: &mut App, ui: &mut Ui) {
     let rect = ui.max_rect();
     widgets::card(ui, rect);
-    card_caption(ui, rect, "Regler");
+    let texts = app.texts;
+    card_caption(ui, rect, &texts.say(Message::Controls));
 
     let tabs = Rect::from_min_size(
         pos2(rect.right() - CARD_PADDING - 176.0, rect.top() + 8.0),
         vec2(176.0, 28.0),
     );
     let mut tab = usize::from(app.config.expert);
-    if widgets::segmented(ui, tabs, &mut tab, &["Einfach", "Experte"]) {
+    let views = [texts.say(Message::Simple), texts.say(Message::Expert)];
+    if widgets::segmented(ui, tabs, &mut tab, &views.each_ref().map(String::as_str)) {
         app.config.set_expert(tab == 1);
     }
 
@@ -524,12 +543,10 @@ pub fn controls(app: &mut App, ui: &mut Ui) {
     }
 }
 
-fn percent(value: f32) -> String {
-    format!("{:.0} %", value * 100.0)
-}
-
-fn tone_amount(value: f32) -> String {
-    widgets::signed(value * 100.0, 0)
+/// How far a control that goes both ways is turned: hundredths of its
+/// range, with a sign.
+fn tone_amount(value: f32) -> Amount {
+    Amount::new(value * 100.0, 0, Unit::None).signed()
 }
 
 fn simple(app: &mut App, ui: &mut Ui, body: Rect) {
@@ -537,85 +554,86 @@ fn simple(app: &mut App, ui: &mut Ui, body: Rect) {
     // A control whose stages are all switched off has nothing to act on.
     let stages = app.config.stages;
     let cleaning = stages.denoise || stages.gate;
+    let texts = app.texts;
     let m = &mut app.config.macros;
-    let groups: [(&str, [(&mut f32, Knob<'_>); 3]); 2] = [
+    let groups: [(Message<'_>, [(&mut f32, Knob); 3]); 2] = [
         (
-            "Aufräumen",
+            Message::CleanUp,
             [
                 (
                     &mut m.denoise,
                     Knob {
-                        label: "Rauschen",
-                        hint: "Hintergrund leiser",
+                        label: texts.say(Message::Noise),
+                        hint: texts.say(Message::NoiseHint),
                         range: 0.0..=1.0,
                         default: defaults.denoise,
                         bipolar: false,
-                        format: percent,
+                        amount: Amount::percent,
                         enabled: cleaning,
                     },
                 ),
                 (
                     &mut m.deess,
                     Knob {
-                        label: "Zischlaute",
-                        hint: "scharfe S-Laute zähmen",
+                        label: texts.say(Message::Sibilants),
+                        hint: texts.say(Message::SibilantsHint),
                         range: 0.0..=1.0,
                         default: defaults.deess,
                         bipolar: false,
-                        format: percent,
+                        amount: Amount::percent,
                         enabled: stages.deesser,
                     },
                 ),
                 (
                     &mut m.density,
                     Knob {
-                        label: "Dichte",
-                        hint: "gleichmäßiger Pegel",
+                        label: texts.say(Message::Density),
+                        hint: texts.say(Message::DensityHint),
                         range: 0.0..=1.0,
                         default: defaults.density,
                         bipolar: false,
-                        format: percent,
+                        amount: Amount::percent,
                         enabled: stages.compressor,
                     },
                 ),
             ],
         ),
         (
-            "Klangfarbe",
+            Message::Colour,
             [
                 (
                     &mut m.warmth,
                     Knob {
-                        label: "Wärme",
-                        hint: "Fülle in den Tiefen",
+                        label: texts.say(Message::Warmth),
+                        hint: texts.say(Message::WarmthHint),
                         range: -1.0..=1.0,
                         default: defaults.warmth,
                         bipolar: true,
-                        format: tone_amount,
+                        amount: tone_amount,
                         enabled: stages.eq,
                     },
                 ),
                 (
                     &mut m.presence,
                     Knob {
-                        label: "Präsenz",
-                        hint: "Verständlichkeit",
+                        label: texts.say(Message::Presence),
+                        hint: texts.say(Message::PresenceHint),
                         range: -1.0..=1.0,
                         default: defaults.presence,
                         bipolar: true,
-                        format: tone_amount,
+                        amount: tone_amount,
                         enabled: stages.eq,
                     },
                 ),
                 (
                     &mut m.air,
                     Knob {
-                        label: "Luft",
-                        hint: "Offenheit in den Höhen",
+                        label: texts.say(Message::Air),
+                        hint: texts.say(Message::AirHint),
                         range: -1.0..=1.0,
                         default: defaults.air,
                         bipolar: true,
-                        format: tone_amount,
+                        amount: tone_amount,
                         enabled: stages.eq,
                     },
                 ),
@@ -634,7 +652,7 @@ fn simple(app: &mut App, ui: &mut Ui, body: Rect) {
             ui,
             group.left_top() + vec2(14.0, 12.0),
             Align2::LEFT_TOP,
-            name,
+            &texts.say(name),
         );
         let cell_width = group.width() / knobs.len() as f32;
         for (position, (value, knob)) in knobs.into_iter().enumerate() {
@@ -647,12 +665,9 @@ fn simple(app: &mut App, ui: &mut Ui, body: Rect) {
                 ),
                 widgets::KNOB_SIZE,
             );
-            let response = widgets::knob(ui, rect, value, &knob);
+            let response = widgets::knob(ui, rect, value, &knob, texts);
             if !knob.enabled {
-                response.on_hover_text(
-                    "Ausgeschaltet. Ein Klick auf die Stufe in der Kette \
-                     darüber schaltet sie wieder ein.",
-                );
+                response.on_hover_text(texts.say(Message::ControlOff));
             }
         }
     }
@@ -660,26 +675,36 @@ fn simple(app: &mut App, ui: &mut Ui, body: Rect) {
 
 /// One line of an expert panel.
 enum Row<'a> {
-    Parameter(&'a mut f32, Slider<'a>),
+    Parameter(&'a mut f32, Parameter),
     /// A small heading within a panel.
-    Heading(&'a str),
+    Heading(Message<'static>),
+}
+
+/// What a line with a parameter shows and how its control behaves.
+struct Parameter {
+    label: Message<'static>,
+    range: RangeInclusive<f32>,
+    default: f32,
+    unit: Unit,
+    decimals: usize,
+    logarithmic: bool,
+    from_zero: bool,
 }
 
 const HEADING_HEIGHT: f32 = 24.0;
 
 /// A plain parameter on a linear scale.
 fn parameter<'a>(
-    label: &'a str,
+    label: Message<'static>,
     value: &'a mut f32,
     range: RangeInclusive<f32>,
     default: f32,
-    unit: &'a str,
+    unit: Unit,
     decimals: usize,
 ) -> Row<'a> {
     Row::Parameter(
         value,
-        Slider {
-            group: "",
+        Parameter {
             label,
             range,
             default,
@@ -687,7 +712,6 @@ fn parameter<'a>(
             decimals,
             logarithmic: false,
             from_zero: false,
-            enabled: true,
         },
     )
 }
@@ -695,16 +719,16 @@ fn parameter<'a>(
 impl Row<'_> {
     /// Frequencies and times: logarithmic scale.
     fn logarithmic(mut self) -> Self {
-        if let Row::Parameter(_, slider) = &mut self {
-            slider.logarithmic = true;
+        if let Row::Parameter(_, parameter) = &mut self {
+            parameter.logarithmic = true;
         }
         self
     }
 
     /// Gains that go both ways: shown with a sign, filled from zero.
     fn signed(mut self) -> Self {
-        if let Row::Parameter(_, slider) = &mut self {
-            slider.from_zero = true;
+        if let Row::Parameter(_, parameter) = &mut self {
+            parameter.from_zero = true;
         }
         self
     }
@@ -718,7 +742,7 @@ impl Row<'_> {
 }
 
 struct Section<'a> {
-    title: &'a str,
+    title: Message<'static>,
     /// The switch of the stage, if it can be switched off.
     enabled: Option<&'a mut bool>,
     rows: Vec<Row<'a>>,
@@ -732,8 +756,9 @@ impl Section<'_> {
         STAGE_HEADER + self.rows.iter().map(Row::height).sum::<f32>() + 10.0
     }
 
-    fn draw(self, ui: &mut Ui, rect: Rect) {
+    fn draw(self, ui: &mut Ui, rect: Rect, texts: Texts) {
         ui.painter().rect_filled(rect, 10.0, theme::WELL);
+        let title = texts.say(self.title);
         let mut on = true;
         if let Some(enabled) = self.enabled {
             let switch = Rect::from_min_size(
@@ -743,19 +768,19 @@ impl Section<'_> {
                 ),
                 widgets::SWITCH_SIZE,
             );
-            widgets::switch(ui, switch, enabled, self.title);
+            widgets::switch(ui, switch, enabled, &title);
             on = *enabled;
         }
         ui.painter().text(
             rect.left_top() + vec2(STAGE_PADDING, 20.0),
             Align2::LEFT_CENTER,
-            self.title,
+            &title,
             theme::medium(13.5),
             if on { theme::TEXT } else { theme::TEXT_MUTED },
         );
 
         let mut y = rect.top() + STAGE_HEADER;
-        let mut group = self.title.to_owned();
+        let mut group = title.clone();
         for row in self.rows {
             let height = row.height();
             let line = Rect::from_min_max(
@@ -763,18 +788,32 @@ impl Section<'_> {
                 pos2(rect.right() - STAGE_PADDING, y + height),
             );
             match row {
-                Row::Parameter(value, mut slider) => {
-                    slider.enabled = on;
-                    slider.group = &group;
-                    widgets::slider(ui, line, value, &slider);
+                Row::Parameter(value, parameter) => {
+                    let slider = Slider {
+                        group: &group,
+                        label: &texts.say(parameter.label),
+                        range: parameter.range,
+                        default: parameter.default,
+                        unit: parameter.unit,
+                        decimals: parameter.decimals,
+                        logarithmic: parameter.logarithmic,
+                        from_zero: parameter.from_zero,
+                        enabled: on,
+                    };
+                    widgets::slider(ui, line, value, &slider, texts);
                 }
-                Row::Heading(text) => {
-                    group = format!("{} {text}", self.title);
+                Row::Heading(heading) => {
+                    let heading = texts.say(heading);
+                    // What follows is a parameter of this band of the panel.
+                    group = texts.say(Message::ParameterOf {
+                        group: &title,
+                        name: &heading,
+                    });
                     widgets::caption(
                         ui,
                         line.left_bottom() + vec2(0.0, -5.0),
                         Align2::LEFT_BOTTOM,
-                        text,
+                        &heading,
                     );
                 }
             }
@@ -786,112 +825,113 @@ impl Section<'_> {
 fn expert(app: &mut App, ui: &mut Ui) {
     // Double-clicking a control returns it to what the simple view would
     // set by default.
+    let texts = app.texts;
     let d = Macros::default().to_settings(&app.config.calibration);
     let s = &mut app.config.settings;
     let columns: [Vec<Section<'_>>; 3] = [
         vec![
             Section {
-                title: "Pegel",
+                title: Message::Levels,
                 enabled: None,
                 rows: vec![
                     parameter(
-                        "Vorverstärkung",
+                        Message::InputGain,
                         &mut s.input_gain_db,
                         -20.0..=30.0,
                         d.input_gain_db,
-                        "dB",
+                        Unit::Decibels,
                         1,
                     )
                     .signed(),
                     parameter(
-                        "Ausgang",
+                        Message::Output,
                         &mut s.output_gain_db,
                         -12.0..=18.0,
                         d.output_gain_db,
-                        "dB",
+                        Unit::Decibels,
                         1,
                     )
                     .signed(),
                 ],
             },
             Section {
-                title: "Hochpass",
+                title: Message::LowCut,
                 enabled: Some(&mut s.highpass.enabled),
                 rows: vec![
                     parameter(
-                        "Frequenz",
+                        Message::Frequency,
                         &mut s.highpass.freq_hz,
                         40.0..=200.0,
                         d.highpass.freq_hz,
-                        "Hz",
+                        Unit::Hertz,
                         0,
                     )
                     .logarithmic(),
                 ],
             },
             Section {
-                title: "Rauschfilter",
+                title: Message::NoiseFilter,
                 enabled: Some(&mut s.denoise.enabled),
                 rows: vec![parameter(
-                    "Reduktion",
+                    Message::Reduction,
                     &mut s.denoise.reduction_db,
                     0.0..=40.0,
                     d.denoise.reduction_db,
-                    "dB",
+                    Unit::Decibels,
                     0,
                 )],
             },
             Section {
-                title: "Gate",
+                title: Message::Gate,
                 enabled: Some(&mut s.gate.enabled),
                 rows: vec![
                     parameter(
-                        "Schwelle",
+                        Message::Threshold,
                         &mut s.gate.threshold_db,
                         -80.0..=-20.0,
                         d.gate.threshold_db,
-                        "dB",
+                        Unit::Decibels,
                         0,
                     ),
                     parameter(
-                        "Absenkung",
+                        Message::Range,
                         &mut s.gate.range_db,
                         0.0..=40.0,
                         d.gate.range_db,
-                        "dB",
+                        Unit::Decibels,
                         0,
                     ),
                     parameter(
-                        "Verhältnis",
+                        Message::Ratio,
                         &mut s.gate.ratio,
                         1.0..=8.0,
                         d.gate.ratio,
-                        ": 1",
+                        Unit::ToOne,
                         1,
                     ),
                     parameter(
-                        "Ansprechen",
+                        Message::Attack,
                         &mut s.gate.attack_ms,
                         0.5..=50.0,
                         d.gate.attack_ms,
-                        "ms",
+                        Unit::Milliseconds,
                         1,
                     )
                     .logarithmic(),
                     parameter(
-                        "Halten",
+                        Message::Hold,
                         &mut s.gate.hold_ms,
                         0.0..=500.0,
                         d.gate.hold_ms,
-                        "ms",
+                        Unit::Milliseconds,
                         0,
                     ),
                     parameter(
-                        "Abklingen",
+                        Message::Release,
                         &mut s.gate.release_ms,
                         20.0..=1_000.0,
                         d.gate.release_ms,
-                        "ms",
+                        Unit::Milliseconds,
                         0,
                     )
                     .logarithmic(),
@@ -900,118 +940,118 @@ fn expert(app: &mut App, ui: &mut Ui) {
         ],
         vec![
             Section {
-                title: "Kompressor",
+                title: Message::Compressor,
                 enabled: Some(&mut s.compressor.enabled),
                 rows: vec![
                     parameter(
-                        "Schwelle",
+                        Message::Threshold,
                         &mut s.compressor.threshold_db,
                         -50.0..=0.0,
                         d.compressor.threshold_db,
-                        "dB",
+                        Unit::Decibels,
                         0,
                     ),
                     parameter(
-                        "Verhältnis",
+                        Message::Ratio,
                         &mut s.compressor.ratio,
                         1.0..=10.0,
                         d.compressor.ratio,
-                        ": 1",
+                        Unit::ToOne,
                         1,
                     ),
                     parameter(
-                        "Knie",
+                        Message::Knee,
                         &mut s.compressor.knee_db,
                         0.0..=18.0,
                         d.compressor.knee_db,
-                        "dB",
+                        Unit::Decibels,
                         0,
                     ),
                     parameter(
-                        "Ansprechen",
+                        Message::Attack,
                         &mut s.compressor.attack_ms,
                         0.5..=50.0,
                         d.compressor.attack_ms,
-                        "ms",
+                        Unit::Milliseconds,
                         1,
                     )
                     .logarithmic(),
                     parameter(
-                        "Abklingen",
+                        Message::Release,
                         &mut s.compressor.release_ms,
                         20.0..=500.0,
                         d.compressor.release_ms,
-                        "ms",
+                        Unit::Milliseconds,
                         0,
                     )
                     .logarithmic(),
                     parameter(
-                        "Aufholen",
+                        Message::MakeUp,
                         &mut s.compressor.makeup_db,
                         0.0..=24.0,
                         d.compressor.makeup_db,
-                        "dB",
+                        Unit::Decibels,
                         1,
                     ),
                 ],
             },
             Section {
-                title: "De-Esser",
+                title: Message::DeEsser,
                 enabled: Some(&mut s.deesser.enabled),
                 rows: vec![
                     parameter(
-                        "Trennfrequenz",
+                        Message::SplitFrequency,
                         &mut s.deesser.split_hz,
                         3_000.0..=9_000.0,
                         d.deesser.split_hz,
-                        "Hz",
+                        Unit::Hertz,
                         0,
                     )
                     .logarithmic(),
                     parameter(
-                        "Erkennung",
+                        Message::Detection,
                         &mut s.deesser.threshold_db,
                         -20.0..=0.0,
                         d.deesser.threshold_db,
-                        "dB",
+                        Unit::Decibels,
                         0,
                     ),
                     parameter(
-                        "Zielpegel",
+                        Message::TargetLevel,
                         &mut s.deesser.level_db,
                         -30.0..=0.0,
                         d.deesser.level_db,
-                        "dB",
+                        Unit::Decibels,
                         0,
                     ),
                     parameter(
-                        "Absenkung",
+                        Message::Range,
                         &mut s.deesser.range_db,
                         0.0..=18.0,
                         d.deesser.range_db,
-                        "dB",
+                        Unit::Decibels,
                         1,
                     ),
                 ],
             },
             Section {
-                title: "Limiter",
+                title: Message::Limiter,
                 enabled: Some(&mut s.limiter.enabled),
                 rows: vec![
                     parameter(
-                        "Decke",
+                        Message::Ceiling,
                         &mut s.limiter.ceiling_db,
                         -12.0..=0.0,
                         d.limiter.ceiling_db,
-                        "dB",
+                        Unit::Decibels,
                         1,
                     ),
                     parameter(
-                        "Abklingen",
+                        Message::Release,
                         &mut s.limiter.release_ms,
                         20.0..=300.0,
                         d.limiter.release_ms,
-                        "ms",
+                        Unit::Milliseconds,
                         0,
                     )
                     .logarithmic(),
@@ -1019,92 +1059,100 @@ fn expert(app: &mut App, ui: &mut Ui) {
             },
         ],
         vec![Section {
-            title: "Klang",
+            title: Message::Tone,
             enabled: Some(&mut s.eq.enabled),
             rows: vec![
-                Row::Heading("Wärme"),
+                Row::Heading(Message::Warmth),
                 parameter(
-                    "Frequenz",
+                    Message::Frequency,
                     &mut s.eq.warmth.freq_hz,
                     80.0..=400.0,
                     d.eq.warmth.freq_hz,
-                    "Hz",
+                    Unit::Hertz,
                     0,
                 )
                 .logarithmic(),
                 parameter(
-                    "Pegel",
+                    Message::Gain,
                     &mut s.eq.warmth.gain_db,
                     -12.0..=12.0,
                     d.eq.warmth.gain_db,
-                    "dB",
+                    Unit::Decibels,
                     1,
                 )
                 .signed(),
-                Row::Heading("Mulm"),
+                Row::Heading(Message::Mud),
                 parameter(
-                    "Frequenz",
+                    Message::Frequency,
                     &mut s.eq.mud.freq_hz,
                     150.0..=600.0,
                     d.eq.mud.freq_hz,
-                    "Hz",
+                    Unit::Hertz,
                     0,
                 )
                 .logarithmic(),
                 parameter(
-                    "Pegel",
+                    Message::Gain,
                     &mut s.eq.mud.gain_db,
                     -12.0..=12.0,
                     d.eq.mud.gain_db,
-                    "dB",
+                    Unit::Decibels,
                     1,
                 )
                 .signed(),
-                parameter("Güte", &mut s.eq.mud.q, 0.3..=4.0, d.eq.mud.q, "", 1).logarithmic(),
-                Row::Heading("Präsenz"),
                 parameter(
-                    "Frequenz",
+                    Message::Quality,
+                    &mut s.eq.mud.q,
+                    0.3..=4.0,
+                    d.eq.mud.q,
+                    Unit::None,
+                    1,
+                )
+                .logarithmic(),
+                Row::Heading(Message::Presence),
+                parameter(
+                    Message::Frequency,
                     &mut s.eq.presence.freq_hz,
                     1_500.0..=6_000.0,
                     d.eq.presence.freq_hz,
-                    "Hz",
+                    Unit::Hertz,
                     0,
                 )
                 .logarithmic(),
                 parameter(
-                    "Pegel",
+                    Message::Gain,
                     &mut s.eq.presence.gain_db,
                     -12.0..=12.0,
                     d.eq.presence.gain_db,
-                    "dB",
+                    Unit::Decibels,
                     1,
                 )
                 .signed(),
                 parameter(
-                    "Güte",
+                    Message::Quality,
                     &mut s.eq.presence.q,
                     0.3..=4.0,
                     d.eq.presence.q,
-                    "",
+                    Unit::None,
                     1,
                 )
                 .logarithmic(),
-                Row::Heading("Luft"),
+                Row::Heading(Message::Air),
                 parameter(
-                    "Frequenz",
+                    Message::Frequency,
                     &mut s.eq.air.freq_hz,
                     5_000.0..=14_000.0,
                     d.eq.air.freq_hz,
-                    "Hz",
+                    Unit::Hertz,
                     0,
                 )
                 .logarithmic(),
                 parameter(
-                    "Pegel",
+                    Message::Gain,
                     &mut s.eq.air.gain_db,
                     -12.0..=12.0,
                     d.eq.air.gain_db,
-                    "dB",
+                    Unit::Decibels,
                     1,
                 )
                 .signed(),
@@ -1134,7 +1182,7 @@ fn expert(app: &mut App, ui: &mut Ui) {
                 for stage in stages {
                     let height = stage.height();
                     let rect = Rect::from_min_size(pos2(left, top), vec2(column_width, height));
-                    stage.draw(ui, rect);
+                    stage.draw(ui, rect, texts);
                     top += height + gap;
                 }
             }
@@ -1158,6 +1206,8 @@ pub fn calibration(app: &mut App, ctx: &egui::Context) {
     };
     let phase = wizard.phase().clone();
     let progress = wizard.progress();
+    let texts = app.texts;
+    let say = |message| texts.say(message);
     let mut decision = Decision::None;
 
     let frame = egui::Frame::new()
@@ -1188,119 +1238,83 @@ pub fn calibration(app: &mut App, ctx: &egui::Context) {
 
             match &phase {
                 Phase::Intro => {
-                    title(ui, "Einmessen");
+                    title(ui, &say(Message::CalibrationTitle));
                     body(
                         ui,
-                        &format!(
-                            "{NAME} hört erst {SILENCE_S:.0} Sekunden in den stillen Raum \
-                             und danach {SPEECH_S:.0} Sekunden auf deine Stimme. Daraus \
-                             ergeben sich Vorverstärkung und Gate-Schwelle – die Grundlage, \
-                             auf der alle Regler arbeiten."
-                        ),
+                        &say(Message::CalibrationIntro {
+                            name: NAME,
+                            silence: SILENCE_S as u32,
+                            speech: SPEECH_S as u32,
+                        }),
                     );
-                    body(
-                        ui,
-                        "Tipp: Dreh vorher den Gain-Regler am Interface so weit auf, dass \
-                         die Eingangsanzeige beim Sprechen im grünen Bereich bleibt.",
-                    );
+                    body(ui, &say(Message::CalibrationTip));
                     ui.add_space(8.0);
                     decision = buttons(
                         ui,
                         vec![
-                            ("Abbrechen", Decision::Close),
-                            ("Messung starten", Decision::Start),
+                            (say(Message::Cancel), Decision::Close),
+                            (say(Message::StartMeasuring), Decision::Start),
                         ],
                     );
                 }
                 Phase::Silence | Phase::Speech => {
                     if phase == Phase::Silence {
-                        title(ui, "Bitte kurz still sein …");
-                        body(ui, "Gemessen wird das Grundrauschen im Raum.");
+                        title(ui, &say(Message::SilenceTitle));
+                        body(ui, &say(Message::SilenceBody));
                     } else {
-                        title(ui, "Jetzt sprechen");
-                        body(
-                            ui,
-                            "Sprich ganz normal weiter, bis der Balken voll ist – in der \
-                             Lautstärke und dem Abstand, die du auch im Voice-Chat hast.",
-                        );
+                        title(ui, &say(Message::SpeechTitle));
+                        body(ui, &say(Message::SpeechBody));
                     }
                     ui.add_space(6.0);
                     let (bar, _) =
                         ui.allocate_exact_size(vec2(ui.available_width(), 6.0), Sense::hover());
                     widgets::activity_bar(ui, bar, progress, theme::ACCENT);
                     ui.add_space(2.0);
-                    live_level(ui, &input);
+                    live_level(ui, &say(Message::Microphone), &input);
                     ui.add_space(8.0);
-                    decision = buttons(ui, vec![("Abbrechen", Decision::Close)]);
+                    decision = buttons(ui, vec![(say(Message::Cancel), Decision::Close)]);
                 }
                 Phase::Finished(Ok(report)) => {
-                    title(ui, "Fertig gemessen");
-                    result_row(ui, "Stimme", &level_value(report.speech_level_db));
-                    result_row(ui, "Raumrauschen", &level_value(report.noise_floor_db));
-                    result_row(
-                        ui,
-                        "Vorverstärkung",
-                        &format!(
-                            "{} dB",
-                            widgets::signed(report.calibration.input_gain_db, 1)
-                        ),
-                    );
+                    title(ui, &say(Message::ResultTitle));
+                    let level = |db| texts.amount(Amount::new(db, 0, Unit::FullScale));
+                    result_row(ui, &say(Message::Voice), &level(report.speech_level_db));
+                    result_row(ui, &say(Message::RoomNoise), &level(report.noise_floor_db));
+                    let gain = Amount::decibels(report.calibration.input_gain_db, 1).signed();
+                    result_row(ui, &say(Message::InputGain), &texts.amount(gain));
                     for (applies, color, text) in [
-                        (
-                            report.hints.clipping,
-                            theme::BAD,
-                            "Das Signal übersteuert. Dreh den Gain-Regler am Interface \
-                             etwas zurück und miss noch einmal.",
-                        ),
-                        (
-                            report.hints.too_quiet,
-                            theme::WARN,
-                            "Die Stimme kommt sehr leise an. Dreh den Gain-Regler am \
-                             Interface weiter auf oder geh näher ans Mikrofon – das \
-                             klingt sauberer als Verstärkung in der Software.",
-                        ),
-                        (
-                            report.hints.noisy,
-                            theme::WARN,
-                            "Zwischen Stimme und Raumrauschen liegt wenig Abstand. Näher \
-                             ans Mikrofon zu gehen hilft mehr als jeder Filter.",
-                        ),
+                        (report.hints.clipping, theme::BAD, Message::HintClipping),
+                        (report.hints.too_quiet, theme::WARN, Message::HintTooQuiet),
+                        (report.hints.noisy, theme::WARN, Message::HintNoisy),
                     ] {
                         if applies {
-                            hint(ui, color, text);
+                            hint(ui, color, &say(text));
                         }
                     }
                     ui.add_space(8.0);
                     decision = buttons(
                         ui,
                         vec![
-                            ("Verwerfen", Decision::Close),
-                            ("Wiederholen", Decision::Start),
-                            ("Übernehmen", Decision::Apply(*report)),
+                            (say(Message::Discard), Decision::Close),
+                            (say(Message::Repeat), Decision::Start),
+                            (say(Message::Apply), Decision::Apply(*report)),
                         ],
                     );
                 }
                 Phase::Finished(Err(error)) => {
-                    title(ui, "Das hat nicht geklappt");
+                    title(ui, &say(Message::FailedTitle));
                     body(
                         ui,
-                        match error {
-                            CalibrationError::NoSpeech => {
-                                "Im zweiten Teil war keine Stimme zu erkennen. Ist oben \
-                                 das richtige Mikrofon gewählt, und ist der Gain-Regler am \
-                                 Interface aufgedreht?"
-                            }
-                            CalibrationError::TooShort => {
-                                "Die Aufnahme war zu kurz. Bitte noch einmal versuchen."
-                            }
-                        },
+                        &say(match error {
+                            CalibrationError::NoSpeech => Message::NoSpeech,
+                            CalibrationError::TooShort => Message::TooShort,
+                        }),
                     );
                     ui.add_space(8.0);
                     decision = buttons(
                         ui,
                         vec![
-                            ("Schließen", Decision::Close),
-                            ("Wiederholen", Decision::Start),
+                            (say(Message::Close), Decision::Close),
+                            (say(Message::Repeat), Decision::Start),
                         ],
                     );
                 }
@@ -1321,14 +1335,10 @@ pub fn calibration(app: &mut App, ctx: &egui::Context) {
     }
 }
 
-fn level_value(db: f32) -> String {
-    format!("{} dBFS", widgets::number(db, 0))
-}
-
 /// The buttons at the bottom of the dialog, right-aligned in the given
 /// order; the last one is the action the step is about. Returns what the
 /// clicked button stands for.
-fn buttons(ui: &mut Ui, actions: Vec<(&str, Decision)>) -> Decision {
+fn buttons(ui: &mut Ui, actions: Vec<(String, Decision)>) -> Decision {
     let mut decision = Decision::None;
     ui.allocate_ui_with_layout(
         vec2(ui.available_width(), 34.0),
@@ -1342,9 +1352,9 @@ fn buttons(ui: &mut Ui, actions: Vec<(&str, Decision)>) -> Decision {
                 } else {
                     ButtonKind::Secondary
                 };
-                let size = vec2(widgets::button_width(ui, text) + 8.0, 34.0);
+                let size = vec2(widgets::button_width(ui, &text) + 8.0, 34.0);
                 let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
-                if widgets::button(ui, rect, text, kind).clicked() {
+                if widgets::button(ui, rect, &text, kind).clicked() {
                     decision = action;
                 }
             }
@@ -1355,12 +1365,12 @@ fn buttons(ui: &mut Ui, actions: Vec<(&str, Decision)>) -> Decision {
 
 /// A horizontal level display, so the user sees that the microphone hears
 /// them while measuring.
-fn live_level(ui: &mut Ui, level: &Level) {
+fn live_level(ui: &mut Ui, name: &str, level: &Level) {
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 18.0), Sense::hover());
     let label = ui.painter().text(
         rect.left_center(),
         Align2::LEFT_CENTER,
-        "Mikrofon",
+        name,
         theme::regular(11.5),
         theme::TEXT_MUTED,
     );
@@ -1417,24 +1427,43 @@ fn hint(ui: &mut Ui, color: Color32, text: &str) {
 
 #[cfg(test)]
 mod tests {
+    use deinklang_text::Language;
+
     use super::*;
 
     #[test]
     fn reductions_stay_short() {
-        assert_eq!(reduction_text(0.0), "0 dB");
-        assert_eq!(reduction_text(4.56), format!("{MINUS}4,6 dB"));
-        assert_eq!(reduction_text(9.96), format!("{MINUS}10 dB"));
-        assert_eq!(reduction_text(18.2), format!("{MINUS}18 dB"));
+        let german = Texts::new(Language::De);
+        assert_eq!(reduction_text(german, 0.0), "0\u{a0}dB");
+        assert_eq!(reduction_text(german, 0.04), "0\u{a0}dB");
+        assert_eq!(reduction_text(german, 4.56), "\u{2212}4,6\u{a0}dB");
+        assert_eq!(reduction_text(german, 3.26), "\u{2212}3,3\u{a0}dB");
+        assert_eq!(reduction_text(german, 9.96), "\u{2212}10\u{a0}dB");
+        assert_eq!(reduction_text(german, 18.2), "\u{2212}18\u{a0}dB");
+        let english = Texts::new(Language::En);
+        assert_eq!(reduction_text(english, 0.0), "0\u{a0}dB");
+        assert_eq!(reduction_text(english, 4.56), "\u{2212}4.6\u{a0}dB");
+        assert_eq!(reduction_text(english, 9.96), "\u{2212}10\u{a0}dB");
     }
 
     #[test]
     fn simple_controls_show_their_amount() {
-        assert_eq!(percent(0.5), "50 %");
-        assert_eq!(tone_amount(0.25), "+25");
-        assert_eq!(tone_amount(-1.0), format!("{MINUS}100"));
-        assert_eq!(tone_amount(0.0), "0");
-        assert_eq!(reduction_text(0.0), "0 dB");
-        assert_eq!(reduction_text(3.26), format!("{MINUS}3,3 dB"));
+        for (language, half) in [(Language::De, "50\u{a0}%"), (Language::En, "50%")] {
+            let texts = Texts::new(language);
+            assert_eq!(texts.amount(Amount::percent(0.5)), half);
+            assert_eq!(texts.amount(tone_amount(0.25)), "+25");
+            assert_eq!(texts.amount(tone_amount(-1.0)), "\u{2212}100");
+            assert_eq!(texts.amount(tone_amount(0.0)), "0");
+        }
+    }
+
+    #[test]
+    fn a_level_is_a_number_once_there_is_one() {
+        let texts = Texts::new(Language::En);
+        let mut level = Level::default();
+        assert_eq!(level_text(texts, &level), "–");
+        level.hold = -7.6;
+        assert_eq!(level_text(texts, &level), "\u{2212}8");
     }
 
     #[test]

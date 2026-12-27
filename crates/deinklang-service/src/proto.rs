@@ -1,9 +1,14 @@
 //! What the window and the service say to each other.
+//!
+//! Nothing here is a sentence for the user. Whoever shows something to the
+//! user knows their language and finds the words; the service only says
+//! what is the case. That keeps what crosses this line the same whatever
+//! language either side speaks.
 
 use deinklang_engine::{InputDevice, MeterSnapshot};
 
 use crate::analysis::POINTS;
-use crate::config::Config;
+use crate::config::{self, Config};
 use crate::wizard::Phase;
 
 /// How the audio side is doing.
@@ -14,14 +19,14 @@ pub enum AudioState {
     /// Audio is flowing.
     Running,
     /// The microphone could not be opened, or the stream has ended; why.
-    Failed(String),
+    Failed(deinklang_engine::Error),
 }
 
 /// A problem worth showing that is not about audio.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Notice {
     /// The configuration could not be written; why.
-    NotSaved(String),
+    NotSaved(config::Error),
 }
 
 /// What the window asks for.

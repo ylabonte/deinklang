@@ -3,15 +3,20 @@
 
 use deinklang_dsp::calibration::{self, Hints, Report};
 use deinklang_dsp::{Calibration, Macros, Settings, Stage};
+use deinklang_engine::identity::{NAME, VIRTUAL_MIC_NAME};
 use deinklang_engine::{InputDevice, MeterSnapshot, SAMPLE_RATE};
-use eframe::egui::{Event, Key, Modifiers, Pos2, Rect, Shape, Vec2, vec2};
+use deinklang_service::config::{Error as ConfigError, Fault};
+use deinklang_service::proto::Notice;
+use deinklang_text::{Amount, Language, Message, Preference, Texts, proof};
+use eframe::egui::{self, Event, Key, Modifiers, Pos2, Rect, Shape, Vec2, vec2};
 use egui_kittest::Harness;
-use egui_kittest::kittest::Queryable;
+use egui_kittest::kittest::{NodeT, Queryable};
 
 use crate::app::{App, MIN_WINDOW_SIZE, Status, WINDOW_SIZE};
 use crate::config::Config;
-use crate::theme;
+use crate::widgets::{self, ButtonKind};
 use crate::wizard::{Phase, Wizard};
+use crate::{explain, theme};
 
 /// Something with the spectrum of a voice: harmonics of a low fundamental
 /// with two formants, falling off towards the top, over a little noise.
@@ -76,6 +81,21 @@ const SHOUTING: MeterSnapshot = MeterSnapshot {
     active: true,
 };
 
+/// More than there should ever be: both meters at full scale, and every
+/// stage turning down as far as it can be set to.
+const CLIPPING: MeterSnapshot = MeterSnapshot {
+    input_peak_db: 0.0,
+    input_rms_db: -1.0,
+    output_peak_db: 0.0,
+    output_rms_db: -1.0,
+    gate_db: 40.0,
+    compressor_db: 40.0,
+    deesser_db: 18.0,
+    limiter_db: 12.0,
+    voice: 1.0,
+    active: true,
+};
+
 /// Lets the displays settle on `moment`.
 fn animate(harness: &mut Harness<'_, App>, steps: usize, moment: &MeterSnapshot) {
     let signal = voice(8_192);
@@ -93,14 +113,31 @@ fn harness(app: App, render: bool) -> Harness<'static, App> {
     sized_harness(app, render, WINDOW_SIZE)
 }
 
+/// What the window under test calls something.
+fn said(harness: &Harness<'_, App>, message: Message<'_>) -> String {
+    harness.state().texts.say(message)
+}
+
+/// What it calls the switch of the stage with this name.
+fn stage(harness: &Harness<'_, App>, name: Message<'_>) -> String {
+    let name = said(harness, name);
+    said(harness, Message::StageSwitch { name: &name })
+}
+
+/// What it calls a parameter of the expert view.
+fn parameter(harness: &Harness<'_, App>, group: Message<'_>, name: Message<'_>) -> String {
+    let (group, name) = (said(harness, group), said(harness, name));
+    said(
+        harness,
+        Message::ParameterOf {
+            group: &group,
+            name: &name,
+        },
+    )
+}
+
 fn sized_harness(app: App, render: bool, size: [f32; 2]) -> Harness<'static, App> {
-    let builder = Harness::builder()
-        .with_size(vec2(size[0], size[1]))
-        .with_pixels_per_point(1.0)
-        // The frame rate of the real window; it decides what still counts
-        // as a double click.
-        .with_step_dt(1.0 / 30.0)
-        .with_context_setup(theme::install);
+    let builder = builder(size);
     let builder = if render { builder.wgpu() } else { builder };
     // Through the entry point the real window uses.
     let mut frame = eframe::Frame::_new_kittest();
@@ -108,6 +145,37 @@ fn sized_harness(app: App, render: bool, size: [f32; 2]) -> Harness<'static, App
         move |ui, app: &mut App| eframe::App::ui(app, ui, &mut frame),
         app,
     )
+}
+
+/// What every harness here starts from. A character the typeface lacks
+/// stops a test: the real window would go looking for it in the system's
+/// fonts, and what it finds there is not ours to rely on.
+fn builder(size: [f32; 2]) -> egui_kittest::HarnessBuilder<App> {
+    Harness::builder()
+        .with_size(vec2(size[0], size[1]))
+        .with_pixels_per_point(1.0)
+        // The frame rate of the real window; it decides what still counts
+        // as a double click.
+        .with_step_dt(1.0 / 30.0)
+        .with_context_setup(theme::install)
+}
+
+/// A harness for a window that speaks a proof, whose marks no typeface
+/// has to have. `draw` draws a frame.
+fn proof_harness(
+    app: App,
+    mut draw: impl FnMut(&mut egui::Ui, &mut App) + 'static,
+) -> Harness<'static, App> {
+    assert!(app.texts == Texts::proof(app.texts.language()));
+    let harness = builder(WINDOW_SIZE)
+        .allow_missing_glyphs()
+        .build_ui_state(move |ui, app: &mut App| draw(ui, app), app);
+    // What a resting pointer brings up comes at once.
+    harness.ctx.all_styles_mut(|style| {
+        style.interaction.tooltip_delay = 0.0;
+        style.interaction.show_tooltips_only_when_still = false;
+    });
+    harness
 }
 
 fn report(hints: Hints) -> Report {
@@ -123,9 +191,17 @@ fn report(hints: Hints) -> Report {
     }
 }
 
-/// Every view the interface has, by name.
-fn views() -> Vec<(&'static str, App)> {
-    let simple = speaking(Config::default());
+/// A configuration that sets `language`, and is the default otherwise.
+fn speaks(language: Language) -> Config {
+    Config {
+        language: language.into(),
+        ..Config::default()
+    }
+}
+
+/// Every view the interface has, by name, in `language`.
+fn views(language: Language) -> Vec<(&'static str, App)> {
+    let simple = speaking(speaks(language));
 
     let mut expert = speaking(Config {
         macros: Macros {
@@ -134,28 +210,41 @@ fn views() -> Vec<(&'static str, App)> {
             air: 0.4,
             ..Macros::default()
         },
-        ..Config::default()
+        ..speaks(language)
     });
     expert.config.set_expert(true);
 
-    let mut bypassed = speaking(Config::default());
+    let mut bypassed = speaking(speaks(language));
     bypassed.set_bypass(true);
 
     // Tuned for the shortest delay: the two stages that cost time are off,
     // and so is one of the others.
-    let mut switched = speaking(Config::default());
+    let mut switched = speaking(speaks(language));
     for stage in [Stage::Denoise, Stage::Limiter, Stage::DeEsser] {
         switched.config.toggle_stage(stage);
     }
 
     let mut failed = App::preview(
-        Config::default(),
-        Status::Failed("PipeWire: connection refused".into()),
+        speaks(language),
+        Status::Failed(deinklang_engine::Error::Backend(
+            "PipeWire: connection refused".into(),
+        )),
     );
     failed.config.input = Some("alsa_input.gone".into());
 
-    let wizard = |prepare: fn(&mut Wizard)| {
-        let mut app = speaking(Config::default());
+    // What takes the most room in the top bar: no audio yet.
+    let connecting = App::preview(speaks(language), Status::Connecting);
+
+    // A change that could not be written: our sentence, the name of a file
+    // and what the system said, which makes the longest line there is.
+    let mut unsaved = speaking(speaks(language));
+    unsaved.notice = Some(Notice::NotSaved(ConfigError {
+        path: "/home/anna/.config/deinklang/config.toml".into(),
+        fault: Fault::System("Permission denied (os error 13)".into()),
+    }));
+
+    let wizard = move |prepare: fn(&mut Wizard)| {
+        let mut app = speaking(speaks(language));
         let mut wizard = Wizard::new();
         prepare(&mut wizard);
         app.wizard = Some(wizard);
@@ -168,6 +257,8 @@ fn views() -> Vec<(&'static str, App)> {
         ("bypassed", bypassed),
         ("stages-off", switched),
         ("failed", failed),
+        ("connecting", connecting),
+        ("not-saved", unsaved),
         ("wizard-intro", wizard(|_| {})),
         (
             "wizard-silence",
@@ -187,47 +278,121 @@ fn views() -> Vec<(&'static str, App)> {
             }),
         ),
         (
+            // Everything there is to say about a measurement at once.
+            "wizard-result-hints",
+            wizard(|w| {
+                w.finish_with(Ok(report(Hints {
+                    clipping: true,
+                    too_quiet: true,
+                    noisy: true,
+                })));
+            }),
+        ),
+        (
             "wizard-failed",
             wizard(|w| w.finish_with(Err(calibration::Error::NoSpeech))),
         ),
+        (
+            "wizard-too-short",
+            wizard(|w| w.finish_with(Err(calibration::Error::TooShort))),
+        ),
     ]
+}
+
+/// Scrolls the parameters of the expert view to their end, where the
+/// window as it opens does not show them.
+fn scroll_to_the_end(harness: &mut Harness<'_, App>) {
+    // The wheel moves what the pointer is over.
+    let over = parameter(harness, Message::Levels, Message::Output);
+    let over = harness.get_by_label(&over).rect().center();
+    harness.hover_at(over);
+    harness.event(Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Point,
+        delta: vec2(0.0, -5_000.0),
+        phase: egui::TouchPhase::Move,
+        source: egui::MouseWheelSource::Wheel,
+        modifiers: Modifiers::NONE,
+    });
+    // The view glides there.
+    harness.run_steps(30);
+    harness.remove_cursor();
+    harness.run_steps(2);
+    let last = said(harness, Message::Ceiling);
+    let shows_the_last = all_painted(harness)
+        .iter()
+        .any(|painted| painted.text == last && within(painted.rect, painted.clip));
+    assert!(shows_the_last, "the parameters did not scroll to their end");
+}
+
+/// Shows every scene there is a picture of, one after the other, each
+/// under the name of its picture: every view in the window as it opens
+/// (`simple-de`) and in the smallest window with every stage working hard,
+/// which is when space is tightest (`simple-de-small`); the parameters the
+/// expert view has further down (`expert-de-end`); the lists behind the
+/// two selectors of the top bar (`microphones-de`, `languages-de`). The
+/// pictures and the check of the layout go through the same scenes: what
+/// the check passes is what the pictures show.
+fn scenes(language: Language, render: bool, mut show: impl FnMut(&str, &mut Harness<'_, App>)) {
+    let tag = language.tag();
+    for (size, moment, suffix) in [
+        (WINDOW_SIZE, &SPEECH, ""),
+        (MIN_WINDOW_SIZE, &SHOUTING, "-small"),
+    ] {
+        for (name, app) in views(language) {
+            let mut harness = sized_harness(app, render, size);
+            animate(&mut harness, 12, moment);
+            show(&format!("{name}-{tag}{suffix}"), &mut harness);
+            if name == "expert" {
+                scroll_to_the_end(&mut harness);
+                show(&format!("{name}-{tag}{suffix}-end"), &mut harness);
+            }
+        }
+        for (name, selector) in [
+            ("microphones", Message::Microphone),
+            ("languages", Message::LanguageSetting),
+        ] {
+            let mut harness = sized_harness(speaking(speaks(language)), render, size);
+            animate(&mut harness, 12, moment);
+            harness.get_by_label(&said(&harness, selector)).click();
+            animate(&mut harness, 3, moment);
+            assert!(egui::Popup::is_any_open(&harness.ctx), "{name}");
+            show(&format!("{name}-{tag}{suffix}"), &mut harness);
+        }
+    }
 }
 
 /// Draws every view a few frames long; a panic anywhere in the interface
 /// code fails this.
 #[test]
 fn every_view_draws() {
-    for (name, app) in views() {
-        let mut harness = harness(app, false);
-        animate(&mut harness, 4, &SPEECH);
-        assert!(
-            harness.state().config.input.is_some(),
-            "{name}: drawing must not change the configuration"
-        );
+    for language in Language::ALL {
+        for (name, app) in views(language) {
+            let before = app.config.clone();
+            let mut harness = harness(app, false);
+            animate(&mut harness, 4, &SPEECH);
+            assert_eq!(harness.state().texts.language(), language, "{name}");
+            assert_eq!(
+                harness.state().config,
+                before,
+                "{name}: drawing must not change the configuration"
+            );
+        }
     }
 }
 
-/// Renders every view to `target/preview/NAME.png`, and the two main views
-/// once more as `NAME-small.png`: in the smallest window and with every
-/// stage working hard, which is when space is tightest. Needs a graphics
-/// adapter, so it only runs when asked for:
-/// `cargo test -p deinklang render_views -- --ignored`.
+/// Renders every scene (see [`scenes`]) in every language to
+/// `target/preview/NAME.png`. Needs a graphics adapter, so it only runs
+/// when asked for: `cargo test -p deinklang render_views -- --ignored`.
 #[test]
 #[ignore = "needs a graphics adapter"]
 fn render_views() {
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/preview");
     std::fs::create_dir_all(&dir).unwrap();
-    let render = |name: String, app: App, size: [f32; 2], moment: &MeterSnapshot| {
-        let mut harness = sized_harness(app, true, size);
-        animate(&mut harness, 12, moment);
-        let image = harness.render().unwrap();
-        image.save(dir.join(format!("{name}.png"))).unwrap();
-    };
-    for (name, app) in views() {
-        render(name.to_owned(), app, WINDOW_SIZE, &SPEECH);
-    }
-    for (name, app) in views().into_iter().take(2) {
-        render(format!("{name}-small"), app, MIN_WINDOW_SIZE, &SHOUTING);
+    for language in Language::ALL {
+        scenes(language, true, |name, harness| {
+            let image = harness.render().unwrap();
+            image.save(dir.join(format!("{name}.png"))).unwrap();
+        });
     }
 }
 
@@ -253,17 +418,62 @@ fn drag(harness: &mut Harness<'_, App>, from: Pos2, by: Vec2) {
     settle(harness);
 }
 
+/// A text as it was painted.
+struct Painted {
+    text: String,
+    /// Where its ink is.
+    rect: Rect,
+    /// The part of the window it was allowed to paint into.
+    clip: Rect,
+    /// Its place in the order of painting: later is further up.
+    order: usize,
+}
+
+impl Painted {
+    /// The part of the ink that can be seen.
+    fn visible(&self) -> Rect {
+        self.rect.intersect(self.clip)
+    }
+
+    fn is_visible(&self) -> bool {
+        self.visible().is_positive() && !self.text.trim().is_empty()
+    }
+}
+
+/// Adds the texts in `shape`, which may be a group of shapes.
+fn collect_texts(shape: &Shape, clip: Rect, order: usize, into: &mut Vec<Painted>) {
+    match shape {
+        Shape::Text(text) => into.push(Painted {
+            text: text.galley.text().to_owned(),
+            rect: text.visual_bounding_rect(),
+            clip,
+            order,
+        }),
+        Shape::Vec(shapes) => {
+            for shape in shapes {
+                collect_texts(shape, clip, order, into);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Every text that was painted in the last frame, in the order of
+/// painting.
+fn all_painted(harness: &Harness<'_, App>) -> Vec<Painted> {
+    let mut texts = Vec::new();
+    for (order, clipped) in harness.output().shapes.iter().enumerate() {
+        collect_texts(&clipped.shape, clipped.clip_rect, order, &mut texts);
+    }
+    texts
+}
+
 /// The texts on display with their places, also those that are only painted
 /// and that a search by label does not find.
 fn painted(harness: &Harness<'_, App>) -> Vec<(String, Rect)> {
-    harness
-        .output()
-        .shapes
-        .iter()
-        .filter_map(|clipped| match &clipped.shape {
-            Shape::Text(text) => Some((text.galley.text().to_owned(), text.visual_bounding_rect())),
-            _ => None,
-        })
+    all_painted(harness)
+        .into_iter()
+        .map(|painted| (painted.text, painted.rect))
         .collect()
 }
 
@@ -283,9 +493,19 @@ fn started() -> Harness<'static, App> {
 #[test]
 fn tabs_switch_between_simple_and_expert() {
     let mut harness = started();
-    assert!(harness.query_by_label("Kompressor Schwelle").is_none());
+    assert!(
+        harness
+            .query_by_label(&parameter(
+                &harness,
+                Message::Compressor,
+                Message::Threshold
+            ))
+            .is_none()
+    );
 
-    harness.get_by_label("Experte").click();
+    harness
+        .get_by_label(&said(&harness, Message::Expert))
+        .click();
     settle(&mut harness);
     assert!(harness.state().config.expert);
     // The expert view starts from what the simple controls had set.
@@ -293,19 +513,40 @@ fn tabs_switch_between_simple_and_expert() {
         harness.state().config.settings,
         Macros::default().to_settings(&Calibration::default())
     );
-    assert!(harness.query_by_label("Kompressor Schwelle").is_some());
-    assert!(harness.query_by_label("Rauschen").is_none());
+    assert!(
+        harness
+            .query_by_label(&parameter(
+                &harness,
+                Message::Compressor,
+                Message::Threshold
+            ))
+            .is_some()
+    );
+    assert!(
+        harness
+            .query_by_label(&said(&harness, Message::Noise))
+            .is_none()
+    );
 
-    harness.get_by_label("Einfach").click();
+    harness
+        .get_by_label(&said(&harness, Message::Simple))
+        .click();
     settle(&mut harness);
     assert!(!harness.state().config.expert);
-    assert!(harness.query_by_label("Rauschen").is_some());
+    assert!(
+        harness
+            .query_by_label(&said(&harness, Message::Noise))
+            .is_some()
+    );
 }
 
 #[test]
 fn a_knob_turns_when_dragged_and_resets_on_double_click() {
     let mut harness = started();
-    let center = harness.get_by_label("Rauschen").rect().center();
+    let center = harness
+        .get_by_label(&said(&harness, Message::Noise))
+        .rect()
+        .center();
     // 170 pixels are the whole range; upwards is more.
     drag(&mut harness, center, vec2(0.0, -51.0));
     let value = harness.state().config.macros.denoise;
@@ -314,9 +555,13 @@ fn a_knob_turns_when_dragged_and_resets_on_double_click() {
     assert_eq!(harness.state().config.macros.deess, Macros::default().deess);
 
     // Two clicks in quick succession.
-    harness.get_by_label("Rauschen").click();
+    harness
+        .get_by_label(&said(&harness, Message::Noise))
+        .click();
     harness.step();
-    harness.get_by_label("Rauschen").click();
+    harness
+        .get_by_label(&said(&harness, Message::Noise))
+        .click();
     settle(&mut harness);
     assert_eq!(
         harness.state().config.macros.denoise,
@@ -327,7 +572,10 @@ fn a_knob_turns_when_dragged_and_resets_on_double_click() {
 #[test]
 fn a_tone_knob_goes_both_ways() {
     let mut harness = started();
-    let center = harness.get_by_label("Wärme").rect().center();
+    let center = harness
+        .get_by_label(&said(&harness, Message::Warmth))
+        .rect()
+        .center();
     drag(&mut harness, center, vec2(0.0, 40.0));
     assert!(harness.state().config.macros.warmth < -0.3);
     // Dragging far beyond the end stops at the end.
@@ -338,10 +586,14 @@ fn a_tone_knob_goes_both_ways() {
 #[test]
 fn original_button_switches_the_bypass() {
     let mut harness = started();
-    harness.get_by_label("Original hören").click();
+    harness
+        .get_by_label(&said(&harness, Message::HearOriginal))
+        .click();
     settle(&mut harness);
     assert!(harness.state().bypass);
-    harness.get_by_label("Original aktiv").click();
+    harness
+        .get_by_label(&said(&harness, Message::OriginalOn))
+        .click();
     settle(&mut harness);
     assert!(!harness.state().bypass);
 }
@@ -349,14 +601,18 @@ fn original_button_switches_the_bypass() {
 #[test]
 fn calibration_runs_from_button_to_applied_result() {
     let mut harness = started();
-    harness.get_by_label("Einmessen").click();
+    harness
+        .get_by_label(&said(&harness, Message::Calibrate))
+        .click();
     settle(&mut harness);
     assert_eq!(
         harness.state().wizard.as_ref().map(|w| w.phase().clone()),
         Some(crate::wizard::Phase::Intro)
     );
 
-    harness.get_by_label("Messung starten").click();
+    harness
+        .get_by_label(&said(&harness, Message::StartMeasuring))
+        .click();
     settle(&mut harness);
     assert_eq!(
         harness.state().wizard.as_ref().map(|w| w.phase().clone()),
@@ -370,7 +626,9 @@ fn calibration_runs_from_button_to_applied_result() {
         .unwrap()
         .finish_with(Ok(report(Hints::default())));
     settle(&mut harness);
-    harness.get_by_label("Übernehmen").click();
+    harness
+        .get_by_label(&said(&harness, Message::Apply))
+        .click();
     settle(&mut harness);
     let app = harness.state();
     assert!(app.wizard.is_none());
@@ -381,7 +639,9 @@ fn calibration_runs_from_button_to_applied_result() {
 #[test]
 fn calibration_can_be_discarded() {
     let mut harness = started();
-    harness.get_by_label("Einmessen").click();
+    harness
+        .get_by_label(&said(&harness, Message::Calibrate))
+        .click();
     settle(&mut harness);
     harness
         .state_mut()
@@ -390,7 +650,9 @@ fn calibration_can_be_discarded() {
         .unwrap()
         .finish_with(Ok(report(Hints::default())));
     settle(&mut harness);
-    harness.get_by_label("Verwerfen").click();
+    harness
+        .get_by_label(&said(&harness, Message::Discard))
+        .click();
     settle(&mut harness);
     assert!(harness.state().wizard.is_none());
     assert_eq!(harness.state().config.calibration, Calibration::default());
@@ -399,15 +661,21 @@ fn calibration_can_be_discarded() {
 #[test]
 fn expert_controls_change_their_parameters() {
     let mut harness = started();
-    harness.get_by_label("Experte").click();
+    harness
+        .get_by_label(&said(&harness, Message::Expert))
+        .click();
     settle(&mut harness);
     let before = harness.state().config.settings;
 
-    harness.get_by_label("Kompressor").click();
+    harness
+        .get_by_label(&said(&harness, Message::Compressor))
+        .click();
     settle(&mut harness);
     assert!(!harness.state().config.settings.compressor.enabled);
 
-    let slider = harness.get_by_label("Pegel Ausgang").rect();
+    let slider = harness
+        .get_by_label(&parameter(&harness, Message::Levels, Message::Output))
+        .rect();
     drag(&mut harness, slider.center(), vec2(-20.0, 0.0));
     let after = harness.state().config.settings;
     assert!(after.output_gain_db < before.output_gain_db - 3.0);
@@ -419,9 +687,13 @@ fn expert_controls_change_their_parameters() {
 #[test]
 fn another_microphone_can_be_selected() {
     let mut harness = started();
-    harness.get_by_label("Mikrofon").click();
+    harness
+        .get_by_label(&said(&harness, Message::Microphone))
+        .click();
     settle(&mut harness);
-    harness.get_by_label("Systemstandard").click();
+    harness
+        .get_by_label(&said(&harness, Message::SystemDefault))
+        .click();
     settle(&mut harness);
     assert_eq!(harness.state().config.input, None);
 }
@@ -432,7 +704,9 @@ fn a_click_on_a_stage_switches_it() {
     let ms = |samples: usize| samples as f32 * 1000.0 / SAMPLE_RATE as f32;
     assert_eq!(harness.state().latency_ms(), ms(960 + 119));
 
-    harness.get_by_label("Stufe Rauschfilter").click();
+    harness
+        .get_by_label(&stage(&harness, Message::NoiseFilter))
+        .click();
     settle(&mut harness);
     let app = harness.state();
     assert!(!app.config.stages.denoise);
@@ -442,12 +716,18 @@ fn a_click_on_a_stage_switches_it() {
     // The control behind it stays where it was.
     assert_eq!(app.config.macros, Macros::default());
 
-    harness.get_by_label("Stufe Limiter").click();
+    harness
+        .get_by_label(&stage(&harness, Message::Limiter))
+        .click();
     settle(&mut harness);
     assert_eq!(harness.state().latency_ms(), 0.0);
 
-    harness.get_by_label("Stufe Rauschfilter").click();
-    harness.get_by_label("Stufe Limiter").click();
+    harness
+        .get_by_label(&stage(&harness, Message::NoiseFilter))
+        .click();
+    harness
+        .get_by_label(&stage(&harness, Message::Limiter))
+        .click();
     settle(&mut harness);
     assert_eq!(
         harness.state().config,
@@ -461,9 +741,14 @@ fn a_click_on_a_stage_switches_it() {
 #[test]
 fn a_control_without_a_stage_cannot_be_turned() {
     let mut harness = started();
-    harness.get_by_label("Stufe Kompressor").click();
+    harness
+        .get_by_label(&stage(&harness, Message::Compressor))
+        .click();
     settle(&mut harness);
-    let center = harness.get_by_label("Dichte").rect().center();
+    let center = harness
+        .get_by_label(&said(&harness, Message::Density))
+        .rect()
+        .center();
     drag(&mut harness, center, vec2(0.0, -60.0));
     assert_eq!(
         harness.state().config.macros.density,
@@ -471,21 +756,33 @@ fn a_control_without_a_stage_cannot_be_turned() {
     );
 
     // The control for noise serves two stages and works while one is on.
-    harness.get_by_label("Stufe Rauschfilter").click();
+    harness
+        .get_by_label(&stage(&harness, Message::NoiseFilter))
+        .click();
     settle(&mut harness);
-    let center = harness.get_by_label("Rauschen").rect().center();
+    let center = harness
+        .get_by_label(&said(&harness, Message::Noise))
+        .rect()
+        .center();
     drag(&mut harness, center, vec2(0.0, -34.0));
     assert!(harness.state().config.macros.denoise > 0.6);
-    harness.get_by_label("Stufe Gate").click();
+    harness
+        .get_by_label(&stage(&harness, Message::Gate))
+        .click();
     settle(&mut harness);
     let before = harness.state().config.macros.denoise;
     drag(&mut harness, center, vec2(0.0, 60.0));
     assert_eq!(harness.state().config.macros.denoise, before);
 
     // Switching the stage back on frees the control again.
-    harness.get_by_label("Stufe Kompressor").click();
+    harness
+        .get_by_label(&stage(&harness, Message::Compressor))
+        .click();
     settle(&mut harness);
-    let center = harness.get_by_label("Dichte").rect().center();
+    let center = harness
+        .get_by_label(&said(&harness, Message::Density))
+        .rect()
+        .center();
     drag(&mut harness, center, vec2(0.0, -60.0));
     assert!(harness.state().config.macros.density > 0.7);
 }
@@ -498,7 +795,9 @@ fn a_stage_whose_control_is_at_zero_comes_back_on_a_click() {
     settle(&mut harness);
     assert!(!harness.state().config.effective_settings().deesser.enabled);
 
-    harness.get_by_label("Stufe De-Esser").click();
+    harness
+        .get_by_label(&stage(&harness, Message::DeEsser))
+        .click();
     settle(&mut harness);
     let app = harness.state();
     assert!(app.config.effective_settings().deesser.enabled);
@@ -508,10 +807,14 @@ fn a_stage_whose_control_is_at_zero_comes_back_on_a_click() {
 #[test]
 fn stages_switch_in_the_expert_view_too() {
     let mut harness = started();
-    harness.get_by_label("Experte").click();
+    harness
+        .get_by_label(&said(&harness, Message::Expert))
+        .click();
     settle(&mut harness);
 
-    harness.get_by_label("Stufe Kompressor").click();
+    harness
+        .get_by_label(&stage(&harness, Message::Compressor))
+        .click();
     settle(&mut harness);
     let app = harness.state();
     assert!(!app.config.settings.compressor.enabled);
@@ -519,7 +822,9 @@ fn stages_switch_in_the_expert_view_too() {
     assert!(app.config.stages.compressor);
 
     // The switch on the stage's own panel is the same switch.
-    harness.get_by_label("Kompressor").click();
+    harness
+        .get_by_label(&said(&harness, Message::Compressor))
+        .click();
     settle(&mut harness);
     assert!(harness.state().config.settings.compressor.enabled);
 }
@@ -541,7 +846,9 @@ fn what_is_set_in_the_window_reaches_the_audio_side() {
         [None, Some("scarlett".to_owned())]
     );
 
-    harness.get_by_label("Stufe Rauschfilter").click();
+    harness
+        .get_by_label(&stage(&harness, Message::NoiseFilter))
+        .click();
     settle(&mut harness);
     let app = harness.state();
     assert!(!app.script().settings.denoise.enabled);
@@ -549,7 +856,9 @@ fn what_is_set_in_the_window_reaches_the_audio_side() {
     // Switching a stage does not open the microphone again.
     assert_eq!(app.script().starts.len(), 2);
 
-    harness.get_by_label("Original hören").click();
+    harness
+        .get_by_label(&said(&harness, Message::HearOriginal))
+        .click();
     settle(&mut harness);
     assert!(harness.state().script().bypass);
 
@@ -598,9 +907,13 @@ fn the_displays_show_what_the_service_measures() {
 #[test]
 fn calibration_measures_through_the_service() {
     let mut harness = started();
-    harness.get_by_label("Einmessen").click();
+    harness
+        .get_by_label(&said(&harness, Message::Calibrate))
+        .click();
     settle(&mut harness);
-    harness.get_by_label("Messung starten").click();
+    harness
+        .get_by_label(&said(&harness, Message::StartMeasuring))
+        .click();
     settle(&mut harness);
 
     // Three seconds of a quiet room, then eight of a voice.
@@ -623,7 +936,9 @@ fn calibration_measures_through_the_service() {
     // 0.05 peak is -29 dBFS RMS; -24 is the target.
     assert!((measured.calibration.input_gain_db - 5.0).abs() < 1.0);
 
-    harness.get_by_label("Übernehmen").click();
+    harness
+        .get_by_label(&said(&harness, Message::Apply))
+        .click();
     settle(&mut harness);
     let app = harness.state();
     assert!(app.wizard.is_none());
@@ -634,7 +949,9 @@ fn calibration_measures_through_the_service() {
     );
 
     // A new assistant starts from the beginning, not from the old result.
-    harness.get_by_label("Einmessen").click();
+    harness
+        .get_by_label(&said(&harness, Message::Calibrate))
+        .click();
     settle(&mut harness);
     assert_eq!(
         harness.state().wizard.as_ref().map(|w| w.phase().clone()),
@@ -645,21 +962,35 @@ fn calibration_measures_through_the_service() {
 #[test]
 fn a_failure_shows_and_the_microphone_can_be_opened_again() {
     let mut harness = started();
-    assert!(harness.query_by_label("Neu verbinden").is_none());
+    assert!(
+        harness
+            .query_by_label(&said(&harness, Message::Reconnect))
+            .is_none()
+    );
 
-    harness.state().script().state = deinklang_service::proto::AudioState::Failed("gone".into());
+    let gone = deinklang_engine::Error::Backend("gone".into());
+    harness.state().script().state = deinklang_service::proto::AudioState::Failed(gone.clone());
     settle(&mut harness);
-    assert_eq!(harness.state().status(), Status::Failed("gone".into()));
+    assert_eq!(harness.state().status(), Status::Failed(gone));
+    // What is wrong is on display, in the words of the audio system.
+    let problem = said(&harness, Message::NoSound { reason: "gone" });
+    assert!(find_painted(&harness, &problem).is_some());
     let starts = harness.state().script().starts.len();
 
-    harness.get_by_label("Neu verbinden").click();
+    harness
+        .get_by_label(&said(&harness, Message::Reconnect))
+        .click();
     harness.step();
     assert_eq!(harness.state().script().starts.len(), starts + 1);
     // This time it works.
     harness.state().script().state = deinklang_service::proto::AudioState::Running;
     settle(&mut harness);
     assert_eq!(harness.state().status(), Status::Running);
-    assert!(harness.query_by_label("Neu verbinden").is_none());
+    assert!(
+        harness
+            .query_by_label(&said(&harness, Message::Reconnect))
+            .is_none()
+    );
 }
 
 #[test]
@@ -670,7 +1001,9 @@ fn the_microphones_come_from_the_service() {
         name: "Ein USB-Mikrofon".into(),
     }]);
     // Opening the list asks for what is plugged in right now.
-    harness.get_by_label("Mikrofon").click();
+    harness
+        .get_by_label(&said(&harness, Message::Microphone))
+        .click();
     settle(&mut harness);
     harness.get_by_label("Ein USB-Mikrofon").click();
     settle(&mut harness);
@@ -695,7 +1028,9 @@ fn changes_are_on_disk_when_the_window_has_closed() {
         false,
     );
     settle(&mut harness);
-    harness.get_by_label("Stufe Limiter").click();
+    harness
+        .get_by_label(&stage(&harness, Message::Limiter))
+        .click();
     settle(&mut harness);
     assert!(!path.exists(), "written before the usual pause");
 
@@ -709,30 +1044,41 @@ fn changes_are_on_disk_when_the_window_has_closed() {
 #[test]
 fn shift_turns_a_control_in_fine_steps() {
     type Value = fn(&Config) -> f32;
+    type Label = fn(&Harness<'_, App>) -> String;
     // The same movement with and without the key.
-    let turned = |label: &str, by: Vec2, modifiers: Modifiers, value: Value| {
+    let turned = |expert: bool, label: Label, by: Vec2, modifiers: Modifiers, value: Value| {
         let mut harness = started();
-        if label.contains(' ') {
-            harness.get_by_label("Experte").click();
+        if expert {
+            harness
+                .get_by_label(&said(&harness, Message::Expert))
+                .click();
             settle(&mut harness);
         }
         let before = value(&harness.state().config);
-        let center = harness.get_by_label(label).rect().center();
+        let center = harness.get_by_label(&label(&harness)).rect().center();
         harness.event(Event::ModifiersChanged(modifiers));
         drag(&mut harness, center, by);
         value(&harness.state().config) - before
     };
-    let controls: [(&str, Vec2, Value); 2] = [
-        ("Rauschen", vec2(0.0, -40.0), |c| c.macros.denoise),
-        ("Pegel Ausgang", vec2(-20.0, 0.0), |c| {
-            c.settings.output_gain_db
-        }),
+    let controls: [(bool, Label, Vec2, Value); 2] = [
+        (
+            false,
+            |harness| said(harness, Message::Noise),
+            vec2(0.0, -40.0),
+            |c| c.macros.denoise,
+        ),
+        (
+            true,
+            |harness| parameter(harness, Message::Levels, Message::Output),
+            vec2(-20.0, 0.0),
+            |c| c.settings.output_gain_db,
+        ),
     ];
-    for (label, by, value) in controls {
-        let coarse = turned(label, by, Modifiers::NONE, value);
-        let fine = turned(label, by, Modifiers::SHIFT, value);
-        assert!(coarse.abs() > 0.1, "{label}: {coarse}");
-        assert!((fine / coarse - 0.2).abs() < 0.01, "{label}: {fine}");
+    for (expert, label, by, value) in controls {
+        let coarse = turned(expert, label, by, Modifiers::NONE, value);
+        let fine = turned(expert, label, by, Modifiers::SHIFT, value);
+        assert!(coarse.abs() > 0.1, "{expert}: {coarse}");
+        assert!((fine / coarse - 0.2).abs() < 0.01, "{expert}: {fine}");
     }
 }
 
@@ -740,19 +1086,26 @@ fn shift_turns_a_control_in_fine_steps() {
 fn moving_across_a_control_leaves_it_alone() {
     let mut harness = started();
     let before = harness.state().config.clone();
-    let center = harness.get_by_label("Rauschen").rect().center();
+    let center = harness
+        .get_by_label(&said(&harness, Message::Noise))
+        .rect()
+        .center();
     drag(&mut harness, center, vec2(40.0, 0.0));
     assert_eq!(harness.state().config, before);
 
-    harness.get_by_label("Experte").click();
+    harness
+        .get_by_label(&said(&harness, Message::Expert))
+        .click();
     settle(&mut harness);
     // Values that do not survive a trip to a place on the track and back
     // exactly, and one from a file that is beyond the end of the track.
     type Set = fn(&mut Settings);
+    let low_cut = parameter(&harness, Message::LowCut, Message::Frequency);
+    let output = parameter(&harness, Message::Levels, Message::Output);
     let cases: [(&str, Set); 3] = [
-        ("Hochpass Frequenz", |s| s.highpass.freq_hz = 87.3),
-        ("Pegel Ausgang", |s| s.output_gain_db = 3.3),
-        ("Pegel Ausgang", |s| s.output_gain_db = 25.0),
+        (&low_cut, |s| s.highpass.freq_hz = 87.3),
+        (&output, |s| s.output_gain_db = 3.3),
+        (&output, |s| s.output_gain_db = 25.0),
     ];
     for (label, set) in cases {
         set(&mut harness.state_mut().config.settings);
@@ -770,11 +1123,16 @@ fn moving_across_a_control_leaves_it_alone() {
 #[test]
 fn a_frequency_moves_in_ratios_and_resets_on_double_click() {
     let mut harness = started();
-    harness.get_by_label("Experte").click();
+    harness
+        .get_by_label(&said(&harness, Message::Expert))
+        .click();
     settle(&mut harness);
     let hz = |harness: &Harness<'_, App>| harness.state().config.settings.highpass.freq_hz;
     let default = hz(&harness);
-    let center = harness.get_by_label("Hochpass Frequenz").rect().center();
+    let center = harness
+        .get_by_label(&parameter(&harness, Message::LowCut, Message::Frequency))
+        .rect()
+        .center();
 
     // Twice the same way multiplies by the same factor twice.
     drag(&mut harness, center, vec2(12.0, 0.0));
@@ -787,9 +1145,13 @@ fn a_frequency_moves_in_ratios_and_resets_on_double_click() {
         "{default} -> {once} -> {twice}"
     );
 
-    harness.get_by_label("Hochpass Frequenz").click();
+    harness
+        .get_by_label(&parameter(&harness, Message::LowCut, Message::Frequency))
+        .click();
     harness.step();
-    harness.get_by_label("Hochpass Frequenz").click();
+    harness
+        .get_by_label(&parameter(&harness, Message::LowCut, Message::Frequency))
+        .click();
     settle(&mut harness);
     assert_eq!(hz(&harness), default);
 }
@@ -799,19 +1161,20 @@ fn the_status_says_when_the_microphone_is_not_there_yet() {
     let mut harness = harness(App::preview(Config::default(), Status::Connecting), false);
     settle(&mut harness);
     assert_eq!(harness.state().status(), Status::Connecting);
-    assert!(find_painted(&harness, "Verbinde").is_some());
+    let connecting = said(&harness, Message::StatusConnecting);
+    assert!(find_painted(&harness, &connecting).is_some());
     // Waiting is not a failure.
-    assert!(find_painted(&harness, "Kein Ton").is_none());
+    let no_sound = said(&harness, Message::NoSound { reason: "" });
+    assert!(find_painted(&harness, &no_sound).is_none());
 
     harness.state().script().state = deinklang_service::proto::AudioState::Running;
     settle(&mut harness);
-    assert!(find_painted(&harness, "Verbinde").is_none());
-    assert!(find_painted(&harness, "Aktiv · 22,5 ms").is_some());
+    assert!(find_painted(&harness, &connecting).is_none());
+    assert!(find_painted(&harness, "Active · 22.5\u{a0}ms").is_some());
 }
 
 #[test]
 fn a_message_about_saving_can_be_put_away_and_comes_back() {
-    const MESSAGE: &str = "Einstellungen konnten nicht gespeichert werden";
     // A file where the directory should be.
     let blocker = std::env::temp_dir().join(format!(
         "{}-blocker-{}",
@@ -825,35 +1188,114 @@ fn a_message_about_saving_can_be_put_away_and_comes_back() {
         false,
     );
     settle(&mut harness);
+    // How the message begins; the reason follows.
+    let message = said(&harness, Message::NotSaved { reason: "" });
+    let message = message.as_str();
     // Every change is written after a moment; two seconds are plenty.
     let change = |harness: &mut Harness<'_, App>| {
-        harness.get_by_label("Stufe Limiter").click();
+        harness
+            .get_by_label(&stage(harness, Message::Limiter))
+            .click();
         for _ in 0..60 {
             harness.step();
         }
     };
-    assert!(find_painted(&harness, MESSAGE).is_none());
+    assert!(find_painted(&harness, message).is_none());
     change(&mut harness);
-    let banner = find_painted(&harness, MESSAGE).unwrap();
+    let banner = find_painted(&harness, message).unwrap();
+    // It names what is in the way.
+    let whole = painted(&harness)
+        .into_iter()
+        .find(|(text, _)| text.starts_with(message))
+        .unwrap()
+        .0;
+    assert!(whole.contains(blocker.to_str().unwrap()), "{whole}");
     // Opening the microphone again would not help.
-    assert!(harness.query_by_label("Neu verbinden").is_none());
+    assert!(
+        harness
+            .query_by_label(&said(&harness, Message::Reconnect))
+            .is_none()
+    );
 
     // A click puts it away ...
     harness.drag_at(banner.left_center() + vec2(5.0, 0.0));
     harness.drop_at(banner.left_center() + vec2(5.0, 0.0));
     settle(&mut harness);
-    assert!(find_painted(&harness, MESSAGE).is_none());
+    assert!(find_painted(&harness, message).is_none());
     // ... until the next change is lost as well.
     change(&mut harness);
-    assert!(find_painted(&harness, MESSAGE).is_some());
+    assert!(find_painted(&harness, message).is_some());
 
     // Once saving works, it goes by itself.
     std::fs::remove_file(&blocker).unwrap();
     change(&mut harness);
-    assert!(find_painted(&harness, MESSAGE).is_none());
+    assert!(find_painted(&harness, message).is_none());
     assert_eq!(Config::load(&path).unwrap(), harness.state().config);
     drop(harness);
     std::fs::remove_dir_all(&blocker).unwrap();
+}
+
+#[test]
+fn a_reason_that_is_longer_than_the_window_is_wide_is_shortened_and_shown_whole_on_request() {
+    // How often the whole message is on display: once on the banner, and
+    // once more when the pointer rests on a banner that had to shorten it.
+    let shown = |app: App, message: &str| {
+        let mut harness = sized_harness(app, false, MIN_WINDOW_SIZE);
+        harness.ctx.all_styles_mut(|style| {
+            style.interaction.tooltip_delay = 0.0;
+            style.interaction.show_tooltips_only_when_still = false;
+        });
+        settle(&mut harness);
+        // Shortened is not cut off: what is painted ends before the
+        // banner does, and before the button on it.
+        assert_eq!(layout_faults(&harness), [""; 0], "{message}");
+        let banner = find_painted(&harness, message).unwrap();
+        harness.hover_at(banner.left_center() + vec2(5.0, 0.0));
+        harness.run_steps(3);
+        let count = painted(&harness)
+            .iter()
+            .filter(|(text, _)| text == message)
+            .count();
+        // The pointer on it has not put anything in the way.
+        assert_eq!(layout_faults(&harness), [""; 0], "{message}");
+        count
+    };
+    let unsaved = |language: Language, path: &str| {
+        let error = ConfigError {
+            path: path.into(),
+            fault: Fault::System("Permission denied (os error 13)".into()),
+        };
+        let texts = Texts::new(language);
+        let message = texts.say(Message::NotSaved {
+            reason: &explain::configuration(texts, &error),
+        });
+        let mut app = speaking(speaks(language));
+        app.notice = Some(Notice::NotSaved(error));
+        shown(app, &message)
+    };
+    let failed = |language: Language, words: &str| {
+        let texts = Texts::new(language);
+        let message = texts.say(Message::NoSound { reason: words });
+        let error = deinklang_engine::Error::Backend(words.to_owned());
+        shown(
+            App::preview(speaks(language), Status::Failed(error)),
+            &message,
+        )
+    };
+    // A configuration that lives where a sandboxed program keeps it.
+    let far = "/home/anna/.var/app/org.example.Deinklang/config/deinklang/profiles/\
+               streaming-with-the-large-diaphragm-microphone/config.toml";
+    let long = "PipeWire: the node alsa_input.usb-Focusrite_Scarlett_2i2_USB-00.analog-stereo \
+                did not answer when it was asked for the format it delivers, and was given up";
+    for language in Language::ALL {
+        assert_eq!(
+            unsaved(language, "/home/anna/.config/deinklang/config.toml"),
+            1
+        );
+        assert_eq!(unsaved(language, far), 2);
+        assert_eq!(failed(language, "PipeWire: connection refused"), 1);
+        assert_eq!(failed(language, long), 2);
+    }
 }
 
 #[test]
@@ -866,12 +1308,15 @@ fn the_curve_names_its_bands_only_while_the_equaliser_runs() {
             .count()
     };
     // Once on the curve and once on the control.
-    for band in ["Wärme", "Präsenz", "Luft"] {
+    let bands = [Message::Warmth, Message::Presence, Message::Air].map(|band| said(&harness, band));
+    for band in &bands {
         assert_eq!(named(&harness, band), 2, "{band}");
     }
-    harness.get_by_label("Stufe Klang").click();
+    harness
+        .get_by_label(&stage(&harness, Message::Tone))
+        .click();
     settle(&mut harness);
-    for band in ["Wärme", "Präsenz", "Luft"] {
+    for band in &bands {
         assert_eq!(named(&harness, band), 1, "{band}");
     }
 }
@@ -888,9 +1333,13 @@ fn escape_closes_the_calibration() {
         let wizard = harness.state().wizard.as_ref().unwrap();
         (wizard.phase().clone(), wizard.progress())
     };
-    harness.get_by_label("Einmessen").click();
+    harness
+        .get_by_label(&said(&harness, Message::Calibrate))
+        .click();
     settle(&mut harness);
-    harness.get_by_label("Messung starten").click();
+    harness
+        .get_by_label(&said(&harness, Message::StartMeasuring))
+        .click();
     settle(&mut harness);
     listen(&mut harness);
     let (phase, progress) = measurement(&harness);
@@ -902,7 +1351,9 @@ fn escape_closes_the_calibration() {
     assert!(harness.state().wizard.is_none());
 
     // The measurement ended with it: opened again, the assistant waits.
-    harness.get_by_label("Einmessen").click();
+    harness
+        .get_by_label(&said(&harness, Message::Calibrate))
+        .click();
     settle(&mut harness);
     listen(&mut harness);
     assert_eq!(measurement(&harness), (Phase::Intro, 0.0));
@@ -916,11 +1367,21 @@ fn a_recording_that_was_too_short_says_so_and_can_be_repeated() {
     app.wizard = Some(wizard);
     let mut harness = harness(app, false);
     settle(&mut harness);
-    assert!(harness.query_by_label_contains("zu kurz").is_some());
+    assert!(
+        harness
+            .query_by_label(&said(&harness, Message::TooShort))
+            .is_some()
+    );
     // Not the advice for a microphone that hears nobody.
-    assert!(harness.query_by_label_contains("keine Stimme").is_none());
+    assert!(
+        harness
+            .query_by_label(&said(&harness, Message::NoSpeech))
+            .is_none()
+    );
 
-    harness.get_by_label("Wiederholen").click();
+    harness
+        .get_by_label(&said(&harness, Message::Repeat))
+        .click();
     settle(&mut harness);
     assert_eq!(
         harness.state().wizard.as_ref().map(|w| w.phase().clone()),
@@ -938,4 +1399,783 @@ fn a_late_report_does_not_open_a_closed_calibration() {
     app.close_calibration();
     settle(&mut harness);
     assert!(harness.state().wizard.is_none());
+}
+
+// --- Two languages ----------------------------------------------------------
+
+/// Whether two rectangles share more than a hair of area.
+fn collide(a: Rect, b: Rect) -> bool {
+    let shared = a.intersect(b);
+    shared.width() > 1.0 && shared.height() > 1.0
+}
+
+/// The least room between two texts that stand next to each other on a
+/// line: two spaces of the smallest type the window uses (a space is
+/// three pixels wide there). With less they read as one text, although
+/// they do not touch.
+const ROOM_BETWEEN_TEXTS: f32 = 6.0;
+
+/// Whether two texts that do not overlap stand so close on one line that
+/// they read as one.
+fn crowd(a: Rect, b: Rect) -> bool {
+    let on_one_line =
+        a.y_range().intersection(b.y_range()).span() > 0.5 * a.height().min(b.height());
+    let between = (a.left() - b.right()).max(b.left() - a.right());
+    on_one_line && between < ROOM_BETWEEN_TEXTS
+}
+
+/// Whether `inner` lies in `outer`, give or take the rounding of a pixel.
+fn within(inner: Rect, outer: Rect) -> bool {
+    outer.expand(0.5).contains_rect(inner)
+}
+
+/// Whether the range `inner` lies in `outer` from left to right.
+fn within_sides(inner: Rect, outer: Rect) -> bool {
+    inner.left() >= outer.left() - 0.5 && inner.right() <= outer.right() + 0.5
+}
+
+/// A control of the window: what can be pressed, turned, switched or
+/// chosen.
+struct Control {
+    /// Its whole place.
+    place: Rect,
+    /// The part of its place that can be seen. The parameters of the
+    /// expert view scroll, and those out of sight are still there.
+    seen: Rect,
+    /// Whether it is on something that lies on top of the window: a
+    /// dialog, a list that was opened.
+    on_top: bool,
+    name: Option<String>,
+}
+
+/// The controls of the window that can be seen, at least in part.
+fn controls(harness: &Harness<'_, App>) -> Vec<Control> {
+    use egui::Role;
+    // What the last frame left of each widget after clipping, and
+    // whether it was drawn on the window itself.
+    let drawn: std::collections::HashMap<_, (Rect, bool)> = harness.ctx.viewport(|viewport| {
+        let widgets = viewport.prev_pass.widgets.layers();
+        widgets
+            .flat_map(|(_, widgets)| widgets)
+            .map(|widget| {
+                let on_top = widget.layer_id.order != egui::Order::Background;
+                (widget.id.accesskit_id(), (widget.interact_rect, on_top))
+            })
+            .collect()
+    });
+    harness
+        .root()
+        .children_recursive()
+        .filter(|node| {
+            matches!(
+                node.accesskit_node().role(),
+                Role::Button | Role::Slider | Role::Switch | Role::RadioButton | Role::ComboBox
+            )
+        })
+        .map(|node| {
+            let (seen, on_top) = drawn[&node.accesskit_node().locate().0];
+            Control {
+                place: node.rect(),
+                seen,
+                on_top,
+                name: node.accesskit_node().label(),
+            }
+        })
+        .filter(|control| control.seen.is_positive())
+        .collect()
+}
+
+/// Everything that is wrong with the places of the texts in the frame on
+/// display: a description of each fault.
+fn layout_faults(harness: &Harness<'_, App>) -> Vec<String> {
+    let app = harness.state();
+    let screen = harness.ctx.content_rect();
+    let texts: Vec<Painted> = all_painted(harness)
+        .into_iter()
+        .filter(Painted::is_visible)
+        .collect();
+    let mut faults = Vec::new();
+
+    for painted in &texts {
+        let Painted {
+            text, rect, clip, ..
+        } = painted;
+        if !within_sides(*rect, *clip) {
+            faults.push(format!("{text:?} is cut off at the side: {rect} in {clip}"));
+        }
+        // Only the parameters of the expert view scroll, and what is
+        // scrolled half out of sight is cut on purpose.
+        if !app.config.expert && !within(*rect, *clip) {
+            faults.push(format!("{text:?} is cut off: {rect} in {clip}"));
+        }
+        if !within(painted.visible(), screen) {
+            faults.push(format!("{text:?} leaves the window: {rect}"));
+        }
+    }
+
+    // What is painted on a dialog or on a list that was opened is on top
+    // of what came before it, not in its way.
+    let surfaces = surfaces(harness);
+    let layer = |painted: &Painted| surfaces.iter().filter(|at| **at <= painted.order).count();
+    for (index, a) in texts.iter().enumerate() {
+        for b in &texts[index + 1..] {
+            if layer(a) != layer(b) {
+                continue;
+            }
+            if collide(a.visible(), b.visible()) {
+                faults.push(format!(
+                    "{:?} and {:?} overlap: {} and {}",
+                    a.text, b.text, a.rect, b.rect
+                ));
+            } else if crowd(a.visible(), b.visible()) {
+                faults.push(format!(
+                    "{:?} and {:?} stand too close: {} and {}",
+                    a.text, b.text, a.rect, b.rect
+                ));
+            }
+        }
+    }
+
+    for control in controls(harness) {
+        let Control {
+            place, seen, name, ..
+        } = &control;
+        for painted in &texts {
+            if control.on_top != (layer(painted) > 0) {
+                continue;
+            }
+            let Painted { text, rect, .. } = painted;
+            let its_own = place.contains(rect.center());
+            if !its_own && collide(painted.visible(), *seen) {
+                faults.push(format!(
+                    "{text:?} runs into the control {name:?}: {rect} and {seen}"
+                ));
+            }
+            // The caption style shows a name in capitals.
+            let names_it = name
+                .as_ref()
+                .is_some_and(|name| name == text || name.to_uppercase() == *text);
+            if its_own && names_it && !within(*rect, *place) {
+                faults.push(format!(
+                    "{text:?} does not fit its control: {rect} in {place}"
+                ));
+            }
+        }
+    }
+    faults
+}
+
+/// Whether `shape` paints a surface that `area` lies on.
+fn carries(shape: &Shape, area: Rect) -> bool {
+    match shape {
+        Shape::Rect(rect) => within(area, rect.rect),
+        Shape::Vec(shapes) => shapes.iter().any(|shape| carries(shape, area)),
+        _ => false,
+    }
+}
+
+/// Where in the order of painting something begins that lies on top of
+/// what was painted before it: the shade behind a dialog, the dialog, a
+/// list that was opened.
+fn surfaces(harness: &Harness<'_, App>) -> Vec<usize> {
+    let mut on_top = vec![harness.ctx.content_rect()];
+    harness.ctx.memory(|memory| {
+        let layers = memory.areas().visible_layer_ids();
+        let floating = layers
+            .iter()
+            .filter(|layer| layer.order != egui::Order::Background);
+        on_top.extend(floating.filter_map(|layer| memory.area_rect(layer.id)));
+    });
+    let shapes = &harness.output().shapes;
+    on_top
+        .iter()
+        .filter_map(|area| {
+            shapes
+                .iter()
+                .rposition(|clipped| carries(&clipped.shape, *area))
+        })
+        .collect()
+}
+
+#[test]
+fn nothing_is_cut_off_or_overlaps_in_either_language() {
+    let mut found = Vec::new();
+    for language in Language::ALL {
+        scenes(language, false, |name, harness| {
+            // The check sees something: the views are full of text.
+            assert!(all_painted(harness).len() > 20, "{name}");
+            found.push((name.to_owned(), layout_faults(harness)));
+        });
+    }
+    // Every scene has a picture of its own.
+    let mut names: Vec<&String> = found.iter().map(|(name, _)| name).collect();
+    names.sort();
+    names.dedup();
+    assert_eq!(names.len(), found.len());
+
+    found.retain(|(_, faults)| !faults.is_empty());
+    assert!(found.is_empty(), "{found:#?}");
+}
+
+#[test]
+fn the_layout_check_finds_what_it_is_there_for() {
+    let finds = |harness: &Harness<'_, App>, kind: &str| {
+        let faults = layout_faults(harness);
+        assert!(
+            faults.iter().any(|fault| fault.contains(kind)),
+            "no text that {kind}: {faults:?}"
+        );
+    };
+
+    // The same view, far narrower than the window can be made: the
+    // controls of the top bar no longer fit next to each other.
+    let mut harness = sized_harness(speaking(Config::default()), false, [520.0, 740.0]);
+    animate(&mut harness, 4, &SPEECH);
+    finds(&harness, "overlap");
+    finds(&harness, "runs into the control");
+
+    // The window as it is, with texts that are given less room than they
+    // need, one that hangs out of the window where nothing cuts it (as
+    // on a list that was opened too close to the edge), and a button
+    // that is too small for its name.
+    let narrow = Rect::from_min_size(Pos2::new(40.0, 300.0), vec2(30.0, 30.0));
+    let low = Rect::from_min_size(Pos2::new(40.0, 400.0), vec2(300.0, 6.0));
+    let outside = Rect::from_min_size(Pos2::new(-40.0, 500.0), vec2(4000.0, 30.0));
+    let small = Rect::from_min_size(Pos2::new(40.0, 600.0), vec2(20.0, 20.0));
+    let mut harness = builder(MIN_WINDOW_SIZE).build_ui_state(
+        move |ui, app: &mut App| {
+            app.draw(ui);
+            for clip in [narrow, low, outside] {
+                let mut painter = ui.painter().clone();
+                painter.set_clip_rect(clip);
+                painter.text(
+                    clip.left_top(),
+                    egui::Align2::LEFT_TOP,
+                    "a text that needs more room",
+                    theme::regular(12.0),
+                    theme::TEXT,
+                );
+            }
+            let _ = widgets::button(ui, small, "a long name", ButtonKind::Secondary);
+            // Two texts on one line with a hair between them, as a limit
+            // and a delay had in the narrow chip of the noise filter.
+            let first = ui.painter().text(
+                Pos2::new(40.0, 660.0),
+                egui::Align2::LEFT_TOP,
+                "bis 20 dB",
+                theme::regular(11.5),
+                theme::TEXT,
+            );
+            ui.painter().text(
+                first.right_top() + vec2(2.6, 0.0),
+                egui::Align2::LEFT_TOP,
+                "20 ms",
+                theme::regular(11.5),
+                theme::TEXT,
+            );
+        },
+        speaking(Config::default()),
+    );
+    settle(&mut harness);
+    finds(&harness, "is cut off at the side");
+    finds(&harness, "is cut off:");
+    finds(&harness, "leaves the window");
+    finds(&harness, "does not fit its control");
+    finds(&harness, "stand too close");
+    let faults = layout_faults(&harness);
+    let close: Vec<&String> = faults
+        .iter()
+        .filter(|fault| fault.contains("stand too close"))
+        .collect();
+    assert_eq!(close.len(), 1, "{close:?}");
+    assert!(
+        close[0].contains("\"bis 20 dB\" and \"20 ms\""),
+        "{close:?}"
+    );
+
+    // What lies on a list that was opened is not in the way of what is
+    // below it, and is looked at all the same.
+    let mut harness = sized_harness(speaking(Config::default()), false, MIN_WINDOW_SIZE);
+    settle(&mut harness);
+    harness
+        .get_by_label(&said(&harness, Message::LanguageSetting))
+        .click();
+    settle(&mut harness);
+    assert_eq!(surfaces(&harness).len(), 1);
+    assert!(controls(&harness).iter().any(|control| control.on_top));
+    assert_eq!(layout_faults(&harness), [""; 0]);
+}
+
+#[test]
+fn the_line_next_to_the_name_makes_room_when_the_bar_is_full() {
+    for language in Language::ALL {
+        let tagline = Texts::new(language).say(Message::Tagline);
+        let shows = |width: f32, status: Status| {
+            let app = App::preview(speaks(language), status);
+            let mut harness = sized_harness(app, false, [width, 740.0]);
+            settle(&mut harness);
+            find_painted(&harness, &tagline).is_some()
+        };
+        // In every window that can be made it is there, whatever the
+        // status says ...
+        for status in [Status::Running, Status::Connecting] {
+            assert!(shows(MIN_WINDOW_SIZE[0], status.clone()), "{language:?}");
+            assert!(shows(WINDOW_SIZE[0], status), "{language:?}");
+        }
+        // ... and where it would run into the controls, it is left out.
+        assert!(!shows(900.0, Status::Running), "{language:?}");
+    }
+}
+
+/// Everything that is on display or read out: what is painted, and what
+/// the widgets are called for screen readers.
+fn on_display(harness: &Harness<'_, App>) -> Vec<String> {
+    let mut texts: Vec<String> = all_painted(harness)
+        .into_iter()
+        .map(|painted| painted.text)
+        .collect();
+    for node in harness.root().children_recursive() {
+        let node = node.accesskit_node();
+        // A label that takes several lines has each line once more as a
+        // part of it. The label itself is looked at whole.
+        if node.role() == egui::Role::TextRun {
+            continue;
+        }
+        texts.extend(
+            [node.label(), node.value(), node.description()]
+                .into_iter()
+                .flatten(),
+        );
+    }
+    texts
+}
+
+/// The names the window shows that come from outside and are the same in
+/// every language: the program's and that of its virtual microphone, those
+/// of the microphones, what a system said about a failure and the file it
+/// said it about. They are known by their value from what the window was
+/// given, not from a list of texts.
+fn names_from_outside(app: &App) -> Vec<String> {
+    let mut names = vec![NAME.to_owned(), VIRTUAL_MIC_NAME.to_owned()];
+    names.extend(app.devices.iter().map(|device| device.name.clone()));
+    // A microphone that is not plugged in is shown by its identifier.
+    names.extend(app.config.input.clone());
+    if let Status::Failed(error) = app.status() {
+        names.extend(explain::words_of_the_system(&error).map(str::to_owned));
+    }
+    if let Some(Notice::NotSaved(error)) = &app.notice {
+        names.extend(explain::names_in(error));
+    }
+    names
+}
+
+/// The place in `text` where a line could be broken between a number and
+/// what it is a number of: an ordinary space after a digit and before a
+/// letter or a percent sign.
+fn torn_number(text: &str) -> Option<String> {
+    let characters: Vec<char> = text.chars().collect();
+    characters
+        .windows(3)
+        .find(|window| {
+            window[0].is_ascii_digit()
+                && window[1] == ' '
+                && (window[2].is_alphabetic() || window[2] == '%')
+        })
+        .map(|window| window.iter().collect())
+}
+
+/// Checks that every word and number on display was said by the message
+/// tables, and that no number can be torn from its unit where a line
+/// ends. The window under test has to speak a proof.
+#[track_caller]
+fn assert_all_from_the_tables(harness: &Harness<'_, App>, seen: &mut Vec<String>, view: &str) {
+    let names = names_from_outside(harness.state());
+    for text in on_display(harness) {
+        if let Some(word) = proof::stray_besides(&text, &names) {
+            panic!(
+                "{view}: {word:?} in {text:?} is not from the message tables: it was written \
+                 into the interface code, formatted there, or handed to a message as a word"
+            );
+        }
+        // Looked at without the names and the marks, which are not ours
+        // to set and stand between the words.
+        let mut ours = text.replace([proof::OPEN, proof::CLOSE], "");
+        for name in &names {
+            ours = ours.replace(name.as_str(), "");
+        }
+        if let Some(place) = torn_number(&ours) {
+            panic!(
+                "{view}: a line can end inside {place:?} in {text:?}: a number and its unit \
+                 are kept together by a no-break space"
+            );
+        }
+        seen.push(text);
+    }
+}
+
+/// Puts the pointer on everything there is, one after the other, and
+/// checks what shows then.
+fn point_at_everything(harness: &mut Harness<'_, App>, seen: &mut Vec<String>, view: &str) {
+    let mut places: Vec<Pos2> = all_painted(harness)
+        .iter()
+        .filter(|painted| painted.is_visible())
+        .map(|painted| painted.visible().center())
+        .collect();
+    places.extend(
+        controls(harness)
+            .iter()
+            .map(|control| control.seen.center()),
+    );
+    for place in places {
+        harness.hover_at(place);
+        harness.run_steps(2);
+        assert_all_from_the_tables(harness, seen, view);
+    }
+    harness.remove_cursor();
+    harness.run_steps(2);
+}
+
+/// Draws every view with a proof for texts (see [`proof`]) and looks at
+/// everything that turns up: on the cards, in the lists behind the two
+/// selectors, in the dialog, in what shows when the pointer rests on
+/// something, and in the names for screen readers; with the levels at
+/// their highest, with none at all, and while somebody speaks. A text that
+/// was written into the interface code, or a number that was formatted
+/// there, has no marks and fails this, without anybody keeping a list of
+/// texts. So does a word that a message was merely filled in with, and a
+/// number that a line break could tear from its unit.
+#[test]
+fn every_text_on_display_comes_from_the_message_tables() {
+    for language in Language::ALL {
+        let proof = Texts::proof(language);
+        let mut seen = Vec::new();
+        for (name, mut app) in views(language) {
+            app.texts = proof;
+            let mut harness = proof_harness(app, |ui, app| app.draw(ui));
+            // What shows only while the levels are high, and what shows
+            // when nothing arrives any more.
+            for loud in [&CLIPPING, &SHOUTING] {
+                animate(&mut harness, 4, loud);
+                assert_all_from_the_tables(&harness, &mut seen, name);
+            }
+            harness.run_steps(120);
+            assert_all_from_the_tables(&harness, &mut seen, name);
+            animate(&mut harness, 4, &SPEECH);
+            assert!(harness.state().texts == proof, "{name}: the proof was lost");
+            assert_all_from_the_tables(&harness, &mut seen, name);
+            point_at_everything(&mut harness, &mut seen, name);
+
+            // A dialog keeps the rest of the window out of reach.
+            if harness.state().wizard.is_some() {
+                continue;
+            }
+            // The parameters the expert view has further down.
+            if harness.state().config.expert {
+                scroll_to_the_end(&mut harness);
+                assert_all_from_the_tables(&harness, &mut seen, name);
+                point_at_everything(&mut harness, &mut seen, name);
+            }
+            // The lists behind the two selectors of the top bar.
+            for selector in [Message::Microphone, Message::LanguageSetting] {
+                harness.get_by_label(&proof.say(selector)).click();
+                settle(&mut harness);
+                assert_all_from_the_tables(&harness, &mut seen, name);
+                harness.key_press(Key::Escape);
+                settle(&mut harness);
+            }
+        }
+
+        // The search has been where the texts are that only show on
+        // request: had it not, it would prove nothing about them.
+        for expected in [
+            Message::CalibrateHint,
+            Message::OriginalHint,
+            Message::StatusHint {
+                microphone: VIRTUAL_MIC_NAME,
+            },
+            Message::ControlOff,
+            Message::LanguageSetting,
+            Message::SystemDefault,
+            Message::SystemLanguage {
+                language: &proof.say(Message::English),
+            },
+            Message::German,
+            Message::HintNoisy,
+            Message::TooShort,
+            Message::NotSaved {
+                reason: &proof.say(Message::FileProblem {
+                    file: "/home/anna/.config/deinklang/config.toml",
+                    detail: "Permission denied (os error 13)",
+                }),
+            },
+            Message::NotConnected {
+                id: "alsa_input.gone",
+            },
+        ] {
+            let expected = proof.say(expected);
+            assert!(
+                seen.contains(&expected),
+                "{language:?}: {expected} never showed"
+            );
+        }
+        let lines_of_a_stage = [
+            proof.say(Message::NoiseFilterPurpose),
+            proof.say(Message::StageDelays {
+                delay: Amount::delay(20.0),
+            }),
+            proof.say(Message::ClickSwitchesOff),
+        ]
+        .join("\n");
+        assert!(seen.contains(&lines_of_a_stage), "{language:?}");
+    }
+}
+
+#[test]
+fn the_proof_finds_a_text_that_is_written_into_the_interface_code() {
+    // A window that is drawn the way the real one is, with something that
+    // did not come from the message tables: a word, a number, and a word
+    // and a number that a message was filled in with.
+    let proof = Texts::proof(Language::En);
+    let smuggled = proof.say(Message::NotConnected {
+        id: &format!("Peak hold {:.1} ms", 3.25_f32),
+    });
+    // What the tables did say is not found, also not inside a message
+    // or next to a name the window knows from outside.
+    let said_by_the_tables = proof.say(Message::StageSwitch {
+        name: &proof.say(Message::Gate),
+    });
+    let named = proof.say(Message::NotConnected { id: "scarlett" });
+    for (written, found) in [
+        ("Levels", Some("\"Levels\" in")),
+        ("−4.6 dB", Some("\"4\" in")),
+        (smuggled.as_str(), Some("\"Peak\" in")),
+        // The number is in the tables' own writing, but torn from its unit.
+        ("⟦20 ms⟧", Some("a line can end inside \"0 m\"")),
+        ("⟦50 %⟧", Some("a line can end inside \"0 %\"")),
+        (said_by_the_tables.as_str(), None),
+        (named.as_str(), None),
+        ("⟦20\u{a0}ms⟧ · ⟦4,5\u{a0}:\u{a0}1⟧ › –", None),
+    ] {
+        let mut app = speaking(Config::default());
+        app.texts = proof;
+        let text = written.to_owned();
+        let mut harness = proof_harness(app, move |ui, app| {
+            app.draw(ui);
+            ui.painter().text(
+                Pos2::new(8.0, 8.0),
+                egui::Align2::LEFT_TOP,
+                &text,
+                theme::regular(12.0),
+                theme::TEXT,
+            );
+        });
+        settle(&mut harness);
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            assert_all_from_the_tables(&harness, &mut Vec::new(), "a view with a stray text");
+        }));
+        let complaint = caught
+            .err()
+            .map(|message| message.downcast_ref::<String>().unwrap().clone());
+        match found {
+            None => assert_eq!(complaint, None, "{written:?}"),
+            Some(found) => {
+                let complaint = complaint.unwrap_or_default();
+                assert!(complaint.contains(found), "{written:?}: {complaint}");
+                assert!(complaint.contains(&format!("{written:?}")), "{complaint}");
+            }
+        }
+    }
+}
+
+#[test]
+fn the_lists_of_the_top_bar_give_their_entries_the_same_room() {
+    // The room to the left of each entry's name, the least room to the
+    // right of one, and how high an entry is.
+    let room = |selector: Message<'_>| {
+        let mut harness = started();
+        harness.get_by_label(&said(&harness, selector)).click();
+        settle(&mut harness);
+        let texts = all_painted(&harness);
+        let entries: Vec<(f32, f32, f32)> = controls(&harness)
+            .iter()
+            .filter(|control| control.on_top)
+            .map(|control| {
+                let name = control.name.as_deref().unwrap();
+                let text = texts
+                    .iter()
+                    .rfind(|text| text.text == name && control.place.contains(text.rect.center()))
+                    .unwrap();
+                (
+                    text.rect.left() - control.place.left(),
+                    control.place.right() - text.rect.right(),
+                    control.place.height(),
+                )
+            })
+            .collect();
+        assert!(entries.len() >= 2, "{entries:?}");
+        let left = entries[0].0;
+        let right = entries.iter().map(|entry| entry.1).fold(f32::MAX, f32::min);
+        // Within a list every entry begins at the same place; the first
+        // letters differ by a part of a pixel.
+        for entry in &entries {
+            assert!((entry.0 - left).abs() < 1.5, "{entries:?}");
+            assert_eq!(entry.2, entries[0].2, "{entries:?}");
+        }
+        (left, right, entries[0].2)
+    };
+    let microphones = room(Message::Microphone);
+    let languages = room(Message::LanguageSetting);
+    assert!(
+        (microphones.0 - languages.0).abs() < 1.5,
+        "{microphones:?} {languages:?}"
+    );
+    assert_eq!(microphones.2, languages.2);
+    // The longest entry of the languages has as much room behind it as in
+    // front of it: the list is as wide as it needs to be.
+    assert!((languages.1 - languages.0).abs() < 1.5, "{languages:?}");
+    // The room is the theme's, not that of a menu.
+    assert!(languages.0 > 10.0, "{languages:?}");
+}
+
+#[test]
+fn the_entry_for_the_system_says_which_language_that_is() {
+    let entry = |wanted: &[&str], config: Config| {
+        let mut harness = harness(App::preview_on_system(config, wanted), false);
+        settle(&mut harness);
+        harness
+            .get_by_label(&said(&harness, Message::LanguageSetting))
+            .click();
+        settle(&mut harness);
+        ["System (English)", "System (Deutsch)"]
+            .into_iter()
+            .filter(|entry| harness.query_by_label(entry).is_some())
+            .collect::<Vec<_>>()
+    };
+    // Also while another language is set, which is when it is not plain.
+    assert_eq!(entry(&["de-DE"], Config::default()), ["System (Deutsch)"]);
+    assert_eq!(
+        entry(&["de-DE"], speaks(Language::En)),
+        ["System (Deutsch)"]
+    );
+    assert_eq!(
+        entry(&["en-GB"], speaks(Language::De)),
+        ["System (English)"]
+    );
+    // A system that does not say gets the language of last resort.
+    assert_eq!(entry(&[], speaks(Language::De)), ["System (English)"]);
+}
+
+#[test]
+fn the_language_is_switched_in_the_window_without_a_restart() {
+    // A system that does not say what its user wants: English.
+    let mut harness = started();
+    assert_eq!(harness.state().texts.language(), Language::En);
+    assert_eq!(harness.state().config.language, Preference::System);
+    assert!(harness.query_by_label("Calibrate").is_some());
+    assert!(find_painted(&harness, "Active · 22.5\u{a0}ms").is_some());
+    assert!(find_painted(&harness, "50%").is_some());
+
+    harness.get_by_label("Language").click();
+    settle(&mut harness);
+    harness.get_by_label("Deutsch").click();
+    settle(&mut harness);
+    assert_eq!(harness.state().config.language, Preference::De);
+    assert_eq!(harness.state().texts.language(), Language::De);
+    assert!(harness.query_by_label("Calibrate").is_none());
+    assert!(harness.query_by_label("Einmessen").is_some());
+    // Numbers follow: a decimal comma, and a space before the percent sign.
+    assert!(find_painted(&harness, "Aktiv · 22,5\u{a0}ms").is_some());
+    assert!(find_painted(&harness, "50\u{a0}%").is_some());
+    assert!(find_painted(&harness, "PEGEL").is_some());
+    // The list has closed with the choice.
+    assert!(harness.query_by_label("System (English)").is_none());
+
+    // And back, now asked for in German.
+    harness.get_by_label("Sprache").click();
+    settle(&mut harness);
+    harness.get_by_label("English").click();
+    settle(&mut harness);
+    assert_eq!(harness.state().config.language, Preference::En);
+    assert!(harness.query_by_label("Calibrate").is_some());
+    assert!(find_painted(&harness, "LEVELS").is_some());
+
+    harness.get_by_label("Language").click();
+    settle(&mut harness);
+    harness.get_by_label("System (English)").click();
+    settle(&mut harness);
+    assert_eq!(harness.state().config.language, Preference::System);
+    assert_eq!(harness.state().texts.language(), Language::En);
+}
+
+#[test]
+fn the_window_speaks_the_language_of_the_system_unless_one_is_set() {
+    let language_on = |wanted: &[&str], config: Config| {
+        let mut harness = harness(App::preview_on_system(config, wanted), false);
+        settle(&mut harness);
+        // The two letters on the selector say which one it is.
+        let code = said(&harness, Message::LanguageCode);
+        assert!(find_painted(&harness, &code).is_some());
+        (harness.state().texts.language(), code)
+    };
+    let german = (Language::De, "DE".to_owned());
+    let english = (Language::En, "EN".to_owned());
+    assert_eq!(language_on(&["de-DE", "en"], Config::default()), german);
+    assert_eq!(language_on(&["en-GB", "de"], Config::default()), english);
+    assert_eq!(language_on(&["fr-FR"], Config::default()), english);
+    assert_eq!(language_on(&["fr-FR", "de-CH"], Config::default()), german);
+    assert_eq!(language_on(&["de-DE"], speaks(Language::En)), english);
+    assert_eq!(language_on(&["en-US"], speaks(Language::De)), german);
+}
+
+#[test]
+fn the_language_that_was_set_is_kept_with_the_configuration() {
+    let path = std::env::temp_dir().join(format!(
+        "{}-language-{}.toml",
+        deinklang_engine::identity::ID,
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&path);
+    let mut harness = harness(
+        App::preview_with_file(Config::default(), path.clone()),
+        false,
+    );
+    settle(&mut harness);
+    harness.get_by_label("Language").click();
+    settle(&mut harness);
+    harness.get_by_label("Deutsch").click();
+    settle(&mut harness);
+    eframe::App::on_exit(harness.state_mut());
+    assert_eq!(Config::load(&path).unwrap().language, Preference::De);
+    // Nothing else was touched.
+    assert_eq!(Config::load(&path).unwrap(), speaks(Language::De));
+    std::fs::remove_file(&path).unwrap();
+}
+
+#[test]
+fn a_failure_reads_the_same_reason_in_the_words_of_each_language() {
+    let shown = |language: Language, error: deinklang_engine::Error| {
+        let app = App::preview(speaks(language), Status::Failed(error));
+        let mut harness = harness(app, false);
+        settle(&mut harness);
+        let prefix = said(&harness, Message::NoSound { reason: "" });
+        painted(&harness)
+            .into_iter()
+            .find(|(text, _)| text.starts_with(&prefix))
+            .map(|(text, _)| text)
+    };
+    let another = deinklang_engine::Error::AlreadyRunning;
+    assert_eq!(
+        shown(Language::En, another.clone()).as_deref(),
+        Some("No sound: another instance of Deinklang is already running")
+    );
+    assert_eq!(
+        shown(Language::De, another).as_deref(),
+        Some("Kein Ton: es läuft schon eine andere Instanz von Deinklang")
+    );
+    // What the audio system said stands next to our words, as it said it.
+    let refused = deinklang_engine::Error::Backend("PipeWire: connection refused".into());
+    assert_eq!(
+        shown(Language::De, refused).as_deref(),
+        Some("Kein Ton: PipeWire: connection refused")
+    );
 }

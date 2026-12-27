@@ -1,47 +1,91 @@
 //! The commands that work without a window.
+//!
+//! Everything they print goes through `out` and comes from the message
+//! tables; a failure comes back in the user's words, for the caller to
+//! print.
 
 use std::io::Write;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use deinklang_dsp::VoiceChain;
-use deinklang_dsp::chain::sample_rate_list;
-use deinklang_engine::SAMPLE_RATE;
+use deinklang_dsp::{SAMPLE_RATES, VoiceChain};
 use deinklang_engine::identity::VIRTUAL_MIC_NAME;
-use deinklang_service::audio::System;
+use deinklang_engine::{InputDevice, SAMPLE_RATE};
+use deinklang_service::audio::{Audio, System};
 use deinklang_service::config::Config;
 use deinklang_service::core::Core;
 use deinklang_service::proto::{AudioState, Event, Live, Request, Status};
+use deinklang_text::{Column, Message, OrList, Texts};
+
+use crate::explain;
+
+/// How often `headless` prints the meters.
+const REPORT_INTERVAL: Duration = Duration::from_secs(1);
 
 /// Prints a line. `false` means nobody is reading any more (the output was
 /// piped into something that has exited), which is a reason to stop quietly
 /// rather than an error.
-fn say(line: std::fmt::Arguments<'_>) -> bool {
-    writeln!(std::io::stdout(), "{line}").is_ok()
+fn say(out: &mut dyn Write, line: &str) -> bool {
+    writeln!(out, "{line}").is_ok()
 }
 
-pub fn devices() -> Result<(), String> {
-    let inputs = deinklang_engine::inputs().map_err(|e| e.to_string())?;
-    if inputs.is_empty() {
-        say(format_args!("No microphones found."));
-    }
-    for input in inputs {
-        if !say(format_args!("{}\n    {}", input.name, input.id)) {
-            break;
-        }
-    }
+pub fn devices(texts: Texts, out: &mut dyn Write) -> Result<(), String> {
+    let inputs = deinklang_engine::inputs().map_err(|e| explain::audio(texts, &e))?;
+    list(texts, &inputs, out);
     Ok(())
 }
 
+/// Prints the microphones: the name of each, and below it what to give to
+/// `--input`.
+fn list(texts: Texts, inputs: &[InputDevice], out: &mut dyn Write) {
+    if inputs.is_empty() {
+        say(out, &texts.say(Message::NoMicrophones));
+    }
+    for input in inputs {
+        if !say(out, &format!("{}\n    {}", input.name, input.id)) {
+            break;
+        }
+    }
+}
+
 /// Runs the chain without a window and prints the meters once per second.
-pub fn headless(config: &Config, seconds: Option<u64>) -> Result<(), String> {
+pub fn headless(
+    texts: Texts,
+    config: &Config,
+    seconds: Option<u64>,
+    out: &mut dyn Write,
+) -> Result<(), String> {
+    headless_on(
+        System::default(),
+        REPORT_INTERVAL,
+        texts,
+        config,
+        seconds,
+        out,
+    )
+}
+
+/// [`headless`] on the given audio side, reporting every `interval`.
+fn headless_on(
+    audio: impl Audio,
+    interval: Duration,
+    texts: Texts,
+    config: &Config,
+    seconds: Option<u64>,
+    out: &mut dyn Write,
+) -> Result<(), String> {
     // Without a place to write to: this command only reads the configuration.
-    let mut core = Core::new(System::default(), config.clone(), None);
+    let mut core = Core::new(audio, config.clone(), None);
     core.attach();
     core.handle(Request::Watch(true));
 
     let rate = SAMPLE_RATE as f32;
     let delay_ms = config.effective_settings().latency_samples(rate) as f32 * 1000.0 / rate;
+    let column = |value, width, decimals| Column {
+        value,
+        width,
+        decimals,
+    };
     let started = Instant::now();
     let mut announced = false;
     let mut ticked = false;
@@ -49,23 +93,25 @@ pub fn headless(config: &Config, seconds: Option<u64>) -> Result<(), String> {
         while let Some(event) = core.next_event() {
             let heard = match event {
                 Event::Status(Status {
-                    audio: AudioState::Failed(message),
+                    audio: AudioState::Failed(error),
                     ..
-                }) => return Err(message),
+                }) => return Err(explain::audio(texts, &error)),
                 Event::Live(Live {
                     meters: Some(m), ..
-                }) => say(format_args!(
-                    "in {:6.1} dBFS | out {:6.1} dBFS | gate {:4.1} | comp {:4.1} | de-ess {:4.1} | limit {:4.1} | voice {:3.0} %",
-                    m.input_peak_db,
-                    m.output_peak_db,
-                    m.gate_db,
-                    m.compressor_db,
-                    m.deesser_db,
-                    m.limiter_db,
-                    m.voice * 100.0
-                )),
+                }) => say(
+                    out,
+                    &texts.say(Message::Meters {
+                        input: column(m.input_peak_db, 6, 1),
+                        output: column(m.output_peak_db, 6, 1),
+                        gate: column(m.gate_db, 4, 1),
+                        compressor: column(m.compressor_db, 4, 1),
+                        deesser: column(m.deesser_db, 4, 1),
+                        limiter: column(m.limiter_db, 4, 1),
+                        voice: column(m.voice * 100.0, 3, 0),
+                    }),
+                ),
                 Event::Live(Live { meters: None, .. }) => {
-                    say(format_args!("waiting for audio ..."))
+                    say(out, &texts.say(Message::WaitingForAudio))
                 }
                 _ => true,
             };
@@ -75,17 +121,18 @@ pub fn headless(config: &Config, seconds: Option<u64>) -> Result<(), String> {
         }
         if !announced {
             announced = true;
-            if !say(format_args!(
-                "Running. Select \"{VIRTUAL_MIC_NAME}\" as microphone in your voice chat. \
-                 Processing delay: {delay_ms:.1} ms. Ctrl+C stops."
-            )) {
+            let announcement = texts.say(Message::Announcement {
+                microphone: VIRTUAL_MIC_NAME,
+                delay: column(delay_ms, 0, 1),
+            });
+            if !say(out, &announcement) {
                 return Ok(());
             }
         }
         if ticked && seconds.is_some_and(|s| started.elapsed() >= Duration::from_secs(s)) {
             return Ok(());
         }
-        std::thread::sleep(Duration::from_secs(1));
+        std::thread::sleep(interval);
         core.tick(started.elapsed().as_secs_f64());
         ticked = true;
     }
@@ -94,18 +141,23 @@ pub fn headless(config: &Config, seconds: Option<u64>) -> Result<(), String> {
 /// Runs a recording through the chain, for comparing settings on the same
 /// material. The chain runs at the rate of the recording, and the result
 /// has that rate too.
-pub fn process(config: &Config, input: &Path, output: &Path) -> Result<(), String> {
-    let mut reader =
-        hound::WavReader::open(input).map_err(|e| format!("{}: {e}", input.display()))?;
+pub fn process(texts: Texts, config: &Config, input: &Path, output: &Path) -> Result<(), String> {
+    // What is wrong with a file, in the words of whoever found out.
+    let problem = |file: &Path, detail: &dyn std::fmt::Display| {
+        texts.say(Message::FileProblem {
+            file: &file.display().to_string(),
+            detail: &detail.to_string(),
+        })
+    };
+    let mut reader = hound::WavReader::open(input).map_err(|e| problem(input, &e))?;
     let spec = reader.spec();
     let rate = spec.sample_rate as f32;
     if !deinklang_dsp::supports(rate) {
-        return Err(format!(
-            "{}: the recording has {} Hz, but the chain works at {} Hz",
-            input.display(),
-            spec.sample_rate,
-            sample_rate_list()
-        ));
+        return Err(texts.say(Message::RateNotSupported {
+            file: &input.display().to_string(),
+            rate: spec.sample_rate,
+            rates: OrList(&SAMPLE_RATES),
+        }));
     }
     let samples: Vec<f32> = match spec.sample_format {
         hound::SampleFormat::Float => reader.samples::<f32>().collect::<Result<_, _>>(),
@@ -117,7 +169,7 @@ pub fn process(config: &Config, input: &Path, output: &Path) -> Result<(), Strin
                 .collect()
         }
     }
-    .map_err(|e| format!("{}: {e}", input.display()))?;
+    .map_err(|e| problem(input, &e))?;
     // Several channels are mixed down to one.
     let channels = usize::from(spec.channels.max(1));
     let mut mono: Vec<f32> = samples
@@ -142,13 +194,251 @@ pub fn process(config: &Config, input: &Path, output: &Path) -> Result<(), Strin
             sample_format: hound::SampleFormat::Float,
         },
     )
-    .map_err(|e| format!("{}: {e}", output.display()))?;
+    .map_err(|e| problem(output, &e))?;
     for &sample in &processed[latency..] {
         writer
             .write_sample(sample)
-            .map_err(|e| format!("{}: {e}", output.display()))?;
+            .map_err(|e| problem(output, &e))?;
     }
-    writer
-        .finalize()
-        .map_err(|e| format!("{}: {e}", output.display()))
+    writer.finalize().map_err(|e| problem(output, &e))
+}
+
+#[cfg(test)]
+mod tests {
+    use deinklang_engine::MeterSnapshot;
+    use deinklang_service::audio::Scripted;
+    use deinklang_text::{Language, proof};
+
+    use super::*;
+
+    const SHORT: Duration = Duration::from_millis(1);
+
+    fn printed(print: impl FnOnce(&mut dyn Write)) -> String {
+        let mut out = Vec::new();
+        print(&mut out);
+        String::from_utf8(out).unwrap()
+    }
+
+    fn microphones() -> Vec<InputDevice> {
+        vec![
+            InputDevice {
+                id: "usb-mic".into(),
+                name: "USB microphone".into(),
+            },
+            InputDevice {
+                id: "built-in".into(),
+                name: "Built-in".into(),
+            },
+        ]
+    }
+
+    /// A moment in which every meter shows something.
+    const SPEAKING: MeterSnapshot = MeterSnapshot {
+        input_peak_db: -20.04,
+        input_rms_db: -30.0,
+        output_peak_db: -6.5,
+        output_rms_db: -18.0,
+        gate_db: 0.0,
+        compressor_db: 3.3,
+        deesser_db: 1.5,
+        limiter_db: 0.5,
+        voice: 0.96,
+        active: true,
+    };
+
+    /// An output that keeps what is printed. Once the first line is out
+    /// (the program has announced itself and is listening), somebody
+    /// starts to speak, if anybody is to.
+    struct Listener {
+        audio: Scripted,
+        speaks: bool,
+        printed: Vec<u8>,
+    }
+
+    impl Write for Listener {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            if self.speaks {
+                self.audio.script().meters = Some(SPEAKING);
+            }
+            self.printed.extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// What `headless` prints when it is given no time, and how it ends.
+    fn headless_with(
+        texts: Texts,
+        state: AudioState,
+        speaks: bool,
+    ) -> (String, Result<(), String>) {
+        let audio = Scripted::new(state);
+        let mut out = Listener {
+            audio: audio.clone(),
+            speaks,
+            printed: Vec::new(),
+        };
+        let config = Config::default();
+        let ended = headless_on(audio, SHORT, texts, &config, Some(0), &mut out);
+        out.flush().unwrap();
+        (String::from_utf8(out.printed).unwrap(), ended)
+    }
+
+    #[test]
+    fn the_microphones_are_listed_with_what_to_ask_for() {
+        for language in Language::ALL {
+            let texts = Texts::new(language);
+            assert_eq!(
+                printed(|out| list(texts, &microphones(), out)),
+                "USB microphone\n    usb-mic\nBuilt-in\n    built-in\n"
+            );
+        }
+        let none = |language| printed(|out| list(Texts::new(language), &[], out));
+        assert_eq!(none(Language::En), "No microphones found.\n");
+        assert_eq!(none(Language::De), "Keine Mikrofone gefunden.\n");
+    }
+
+    #[test]
+    fn headless_speaks_the_language_it_is_given() {
+        let running = |language, speaks| {
+            let (printed, ended) = headless_with(Texts::new(language), AudioState::Running, speaks);
+            assert_eq!(ended, Ok(()));
+            printed
+        };
+        assert_eq!(
+            running(Language::En, true),
+            "Running. Select \"Deinklang Mikrofon\" as the microphone in your voice chat. \
+             Processing delay: 22.5 ms. Press Ctrl+C to stop.\n\
+             in  -20.0 dBFS | out   -6.5 dBFS | gate  0.0 | comp  3.3 | de-ess  1.5 | \
+             limit  0.5 | voice  96%\n"
+        );
+        assert_eq!(
+            running(Language::De, true),
+            "Läuft. Wähle im Voice-Chat „Deinklang Mikrofon“ als Mikrofon. \
+             Verzögerung durch die Bearbeitung: 22,5 ms. Beenden mit Strg+C.\n\
+             In  -20,0 dBFS | Out   -6,5 dBFS | Gate  0,0 | Komp.  3,3 | De-Esser  1,5 | \
+             Limiter  0,5 | Stimme  96 %\n"
+        );
+
+        // English is for terminals that say nothing about themselves, too.
+        assert!(running(Language::En, true).is_ascii());
+
+        // Without audio there are no meters to print.
+        let waiting = running(Language::En, false);
+        assert!(
+            waiting.ends_with("to stop.\nwaiting for audio ...\n"),
+            "{waiting}"
+        );
+        let waiting = running(Language::De, false);
+        assert!(
+            waiting.ends_with("Strg+C.\nwarte auf Ton ...\n"),
+            "{waiting}"
+        );
+    }
+
+    #[test]
+    fn headless_ends_with_the_reason_when_audio_fails() {
+        let failed = |error: deinklang_engine::Error, language| {
+            headless_with(Texts::new(language), AudioState::Failed(error), false)
+        };
+        let another = deinklang_engine::Error::AlreadyRunning;
+        assert_eq!(
+            failed(another.clone(), Language::En),
+            (
+                String::new(),
+                Err("another instance of Deinklang is already running".to_owned())
+            )
+        );
+        assert_eq!(
+            failed(another, Language::De),
+            (
+                String::new(),
+                Err("es läuft schon eine andere Instanz von Deinklang".to_owned())
+            )
+        );
+        // What the audio system said stays as it said it.
+        let refused = deinklang_engine::Error::Backend("PipeWire: refused".into());
+        assert_eq!(
+            failed(refused, Language::De).1,
+            Err("PipeWire: refused".to_owned())
+        );
+    }
+
+    #[test]
+    fn headless_stops_when_nobody_reads() {
+        // An output whose other end is closed.
+        let (reader, mut closed) = std::io::pipe().unwrap();
+        drop(reader);
+        let audio = Scripted::new(AudioState::Running);
+        let texts = Texts::new(Language::En);
+        let config = Config::default();
+        // It ends with the announcement that goes nowhere, although it
+        // was given all the time in the world.
+        let ended = headless_on(audio.clone(), SHORT, texts, &config, None, &mut closed);
+        assert_eq!(ended, Ok(()));
+        // The meters were only read to forget what had piled up.
+        assert_eq!(audio.script().meter_readings, 1);
+    }
+
+    #[test]
+    fn everything_the_commands_print_comes_from_the_message_tables() {
+        for language in Language::ALL {
+            let texts = Texts::proof(language);
+            // Names and identifiers of microphones are theirs, not ours.
+            let listed = printed(|out| list(texts, &[], out));
+            assert_eq!(proof::stray(&listed), None, "{listed}");
+
+            let (speaking, _) = headless_with(texts, AudioState::Running, true);
+            let (waiting, _) = headless_with(texts, AudioState::Running, false);
+            assert_ne!(speaking, waiting);
+            // The name of the virtual microphone is the same in every
+            // language: it is what the voice chat lists.
+            for line in speaking.lines().chain(waiting.lines()) {
+                let stray = proof::stray_besides(line, &[VIRTUAL_MIC_NAME]);
+                assert_eq!(stray, None, "{line}");
+            }
+            assert_eq!(speaking.lines().count() + waiting.lines().count(), 4);
+            assert!(proof::stray(&speaking).is_some(), "{speaking}");
+
+            let directory = std::env::temp_dir().join(format!(
+                "{}-cli-{}-{}",
+                deinklang_engine::identity::ID,
+                std::process::id(),
+                language.tag()
+            ));
+            std::fs::create_dir_all(&directory).unwrap();
+            let config = Config::default();
+            let missing = directory.join("missing.wav");
+            let refused = process(texts, &config, &missing, &directory.join("out.wav"));
+            let refused = refused.unwrap_err();
+            // The name of the file, and what the library that reads it
+            // says about it, are theirs.
+            let said = hound::WavReader::open(&missing).err().unwrap().to_string();
+            let names = [missing.display().to_string(), said];
+            assert_eq!(proof::stray_besides(&refused, &names), None, "{refused}");
+            assert!(proof::stray_besides(&refused, &names[..1]).is_some());
+
+            // A recording at a rate the chain does not run at.
+            let odd = directory.join("odd.wav");
+            let spec = hound::WavSpec {
+                channels: 1,
+                sample_rate: 50_000,
+                bits_per_sample: 16,
+                sample_format: hound::SampleFormat::Int,
+            };
+            hound::WavWriter::create(&odd, spec)
+                .unwrap()
+                .finalize()
+                .unwrap();
+            let refused = process(texts, &config, &odd, &directory.join("out.wav"));
+            let refused = refused.unwrap_err();
+            let names = [odd.display().to_string()];
+            assert_eq!(proof::stray_besides(&refused, &names), None, "{refused}");
+            assert!(refused.contains("50000 Hz"), "{refused}");
+            std::fs::remove_dir_all(&directory).unwrap();
+        }
+    }
 }

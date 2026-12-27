@@ -7,7 +7,7 @@ pub struct Stream;
 
 impl Stream {
     pub fn state(&self) -> StreamState {
-        StreamState::Failed(Error::Unsupported.to_string())
+        StreamState::Failed(Error::Unsupported)
     }
 }
 

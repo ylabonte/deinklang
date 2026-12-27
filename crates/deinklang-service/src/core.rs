@@ -264,6 +264,7 @@ mod tests {
     use super::*;
     use crate::analysis::{POINTS, frequency};
     use crate::audio::Scripted;
+    use crate::config::Fault;
     use crate::proto::AudioState;
 
     const FS: f32 = SAMPLE_RATE as f32;
@@ -308,6 +309,11 @@ mod tests {
             voice: 0.9,
             active: true,
         }
+    }
+
+    /// The reason of a stream that the audio system has ended.
+    fn gone() -> deinklang_engine::Error {
+        deinklang_engine::Error::Backend("gone".into())
     }
 
     fn temporary_file(name: &str) -> PathBuf {
@@ -403,12 +409,12 @@ mod tests {
         core.attach();
         events(&mut core);
 
-        audio.script().state = AudioState::Failed("gone".into());
+        audio.script().state = AudioState::Failed(gone());
         core.tick(1.0);
         assert_eq!(
             events(&mut core),
             [Event::Status(Status {
-                audio: AudioState::Failed("gone".into()),
+                audio: AudioState::Failed(gone()),
                 bypass: false
             })]
         );
@@ -622,7 +628,9 @@ mod tests {
         else {
             panic!("{notices:?}");
         };
-        assert!(reason.contains("not-a-directory"));
+        // The reason names what is in the way, in the words of the system.
+        assert_eq!(reason.path, blocker);
+        assert!(matches!(reason.fault, Fault::System(_)), "{reason:?}");
         assert_eq!(reason, again);
 
         // A window that arrives later is told as well.
@@ -732,7 +740,7 @@ mod tests {
         let (mut core, audio) = core(Config::default(), None);
         core.handle(Request::Watch(true));
         events(&mut core);
-        audio.script().state = AudioState::Failed("gone".into());
+        audio.script().state = AudioState::Failed(gone());
         core.tick(1.0);
         assert!(matches!(events(&mut core).first(), Some(Event::Status(_))));
     }

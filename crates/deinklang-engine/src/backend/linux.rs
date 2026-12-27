@@ -22,7 +22,7 @@ use pw::stream::{StreamBox, StreamFlags};
 
 use super::{AudioCallback, Error, InputDevice, StreamConfig, StreamState};
 use crate::VIRTUAL_MIC_ID;
-use crate::identity::{ID, NAME};
+use crate::identity::ID;
 
 const BYTES_PER_SAMPLE: usize = size_of::<f32>();
 /// Largest block handed to the callback at once.
@@ -38,9 +38,14 @@ const BLOCK_FRAMES: u32 = 256;
 /// How long to wait for the list of devices.
 const LIST_TIMEOUT: Duration = Duration::from_secs(2);
 
+/// A problem as PipeWire describes it, marked as its words.
+fn in_its_words(problem: impl std::fmt::Display) -> Error {
+    Error::Backend(format!("PipeWire: {problem}"))
+}
+
 impl From<pw::Error> for Error {
     fn from(error: pw::Error) -> Self {
-        Self::Backend(format!("PipeWire: {error}"))
+        in_its_words(error)
     }
 }
 
@@ -88,9 +93,7 @@ pub fn open(config: StreamConfig, callback: Box<dyn AudioCallback>) -> Result<St
         .iter()
         .any(|node| node.name == VIRTUAL_MIC_ID && node.process != Some(std::process::id()))
     {
-        return Err(Error::Backend(format!(
-            "another instance of {NAME} is already running"
-        )));
+        return Err(Error::AlreadyRunning);
     }
 
     let (stop, stop_receiver) = pw::channel::channel::<Stop>();
@@ -102,11 +105,11 @@ pub fn open(config: StreamConfig, callback: Box<dyn AudioCallback>) -> Result<St
         .name(format!("{ID}-pipewire"))
         .spawn(move || {
             if let Err(error) = run(&config, callback, stop_receiver, &ready, &thread_state) {
-                set_state(&thread_state, StreamState::Failed(error.to_string()));
+                set_state(&thread_state, StreamState::Failed(error.clone()));
                 let _ = ready.send(Err(error));
             }
         })
-        .map_err(|e| Error::Backend(format!("could not start the audio thread: {e}")))?;
+        .map_err(|e| Error::ThreadNotStarted(e.to_string()))?;
 
     match ready_receiver.recv() {
         Ok(Ok(())) => Ok(Stream {
@@ -120,7 +123,7 @@ pub fn open(config: StreamConfig, callback: Box<dyn AudioCallback>) -> Result<St
         }
         Err(_) => {
             let _ = thread.join();
-            Err(Error::Backend("the audio thread ended unexpectedly".into()))
+            Err(Error::ThreadEnded)
         }
     }
 }
@@ -146,7 +149,7 @@ fn mono_format(sample_rate: u32) -> Result<Vec<u8>, Error> {
         &spa::pod::Value::Object(object),
     )
     .map(|(cursor, _)| cursor.into_inner())
-    .map_err(|e| Error::Backend(format!("could not describe the audio format: {e:?}")))
+    .map_err(|_| Error::Format)
 }
 
 struct Capture {
@@ -374,7 +377,7 @@ fn run(
             let state = state.clone();
             move |id, _seq, _res, message| {
                 if id == pw::core::PW_ID_CORE {
-                    set_state(&state, StreamState::Failed(format!("PipeWire: {message}")));
+                    set_state(&state, StreamState::Failed(in_its_words(message)));
                     mainloop.quit();
                 }
             }
@@ -420,7 +423,7 @@ fn run(
                     match new {
                         pw::stream::StreamState::Streaming => StreamState::Running,
                         pw::stream::StreamState::Error(message) => {
-                            StreamState::Failed(format!("PipeWire: {message}"))
+                            StreamState::Failed(in_its_words(message))
                         }
                         _ => StreamState::Connecting,
                     },
@@ -469,8 +472,7 @@ fn run(
 }
 
 fn pod(bytes: &[u8]) -> Result<&spa::pod::Pod, Error> {
-    spa::pod::Pod::from_bytes(bytes)
-        .ok_or_else(|| Error::Backend("could not describe the audio format".into()))
+    spa::pod::Pod::from_bytes(bytes).ok_or(Error::Format)
 }
 
 /// What the registry knows about an audio source node.
@@ -555,11 +557,11 @@ fn sources() -> Result<Vec<SourceNode>, Error> {
     timeout
         .update_timer(Some(LIST_TIMEOUT), None)
         .into_result()
-        .map_err(|e| Error::Backend(format!("PipeWire: {e}")))?;
+        .map_err(in_its_words)?;
 
     mainloop.run();
     if !complete.get() {
-        return Err(Error::Backend("PipeWire did not answer in time".into()));
+        return Err(Error::NoAnswer);
     }
 
     let processes = processes.take();
@@ -614,14 +616,11 @@ mod tests {
         let state = Mutex::new(StreamState::Connecting);
         set_state(&state, StreamState::Running);
         assert_eq!(*state.lock().unwrap(), StreamState::Running);
-        set_state(&state, StreamState::Failed("the reason".into()));
+        set_state(&state, StreamState::Failed(Error::NoAnswer));
         // What a stream goes through while it is taken down.
         set_state(&state, StreamState::Connecting);
-        set_state(&state, StreamState::Failed("something later".into()));
-        assert_eq!(
-            *state.lock().unwrap(),
-            StreamState::Failed("the reason".into())
-        );
+        set_state(&state, StreamState::Failed(Error::ThreadEnded));
+        assert_eq!(*state.lock().unwrap(), StreamState::Failed(Error::NoAnswer));
     }
 
     #[test]

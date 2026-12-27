@@ -21,8 +21,6 @@
 //! * `struct Stream`: keeps the audio running until it is dropped, and
 //!   reports with `fn state(&self) -> StreamState` how it is doing.
 
-use std::fmt;
-
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "linux")]
@@ -65,39 +63,32 @@ pub enum StreamState {
     /// Audio is flowing.
     Running,
     /// The stream ended with an error and will not recover.
-    Failed(String),
+    Failed(Error),
 }
 
+/// Why there is no audio.
+///
+/// This is a reason, not a sentence: what the user reads is put into
+/// words where the user's language is known, which is not here. Only what
+/// the audio system or the operating system said itself is carried along
+/// as text, in their words.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Error {
     /// There is no platform layer for this operating system yet.
     Unsupported,
-    /// The audio system reported a problem.
+    /// Another instance already offers the virtual microphone.
+    AlreadyRunning,
+    /// The audio system did not answer in time.
+    NoAnswer,
+    /// The thread that runs the audio could not be started; what the
+    /// operating system said.
+    ThreadNotStarted(String),
+    /// That thread ended without saying why.
+    ThreadEnded,
+    /// The audio format could not be put into the form the audio system
+    /// wants it in.
+    Format,
+    /// The audio system reported a problem; in its words, with its name in
+    /// front ("PipeWire: ...").
     Backend(String),
-}
-
-impl fmt::Display for Error {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Unsupported => f.write_str("audio is not supported on this platform yet"),
-            Self::Backend(message) => f.write_str(message),
-        }
-    }
-}
-
-impl std::error::Error for Error {}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn errors_reach_the_user_in_the_words_of_the_audio_system() {
-        let error = Error::Backend("PipeWire: connection refused".into());
-        assert_eq!(error.to_string(), "PipeWire: connection refused");
-        assert_eq!(
-            Error::Unsupported.to_string(),
-            "audio is not supported on this platform yet"
-        );
-    }
 }

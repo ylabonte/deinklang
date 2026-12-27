@@ -6,7 +6,7 @@
 //! is what arrives, not that it arrives without a gap.
 
 use deinklang_dsp::{Settings, Stage};
-use deinklang_engine::Engine;
+use deinklang_engine::{Engine, Error};
 use deinklang_service::audio::{Audio, System};
 
 use crate::session::eventually;
@@ -44,11 +44,16 @@ pub fn delaying() -> Settings {
     settings
 }
 
-/// Whether `reason` is an error in PipeWire's own words, passed on as such.
-pub fn is_from_pipewire(reason: &str) -> bool {
-    reason
+/// Whether these are words of PipeWire, marked as such.
+pub fn are_from_pipewire(words: &str) -> bool {
+    words
         .strip_prefix("PipeWire: ")
         .is_some_and(|words| !words.is_empty())
+}
+
+/// Whether `reason` is an error in PipeWire's own words, passed on as such.
+pub fn is_from_pipewire(reason: &Error) -> bool {
+    matches!(reason, Error::Backend(words) if are_from_pipewire(words))
 }
 
 /// Root mean square of `signal`, in dBFS.

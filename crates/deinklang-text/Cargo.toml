@@ -1,0 +1,14 @@
+[package]
+name = "deinklang-text"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+# For the language setting, which is stored with the configuration.
+serde = { version = "1.0.230", features = ["derive"] }
+
+[lints]
+workspace = true

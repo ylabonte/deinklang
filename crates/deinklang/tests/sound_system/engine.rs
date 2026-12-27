@@ -348,12 +348,8 @@ fn a_second_instance_is_turned_away() {
         eventually("the other instance", || session.node(VIRTUAL_MIC_ID));
 
         let refused = Engine::start(configuration(None, transparent())).err();
-        assert_eq!(
-            refused,
-            Some(Error::Backend(
-                "another instance of Deinklang is already running".into()
-            ))
-        );
+        // The reason, not a sentence: the words are found further up.
+        assert_eq!(refused, Some(Error::AlreadyRunning));
 
         // Once the other one has gone there is nothing in the way.
         drop(other);
@@ -406,10 +402,10 @@ fn a_virtual_microphone_of_this_process_is_not_another_instance() {
 fn without_a_sound_server_the_engine_fails_in_the_words_of_pipewire() {
     without_sound_server(|_| {
         let refused = Engine::start(configuration(None, transparent())).err();
-        let Some(Error::Backend(reason)) = &refused else {
-            panic!("{refused:?}");
-        };
-        assert!(is_from_pipewire(reason), "{reason}");
+        assert!(
+            refused.as_ref().is_some_and(is_from_pipewire),
+            "{refused:?}"
+        );
         // The microphones cannot be listed for the same reason.
         assert_eq!(inputs().err(), refused);
     });
@@ -425,7 +421,7 @@ fn the_engine_reports_that_the_sound_server_has_gone() {
             _ => None,
         });
         // In the words of the library, marked as such.
-        assert!(is_from_pipewire(&reason), "{reason}");
+        assert!(is_from_pipewire(&reason), "{reason:?}");
     });
 }
 

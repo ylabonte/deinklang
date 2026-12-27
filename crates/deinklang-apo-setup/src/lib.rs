@@ -35,7 +35,7 @@ use std::io::Write;
 use std::path::Path;
 
 use deinklang_dsp::Settings;
-use deinklang_service::config::Config;
+use deinklang_service::config::{self, Config, Fault};
 
 use crate::args::{Command, Invocation};
 
@@ -50,10 +50,22 @@ pub fn chain_settings(config: Option<&Path>) -> Result<Settings, String> {
         // `load` takes a missing file for a first start; a file somebody
         // names has to be there.
         Some(path) if !path.exists() => return Err(format!("{}: no such file", path.display())),
-        Some(path) => Config::load(path)?,
+        Some(path) => Config::load(path).map_err(in_words)?,
         None => Config::default(),
     };
     Ok(config.effective_settings())
+}
+
+/// Why a configuration file could not be used, in the one language this
+/// tool speaks.
+fn in_words(error: config::Error) -> String {
+    let file = error.path.display();
+    match error.fault {
+        Fault::System(words) | Fault::Toml(words) => format!("{file}: {words}"),
+        Fault::UnusableNumber(key) => {
+            format!("{file}: {key} is not a number that can be used")
+        }
+    }
 }
 
 /// Runs the program with the arguments after its name and returns the exit
@@ -142,10 +154,14 @@ mod tests {
         let missing = chain_settings(Some(&scratch.0.join("nothing.toml")));
         assert!(missing.unwrap_err().ends_with("nothing.toml: no such file"));
         std::fs::write(&file, "[macros]\ndenoise = \"much\"\n").unwrap();
+        let wrong_type = chain_settings(Some(&file)).unwrap_err();
+        assert!(wrong_type.contains("config.toml: "), "{wrong_type}");
+        assert!(wrong_type.contains("invalid type"), "{wrong_type}");
+        std::fs::write(&file, "[macros]\ndenoise = inf\n").unwrap();
+        let no_number = chain_settings(Some(&file)).unwrap_err();
         assert!(
-            chain_settings(Some(&file))
-                .unwrap_err()
-                .contains("config.toml")
+            no_number.ends_with("config.toml: macros.denoise is not a number that can be used"),
+            "{no_number}"
         );
     }
 }

@@ -152,7 +152,7 @@ fn an_opening_that_fails_shows_in_the_state() {
         let AudioState::Failed(reason) = audio.state() else {
             panic!("{:?}", audio.state());
         };
-        assert!(is_from_pipewire(&reason), "{reason}");
+        assert!(is_from_pipewire(&reason), "{reason:?}");
         // Nothing runs, and nothing can be listed.
         assert_eq!(audio.meters(), None);
         assert_eq!(audio.inputs(), None);
@@ -174,7 +174,7 @@ fn another_instance_shows_in_the_state_until_it_has_gone() {
         audio.start(None, &transparent());
         assert_eq!(
             audio.state(),
-            AudioState::Failed("another instance of Deinklang is already running".into())
+            AudioState::Failed(deinklang_engine::Error::AlreadyRunning)
         );
 
         // Trying again once the other one has gone leaves nothing of the
@@ -198,6 +198,6 @@ fn a_sound_server_that_goes_away_shows_in_the_state() {
             AudioState::Failed(reason) => Some(reason),
             _ => None,
         });
-        assert!(is_from_pipewire(&reason), "{reason}");
+        assert!(is_from_pipewire(&reason), "{reason:?}");
     });
 }
