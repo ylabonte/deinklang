@@ -120,85 +120,77 @@ pub fn names_in(error: &ConfigError) -> [String; 2] {
     [error.path.display().to_string(), detail.clone()]
 }
 
-/// One of every reason for there being no line to the service, with what
-/// in each is not in our words: versions, files, what a system said.
+/// What of a reason for there being no line to the service is not in our
+/// words: versions and numbers of processes, files, what a system said.
 #[cfg(test)]
-pub fn outages() -> Vec<(Outage, Vec<String>)> {
-    use deinklang_service::proto::Lifetime;
-
-    // Without an arm for it a new reason does not build here: it has to
-    // be added to the list below.
-    let listed = |outage: &Outage| match outage {
+pub fn names_in_outage(outage: &Outage) -> Vec<String> {
+    match outage {
+        Outage::NotStarted(Some(words)) => vec![words.clone()],
+        Outage::OtherVersion {
+            program, process, ..
+        } => vec![program.clone(), process.to_string()],
+        Outage::OtherConfiguration(file) => vec![file.clone()],
+        Outage::Fault(HostFault::NoPlace(NoPlace::NotSet(variable))) => {
+            vec![(*variable).to_owned()]
+        }
+        Outage::Fault(HostFault::NoPlace(NoPlace::NotPrivate(directory))) => {
+            vec![directory.display().to_string()]
+        }
+        Outage::Fault(HostFault::System { path, words }) => {
+            vec![path.display().to_string(), words.clone()]
+        }
         Outage::Ended
         | Outage::Lost
-        | Outage::NotStarted(_)
-        | Outage::OtherVersion { .. }
-        | Outage::OtherConfiguration(_)
+        | Outage::NotStarted(None)
         | Outage::Dropped
         | Outage::Full
         | Outage::Stranger
         | Outage::NoService
         | Outage::Silent
         | Outage::NotEnded
-        | Outage::Fault(
-            HostFault::Taken
-            | HostFault::NoPlace(NoPlace::Unsupported | NoPlace::NotSet(_) | NoPlace::NotPrivate(_))
-            | HostFault::System { .. },
-        ) => (),
-    };
+        | Outage::Fault(HostFault::Taken | HostFault::NoPlace(NoPlace::Unsupported)) => Vec::new(),
+    }
+}
+
+/// One of every reason for there being no line to the service. A new
+/// reason does not build in [`names_in_outage`] until it is listed there,
+/// and belongs here then.
+#[cfg(test)]
+pub fn outages() -> Vec<Outage> {
+    use deinklang_service::proto::Lifetime;
+
     let version = |protocol| Outage::OtherVersion {
         protocol,
         program: "0.0.9".into(),
         process: 4711,
         lifetime: Lifetime::Stays,
     };
-    let numbers = || vec!["0.0.9".to_owned(), "4711".to_owned()];
-    let fault = |fault| Outage::Fault(fault);
-    let outages = vec![
-        (Outage::Ended, vec![]),
-        (Outage::Lost, vec![]),
-        (Outage::NotStarted(None), vec![]),
-        (
-            Outage::NotStarted(Some("No such file or directory".into())),
-            vec!["No such file or directory".to_owned()],
-        ),
-        (version(PROTOCOL - 1), numbers()),
-        (version(PROTOCOL + 1), numbers()),
-        (
-            Outage::OtherConfiguration("/elsewhere/config.toml".into()),
-            vec!["/elsewhere/config.toml".to_owned()],
-        ),
-        (Outage::Dropped, vec![]),
-        (Outage::Full, vec![]),
-        (Outage::Stranger, vec![]),
-        (Outage::NoService, vec![]),
-        (Outage::Silent, vec![]),
-        (Outage::NotEnded, vec![]),
-        (fault(HostFault::Taken), vec![]),
-        (fault(HostFault::NoPlace(NoPlace::Unsupported)), vec![]),
-        (
-            fault(HostFault::NoPlace(NoPlace::NotSet("XDG_RUNTIME_DIR"))),
-            vec!["XDG_RUNTIME_DIR".to_owned()],
-        ),
-        (
-            fault(HostFault::NoPlace(NoPlace::NotPrivate(
-                "/run/shared".into(),
-            ))),
-            vec!["/run/shared".to_owned()],
-        ),
-        (
-            fault(HostFault::System {
-                path: "/run/user/1000/deinklang/service.sock".into(),
-                words: "Permission denied".into(),
-            }),
-            vec![
-                "/run/user/1000/deinklang/service.sock".to_owned(),
-                "Permission denied".to_owned(),
-            ],
-        ),
-    ];
-    outages.iter().for_each(|(outage, _)| listed(outage));
-    outages
+    let fault = Outage::Fault;
+    vec![
+        Outage::Ended,
+        Outage::Lost,
+        Outage::NotStarted(None),
+        Outage::NotStarted(Some("No such file or directory".into())),
+        version(PROTOCOL - 1),
+        version(PROTOCOL + 1),
+        Outage::OtherConfiguration("/elsewhere/config.toml".into()),
+        Outage::Dropped,
+        Outage::Full,
+        Outage::Stranger,
+        Outage::NoService,
+        Outage::Silent,
+        Outage::NotEnded,
+        fault(HostFault::Taken),
+        fault(HostFault::NoPlace(NoPlace::Unsupported)),
+        fault(HostFault::NoPlace(NoPlace::NotSet("XDG_RUNTIME_DIR"))),
+        fault(HostFault::NoPlace(NoPlace::NotPrivate(
+            "/run/shared".into(),
+        ))),
+        fault(HostFault::System {
+            path: "/run/user/1000/deinklang/service.sock".into(),
+            words: "Permission denied".into(),
+        }),
+    ]
 }
 
 #[cfg(test)]
@@ -297,7 +289,7 @@ mod tests {
 
         let all = outages();
         let said = |texts| -> Vec<String> {
-            let words = all.iter().map(|(reason, _)| outage(texts, reason));
+            let words = all.iter().map(|reason| outage(texts, reason));
             words.collect()
         };
         assert_eq!(
@@ -353,7 +345,7 @@ mod tests {
             ]
         );
         // Only a service that is older is one to end and replace.
-        let replaceable: Vec<bool> = all.iter().map(|(reason, _)| replaceable(reason)).collect();
+        let replaceable: Vec<bool> = all.iter().map(replaceable).collect();
         assert_eq!(replaceable.iter().filter(|&&is| is).count(), 1);
         assert!(replaceable[4]);
     }
@@ -402,7 +394,8 @@ mod tests {
                 assert_eq!(stray, None, "{error:?}: {words}");
                 assert!(proof::stray(&words).is_some(), "{error:?}: {words}");
             }
-            for (reason, theirs) in outages() {
+            for reason in outages() {
+                let theirs = names_in_outage(&reason);
                 let words = outage(texts, &reason);
                 let stray = proof::stray_besides(&words, &theirs);
                 assert_eq!(stray, None, "{reason:?}: {words}");

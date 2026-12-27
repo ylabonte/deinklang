@@ -676,6 +676,12 @@ impl Remote {
 impl Link for Remote {
     fn send(&mut self, request: Request) {
         let mut state = locked(&self.shared.state);
+        // What is asked before the welcome of this connection was taken
+        // was meant for the one before: the window does not know yet that
+        // it talks to another service, which counts its changes anew.
+        if state.welcome.is_some() {
+            return;
+        }
         if let Request::Watch(watching) = request {
             state.watching = watching;
         }
@@ -1162,6 +1168,32 @@ mod tests {
             let (_tool, welcome) = connect(&host, Role::Tool).ok()?;
             (welcome.service.windows == 1).then_some(())
         });
+    }
+
+    #[test]
+    fn nothing_is_asked_of_a_service_whose_welcome_was_not_taken_yet() {
+        let host = Memory::new();
+        let service = Service::start(&host);
+        let mut link = remote(&host, None);
+        eventually("the line to be up", || {
+            (link.line() == Line::Up).then_some(())
+        });
+        // The window has not looked yet, and asks as if nothing had
+        // happened to its line.
+        link.send(Request::SetBypass(true));
+        link.send(Request::SetConfig(Box::new(warmer(0.9))));
+        welcomed(&mut link);
+        // From here on it is heard, and its changes count from none.
+        link.send(Request::SetConfig(Box::new(warmer(0.3))));
+        let (mut other, _) = Raw::welcomed(&host, Role::Window);
+        other.ask(Request::SetConfig(Box::new(warmer(0.5))));
+        let config = Event::Config {
+            config: Box::new(warmer(0.5)),
+            answered: 1,
+        };
+        heard(&mut link, &config);
+        assert!(!service.audio.script().bypass);
+        assert_eq!(service.audio.script().settings_changes, 2);
     }
 
     #[test]

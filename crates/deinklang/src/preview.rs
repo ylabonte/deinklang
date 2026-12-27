@@ -6,7 +6,8 @@ use deinklang_dsp::{Calibration, Macros, Settings, Stage};
 use deinklang_engine::identity::NAME;
 use deinklang_engine::{InputDevice, MeterSnapshot, SAMPLE_RATE};
 use deinklang_service::config::{Error as ConfigError, Fault};
-use deinklang_service::proto::Notice;
+use deinklang_service::link::Outage;
+use deinklang_service::proto::{Lifetime, Notice};
 use deinklang_text::{Amount, Language, Message, Preference, Texts, proof};
 use eframe::egui::{self, Event, Key, Modifiers, Pos2, Rect, Shape, Vec2, vec2};
 use egui_kittest::Harness;
@@ -210,6 +211,10 @@ fn speaks(language: Language) -> Config {
     }
 }
 
+/// Where a service of the views keeps a configuration that the window was
+/// not told to use.
+const ELSEWHERE: &str = "/home/anna/projects/podcast/deinklang/config.toml";
+
 /// Every view the interface has, by name, in `language`.
 fn views(language: Language) -> Vec<(&'static str, App)> {
     let simple = speaking(speaks(language));
@@ -261,6 +266,18 @@ fn views(language: Language) -> Vec<(&'static str, App)> {
         fault: Fault::System("Permission denied (os error 13)".into()),
     }));
 
+    // No line to the service: it was ended, it is of an older version
+    // (which can be replaced), and it keeps a file somewhere else, which
+    // makes a long line.
+    let offline = |outage| App::preview(speaks(language), Status::Offline(outage));
+    let older = Outage::OtherVersion {
+        protocol: 0,
+        program: "0.0.9".into(),
+        process: 4711,
+        lifetime: Lifetime::Stays,
+    };
+    let elsewhere = Outage::OtherConfiguration(ELSEWHERE.into());
+
     let wizard = move |prepare: fn(&mut Wizard)| {
         let mut app = speaking(speaks(language));
         let mut wizard = Wizard::new();
@@ -278,6 +295,9 @@ fn views(language: Language) -> Vec<(&'static str, App)> {
         ("failed", failed),
         ("connecting", connecting),
         ("not-saved", unsaved),
+        ("service-ended", offline(Outage::Ended)),
+        ("service-older", offline(older)),
+        ("service-other-file", offline(elsewhere)),
         ("wizard-intro", wizard(|_| {})),
         (
             "wizard-silence",
@@ -2089,6 +2109,9 @@ fn names_from_outside(app: &App) -> Vec<String> {
     if let Some(Notice::NotSaved(error)) = &app.notice {
         names.extend(explain::names_in(error));
     }
+    if let Status::Offline(outage) = app.status() {
+        names.extend(explain::names_in_outage(&outage));
+    }
     names
 }
 
@@ -2234,6 +2257,19 @@ fn every_text_on_display_comes_from_the_message_tables() {
             },
             Message::NotConnected {
                 id: "alsa_input.gone",
+            },
+            Message::NoConnection {
+                reason: &proof.say(Message::ServiceEnded),
+            },
+            Message::NoConnection {
+                reason: &proof.say(Message::OlderService {
+                    program: "0.0.9",
+                    process: 4711,
+                }),
+            },
+            Message::RestartService,
+            Message::NoConnection {
+                reason: &proof.say(Message::OtherConfiguration { file: ELSEWHERE }),
             },
         ] {
             let expected = proof.say(expected);
@@ -2592,4 +2628,303 @@ fn a_failure_reads_the_same_reason_in_the_words_of_each_language() {
         shown(Language::De, refused).as_deref(),
         Some("Kein Ton: PipeWire: connection refused")
     );
+}
+
+/// The window on a line to a service, as the program makes it, with the
+/// service on a thread and its sound system scripted.
+mod with_a_service {
+    use std::io::Write;
+    use std::sync::mpsc::{Receiver, channel};
+    use std::sync::{Arc, Mutex};
+
+    use deinklang_service::audio::Scripted;
+    use deinklang_service::client::{Patience, Remote, nobody};
+    use deinklang_service::host::memory::{self, Memory};
+    use deinklang_service::host::{Host, Launcher, Listener, Stream};
+    use deinklang_service::proto::{AudioState, Request, Role};
+    use deinklang_service::wire::{self, FromClient, FromService, Lines, Next, Refusal, Refused};
+
+    use super::*;
+    use crate::cli::testing::{Serving, eventually};
+    use crate::cli::{self, ServiceStart};
+    use crate::line;
+
+    fn english() -> Texts {
+        Texts::new(Language::En)
+    }
+
+    /// A window on the service of `host`, which read `config` from its
+    /// file. `launcher` starts a service if none is running.
+    fn window_on(
+        host: &Memory,
+        launcher: Option<Box<dyn Launcher>>,
+        config: Config,
+    ) -> Harness<'static, App> {
+        let hello = line::hello(Role::Window);
+        let patience = Patience::default();
+        let link = Remote::new(host.clone(), launcher, hello, None, patience, nobody());
+        // Nothing plays this script: the audio side is the service's.
+        let unheard = Scripted::new(AudioState::Connecting);
+        harness(App::on_line(Box::new(link), config, unheard), false)
+    }
+
+    /// Draws frames until `look` finds what the test waits for.
+    #[track_caller]
+    fn frames_until<T>(
+        harness: &mut Harness<'_, App>,
+        what: &str,
+        mut look: impl FnMut(&App) -> Option<T>,
+    ) -> T {
+        eventually(what, || {
+            harness.step();
+            look(harness.state())
+        })
+    }
+
+    /// The services a launcher has started, and how each was asked to go
+    /// on.
+    #[derive(Clone, Default)]
+    struct Started {
+        services: Arc<Mutex<Vec<Serving>>>,
+        asked: Arc<Mutex<Vec<Lifetime>>>,
+    }
+
+    impl Started {
+        fn count(&self) -> usize {
+            self.services.lock().unwrap().len()
+        }
+
+        fn audio(&self, index: usize) -> Scripted {
+            self.services.lock().unwrap()[index].audio.clone()
+        }
+    }
+
+    /// Starts services on `host` the way the program starts itself. With
+    /// a `gate`, the first one waits until the test lets it go.
+    fn launching(
+        host: &Memory,
+        started: &Started,
+        gate: Option<Receiver<()>>,
+    ) -> Box<dyn Launcher> {
+        let (host, started) = (host.clone(), started.clone());
+        let gate = Mutex::new(gate);
+        Box::new(memory::launcher(move |lifetime| {
+            if let Some(gate) = gate.lock().unwrap().take() {
+                let _ = gate.recv();
+            }
+            started.asked.lock().unwrap().push(lifetime);
+            let serving = Serving::start(&host, english(), lifetime);
+            started.services.lock().unwrap().push(serving);
+            Ok(memory::on_thread(|| {}))
+        }))
+    }
+
+    fn windows_of(host: &Memory) -> String {
+        let mut out = Vec::new();
+        cli::status(english(), host, &mut out).unwrap();
+        let said = String::from_utf8(out).unwrap();
+        said.lines().nth(1).unwrap().to_owned()
+    }
+
+    #[test]
+    fn windows_show_and_change_the_state_of_a_service_that_outlives_them() {
+        let host = Memory::new();
+        let mut theirs = Config::default();
+        theirs.macros.warmth = 0.6;
+        let start = ServiceStart {
+            microphone: "Mikrofon eines Dienstes".into(),
+            config: theirs.clone(),
+            path: None,
+            lifetime: Lifetime::Stays,
+        };
+        let serving = Serving::start_from(&host, english(), start, AudioState::Running);
+
+        // What the window read from the file is older than what the
+        // service has: the service knows best.
+        let mut first = window_on(&host, None, Config::default());
+        frames_until(&mut first, "the line to the service", |app| {
+            (app.status() == Status::Running).then_some(())
+        });
+        assert_eq!(first.state().config, theirs);
+        assert_eq!(first.state().microphone, "Mikrofon eines Dienstes");
+
+        // What is set in the window reaches the chain of the service.
+        first.state_mut().config.macros.warmth = 0.1;
+        let wanted = first.state().config.effective_settings();
+        frames_until(&mut first, "the change to arrive", |_| {
+            (serving.audio.script().settings == wanted).then_some(())
+        });
+
+        // A second window shows the same, and what is done in it shows
+        // in the first.
+        let mut second = window_on(&host, None, Config::default());
+        frames_until(&mut second, "the second window", |app| {
+            (app.config.macros.warmth == 0.1).then_some(())
+        });
+        assert_eq!(windows_of(&host), "Windows: 2");
+        second.state_mut().set_bypass(true);
+        second.state_mut().config.macros.air = 0.9;
+        frames_until(&mut first, "the first window to follow", |app| {
+            second.step();
+            (app.bypass && app.config.macros.air == 0.9).then_some(())
+        });
+        assert_eq!(first.state().config, second.state().config);
+
+        // The windows are closed. The service goes on, with the
+        // microphone and with what was set.
+        for mut window in [first, second] {
+            window.state_mut().config.macros.presence = 0.7;
+            eframe::App::on_exit(window.state_mut());
+        }
+        eventually("the service to see them go", || {
+            (windows_of(&host) == "Windows: 0").then_some(())
+        });
+        assert!(serving.audio.script().bypass);
+        // Also what the last frame of a window changed.
+        let mut later = window_on(&host, None, Config::default());
+        frames_until(&mut later, "a later window", |app| {
+            (app.status() == Status::Running).then_some(())
+        });
+        let found = &later.state().config.macros;
+        assert_eq!((found.air, found.presence), (0.9, 0.7));
+        assert!(later.state().bypass);
+    }
+
+    #[test]
+    fn a_window_starts_a_service_for_itself_and_gets_another_when_that_one_dies() {
+        let host = Memory::new();
+        let started = Started::default();
+        let (go, gate) = channel();
+        let launcher = launching(&host, &started, Some(gate));
+        let mut window = window_on(&host, Some(launcher), Config::default());
+
+        // While the service is on its way, the window says so.
+        window.step();
+        assert_eq!(window.state().status(), Status::Connecting);
+        let connecting = said(&window, Message::StatusConnecting);
+        assert!(find_painted(&window, &connecting).is_some());
+        go.send(()).unwrap();
+        frames_until(&mut window, "the service", |app| {
+            (app.status() == Status::Running).then_some(())
+        });
+        assert_eq!(*started.asked.lock().unwrap(), [Lifetime::WithWindows]);
+
+        // The user sets things, and is in the middle of a measurement.
+        window.state_mut().config.macros.warmth = 0.8;
+        window.state_mut().set_bypass(true);
+        window.state_mut().wizard = Some(Wizard::new());
+        let wanted = window.state().config.effective_settings();
+        frames_until(&mut window, "the service to hear of it", |_| {
+            let script = started.audio(0);
+            let script = script.script();
+            (script.settings == wanted && script.bypass).then_some(())
+        });
+
+        // The service dies. The next one is there without the user doing
+        // anything, and is told what the one before knew.
+        host.kill();
+        frames_until(&mut window, "the next service", |_| {
+            let script = (started.count() == 2).then(|| started.audio(1))?;
+            let script = script.script();
+            (script.settings == wanted && script.bypass).then_some(())
+        });
+        let app = window.state();
+        assert_eq!(app.status(), Status::Running);
+        assert_eq!(app.config.macros.warmth, 0.8);
+        assert!(app.bypass);
+        // The measurement went with the service that ran it.
+        assert!(app.wizard.is_none());
+        let reconnect = said(&window, Message::Reconnect);
+        assert!(window.query_by_label(&reconnect).is_none());
+
+        // It dies again at once. What is wrong would be wrong again:
+        // the window says so and leaves the next step to the user.
+        host.kill();
+        let status = frames_until(&mut window, "the window to say so", |app| {
+            Some(app.status()).filter(|status| matches!(status, Status::Offline(_)))
+        });
+        assert_eq!(status, Status::Offline(Outage::Lost));
+        let reason = said(&window, Message::ServiceLost);
+        let problem = said(&window, Message::NoConnection { reason: &reason });
+        assert!(find_painted(&window, &problem).is_some());
+        assert!(find_painted(&window, &said(&window, Message::StatusFailed)).is_some());
+        assert_eq!(started.count(), 2);
+
+        // What is set meanwhile is kept for when there is a line again.
+        window.state_mut().config.macros.air = 0.9;
+        window.step();
+        let wanted = window.state().config.effective_settings();
+        window.get_by_label(&reconnect).click();
+        frames_until(&mut window, "the service that was asked for", |_| {
+            let script = (started.count() == 3).then(|| started.audio(2))?;
+            let script = script.script();
+            (script.settings == wanted && script.bypass).then_some(())
+        });
+        assert_eq!(window.state().status(), Status::Running);
+        assert!(window.query_by_label(&reconnect).is_none());
+    }
+
+    #[test]
+    fn a_service_of_an_older_version_is_replaced_when_the_user_says_so() {
+        let host = Memory::new();
+        // Something that speaks an older protocol: it refuses whoever
+        // says hello, and ends when it is asked to.
+        let claim = host.claim().unwrap();
+        let listener = host.listen(&claim).unwrap();
+        let old = std::thread::spawn(move || {
+            let refused = wire::encode_service(&FromService::Refused(Refused {
+                reason: Refusal::Protocol,
+                protocol: 0,
+                program: "0.0.9".into(),
+                process: 4711,
+                lifetime: Lifetime::Stays,
+            }));
+            let quit = FromClient::Request(Request::Quit);
+            'clients: loop {
+                let mut client = listener.accept().unwrap().split().unwrap();
+                client.writer.write_all(&refused).unwrap();
+                let mut lines = Lines::new(client.reader);
+                while let Next::Line(line) = lines.read() {
+                    if wire::decode_client(&line).as_ref() == Ok(&quit) {
+                        break 'clients;
+                    }
+                }
+            }
+            // Gone in the order a service goes.
+            drop(listener);
+            drop(claim);
+        });
+
+        let started = Started::default();
+        let launcher = launching(&host, &started, None);
+        let mut window = window_on(&host, Some(launcher), Config::default());
+        frames_until(&mut window, "the window to say so", |app| {
+            matches!(app.status(), Status::Offline(_)).then_some(())
+        });
+        let reason = said(
+            &window,
+            Message::OlderService {
+                program: "0.0.9",
+                process: 4711,
+            },
+        );
+        let problem = said(&window, Message::NoConnection { reason: &reason });
+        assert!(find_painted(&window, &problem).is_some());
+        // Nothing was done to the other one, and nothing started next
+        // to it.
+        assert!(!old.is_finished());
+        assert_eq!(started.count(), 0);
+        let reconnect = said(&window, Message::Reconnect);
+        assert!(window.query_by_label(&reconnect).is_none());
+
+        let restart = said(&window, Message::RestartService);
+        window.get_by_label(&restart).click();
+        frames_until(&mut window, "the service of this version", |app| {
+            (app.status() == Status::Running).then_some(())
+        });
+        old.join().unwrap();
+        // It goes on the way the one it replaced did.
+        assert_eq!(*started.asked.lock().unwrap(), [Lifetime::Stays]);
+        assert!(window.query_by_label(&restart).is_none());
+    }
 }

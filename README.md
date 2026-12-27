@@ -324,22 +324,55 @@ Then:
    the language of the system change, programs that go by the name, such
    as Firefox, need the microphone picked again.
 
-The virtual microphone exists as long as Deinklang runs. Closing the window
-ends it; to keep it without a window, run `deinklang headless`, which uses
-the settings made in the window.
+The processing is done by a service in the background, one per user,
+which has the virtual microphone. The window is a client of it: it shows
+what the service is doing and changes it, and a second window shows and
+changes the same. If no service is running, the window starts one for
+itself. That one ends a moment after its last window has closed, and the
+virtual microphone with it.
+
+To keep the microphone without a window, start the service yourself:
+`deinklang service` runs until `deinklang quit`, Ctrl+C or the end of the
+session, whatever windows come and go meanwhile. It uses the settings
+made in a window, and a window changes them while it runs. `deinklang
+status` says whether a service is running, its process, how many windows
+are connected, whether it has sound, and what ends it. It ends with 0 if
+one is running and with 3 if none is.
 
 ```
 deinklang                     open the window
+deinklang service             run the service until it is told to end
+deinklang status              say whether the service is running, and how
+deinklang quit                end the service
 deinklang devices             list the microphones
 deinklang headless            run without a window and print the meters
 deinklang process IN OUT      run a WAV file through the chain
 ```
 
-Settings are stored in `~/.config/deinklang/config.toml`. The language is
-one of them: `language = "system"` follows the system (on Linux the
-variables `LANGUAGE`, `LC_ALL`, `LC_MESSAGES` and `LANG`, as gettext reads
-them), `"en"` and `"de"` set it. Anything but German is answered in
-English.
+`headless` is no client of the service: it runs the chain itself, as
+before, and so cannot run next to a service or a window.
+
+A window and the service have to be of the same version. If the program
+was updated while a service was running, the window says so and offers to
+restart the service; `deinklang quit` ends it by hand. A service that is
+newer than the window is left alone. If the service ends unexpectedly,
+the window starts the next one and hands it the settings it shows; if
+that one ends as well, the window says so and waits to be told to try
+again. Where there is no place for a service (no `XDG_RUNTIME_DIR`, or an
+operating system other than Linux), the window does the processing
+itself and says so on its error output.
+
+Settings are stored in `~/.config/deinklang/config.toml`, by the service.
+`--config FILE` names another file; a window that is given one wants a
+service that keeps that file, and says so if the one that is running
+keeps another. `--input ID` on a window switches the service to that
+microphone.
+
+The language is one of the settings: `language = "system"` follows the
+system (on Linux the variables `LANGUAGE`, `LC_ALL`, `LC_MESSAGES` and
+`LANG`, as gettext reads them), `"en"` and `"de"` set it. Anything but
+German is answered in English. A service speaks the language that was
+set when it started.
 
 ## Windows (experimental)
 
@@ -506,7 +539,7 @@ was; `uninstall` puts that back.
 | --- | --- |
 | `deinklang-dsp` | The signal processing: plain arithmetic on samples, no devices, no threads, no operating system |
 | `deinklang-engine` | Runs the chain on the audio thread and talks to the audio system |
-| `deinklang-service` | What needs no window: the stored settings, the spectrum analysis, the calibration sequence |
+| `deinklang-service` | What needs no window: the stored settings, the spectrum analysis, the calibration sequence, and the service that windows connect to, with both ends of the line between them |
 | `deinklang-text` | Everything the program says, in every language it speaks, and the choice of that language; knows nothing of a window |
 | `deinklang` | The window and the command line |
 | `deinklang-windows` | What the Windows effect and its setup share: names, and the block of memory through which settings go in and meters come out |
@@ -526,6 +559,24 @@ that is asked differently on every system (`locale.rs`); Linux and other Unix
 systems are asked, Windows and macOS not yet, where the program speaks
 English unless told otherwise. The Windows setup tool speaks English only
 and keeps its own texts.
+
+The service is written once for every operating system, and tested
+without any. That part knows no sockets, files or signals: the requests
+and reports (`proto.rs`), their form on the line (`wire.rs`: one JSON
+document per line of at most 64 KiB, numbers checked after decoding, and
+the version of the protocol in the first line of each side), the state
+(`core.rs`), who is connected and who is told what (`hub.rs`), the loop
+that serves the connections (`server.rs`) and the client's side of the
+line (`client.rs`). What differs between systems stands behind the
+interfaces of `host/mod.rs`, with one implementation per system: the
+claim that makes it one service per user, where the service listens and
+how a client gets there, how the process is told to end, and how a
+window starts it. On Linux (`host/linux.rs`) that is a lock file and a
+Unix socket in `$XDG_RUNTIME_DIR/deinklang`, and the signals TERM, INT
+and HUP. A stand-in in memory (`host/memory.rs`) serves the tests. Windows
+and macOS each need an implementation of these interfaces and nothing
+else; the module documentation says what one has to provide. Until they
+have one, the window there does the processing itself.
 
 Everything else specific to an operating system is in
 `crates/deinklang-engine/src/backend`. A platform has to deliver the
@@ -556,11 +607,21 @@ handed to a message as a word), the other goes through the scenes the
 pictures are taken of and fails when a text is cut off, overlaps another,
 stands too close to one or does not fit its control.
 
+The service and its protocol are tested without a sound system: on
+connections in memory, with an audio side that plays a script. So is the
+window on a line to such a service: connecting, a service that dies and
+is replaced, a service of another version. What Linux adds is tested on
+sockets in a temporary directory, their permissions included, and
+`crates/deinklang/tests/command_line.rs` runs `service`, `status` and
+`quit` as the programs they are, with a runtime directory of their own
+and no sound.
+
 The tests of the audio side (`crates/deinklang/tests/sound_system`) start a
 PipeWire server of their own for every test, with generated tones as
 microphones, and need its programs for that (`sudo apt install
 pipewire-bin`). The PipeWire you are logged in to is neither needed nor
-touched.
+touched. They also run the service as a program: the virtual microphone
+is there while it runs, whatever windows come and go.
 
 Every pull request is checked for formatting, lints (warnings count as
 errors), tests, and the licences and advisories of the dependencies
@@ -656,11 +717,20 @@ weekly run, which is why they wait less.
   of drop-outs while the machine is busy. PipeWire grants it from the
   user's limits or through RTKit. Before PipeWire 1.4 a client has to load
   the module for that itself, which Deinklang does (PipeWire 0.3.57 or
-  later). To check, list the program's threads with
-  `ps -L -o cls,rtprio,comm -p "$(pgrep -x deinklang)"`: the data loop
-  (`pw-data-loop`, from PipeWire 1.2 on `data-loop.0`) has the class `RR`
-  or `FF` when it worked.
-* Only one instance can run at a time.
+  later). To check, list the threads of the service, whose process
+  `deinklang status` names, with `ps -L -o cls,rtprio,comm -p PROCESS`:
+  the data loop (`pw-data-loop`, from PipeWire 1.2 on `data-loop.0`) has
+  the class `RR` or `FF` when it worked.
+* There is one service per user, and one program at a time has the
+  virtual microphone: `headless` cannot run next to a service or a window.
+* Told to end (`deinklang quit`, Ctrl+C, the signals TERM and HUP), the
+  service tells its windows, writes the settings that are not on disk
+  yet, lets go of the microphone, and only then ends. A second Ctrl+C,
+  or a signal five seconds or more after the first, ends it at once.
+* A service that a window started keeps the terminal the window was
+  started from as its error output, and says there when it starts and why
+  it ends. After an update of the program it is listed under the name
+  `exe` if the window had to start it from the file that was replaced.
 * Loud noise with a flat spectrum (a hiss as loud as speech) sounds like a
   sustained "s" to the noise suppression and is let through.
 * The noise suppression library creates its transform and work buffers the

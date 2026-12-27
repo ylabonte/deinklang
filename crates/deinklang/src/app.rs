@@ -289,7 +289,24 @@ impl App {
             fn retry(&mut self) {}
         }
 
-        Self::new(Box::new(Down(outage)), config, None, Vec::new())
+        let mut app = Self::new(Box::new(Down(outage)), config, None, Vec::new());
+        // Nothing reads its script: there is nobody to play it.
+        let unheard = deinklang_service::audio::Scripted::new(AudioState::Connecting);
+        app.scripted = Some(unheard);
+        app
+    }
+
+    /// An instance on `link`, with a script that is `scripted`'s to
+    /// look at.
+    #[cfg(test)]
+    pub fn on_line(
+        link: Box<dyn Link>,
+        config: Config,
+        scripted: deinklang_service::audio::Scripted,
+    ) -> Self {
+        let mut app = Self::new(link, config, None, Vec::new());
+        app.scripted = Some(scripted);
+        app
     }
 
     /// Like [`Self::preview`] with audio running, but keeping its

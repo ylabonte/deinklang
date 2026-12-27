@@ -462,7 +462,7 @@ fn several_channels_become_their_average() {
 #[test]
 fn an_empty_recording_gives_an_empty_result() {
     let sandbox = Sandbox::new();
-    assert_eq!(sandbox.process(&[], &[]), []);
+    assert!(sandbox.process(&[], &[]).is_empty());
 }
 
 /// Something the noise suppression's network takes for a voice: syllables
@@ -930,8 +930,12 @@ fn the_help_is_in_the_language_of_the_system() {
         "devices",
         "headless [--seconds N]",
         "process EIN.wav AUS.wav",
+        "service",
+        "status",
+        "quit",
         "--input ID",
         "--config DATEI",
+        "--for-window",
         "--help",
         "Ohne Befehl öffnet sich das Fenster.",
     ] {
@@ -1151,4 +1155,601 @@ fn without_a_sound_system_or_a_display_the_program_says_so_in_german() {
     );
     let text = failed(&sandbox.run::<&str>(&[]));
     assert!(text.starts_with("could not open the window: "), "{text}");
+}
+
+#[test]
+fn what_makes_no_sense_with_the_service_is_said_before_anything_is_started() {
+    let sandbox = Sandbox::new();
+    for (arguments, mistake) in [
+        (&["status", "now"][..], "unexpected argument now"),
+        (&["quit", "it"], "unexpected argument it"),
+        (&["service", "please"], "unexpected argument please"),
+        // Only a service is somebody's own.
+        (&["--for-window"], "unexpected argument --for-window"),
+        (
+            &["status", "--for-window"],
+            "unexpected argument --for-window",
+        ),
+    ] {
+        let text = failed(&sandbox.run(arguments));
+        let (first, help) = text.split_once("\n\n").unwrap();
+        assert_eq!(first, mistake, "{arguments:?}");
+        assert!(help.starts_with(ENGLISH_HELP), "{arguments:?}: {help}");
+    }
+    // A microphone that nothing could be called is not passed on to
+    // anybody.
+    for command in [&["devices"][..], &["service"], &[]] {
+        let arguments = [&["--input", "usb\nmic"], command].concat();
+        assert_eq!(
+            failed(&sandbox.run(&arguments)),
+            "--input: input contains a control character\n"
+        );
+        let arguments = [&["--input", "usb\tmic"], command].concat();
+        assert_eq!(
+            failed(&sandbox.run_in_german(&arguments)),
+            "--input: input enthält ein Steuerzeichen\n"
+        );
+    }
+    let long = "x".repeat(2000);
+    assert_eq!(
+        failed(&sandbox.run(&["--input", &long, "status"])),
+        "--input: input is too long\n"
+    );
+    let entries = std::fs::read_dir(sandbox.path("runtime")).unwrap();
+    assert_eq!(entries.count(), 0);
+}
+
+/// The service as a user meets it, without a sound system: it runs, and
+/// says that it has no sound.
+#[cfg(target_os = "linux")]
+mod service {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+    use std::os::unix::net::UnixStream;
+    use std::process::{Child, Stdio};
+    use std::sync::mpsc::{Receiver, channel};
+    use std::time::{Duration, Instant};
+
+    use deinklang_service::client::{Patience, Remote, establish, nobody};
+    use deinklang_service::config::Config;
+    use deinklang_service::host::linux::Linux;
+    use deinklang_service::host::{Host, NativeLauncher};
+    use deinklang_service::link::{Line, Link};
+    use deinklang_service::proto::{Event, Lifetime, Request, Role};
+    use deinklang_service::wire::{
+        self, Closing, FromClient, FromService, Hello, PROGRAM, PROTOCOL, Violation,
+    };
+
+    use super::*;
+
+    /// How long anything may take before a test gives up. Nothing waits
+    /// this long unless something is broken.
+    const PATIENCE: Duration = Duration::from_secs(60);
+
+    #[track_caller]
+    fn eventually<T>(what: &str, mut look: impl FnMut() -> Option<T>) -> T {
+        let give_up = Instant::now() + PATIENCE;
+        loop {
+            if let Some(found) = look() {
+                return found;
+            }
+            assert!(Instant::now() < give_up, "gave up waiting for {what}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn signal(name: &str, process: u32) {
+        let sent = Command::new("sh")
+            .args(["-c", "kill -s \"$1\" \"$2\"", "sh", name])
+            .arg(process.to_string())
+            .status();
+        assert!(sent.unwrap().success(), "{name} to {process}");
+    }
+
+    /// A place for a service: a sandbox, with a runtime directory that is
+    /// the user's alone, like a real one, and whose name is short enough
+    /// for a socket in it.
+    struct Place {
+        sandbox: Sandbox,
+        runtime: PathBuf,
+    }
+
+    impl Place {
+        fn new() -> Self {
+            static COUNT: AtomicUsize = AtomicUsize::new(0);
+            let count = COUNT.fetch_add(1, Ordering::Relaxed);
+            let name = format!("deinklang-cl-{}-{count}", std::process::id());
+            let runtime = std::env::temp_dir().join(name);
+            let _ = std::fs::remove_dir_all(&runtime);
+            std::fs::DirBuilder::new()
+                .mode(0o700)
+                .create(&runtime)
+                .unwrap();
+            Self {
+                sandbox: Sandbox::new(),
+                runtime,
+            }
+        }
+
+        fn program(&self) -> Command {
+            let mut program = self.sandbox.program();
+            program.env("XDG_RUNTIME_DIR", &self.runtime);
+            program
+        }
+
+        fn run(&self, arguments: &[&str]) -> Output {
+            self.program().args(arguments).output().unwrap()
+        }
+
+        fn run_in_german(&self, arguments: &[&str]) -> Output {
+            let mut program = self.program();
+            program.env("LANG", GERMAN);
+            program.args(arguments).output().unwrap()
+        }
+
+        /// What the service keeps in the runtime directory.
+        fn file(&self, name: &str) -> PathBuf {
+            self.runtime.join("deinklang").join(name)
+        }
+
+        /// The way a client finds the service.
+        fn host(&self) -> Linux {
+            Linux::at(self.runtime.join("deinklang"))
+        }
+
+        /// The line of a window to the service, once it is up.
+        fn window(&self) -> Remote {
+            let dialer = self.host().dialer().unwrap();
+            let mut link = Remote::new(dialer, None, hello(), None, Patience::default(), nobody());
+            let first = eventually("the line of a window", || link.next_event());
+            assert!(matches!(first, Event::Welcome(_)), "{first:?}");
+            link
+        }
+
+        /// A connection to the service that says what it likes.
+        fn raw(&self) -> UnixStream {
+            let stream = UnixStream::connect(self.file("service.sock")).unwrap();
+            stream.set_read_timeout(Some(PATIENCE)).unwrap();
+            stream
+        }
+
+        /// Starts the service and waits until it says that it listens.
+        fn start(&self, arguments: &[&str]) -> Running {
+            let mut child = self
+                .program()
+                .arg("service")
+                .args(arguments)
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let said = BufReader::new(child.stderr.take().unwrap());
+            let (hear, log) = channel();
+            std::thread::spawn(move || {
+                for line in said.lines().map_while(Result::ok) {
+                    if hear.send(line).is_err() {
+                        break;
+                    }
+                }
+            });
+            let mut running = Running { child, log };
+            let process = running.child.id();
+            assert_eq!(
+                running.line(),
+                format!("The service is running (process {process}).")
+            );
+            running
+        }
+
+        fn status(&self) -> Vec<String> {
+            let output = self.run(&["status"]);
+            succeeded(&output);
+            stdout(&output).lines().map(str::to_owned).collect()
+        }
+
+        #[track_caller]
+        fn assert_no_service(&self) {
+            let output = self.run(&["status"]);
+            assert_eq!(stderr(&output), "");
+            assert_eq!(stdout(&output), "No service is running.\n");
+            // For scripts that ask: neither success nor a failure.
+            assert_eq!(output.status.code(), Some(3));
+        }
+    }
+
+    impl Drop for Place {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.runtime);
+        }
+    }
+
+    fn hello() -> Hello {
+        Hello {
+            protocol: PROTOCOL,
+            program: PROGRAM.into(),
+            role: Role::Window,
+        }
+    }
+
+    /// A service that was started here. It does not outlive the test.
+    struct Running {
+        child: Child,
+        log: Receiver<String>,
+    }
+
+    impl Running {
+        /// The next line it says for itself.
+        #[track_caller]
+        fn line(&mut self) -> String {
+            self.log
+                .recv_timeout(PATIENCE)
+                .expect("the service said nothing")
+        }
+
+        /// Waits for it to end by itself: what it ended with, what it
+        /// printed, and what else it had to say.
+        #[track_caller]
+        fn ended(mut self) -> (Option<i32>, String, Vec<String>) {
+            let status = eventually("the service to end", || self.child.try_wait().unwrap());
+            let mut printed = String::new();
+            let mut out = self.child.stdout.take().unwrap();
+            out.read_to_string(&mut printed).unwrap();
+            let rest = self.log.iter().collect();
+            (status.code(), printed, rest)
+        }
+    }
+
+    impl Drop for Running {
+        fn drop(&mut self) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+
+    fn mode(path: &Path) -> u32 {
+        std::fs::symlink_metadata(path).unwrap().mode() & 0o7777
+    }
+
+    #[test]
+    fn the_service_runs_without_a_window_until_it_is_asked_to_end() {
+        let place = Place::new();
+        // Nothing runs, and there is nothing to end.
+        place.assert_no_service();
+        let nothing = place.run_in_german(&["status"]);
+        assert_eq!(stdout(&nothing), "Es läuft kein Dienst.\n");
+        assert_eq!(nothing.status.code(), Some(3));
+        let nothing = place.run(&["quit"]);
+        succeeded(&nothing);
+        assert_eq!(stdout(&nothing), "No service is running.\n");
+        // Asking has left nothing behind.
+        assert_eq!(std::fs::read_dir(&place.runtime).unwrap().count(), 0);
+
+        let service = place.start(&[]);
+        let process = service.child.id();
+        // Nobody else gets at it: the directory is the user's alone, and
+        // so are the socket and the lock. The sticky bit keeps what tidies
+        // the runtime directory from taking them for forgotten.
+        assert_eq!(mode(&place.runtime.join("deinklang")), 0o700);
+        assert_eq!(mode(&place.file("service.sock")), 0o1600);
+        assert_eq!(mode(&place.file("service.lock")), 0o1600);
+        let found = std::fs::symlink_metadata(place.file("service.sock")).unwrap();
+        assert!(std::os::unix::fs::FileTypeExt::is_socket(
+            &found.file_type()
+        ));
+
+        let said = place.status();
+        assert_eq!(
+            said[0],
+            format!("Service: running (process {process}, version {PROGRAM})")
+        );
+        assert_eq!(said[1], "Windows: 0");
+        // In the words of PipeWire, which is not there.
+        assert!(said[2].starts_with("Sound: none (PipeWire: "), "{said:?}");
+        assert_eq!(said[3], "Processing: on");
+        assert_eq!(said[4], "Ends: when it is told to (`quit`)");
+        let file = place.sandbox.path("config/deinklang/config.toml");
+        assert_eq!(said[5], format!("Configuration: {}", file.display()));
+        assert_eq!(said.len(), 6);
+        let german = place.run_in_german(&["status"]);
+        succeeded(&german);
+        let german = stdout(&german);
+        assert!(
+            german.starts_with(&format!("Dienst: läuft (Prozess {process}, ")),
+            "{german}"
+        );
+        assert!(german.contains("\nTon: keiner (PipeWire: "), "{german}");
+
+        // There is one service per user.
+        assert_eq!(
+            failed(&place.run(&["service"])),
+            "the service is already running\n"
+        );
+        assert_eq!(
+            failed(&place.run_in_german(&["service"])),
+            "der Dienst läuft schon\n"
+        );
+        // One that a window starts for itself a moment too late has
+        // nothing to do and nothing to complain about.
+        let late = place.run(&["service", "--for-window"]);
+        succeeded(&late);
+        assert_eq!(stdout(&late), "");
+        assert_eq!(place.status()[0], said[0]);
+
+        let asked = place.run(&["quit"]);
+        succeeded(&asked);
+        assert_eq!(stdout(&asked), "The service has ended.\n");
+        // When `quit` returns it has: nobody listens, and the next one
+        // can start.
+        assert!(!place.file("service.sock").exists());
+        place.assert_no_service();
+        let (code, printed, rest) = service.ended();
+        assert_eq!(code, Some(0));
+        assert_eq!(printed, "");
+        assert_eq!(rest, ["The service ends: it was asked to."]);
+
+        let next = place.start(&[]);
+        let asked = place.run_in_german(&["quit"]);
+        succeeded(&asked);
+        assert_eq!(stdout(&asked), "Der Dienst ist beendet.\n");
+        assert_eq!(next.ended().0, Some(0));
+    }
+
+    #[test]
+    fn a_signal_ends_the_service_in_order_with_what_was_set_on_disk() {
+        for signals in [&["TERM"][..], &["INT"], &["HUP"], &["TERM", "HUP"]] {
+            let place = Place::new();
+            let service = place.start(&[]);
+            let process = service.child.id();
+
+            // Two windows: what one sets, the other sees.
+            let mut one = place.window();
+            let mut other = place.window();
+            assert_eq!(place.status()[1], "Windows: 2");
+            let mut config = Config::default();
+            config.macros.warmth = 0.4;
+            one.send(Request::SetConfig(Box::new(config.clone())));
+            let seen = eventually("the change at the other window", || {
+                match other.next_event()? {
+                    Event::Config { config, .. } => Some(*config),
+                    _ => None,
+                }
+            });
+            assert_eq!(seen, config);
+            // Too soon for it to have been written.
+            let file = place.sandbox.path("config/deinklang/config.toml");
+            assert!(!file.exists());
+
+            // What a session that ends sends comes in quick succession,
+            // and is one request to end.
+            for name in signals {
+                signal(name, process);
+            }
+            let (code, printed, rest) = service.ended();
+            assert_eq!(code, Some(0), "{signals:?}: {rest:?}");
+            assert_eq!(printed, "");
+            assert_eq!(
+                rest,
+                ["The service ends: it received a signal."],
+                "{signals:?}"
+            );
+            assert_eq!(Config::load(&file).unwrap(), config, "{signals:?}");
+            assert!(!place.file("service.sock").exists());
+            // The windows are told, and do not start another unasked.
+            for window in [&one, &other] {
+                let down = eventually("the window to notice", || match window.line() {
+                    Line::Down(outage) => Some(outage),
+                    _ => None,
+                });
+                assert_eq!(down, deinklang_service::link::Outage::Ended);
+            }
+            place.assert_no_service();
+        }
+    }
+
+    #[test]
+    fn a_service_that_was_killed_is_followed_by_the_next_at_once() {
+        let place = Place::new();
+        let mut service = place.start(&[]);
+        let window = place.window();
+        signal("KILL", service.child.id());
+        service.child.wait().unwrap();
+        // What it left behind: a socket nobody listens on, and its lock.
+        assert!(place.file("service.sock").exists());
+        assert!(place.file("service.lock").exists());
+        place.assert_no_service();
+        let down = eventually("the window to notice", || match window.line() {
+            Line::Down(outage) => Some(outage),
+            _ => None,
+        });
+        // The window had nothing to start another with.
+        assert_eq!(down, deinklang_service::link::Outage::NoService);
+        let nothing = place.run(&["quit"]);
+        succeeded(&nothing);
+        assert_eq!(stdout(&nothing), "No service is running.\n");
+
+        let next = place.start(&[]);
+        assert_eq!(place.status()[1], "Windows: 0");
+        succeeded(&place.run(&["quit"]));
+        assert_eq!(next.ended().0, Some(0));
+    }
+
+    #[test]
+    fn without_a_private_place_there_is_no_service() {
+        let sandbox = Sandbox::new();
+        for command in ["service", "status", "quit"] {
+            let missing = sandbox
+                .program()
+                .env_remove("XDG_RUNTIME_DIR")
+                .arg(command)
+                .output()
+                .unwrap();
+            assert_eq!(
+                failed(&missing),
+                "XDG_RUNTIME_DIR is not set, so there is no place for the service\n"
+            );
+            let relative = sandbox
+                .program()
+                .env("XDG_RUNTIME_DIR", "runtime")
+                .env("LANG", GERMAN)
+                .arg(command)
+                .output()
+                .unwrap();
+            assert_eq!(
+                failed(&relative),
+                "XDG_RUNTIME_DIR ist nicht gesetzt, also gibt es keinen Ort für den Dienst\n"
+            );
+        }
+
+        // A runtime directory that others can write to is none.
+        let place = Place::new();
+        let open = std::fs::Permissions::from_mode(0o770);
+        std::fs::set_permissions(&place.runtime, open).unwrap();
+        for command in ["service", "status", "quit"] {
+            assert_eq!(
+                failed(&place.run(&[command])),
+                format!(
+                    "{} is not yours alone, so the service could not be kept to yourself \
+                     there\n",
+                    place.runtime.display()
+                )
+            );
+        }
+        assert_eq!(std::fs::read_dir(&place.runtime).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn a_client_that_does_not_keep_to_the_protocol_is_let_go_of_and_nobody_else() {
+        let place = Place::new();
+        let service = place.start(&[]);
+        let mut steady = place.window();
+
+        let last_words = |mut client: UnixStream| {
+            let mut said = Vec::new();
+            // Until the service hangs up.
+            let _ = client.read_to_end(&mut said);
+            let line = said
+                .split(|byte| *byte == b'\n')
+                .rfind(|line| !line.is_empty());
+            line.map(|line| wire::decode_service(line).unwrap())
+        };
+        let closing = |violation| Some(FromService::Closing(Closing::Violation(violation)));
+
+        // Something that is not the protocol at all.
+        let mut browser = place.raw();
+        browser.write_all(b"GET / HTTP/1.1\r\n\r\n").unwrap();
+        assert_eq!(last_words(browser), closing(Violation::Malformed));
+        // A line that is longer than any line may be.
+        let mut endless = place.raw();
+        // Whether all of it is taken does not matter.
+        let _ = endless.write_all(&vec![b'x'; 70_000]);
+        assert_eq!(last_words(endless), closing(Violation::TooLong));
+        // A client that was welcomed and then sends numbers nobody can
+        // work with.
+        let mut odd = place.raw();
+        odd.write_all(&wire::encode_client(&FromClient::Hello(hello())))
+            .unwrap();
+        odd.write_all(b"{\"type\":\"set_config\",\"config\":{\"macros\":{\"air\":1e60}}}\n")
+            .unwrap();
+        assert_eq!(last_words(odd), closing(Violation::Unusable));
+
+        // One that says hello and then neither reads nor goes.
+        let mut deaf = place.raw();
+        deaf.write_all(&wire::encode_client(&FromClient::Hello(hello())))
+            .unwrap();
+        let watch = FromClient::Request(Request::Watch(true));
+        deaf.write_all(&wire::encode_client(&watch)).unwrap();
+
+        // The service goes on for everybody else, and answers at once.
+        for round in 0..5 {
+            let asked = Instant::now();
+            let said = place.status();
+            assert_eq!(said[1], "Windows: 2", "{said:?}");
+            assert!(asked.elapsed() < Duration::from_secs(10), "round {round}");
+        }
+        steady.send(Request::SetBypass(true));
+        eventually("the service to do as it is asked", || {
+            (place.status()[3] != "Processing: on").then_some(())
+        });
+        assert_eq!(steady.line(), Line::Up);
+        drop(deaf);
+        succeeded(&place.run(&["quit"]));
+        assert_eq!(service.ended().0, Some(0));
+    }
+
+    #[test]
+    fn a_window_starts_a_service_for_itself_that_ends_a_moment_after_it() {
+        let place = Place::new();
+        // The program as a window starts it, saying nothing to anybody.
+        let program = place.program();
+        let environment: Vec<_> = program
+            .get_envs()
+            .filter_map(|(name, value)| Some((name.to_owned(), value?.to_owned())))
+            .collect();
+        let directory = place.sandbox.0.clone();
+        let launcher = NativeLauncher::new(move |lifetime| {
+            let mut service = Command::new(env!("CARGO_BIN_EXE_deinklang"));
+            service.env_clear().envs(environment.iter().cloned());
+            service.current_dir(&directory).stderr(Stdio::null());
+            service.arg("service");
+            if lifetime == Lifetime::WithWindows {
+                service.arg("--for-window");
+            }
+            service
+        });
+        let dialer = place.host().dialer().unwrap();
+        let (lifetime, patience) = (Lifetime::WithWindows, Patience::default());
+        let outcome = establish(
+            &dialer,
+            Some(&launcher),
+            &hello(),
+            lifetime,
+            &patience,
+            &nobody(),
+        );
+        let (window, welcome) = outcome.unwrap();
+        let process = welcome.service.process;
+        // Whatever happens next, it does not outlive the test.
+        struct Stopped(u32);
+        impl Drop for Stopped {
+            fn drop(&mut self) {
+                let _ = Command::new("sh")
+                    .args(["-c", "kill -s KILL \"$1\" 2>/dev/null", "sh"])
+                    .arg(self.0.to_string())
+                    .status();
+            }
+        }
+        let _stopped = Stopped(process);
+        assert_ne!(process, std::process::id());
+        assert_eq!(welcome.service.lifetime, Lifetime::WithWindows);
+        assert!(welcome.service.untouched);
+        let said = place.status();
+        assert_eq!(said[1], "Windows: 1");
+        assert_eq!(said[4], "Ends: with its last window");
+        // Somebody who wants one that stays is told whose this is.
+        let refused = failed(&place.run(&["service"]));
+        assert!(
+            refused.starts_with("the service is already running; a window started it"),
+            "{refused}"
+        );
+
+        // The window goes, and comes back in time: the service is still
+        // the same.
+        drop(window);
+        let outcome = establish(&dialer, None, &hello(), lifetime, &patience, &nobody());
+        let (window, welcome) = outcome.unwrap();
+        assert_eq!(welcome.service.process, process);
+        // It goes for good, and so does the service.
+        let gone = Instant::now();
+        drop(window);
+        eventually("the service to end", || {
+            (place.run(&["status"]).status.code() == Some(3)).then_some(())
+        });
+        assert!(
+            gone.elapsed() >= Duration::from_secs(2),
+            "{:?}",
+            gone.elapsed()
+        );
+        assert!(!place.file("service.sock").exists());
+    }
 }
