@@ -74,6 +74,22 @@ macro_rules! messages {
 }
 
 messages! {
+    // --- What other programs show ----------------------------------------
+
+    /// The virtual microphone as voice chats list it. `program` is the
+    /// program's name. Said in the language of the system and not in the
+    /// one the window is set to: it stands in the lists of other programs.
+    VirtualMicrophone { program: &'a str } => {
+        en: "{program} Microphone",
+        de: "{program} Mikrofon",
+    }
+    /// The stream that records from the real microphone, as sound tools
+    /// list it. `microphone` is the name of the virtual microphone.
+    CaptureStream { microphone: &'a str } => {
+        en: "{microphone} (input)",
+        de: "{microphone} (Eingang)",
+    }
+
     // --- Top bar ---------------------------------------------------------
 
     /// The line next to the program's name.
@@ -333,8 +349,8 @@ messages! {
         de: "EQ",
     }
     EqualiserPurpose => {
-        en: "Four bands for mud, warmth, presence and air.",
-        de: "Vier Bänder für Mulm, Wärme, Präsenz und Luft.",
+        en: "Four bands for warmth, mud, presence and air.",
+        de: "Vier Bänder für Wärme, Mulm, Präsenz und Luft.",
     }
     DeEsser => {
         en: "De-esser",
@@ -772,7 +788,7 @@ Optionen:
     }
     /// A recording has a sample rate the chain cannot run at.
     RateNotSupported { file: &'a str, rate: u32, rates: OrList<'a> } => {
-        en: "{file}: the recording has {rate} Hz, but the chain works at \
+        en: "{file}: the recording is at {rate} Hz, but the chain works at \
              {rates} Hz",
         de: "{file}: die Aufnahme hat {rate} Hz, die Kette arbeitet aber \
              mit {rates} Hz",

@@ -8,7 +8,7 @@ mod engine;
 pub mod identity;
 mod shared;
 
-pub use backend::{Error, InputDevice, StreamState, inputs};
+pub use backend::{Error, InputDevice, Names, StreamState, inputs};
 pub use engine::{Engine, EngineConfig};
 pub use shared::MeterSnapshot;
 

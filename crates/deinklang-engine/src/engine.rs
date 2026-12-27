@@ -7,7 +7,7 @@ use std::sync::atomic::Ordering;
 use deinklang_dsp::{Meters, Settings, VoiceChain};
 
 use crate::SAMPLE_RATE;
-use crate::backend::{self, AudioCallback, Error, StreamConfig, StreamState};
+use crate::backend::{self, AudioCallback, Error, Names, StreamConfig, StreamState};
 use crate::shared::{MeterSnapshot, Shared};
 
 /// Pending parameter changes; only the newest one matters.
@@ -22,8 +22,7 @@ const SETTLE_SAMPLES: usize = SAMPLE_RATE as usize / 4;
 pub struct EngineConfig {
     /// Identifier of the microphone, or `None` for the system default.
     pub input: Option<String>,
-    /// Name of the virtual microphone as shown in other programs.
-    pub virtual_mic_name: String,
+    pub names: Names,
     pub settings: Settings,
 }
 
@@ -140,7 +139,7 @@ impl<S> Engine<S> {
             StreamConfig {
                 input: config.input,
                 sample_rate: SAMPLE_RATE,
-                virtual_mic_name: config.virtual_mic_name,
+                names: config.names,
             },
             Box::new(Processor {
                 chain,
@@ -360,17 +359,24 @@ mod tests {
         assert!((output[4_799] - 0.2).abs() < 1e-4);
     }
 
+    fn names() -> Names {
+        Names {
+            microphone: "A microphone".into(),
+            capture: "What it records".into(),
+        }
+    }
+
     /// An engine whose audio is the callback itself, for calling it by hand.
     fn engine(settings: Settings) -> Engine<Box<dyn AudioCallback>> {
         let config = EngineConfig {
             input: Some("usb-mic".into()),
-            virtual_mic_name: "A microphone".into(),
+            names: names(),
             settings,
         };
         Engine::start_on(
             |stream, callback| {
                 assert_eq!(stream.input.as_deref(), Some("usb-mic"));
-                assert_eq!(stream.virtual_mic_name, "A microphone");
+                assert_eq!(stream.names, names());
                 assert_eq!(stream.sample_rate, SAMPLE_RATE);
                 Ok(callback)
             },
@@ -415,7 +421,7 @@ mod tests {
             |_, _| Err(refused.clone()),
             EngineConfig {
                 input: None,
-                virtual_mic_name: String::new(),
+                names: names(),
                 settings: plain(),
             },
         );

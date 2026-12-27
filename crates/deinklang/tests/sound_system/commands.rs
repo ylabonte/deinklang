@@ -14,7 +14,7 @@ use crate::session::{
 };
 use crate::signal::{are_from_pipewire, turned_by};
 
-const ANNOUNCEMENT: &str = "Running. Select \"Deinklang Mikrofon\" as the microphone in your \
+const ANNOUNCEMENT: &str = "Running. Select \"Deinklang Microphone\" as the microphone in your \
      voice chat. Processing delay: 22.5 ms. Press Ctrl+C to stop.";
 const WAITING: &str = "waiting for audio ...\n";
 const SECOND_INSTANCE: &str = "deinklang: another instance of Deinklang is already running\n";
@@ -356,6 +356,19 @@ fn headless_announces_itself_in_german_and_prints_the_meters_with_a_comma() {
         let (program, mut lines) = listen(&mut headless, GERMAN_ANNOUNCEMENT);
         assert_eq!(lines.next().as_deref(), Some("warte auf Ton ..."));
 
+        // Other programs list the microphone under its German name. Its
+        // identifier is the same in every language.
+        let microphone = session.awaited(VIRTUAL_MIC_ID);
+        assert_eq!(
+            microphone.property("node.description"),
+            Some("Deinklang Mikrofon")
+        );
+        let capture = session.awaited("deinklang_capture");
+        assert_eq!(
+            capture.property("node.description"),
+            Some("Deinklang Mikrofon (Eingang)")
+        );
+
         // Before long it is the hum, which has its peak at -20 dBFS.
         session.connect(MICROPHONE_PORT, CAPTURE_PORT);
         eventually("the meters to show the hum", || {
@@ -374,16 +387,25 @@ fn headless_speaks_the_language_set_in_its_configuration() {
         let configuration = session.file("config.toml");
         std::fs::write(&configuration, "language = \"de\"\n").unwrap();
         let mut headless = session.deinklang();
-        headless
-            .args(["headless", "--seconds", "0", "--config"])
-            .arg(&configuration);
+        // It runs until the test is through with it: looking at the sound
+        // server can take longer than any time it could be given.
+        headless.args(["headless", "--config"]).arg(&configuration);
+        // The system names no language here, and it is the system that
+        // names the microphone: other programs list it.
+        let announcement =
+            GERMAN_ANNOUNCEMENT.replace("Deinklang Mikrofon", "Deinklang Microphone");
+        let (_program, mut lines) = listen(&mut headless, &announcement);
+        assert_eq!(lines.next().as_deref(), Some("warte auf Ton ..."));
+        // It is also the name the sound system was given.
+        let microphone = session.awaited(VIRTUAL_MIC_ID);
         assert_eq!(
-            run(&mut headless),
-            outcome(
-                0,
-                &format!("{GERMAN_ANNOUNCEMENT}\nwarte auf Ton ...\n"),
-                ""
-            )
+            microphone.property("node.description"),
+            Some("Deinklang Microphone")
+        );
+        let capture = session.awaited("deinklang_capture");
+        assert_eq!(
+            capture.property("node.description"),
+            Some("Deinklang Microphone (input)")
         );
     });
 }

@@ -9,8 +9,7 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use deinklang_dsp::{SAMPLE_RATES, VoiceChain};
-use deinklang_engine::identity::VIRTUAL_MIC_NAME;
-use deinklang_engine::{InputDevice, SAMPLE_RATE};
+use deinklang_engine::{InputDevice, Names, SAMPLE_RATE};
 use deinklang_service::audio::{Audio, System};
 use deinklang_service::config::Config;
 use deinklang_service::core::Core;
@@ -49,16 +48,20 @@ fn list(texts: Texts, inputs: &[InputDevice], out: &mut dyn Write) {
 }
 
 /// Runs the chain without a window and prints the meters once per second.
+/// `names` is what other programs are to call the virtual microphone.
 pub fn headless(
     texts: Texts,
+    names: Names,
     config: &Config,
     seconds: Option<u64>,
     out: &mut dyn Write,
 ) -> Result<(), String> {
+    let microphone = names.microphone.clone();
     headless_on(
-        System::default(),
+        System::new(names),
         REPORT_INTERVAL,
         texts,
+        &microphone,
         config,
         seconds,
         out,
@@ -70,6 +73,7 @@ fn headless_on(
     audio: impl Audio,
     interval: Duration,
     texts: Texts,
+    microphone: &str,
     config: &Config,
     seconds: Option<u64>,
     out: &mut dyn Write,
@@ -122,7 +126,7 @@ fn headless_on(
         if !announced {
             announced = true;
             let announcement = texts.say(Message::Announcement {
-                microphone: VIRTUAL_MIC_NAME,
+                microphone,
                 delay: column(delay_ms, 0, 1),
             });
             if !say(out, &announcement) {
@@ -269,6 +273,9 @@ mod tests {
         }
     }
 
+    /// What the tests say other programs call the virtual microphone.
+    const MICROPHONE: &str = "Microphone of a test";
+
     /// What `headless` prints when it is given no time, and how it ends.
     fn headless_with(
         texts: Texts,
@@ -282,7 +289,7 @@ mod tests {
             printed: Vec::new(),
         };
         let config = Config::default();
-        let ended = headless_on(audio, SHORT, texts, &config, Some(0), &mut out);
+        let ended = headless_on(audio, SHORT, texts, MICROPHONE, &config, Some(0), &mut out);
         out.flush().unwrap();
         (String::from_utf8(out.printed).unwrap(), ended)
     }
@@ -310,14 +317,14 @@ mod tests {
         };
         assert_eq!(
             running(Language::En, true),
-            "Running. Select \"Deinklang Mikrofon\" as the microphone in your voice chat. \
+            "Running. Select \"Microphone of a test\" as the microphone in your voice chat. \
              Processing delay: 22.5 ms. Press Ctrl+C to stop.\n\
              in  -20.0 dBFS | out   -6.5 dBFS | gate  0.0 | comp  3.3 | de-ess  1.5 | \
              limit  0.5 | voice  96%\n"
         );
         assert_eq!(
             running(Language::De, true),
-            "Läuft. Wähle im Voice-Chat „Deinklang Mikrofon“ als Mikrofon. \
+            "Läuft. Wähle im Voice-Chat „Microphone of a test“ als Mikrofon. \
              Verzögerung durch die Bearbeitung: 22,5 ms. Beenden mit Strg+C.\n\
              In  -20,0 dBFS | Out   -6,5 dBFS | Gate  0,0 | Komp.  3,3 | De-Esser  1,5 | \
              Limiter  0,5 | Stimme  96 %\n"
@@ -377,7 +384,15 @@ mod tests {
         let config = Config::default();
         // It ends with the announcement that goes nowhere, although it
         // was given all the time in the world.
-        let ended = headless_on(audio.clone(), SHORT, texts, &config, None, &mut closed);
+        let ended = headless_on(
+            audio.clone(),
+            SHORT,
+            texts,
+            MICROPHONE,
+            &config,
+            None,
+            &mut closed,
+        );
         assert_eq!(ended, Ok(()));
         // The meters were only read to forget what had piled up.
         assert_eq!(audio.script().meter_readings, 1);
@@ -394,10 +409,10 @@ mod tests {
             let (speaking, _) = headless_with(texts, AudioState::Running, true);
             let (waiting, _) = headless_with(texts, AudioState::Running, false);
             assert_ne!(speaking, waiting);
-            // The name of the virtual microphone is the same in every
-            // language: it is what the voice chat lists.
+            // The name of the virtual microphone is handed in: it is what
+            // the voice chat lists, in the language of the system.
             for line in speaking.lines().chain(waiting.lines()) {
-                let stray = proof::stray_besides(line, &[VIRTUAL_MIC_NAME]);
+                let stray = proof::stray_besides(line, &[MICROPHONE]);
                 assert_eq!(stray, None, "{line}");
             }
             assert_eq!(speaking.lines().count() + waiting.lines().count(), 4);

@@ -4,8 +4,8 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use deinklang_dsp::util::SILENCE_DB;
-use deinklang_engine::identity::{ID, NAME, VIRTUAL_MIC_NAME};
-use deinklang_engine::{InputDevice, MeterSnapshot, SAMPLE_RATE};
+use deinklang_engine::identity::{ID, NAME};
+use deinklang_engine::{InputDevice, MeterSnapshot, Names, SAMPLE_RATE};
 use deinklang_service::audio::{Audio, System};
 use deinklang_service::core::Core;
 use deinklang_service::link::{Link, Local};
@@ -17,7 +17,7 @@ use crate::config::Config;
 use crate::spectrum::Spectrum;
 use crate::widgets::{self, ButtonKind};
 use crate::wizard::{Phase, Wizard};
-use crate::{explain, panels, theme};
+use crate::{explain, names, panels, theme};
 
 /// Space around and between the cards.
 pub const GAP: f32 = 14.0;
@@ -162,9 +162,16 @@ pub struct App {
     /// The languages the system says its user wants, the most wanted
     /// first. They decide while the language setting leaves it to them.
     wanted: Vec<String>,
+    /// What other programs call the virtual microphone, for telling the
+    /// user which one to pick.
+    pub microphone: String,
     /// The audio side of an instance made for looking at the interface.
     #[cfg(test)]
     scripted: Option<deinklang_service::audio::Scripted>,
+    /// What the audio side of such an instance was told other programs
+    /// are to call it.
+    #[cfg(test)]
+    pub named: Option<Names>,
 }
 
 impl App {
@@ -172,17 +179,23 @@ impl App {
     /// and keeps the configuration at `config_path`. `wanted` are the
     /// languages the system says its user wants.
     pub fn new(config: Config, config_path: Option<PathBuf>, wanted: Vec<String>) -> Self {
-        Self::on(System::default(), config, config_path, wanted)
+        Self::on(System::new, config, config_path, wanted)
     }
 
-    fn on(
-        audio: impl Audio + 'static,
+    /// A window on the audio side that `audio` makes of the names other
+    /// programs are to list it under. The names are made here, once, so
+    /// that the window cannot tell the user to pick another name than
+    /// the one the sound system was given.
+    fn on<Side: Audio + 'static>(
+        audio: impl FnOnce(Names) -> Side,
         config: Config,
         config_path: Option<PathBuf>,
         wanted: Vec<String>,
     ) -> Self {
         let texts = Texts::new(config.language.resolve(&wanted));
-        let core = Core::new(audio, config.clone(), config_path);
+        let names = names::in_the_language_of_the_system(&wanted);
+        let microphone = names.microphone.clone();
+        let core = Core::new(audio(names), config.clone(), config_path);
         let mut link: Box<dyn Link> = Box::new(Local::new(core));
         link.send(Request::Watch(true));
         link.send(Request::ListInputs);
@@ -200,8 +213,11 @@ impl App {
             notice: None,
             texts,
             wanted,
+            microphone,
             #[cfg(test)]
             scripted: None,
+            #[cfg(test)]
+            named: None,
         }
     }
 
@@ -215,7 +231,7 @@ impl App {
             Status::Connecting => AudioState::Connecting,
             Status::Failed(error) => AudioState::Failed(error),
         });
-        let mut app = Self::on(scripted.clone(), config, None, Vec::new());
+        let mut app = Self::on(|_| scripted.clone(), config, None, Vec::new());
         app.scripted = Some(scripted);
         app
     }
@@ -225,7 +241,7 @@ impl App {
     #[cfg(test)]
     pub fn preview_with_file(config: Config, path: PathBuf) -> Self {
         let scripted = deinklang_service::audio::Scripted::new(AudioState::Running);
-        let mut app = Self::on(scripted.clone(), config, Some(path), Vec::new());
+        let mut app = Self::on(|_| scripted.clone(), config, Some(path), Vec::new());
         app.scripted = Some(scripted);
         app
     }
@@ -236,8 +252,14 @@ impl App {
     pub fn preview_on_system(config: Config, wanted: &[&str]) -> Self {
         let scripted = deinklang_service::audio::Scripted::new(AudioState::Running);
         let wanted = wanted.iter().map(|tag| (*tag).to_owned()).collect();
-        let mut app = Self::on(scripted.clone(), config, None, wanted);
+        let mut named = None;
+        let audio = |names| {
+            named = Some(names);
+            scripted.clone()
+        };
+        let mut app = Self::on(audio, config, None, wanted);
         app.scripted = Some(scripted);
+        app.named = named;
         app
     }
 
@@ -574,7 +596,7 @@ impl App {
         );
         if matches!(self.status(), Status::Running) {
             response.on_hover_text(texts.say(Message::StatusHint {
-                microphone: VIRTUAL_MIC_NAME,
+                microphone: &self.microphone,
             }));
         }
     }
