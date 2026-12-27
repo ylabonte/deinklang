@@ -1,9 +1,11 @@
 # Deinklang
 
-Makes a microphone sound good in voice chats. Deinklang takes the raw signal
-of an audio interface, runs it through the chain a sound engineer would set
-up for a voice, and offers the result to other programs as a microphone of
-its own.
+Makes a microphone sound good in voice chats and recordings. Deinklang takes
+the raw signal of an audio interface, runs it through the chain a sound
+engineer would set up for a spoken voice, and offers the result to other
+programs as a microphone of its own: a voice chat, a streaming program or a
+recorder picks it like any other. A recording that already exists goes
+through the same chain with `deinklang process`.
 
 ![The main window](docs/screenshot.png)
 
@@ -26,10 +28,11 @@ the window sets another one.
 Six rotary controls describe the result instead of the processing ("noise",
 "sibilants", "density", "warmth", "presence", "air") and set all of the above.
 The expert view shows every parameter. The signal path between the two shows
-each stage at work and the delay it adds; a click switches a stage on or off. *Calibrate* (*Einmessen* in German) records the
-silent room and a few seconds of speech and derives the input gain and the
-gate threshold from them, so the controls behave the same whatever the
-microphone and the gain knob are set to.
+each stage at work and the delay it adds; a click switches a stage on or
+off. *Calibrate* (*Einmessen* in German) records the silent room and a few
+seconds of speech and derives the input gain and the gate threshold from
+them, so the controls behave the same whatever the microphone and the gain
+knob are set to.
 
 ## Building and running
 
@@ -224,16 +227,16 @@ was; `uninstall` puts that back.
 | `deinklang-apo` | The Windows effect: the chain as a library for the Windows audio engine |
 | `deinklang-apo-setup` | Attaches the effect to a microphone and removes it again |
 
-Every text a user reads is in one table, `crates/deinklang-text/src/messages.rs`,
-with its wording in every language side by side and what it is filled in
-with as typed arguments. A message that lacks a language, or a wording
-whose placeholders do not match, does not build. Numbers and units are
-written there too (`numbers.rs`). The service and the engine report
-reasons, not sentences; the window and the command line put them into
-words. To add a text, add a message and say it with `Texts::say`; to add a
-language, add it to the list of languages in `lib.rs` and follow the
-compiler. Which languages the user wants is the one question that is
-asked differently on every system (`locale.rs`); Linux and other Unix
+Every text a user reads is in one table,
+`crates/deinklang-text/src/messages.rs`, with its wording in every language
+side by side and what it is filled in with as typed arguments. A message that
+lacks a language, or a wording whose placeholders do not match, does not
+build. Numbers and units are written there too (`numbers.rs`). The service
+and the engine report reasons, not sentences; the window and the command line
+put them into words. To add a text, add a message and say it with
+`Texts::say`; to add a language, add it to the list of languages in `lib.rs`
+and follow the compiler. Which languages the user wants is the one question
+that is asked differently on every system (`locale.rs`); Linux and other Unix
 systems are asked, Windows and macOS not yet, where the program speaks
 English unless told otherwise.
 
@@ -254,7 +257,8 @@ tested everywhere.
 
 ```sh
 cargo test                                         # everything
-cargo test -p deinklang render_views -- --ignored  # pictures of every view in both languages in target/preview
+# pictures of every view in both languages, in target/preview
+cargo test -p deinklang render_views -- --ignored
 ```
 
 The interface tests run without a display. Rendering the pictures needs a
