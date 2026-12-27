@@ -67,26 +67,39 @@ stage in the simple view: `false` switches the leveller off there, and
   followed like somebody who has moved away): it evens out the distance
   and leaves loud and soft syllables their difference. It only listens
   while the network of the noise suppression is sure to hear speech, and
-  keeps its gain through pauses, noise and silence. It never turns a voice
-  down; a voice that is louder than the calibrated level is the
-  compressor's business.
+  keeps its gain through pauses, through silence and through noise that
+  the network does not take for speech. It never turns a voice down; a
+  voice that is louder than the calibrated level is the compressor's
+  business.
 * **Words, not sounds.** That a voice has become quieter it believes only
-  of words: a sound counts once it has ended, by falling to a tenth of its
-  power (10 dB), within two seconds of sounding. Whether it has ended is
-  judged on the sound as the microphone heard it, in front of the noise
-  suppression: behind it a steady noise is not steady, because the
-  suppression takes it away and lets it through by turns, and that looks
-  like words. A steady sound never ends, whatever the network takes it
-  for: a hiss, pink noise, a fan, a hum or a held tone alone is not turned
-  up (tried for one to four minutes each at every level from -45 to
-  -30 dBFS in steps of 1 dB, with the noise suppression and without, at 48
-  and at 16 kHz; the tests hear every sound each of these four ways at
-  four of the levels or more, and all of it was heard once while the rule
-  was made). The price is that a voice has to stand out of a steady noise
-  by those 10 dB to be followed. A voice 13 dB away in front of a fan is
-  made up in full while the fan is 10 dB or more under it (it comes out
-  within 0.6 dB of the close voice); with the fan 8 dB under it, anything
-  from all to nothing is made up, depending on the voice and on whether
+  of words: of a sound that has come up out of quiet and gone back to it,
+  to a tenth of its power (10 dB), within two seconds. The two seconds run
+  on the clock, from the last moment the sound was that quiet, whether the
+  network takes the sound for speech all that time or only for a moment
+  of it. A sound that is still there after two seconds is no word, and
+  counts for nothing when it ends at last. Quiet is judged on the sound as
+  the microphone heard it, in front of the noise suppression: behind it a
+  steady noise is not steady, because the suppression takes it away and
+  lets it through by turns, and that looks like words.
+  So a sound that does not change is not turned up, whatever the network
+  takes it for: a hiss, pink or brown noise, a fan, a hum, a held tone or
+  chord alone, each for four minutes at every level from -50 to -28 dBFS
+  in steps of 1 dB at 48 kHz and of 2 dB at 44.1 and 16 kHz, with the
+  noise suppression and without (846 runs, none turned up). Nor is a
+  sound that lasts longer than two seconds and then ends, or that comes
+  and goes more slowly than a word: noises, tones and chords in bursts of
+  2.5 to 30 s, swells of 6 to 30 s as of something that passes by, a level
+  that swings by 12 or 20 dB within 6 to 60 s, the rushing and humming by
+  turns of a dishwasher, all of them generated (2682 runs of four minutes
+  at 48, 44.1 and 16 kHz, none turned up; while the two seconds were
+  counted in time taken for speech, 607 of them were, 287 of those by
+  more than 10 dB). The tests hear a part of this on every run.
+  The price is that a voice has to stand out of a steady noise by those
+  10 dB, word by word, to be followed. A voice 13 dB away in front of a
+  fan is made up in full while the fan is 12 dB or more under it (it comes
+  out within 0.6 dB of the close voice); with the fan 10 dB under it, 10
+  to 13 dB of the 13 are made up (within 0.7 dB); with the fan 8 dB under
+  it, anything from all to nothing, depending on the voice and on whether
   the noise suppression is on; with the fan 5 dB under it, nothing is, and
   the voice stays 7 to 9 dB quieter than from close by.
 * **Coming back.** When the speaker comes close again, the first loud
@@ -121,7 +134,15 @@ stage in the simple view: `false` switches the leveller off there, and
   11.6 dB without and 0.5 dB with (12.8 dB and 1.0 dB). It is behind while
   the voice moves that fast and for the first seconds after: by 5 to 6 dB
   in the two seconds after the voice has arrived and by 2 dB in the next
-  two (16 dB quieter: by 6 to 9 dB and by 3 dB).
+  two (16 dB quieter: by 6 to 9 dB and by 3 dB). All figures for a voice
+  in this section are for these two kinds of generated speech; the tests
+  cannot carry a recording. Recorded phrases of one speaker, tried once
+  in a review, came out a little less even: the first word back up to
+  3 dB over the loudest moment of the close voice (5.8 dB in one case),
+  that word and the seconds after it up to 2.6 dB louder, the gain within
+  1.7 dB over a minute where the phrases differed by 2 dB, and there
+  after 3.4 to 8.9 s of talking in 70 of 72 cases (in two after 45 and
+  49 s).
 * **Pauses.** Nothing that the gate would turn down is turned up: below
   the top of the gate's knee (3 dB over its threshold) the gain is none,
   and it comes in over the 10 dB above that. The gate itself listens to
@@ -139,11 +160,24 @@ stage in the simple view: `false` switches the leveller off there, and
   second, as much as the word itself. It cannot tell the speaker from
   another voice: somebody else in the room or a loudspeaker that talks is
   followed up to the limit while the speaker is silent (and the speaker's
-  first loud syllable takes the gain back). The same goes for music whose
-  notes die away as syllables do and which the network takes for a voice:
-  a plucked tune alone was turned up to the limit within ten seconds, the
-  same tune with notes that ring on not at all. Noise that is louder than
-  the gate's threshold is no pause to the gate nor to the leveller: in a
+  first loud syllable takes the gain back). The same goes for everything
+  else that comes and goes within two seconds and that the network takes
+  for a voice. A tone that beeps for a second and a half in every two and
+  a half was turned up like a voice of its level, by 14 dB at -38 dBFS and
+  to the limit from -40 dBFS down, beginning 5 to 18 s after it had
+  started. So is music whose notes die away as syllables do, or are
+  shorter than two seconds: a plucked tune alone was turned up to the
+  limit within ten seconds, the same tune with notes that ring on not at
+  all; held notes and chords of 0.3 to 6 s with rests between them were
+  turned up at every level tried, from -40 dBFS down to the limit. And so
+  is typing where the keys thump. Generated typing at 16 kHz, 216 kinds of
+  keys and levels for each length of thump, four minutes each: with a low
+  thump that has died away within 12 ms, 2 were turned up (by up to
+  7.5 dB, after a minute and a half), with one that takes 30 ms 142 (half
+  of them within 26 s), with one that takes 60 ms 204 (in the tests such
+  keys get 11 to 14 dB in a minute, beginning after 4 to 11 s). Noise that
+  is louder than the gate's threshold is no pause to the gate nor to the
+  leveller: in a
   room louder than the one calibration measured, the noise after a word is
   turned up with the voice until the noise suppression has taken it out
   again (with a fan at -52 dBFS and the settings for a quiet room: by 3 to

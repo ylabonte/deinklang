@@ -12,10 +12,12 @@
 //!   suppression's network says somebody speaks and the signal rises and
 //!   falls as speech does, and the gain is what brings that level to the
 //!   one calibration aimed for ([`NOMINAL_SPEECH_DB`]). In a pause the
-//!   level stands still, so noise never talks the gain up. The level is
-//!   slow, slower than the phrases of a sentence, and the gain has play
-//!   around what it asks for: it moves when the speaker does, not with
-//!   every word.
+//!   level stands still, and what is taken for speech moves it towards
+//!   quieter only if it comes and goes as a word does, within two
+//!   seconds: a noise that lasts does not talk the gain up, whatever the
+//!   network makes of it. The level is slow, slower than the phrases of a
+//!   sentence, and the gain has play around what it asks for: it moves
+//!   when the speaker does, not with every word.
 //! * **What is turned up** is decided sample by sample, by level: only
 //!   what is above the gate's threshold, the line calibration drew between
 //!   the room and the voice, and its knee. Below that nothing is added, so
@@ -34,9 +36,10 @@
 //! it, which is what it measures and turns up, and as it was in front of
 //! the suppression, held back by the same delay (see
 //! [`crate::denoise::Denoiser::original`]). The second is where it looks
-//! for the ends of words. Behind the suppression a steady noise is not
-//! steady: the network changes its mind about it, and a noise that is let
-//! through and taken away by turns rises and falls as words do.
+//! for the beginnings and the ends of words. Behind the suppression a
+//! steady noise is not steady: the network changes its mind about it, and
+//! a noise that is let through and taken away by turns rises and falls as
+//! words do.
 //!
 //! The stage only ever turns up, between nothing and the limit that is
 //! set. A voice louder than the calibrated one is the compressor's
@@ -152,10 +155,27 @@ const REACH_DB: f32 = 24.0;
 /// them. A hiss, a hum or a tone does not, whatever the network makes of
 /// it (and it is sure of some). What is taken for speech is therefore
 /// only believed once it has ended as a word does, with the sound falling
-/// far below the level it had ([`ENDED_TO_SPOKEN`]), and only if that
-/// happens within this much time spent speaking. What lasts longer
-/// without a break is no word, and is forgotten.
+/// far below the level it had ([`ENDED_TO_SPOKEN`]), and only if the sound
+/// was as far below that level no longer ago than this. The time runs on
+/// the clock, from the last moment the sound was that quiet, whether the
+/// network takes the sound for speech meanwhile or not: a noise is a
+/// noise for all the time it lasts, and the network says "speech" of one
+/// only now and then (and the noise suppression takes a noise away after
+/// a second, which leaves nothing to say it of). A sound that is still
+/// there when its time is up is no word: what was gathered from it is
+/// forgotten, and nothing more is gathered until it has been quiet again.
+///
+/// What comes and goes within this time and is taken for speech cannot
+/// be told from a word, and is followed like one: another voice, a tone
+/// that beeps, notes and chords that are shorter than this, keys that
+/// thump.
 const WORD_S: f32 = 2.0;
+
+/// How quiet the sound was is remembered for this many stretches of time
+/// that add up to [`WORD_S`], the quietest moment of each. A sound's time
+/// counts from the beginning of the stretch it was last quiet in, so a
+/// word may be cut short by up to one stretch, and never lasts longer.
+const WORD_STRETCHES: usize = 8;
 
 /// How far a sound has fallen when it has ended as a word does: to a
 /// tenth of the power it had while it was taken for speech (10 dB). That
@@ -166,6 +186,17 @@ const WORD_S: f32 = 2.0;
 /// that noise for its words to be seen ending. Less would follow a voice
 /// in a louder room, and leave less between a steady noise and a word.
 const ENDED_TO_SPOKEN: f32 = 0.1;
+
+/// A word begins where the sound has come up out of quiet, and quiet is
+/// what the sound has to fall to again: a tenth of the level it had while
+/// it was taken for speech. At the beginning of a word that is still the
+/// level of what was said before. A sound that is quieter than that by
+/// nearly as much as a word falls wavers around such a quiet, and its own
+/// wavering would pass for the quiet before a word at any time. So the
+/// quiet a word begins from also has to be this far below the sound as it
+/// is at that moment, as a ratio of powers (4 dB): twice what a steady
+/// noise wavers by.
+const QUIET_TO_BEGUN: f32 = 0.398_107_17;
 
 /// Play between the gain and what the level asks for: the gain stays
 /// where it is until it is off by more than this, and then moves only as
@@ -292,7 +323,8 @@ pub struct Leveller {
     syllable: f32,
     quieter: f32,
     louder: f32,
-    word: u32,
+    /// Samples in one of the stretches of a word's time.
+    stretch: u32,
     move_step: f32,
     back_step: f32,
     fall_step: f32,
@@ -323,9 +355,17 @@ pub struct Leveller {
     level_db: f32,
     level_power: f32,
     /// What that level becomes if what is being said ends as a word
-    /// does, and for how many more samples of speech it may go on.
+    /// does, and for how many more samples the sound may last and be one
+    /// (0 = no word has begun).
     pending_db: f32,
     word_left: u32,
+    /// The quietest moment of `sound_short` in each of the last stretches
+    /// of time (the oldest at `quiet_at`) and in the one that is running,
+    /// and the samples that one still has to run.
+    quiet: [f32; WORD_STRETCHES - 1],
+    quiet_at: usize,
+    quiet_now: f32,
+    quiet_left: u32,
     /// Whether the signal is far below the level of the syllables.
     fallen: bool,
     /// The gain the stage has settled on, in dB.
@@ -382,7 +422,7 @@ impl Leveller {
             syllable: smoothing_coeff(SYLLABLE_S, sample_rate),
             quieter: smoothing_coeff(QUIETER_S, sample_rate),
             louder: smoothing_coeff(LOUDER_S, sample_rate),
-            word: (WORD_S * sample_rate) as u32,
+            stretch: ((WORD_S * sample_rate) as u32 / WORD_STRETCHES as u32).max(1),
             move_step: MOVE_DB_PER_S * per_second,
             back_step: BACK_DB_PER_S * per_second,
             fall_step: FALL_DB_PER_S * per_second,
@@ -402,6 +442,10 @@ impl Leveller {
             level_power: 0.0,
             pending_db: 0.0,
             word_left: 0,
+            quiet: [0.0; WORD_STRETCHES - 1],
+            quiet_at: 0,
+            quiet_now: 0.0,
+            quiet_left: 0,
             fallen: true,
             gain_db: 0.0,
             rested_db: 0.0,
@@ -445,12 +489,39 @@ impl Leveller {
         self.level_db = NOMINAL_SPEECH_DB;
         self.level_power = self.nominal_power;
         self.pending_db = NOMINAL_SPEECH_DB;
-        self.word_left = self.word;
+        self.word_left = 0;
+        // As far as the stage knows it was silent before it listened: a
+        // sound that is there when it begins to has begun just then.
+        self.quiet = [0.0; WORD_STRETCHES - 1];
+        self.quiet_at = 0;
+        self.quiet_now = 0.0;
+        self.quiet_left = self.stretch;
         self.fallen = true;
         self.gain_db = 0.0;
         self.rested_db = 0.0;
         self.applied_db = 0.0;
         self.low = Biquad::new(self.low_coeffs);
+    }
+
+    /// How many samples of a word's time are left to a sound that was
+    /// last quieter than `quiet` (a power) when the stage remembers it to
+    /// have been: none if that is a word's time ago or longer.
+    fn time_left(&self, quiet: f32) -> u32 {
+        let word = self.stretch * WORD_STRETCHES as u32;
+        // At the most this long ago: since the stretch began in which it
+        // was that quiet.
+        let mut ago = self.stretch - self.quiet_left;
+        if self.quiet_now < quiet {
+            return word - ago;
+        }
+        for back in 1..WORD_STRETCHES {
+            ago += self.stretch;
+            let at = (self.quiet_at + WORD_STRETCHES - 1 - back) % (WORD_STRETCHES - 1);
+            if self.quiet[at] < quiet {
+                return word - ago;
+            }
+        }
+        0
     }
 
     /// Whether the stage wants to hear what the noise suppression's
@@ -468,6 +539,13 @@ impl Leveller {
     /// the signal is above the gate's threshold, nothing below it.
     pub fn applied_db(&self) -> f32 {
         self.applied_db
+    }
+
+    /// The level of the sound in front of the noise suppression as the
+    /// stage has it, in dB: for the tests of the chain, which hands it in.
+    #[cfg(test)]
+    pub(crate) fn sound_db(&self) -> f32 {
+        power_to_db(self.sound_short)
     }
 
     /// Takes one sample, the same moment of the signal as it was in front
@@ -539,9 +617,29 @@ impl Leveller {
             self.level_db = self.pending_db;
             let level = db_to_lin(self.level_db);
             self.level_power = level * level;
-            self.word_left = self.word;
+            // That was the word. The next begins with what is taken for
+            // speech next.
+            self.word_left = 0;
         }
         self.fallen = fallen;
+        // How quiet the sound has been, stretch by stretch, and the time
+        // of the word that has begun: both on the clock, whatever the
+        // network makes of the sound meanwhile.
+        self.quiet_now = self.quiet_now.min(self.sound_short);
+        self.quiet_left -= 1;
+        if self.quiet_left == 0 {
+            self.quiet[self.quiet_at] = self.quiet_now;
+            self.quiet_at = (self.quiet_at + 1) % (WORD_STRETCHES - 1);
+            self.quiet_now = self.sound_short;
+            self.quiet_left = self.stretch;
+        }
+        if self.word_left > 0 {
+            self.word_left -= 1;
+            if self.word_left == 0 {
+                // Too long for a word: a sound that lasts. Forgotten.
+                self.pending_db = self.level_db;
+            }
+        }
         self.speech_run = if voice >= SPEECH_PROBABILITY {
             (self.speech_run + 1).min(self.speech_run_needed)
         } else {
@@ -566,8 +664,15 @@ impl Leveller {
                 self.sound_spoken = (sound_power
                     + (self.sound_spoken - sound_power) * self.syllable)
                     .max(LEAST_POWER);
+                if self.word_left == 0 {
+                    // A word begins here if the sound has come up within
+                    // a word's time: if it was, that short a while ago,
+                    // as quiet as it has to be again to have ended.
+                    let quiet = (self.sound_spoken * ENDED_TO_SPOKEN)
+                        .min(self.sound_short * QUIET_TO_BEGUN);
+                    self.word_left = self.time_left(quiet);
+                }
                 if self.word_left > 0 {
-                    self.word_left -= 1;
                     let syllables_db = power_to_db(self.speech_power).min(NOMINAL_SPEECH_DB);
                     let coeff = if syllables_db > self.pending_db {
                         self.louder
@@ -583,9 +688,6 @@ impl Leveller {
                         let level = db_to_lin(self.level_db);
                         self.level_power = level * level;
                     }
-                } else {
-                    // Too long for a word: a steady sound.
-                    self.pending_db = self.level_db;
                 }
             }
         }
@@ -1152,6 +1254,8 @@ mod tests {
     fn the_ratios_are_the_decibels_they_stand_for() {
         assert!((power_to_db(PAUSE_TO_POWER) + 15.0).abs() < 1e-4);
         assert!((power_to_db(LOUD_TO_LEVEL) + 6.0).abs() < 1e-4);
+        assert!((power_to_db(ENDED_TO_SPOKEN) + 10.0).abs() < 1e-4);
+        assert!((power_to_db(QUIET_TO_BEGUN) + 4.0).abs() < 1e-4);
         // The line is where the gate's knee ends.
         assert_eq!(FLOOR_OVER_THRESHOLD_DB, 3.0);
         // The limits in distances, in a free field from 15 cm on.
@@ -1672,6 +1776,26 @@ mod tests {
         }
     }
 
+    /// The sound in front of the noise suppression is bounded like the
+    /// signal: what is louder than the loudest, or not a number, counts as
+    /// the loudest for the moment it lasts.
+    #[test]
+    fn a_sound_that_is_no_number_counts_as_the_loudest() {
+        let loudest = LOUDEST * LOUDEST * (1.0 - smoothing_coeff(LEVEL_WINDOW_S, FS));
+        for odd in [f32::INFINITY, f32::NEG_INFINITY, f32::NAN, f32::MAX, 2.0e3] {
+            let mut leveller = settled(&on(), 13.0);
+            hear(&mut leveller, &vec![0.0; SECOND], |_| 0.0);
+            let gain = leveller.gain_db();
+            leveller.process(0.0, odd, 0.0);
+            let level = leveller.sound_short;
+            assert!((level / loudest - 1.0).abs() < 1e-3, "{odd}: {level}");
+            // It is over within a second, and has moved nothing.
+            hear(&mut leveller, &vec![0.0; SECOND], |_| 0.0);
+            assert_eq!(leveller.sound_short, LEAST_POWER, "{odd}");
+            assert_eq!(leveller.gain_db(), gain, "{odd}");
+        }
+    }
+
     #[test]
     fn it_settles_without_pumping() {
         let mut leveller = Leveller::new(FS, &on(), THRESHOLD_DB);
@@ -1789,37 +1913,148 @@ mod tests {
         }
     }
 
+    /// A minute of a hiss at -40 dBFS that is on for `on_s` seconds and
+    /// off for one, by turns, and the largest gain the stage settled on.
+    /// `sure` says, from the seconds a burst has lasted and the seconds
+    /// it lasts in all, whether the network takes it for speech then.
+    fn most_gain_for_bursts(on_s: f32, sure: impl Fn(f32, f32) -> bool) -> f32 {
+        let (sounding, period) = ((on_s * FS) as usize, ((on_s + 1.0) * FS) as usize);
+        let mut hiss = noise(db_to_lin(-40.0) * 1.732, 60 * SECOND, 9);
+        for (n, x) in hiss.iter_mut().enumerate() {
+            if n % period >= sounding {
+                *x = 0.0;
+            }
+        }
+        let mut leveller = Leveller::new(FS, &on(), THRESHOLD_DB);
+        let heard = hear(&mut leveller, &hiss, |n| {
+            let since = n % period;
+            if since < sounding && sure(since as f32 / FS, on_s) {
+                1.0
+            } else {
+                0.0
+            }
+        });
+        range(&heard.gain).1
+    }
+
     /// The other half of the rule: what lasts longer than a word is
-    /// forgotten, and counts for nothing when it ends at last. A hiss at
-    /// -40 dBFS that the network is sure of, on for some time and off for
-    /// a second, by turns for a minute: in bursts as long as words it is
-    /// followed like words, in longer ones it is not.
+    /// forgotten, and counts for nothing when it ends at last. A hiss
+    /// that the network is sure of all the time it sounds: in bursts as
+    /// long as words it is followed like words, in longer ones it is not.
     #[test]
     fn a_sound_that_lasts_longer_than_a_word_is_forgotten_when_it_ends() {
-        let most_gain = |on_s: f32| {
-            let (sounding, period) = ((on_s * FS) as usize, ((on_s + 1.0) * FS) as usize);
-            let mut hiss = noise(db_to_lin(-40.0) * 1.732, 60 * SECOND, 9);
-            for (n, x) in hiss.iter_mut().enumerate() {
-                if n % period >= sounding {
-                    *x = 0.0;
-                }
-            }
-            let mut leveller = Leveller::new(FS, &on(), THRESHOLD_DB);
-            let heard = hear(&mut leveller, &hiss, |n| {
-                if n % period < sounding { 1.0 } else { 0.0 }
-            });
-            range(&heard.gain).1
-        };
-        let words = [0.5, 1.5].map(most_gain);
-        let longer = [3.0, 4.0, 10.0].map(most_gain);
+        let always = |on_s: f32| most_gain_for_bursts(on_s, |_, _| true);
+        let words = [0.5, 1.5].map(always);
+        let longer = [2.1, 3.0, 4.0, 10.0, 30.0].map(always);
         println!(
             "a hiss 16 dB under the calibrated level, a minute of it: in bursts of 0.5 and \
-             1.5 s a gain of {:.1} and {:.1} dB, in bursts of 3, 4 and 10 s {:.2}, {:.2} and \
-             {:.2} dB",
-            words[0], words[1], longer[0], longer[1], longer[2]
+             1.5 s a gain of {:.1} and {:.1} dB, in bursts of 2.1, 3, 4, 10 and 30 s {longer:.2?} dB",
+            words[0], words[1]
         );
         assert!(words.iter().all(|&gain| gain > 10.0), "{words:?}");
-        assert_eq!(longer, [0.0; 3]);
+        assert_eq!(longer, [0.0; 5]);
+    }
+
+    /// The time of a sound runs on the clock. The network is not sure of
+    /// a noise all the time it lasts: of some only now and then, of some
+    /// only at the beginning (behind the noise suppression there is
+    /// nothing left of it after a second), of some only after seconds.
+    /// Counted in time taken for speech, such a noise was a word when it
+    /// ended, however long it had lasted, and was turned up to the limit.
+    #[test]
+    fn a_sound_is_no_word_for_having_been_taken_for_speech_only_a_little() {
+        type Sure = fn(f32, f32) -> bool;
+        let ways: [(&str, Sure); 5] = [
+            // A tenth of a second in every half, and a twentieth in
+            // every whole one.
+            ("a fifth of the time", |since, _| since % 0.5 < 0.1),
+            ("a twentieth of the time", |since, _| since % 1.0 < 0.05),
+            ("in its first second", |since, _| since < 1.0),
+            ("in its last second and a half", |since, on_s| {
+                since > on_s - 1.5
+            }),
+            ("in its last half second", |since, on_s| since > on_s - 0.5),
+        ];
+        println!("a hiss in bursts of 3, 4, 10 and 30 s that the network is sure of ...");
+        for (name, sure) in ways {
+            let gains = [3.0, 4.0, 10.0, 30.0].map(|on_s| most_gain_for_bursts(on_s, sure));
+            println!("  {name:<30} {gains:.2?} dB");
+            assert_eq!(gains, [0.0; 4], "{name}");
+        }
+        // In bursts as long as words it is followed, whenever in them
+        // the network is sure: a word's time is remembered in full.
+        let words = [ways[0].1, ways[4].1].map(|sure| most_gain_for_bursts(1.5, sure));
+        println!("  ... and in bursts of 1.5 s, the first and the last way: {words:.1?} dB");
+        assert!(words.iter().all(|&gain| gain > 10.0), "{words:?}");
+    }
+
+    /// What is gathered is the word, not what it stands in. A hiss that
+    /// does not change and that the network is sure of, and a louder
+    /// sound on top of it for a fifth of every second: the hiss was there
+    /// two seconds ago, and is not gathered between two of them. (While
+    /// every end of a word gave what followed it a word's time, it was,
+    /// and the level went 6 dB down, as far as the knocks let it. The
+    /// level of the syllables is still measured over all that is taken
+    /// for speech, the hiss between the knocks too, which leaves it
+    /// 3.5 dB under the knocks: within the play of the gain.)
+    #[test]
+    fn a_steady_sound_under_sounds_that_come_in_words_is_not_gathered() {
+        let len = 60 * SECOND;
+        let hiss = noise(db_to_lin(-40.0) * 1.732, len, 9);
+        // At the calibrated level, where there is nothing to make up.
+        let knocks: Vec<f32> = sine(180.0, db_to_lin(NOMINAL_SPEECH_DB) * 1.414, FS, len)
+            .iter()
+            .enumerate()
+            .map(|(n, &x)| if n % SECOND < SECOND / 5 { x } else { 0.0 })
+            .collect();
+        let mut leveller = Leveller::new(FS, &on(), THRESHOLD_DB);
+        let heard = hear(&mut leveller, &mixed(&hiss, &knocks), |_| 1.0);
+        let level = leveller.level_db;
+        println!(
+            "a hiss at -40 dBFS under a knock at the calibrated level every second: level \
+             {level:.1} dBFS, gain {:.2} dB",
+            range(&heard.gain).1
+        );
+        assert!(level > NOMINAL_SPEECH_DB - 4.0, "{level}");
+        assert!(range(&heard.gain).1 < PLAY_DB / 2.0);
+    }
+
+    /// At the beginning of a word the level to fall from is still that of
+    /// what was said before: here the calibrated one, which the stage
+    /// starts from. A noise 9 dB under it wavers around what would be
+    /// quiet for that level, and its own wavering looked like the quiet
+    /// before a word: the noise passed for one that had just begun
+    /// whenever the network made up its mind about it. A fan in bursts
+    /// of two and a half seconds, of which the network is sure from the
+    /// middle of each on, at levels from 8.5 to 9.5 dB under. (With a
+    /// word's time counted in time taken for speech all of them were
+    /// turned up within half a minute, by 8.3 to 9.3 dB; with the time
+    /// on the clock and quiet asked of the remembered level alone, those
+    /// from 8.8 to 9.2 dB under still were, by 4.4 dB.)
+    #[test]
+    fn a_sound_does_not_begin_where_it_wavers() {
+        let (sounding, period) = (5 * SECOND / 2, 7 * SECOND / 2);
+        let gains: Vec<f32> = (85..=95)
+            .map(|tenths| {
+                let level_db = NOMINAL_SPEECH_DB - tenths as f32 / 10.0;
+                let mut fan = room(FS, 30 * SECOND, level_db, 4);
+                for (n, x) in fan.iter_mut().enumerate() {
+                    if n % period >= sounding {
+                        *x = 0.0;
+                    }
+                }
+                let mut leveller = Leveller::new(FS, &on(), THRESHOLD_DB);
+                let heard = hear(&mut leveller, &fan, |n| {
+                    if (sounding / 2..sounding).contains(&(n % period)) {
+                        1.0
+                    } else {
+                        0.0
+                    }
+                });
+                range(&heard.gain).1
+            })
+            .collect();
+        assert!(gains.iter().all(|&gain| gain == 0.0), "{gains:?}");
     }
 
     /// A word ends where the sound does: in front of the noise
@@ -1994,10 +2229,19 @@ mod tests {
     #[test]
     fn switched_on_again_it_starts_from_nothing() {
         let mut leveller = settled(&on(), 13.0);
+        // Switched off in the middle of a word.
+        let word = sine(200.0, 0.05, FS, SECOND / 2);
+        hear(&mut leveller, &word, |_| 1.0);
+        assert!(leveller.word_left > 0);
         leveller.set(&LevellerSettings::default(), THRESHOLD_DB);
         hear(&mut leveller, &vec![0.0; SECOND], |_| 0.0);
         leveller.set(&on(), THRESHOLD_DB);
         assert_eq!(leveller.gain_db(), 0.0);
+        // No word is running, and nothing is remembered of the sound.
+        assert_eq!(leveller.word_left, 0);
+        assert_eq!(leveller.quiet, [0.0; WORD_STRETCHES - 1]);
+        assert_eq!((leveller.quiet_at, leveller.quiet_now), (0, 0.0));
+        assert_eq!(leveller.quiet_left, leveller.stretch);
         // It has to hear the voice anew, and does.
         let heard = hear_talk(&mut leveller, 13.0, 12);
         assert_eq!(heard.gain[TALK.syllables[0].0], 0.0);

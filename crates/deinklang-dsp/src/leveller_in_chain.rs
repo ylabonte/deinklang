@@ -1035,6 +1035,41 @@ fn without_noise_suppression_the_network_still_listens() {
     assert!((10.5..=14.0).contains(&most_gain(&after)));
 }
 
+/// While the noise suppression is faded out of the path, the sound in
+/// front of it that the leveller is shown goes the same way as the
+/// signal: from the one the suppression held back to the one that comes
+/// in. A tone that begins as the suppression is switched off is not yet
+/// in what was held back; the leveller hears it come in with the fade.
+#[test]
+fn the_sound_in_front_of_the_suppression_fades_with_the_suppression() {
+    let on = with_leveller(defaults());
+    let mut off = on;
+    off.denoise.enabled = false;
+    let delay = crate::denoise::latency_samples(FS);
+    let tone = sine(1_000.0, 0.05, FS, BLOCK / 2);
+    // Half of the fade, which is shorter than the suppression's delay.
+    assert!(tone.len() < delay);
+    let mut chain = VoiceChain::new(FS, &on);
+    hear_on(&mut chain, &vec![0.0; FS as usize], BLOCK);
+    let silent = chain.leveller().sound_db();
+    chain.set_settings(&off);
+    hear_on(&mut chain, &tone, BLOCK);
+    let fading = chain.leveller().sound_db();
+    // Left switched on, the stage is still shown what was held back.
+    let mut chain = VoiceChain::new(FS, &on);
+    hear_on(&mut chain, &vec![0.0; FS as usize], BLOCK);
+    hear_on(&mut chain, &tone, BLOCK);
+    let held_back = chain.leveller().sound_db();
+    println!(
+        "The sound the leveller is shown: {silent:.0} dBFS in silence; 5 ms into a tone at \
+         -29 dBFS {held_back:.0} dBFS behind the suppression and {fading:.0} dBFS while it is \
+         faded out\n"
+    );
+    assert!(silent < -120.0, "{silent}");
+    assert!(held_back < -120.0, "{held_back}");
+    assert!((-60.0..-40.0).contains(&fading), "{fading}");
+}
+
 /// Without the network there is nobody to say what is speech, and
 /// without that the stage does not move.
 #[test]
@@ -1201,15 +1236,112 @@ fn what_the_network_takes_for_a_voice_is_followed_like_one() {
     println!();
 }
 
-/// The price of the word rule: for a word to be seen ending, the voice
-/// has to stand 10 dB above what does not end, the noise of the room, in
-/// front of the noise suppression. Two voices 13 dB away (at -37 dBFS) in
-/// front of a fan, with the noise suppression and without: the gain once
-/// the stage has heard fourteen seconds of them, and how the voice left
-/// the chain against the same voice from close by in the same noise.
+/// Typing at about -36 dBFS: a key every 0.15 to 0.35 s, each a click of
+/// 3 ms and under it a thump (a tone between 110 and 230 Hz, as strong
+/// as the click) that takes `thump_s` seconds to die away.
+fn typing(rate: f32, len: usize, thump_s: f32) -> Vec<f32> {
+    let dice = noise(1.0, len, 3);
+    let mut keys = vec![0.0_f32; len];
+    let mut at = rate as usize / 4;
+    let mut key = 0;
+    let ringing = (8.0 * thump_s * rate) as usize;
+    while at + ringing < len {
+        // Three numbers of its own for each key.
+        let roll = |which: usize| 0.5 + 0.5 * dice[3 * key + which];
+        let strength = db_to_lin(-6.0 * roll(0));
+        let hz = 110.0 + 120.0 * roll(1);
+        for (n, sample) in keys[at..at + ringing].iter_mut().enumerate() {
+            let seconds = n as f32 / rate;
+            let click = if seconds < 0.003 { dice[at + n] } else { 0.0 };
+            let thump = (-seconds / thump_s).exp() * (std::f32::consts::TAU * hz * seconds).sin();
+            *sample += strength * (click + thump);
+        }
+        at += ((0.15 + 0.2 * roll(2)) * rate) as usize;
+        key += 1;
+    }
+    let scale = db_to_lin(-36.0) / rms(&keys);
+    keys.iter().map(|sample| sample * scale).collect()
+}
+
+/// Typing comes in pieces far shorter than a word's time, so the word
+/// rule has nothing to say about it: what the network makes of a key
+/// decides. Keys whose thump is over within a hundredth of a second it
+/// does not take for speech, and four minutes of them at 16 kHz leave
+/// the gain alone. A thump that takes longer to die away is a low tone
+/// that begins and ends, which is what a syllable is: the network takes
+/// it for one, and the stage follows it as far as its level asks for.
+#[test]
+fn keys_that_click_are_left_alone_and_keys_that_thump_are_taken_for_a_voice() {
+    // How long the thump lasts, the rate, for how many seconds, and
+    // whether such typing is followed.
+    const TYPINGS: [(f32, f32, usize, bool); 4] = [
+        (0.012, 16_000.0, 240, false),
+        (0.012, FS, 60, false),
+        (0.06, 16_000.0, 60, true),
+        (0.06, FS, 60, true),
+    ];
+    let mut ways = Vec::new();
+    for typing in TYPINGS {
+        for suppressed in [true, false] {
+            ways.push((typing, suppressed));
+        }
+    }
+    let heard = on_a_few_cores(&ways, |&((thump_s, rate, seconds, _), suppressed)| {
+        let len = seconds * rate as usize;
+        let input = mixed(&typing(rate, len, thump_s), &room(rate, len, -75.0, 6));
+        let mut settings = with_leveller(defaults());
+        settings.denoise.enabled = suppressed;
+        let heard = hear(rate, &settings, &input);
+        let sure = heard
+            .meters
+            .iter()
+            .filter(|meters| meters.voice >= 0.9)
+            .count();
+        let first = heard.held.iter().position(|&gain| gain > 0.0);
+        (
+            100.0 * sure as f32 / heard.meters.len() as f32,
+            heard.held.iter().copied().fold(0.0, f32::max),
+            first.map_or("never".into(), |block| format!("after {} s", block / 100)),
+        )
+    });
+    println!("Typing alone at -36 dBFS:");
+    println!(
+        "  thump dies away in   rate       for     noise suppression   taken for speech    most \
+         gain   first"
+    );
+    for (((thump_s, rate, seconds, followed), suppressed), (sure, gain, first)) in
+        ways.iter().copied().zip(heard)
+    {
+        println!(
+            "  {:>4.0} ms              {rate:>5} Hz   {seconds:>3} s   {:<17}   {sure:>4.1} % of \
+             blocks    {gain:>5.2} dB    {first}",
+            thump_s * 1e3,
+            if suppressed { "on" } else { "off" }
+        );
+        let name = format!("{thump_s} s, {rate} Hz, {suppressed}");
+        if followed {
+            assert!(sure > 10.0, "{name}: {sure} %");
+            assert!(gain > 10.0, "{name}: {gain} dB");
+        } else {
+            assert!(sure < 5.0, "{name}: {sure} %");
+            assert_eq!(gain, 0.0, "{name}");
+        }
+    }
+    println!();
+}
+
+/// The price of the word rule: for a word to be seen beginning and
+/// ending, the voice has to stand 10 dB above what does neither, the
+/// noise of the room, in front of the noise suppression. Its quieter
+/// syllables do not, where its level just does: a voice 12 dB above the
+/// noise is made up for in full, one 10 dB above it for the most part.
+/// Two voices 13 dB away (at -37 dBFS) in front of a fan, with the noise
+/// suppression and without: the gain once the stage has heard fourteen
+/// seconds of them, and how the voice left the chain against the same
+/// voice from close by in the same noise.
 #[test]
 fn a_voice_is_followed_while_it_stands_10_db_above_the_noise_of_the_room() {
-    const FANS_DB: [f32; 5] = [-57.0, -52.0, -47.0, -45.0, -42.0];
+    const FANS_DB: [f32; 6] = [-57.0, -52.0, -49.0, -47.0, -45.0, -42.0];
     let second = FS as usize;
     let len = 34 * second;
     let voices = [("plain", &*TALK), ("lively", &*LIVELY)];
@@ -1257,9 +1389,13 @@ fn a_voice_is_followed_while_it_stands_10_db_above_the_noise_of_the_room() {
             voices[voice].0
         );
         let name = format!("{suppressed}, {fan_db} dBFS, {}", voices[voice].0);
-        if under >= 10.0 {
+        if under >= 12.0 {
             // Followed, as in a quiet room.
             assert!(low > 10.5 && high < 14.0, "{name}: {low} to {high} dB");
+            assert!(level.abs() < 1.0, "{name}: {level} dB");
+        } else if under >= 10.0 {
+            // Followed for the most part.
+            assert!(low > 9.5 && high < 14.0, "{name}: {low} to {high} dB");
             assert!(level.abs() < 1.5, "{name}: {level} dB");
         } else if under <= 5.0 {
             // Not followed at all.
@@ -1311,6 +1447,8 @@ enum Steady {
     Tone(f32),
     /// The hum of the mains: 100 Hz and its next two harmonics.
     Hum,
+    /// Four tones held together, as on an organ.
+    Chord,
 }
 
 impl Steady {
@@ -1339,14 +1477,47 @@ impl Steady {
             Self::Fan => room(rate, len, level_db, seed),
             Self::Tone(hz) => partials(&[(hz, 1.0)]),
             Self::Hum => partials(&[(100.0, 1.0), (200.0, 0.5), (300.0, 0.25)]),
+            Self::Chord => partials(&[(220.0, 1.0), (277.2, 1.0), (329.6, 1.0), (440.0, 1.0)]),
         }
     }
 }
 
-/// One steady sound, and how the chain is to hear it.
+/// How a sound comes and goes.
+#[derive(Clone, Copy, Debug)]
+enum Lasts {
+    /// It does not.
+    Always,
+    /// On for so many seconds and off for so many, by turns, switched
+    /// within 5 ms.
+    Bursts(f32, f32),
+    /// It swells and dies away within so many seconds, as something that
+    /// passes by does, every so many seconds.
+    Swells(f32, f32),
+}
+
+impl Lasts {
+    /// How much of the sound there is so many seconds after it began, as
+    /// a share of its amplitude.
+    fn share(self, seconds: f32) -> f32 {
+        match self {
+            Self::Always => 1.0,
+            Self::Bursts(on, off) => {
+                let since = seconds % (on + off);
+                (since / 0.005).min((on - since) / 0.005).clamp(0.0, 1.0)
+            }
+            Self::Swells(swell, every) => {
+                let since = (seconds % every).min(swell);
+                0.5 - 0.5 * (std::f32::consts::TAU * since / swell).cos()
+            }
+        }
+    }
+}
+
+/// One sound, steady while it lasts, and how the chain is to hear it.
 #[derive(Clone, Copy)]
 struct Alone {
     sound: Steady,
+    lasts: Lasts,
     rate: f32,
     level_db: f32,
     seed: u32,
@@ -1373,7 +1544,10 @@ impl Alone {
     /// without it the chain takes half the time.
     fn heard(&self) -> Made {
         let len = self.seconds * self.rate as usize;
-        let sound = self.sound.sound(self.rate, self.level_db, len, self.seed);
+        let mut sound = self.sound.sound(self.rate, self.level_db, len, self.seed);
+        for (n, sample) in sound.iter_mut().enumerate() {
+            *sample *= self.lasts.share(n as f32 / self.rate);
+        }
         let input = mixed(&sound, &room(self.rate, len, -75.0, 6));
         let mut settings = with_leveller(defaults());
         settings.denoise.enabled = self.suppressed;
@@ -1395,8 +1569,12 @@ impl Alone {
     }
 
     fn name(&self) -> String {
+        let lasts = match self.lasts {
+            Lasts::Always => String::new(),
+            lasts => format!(" in {lasts:?}"),
+        };
         format!(
-            "{:?} at {} dBFS, seed {}, {} Hz, noise suppression {}",
+            "{:?}{lasts} at {} dBFS, seed {}, {} Hz, noise suppression {}",
             self.sound,
             self.level_db,
             self.seed,
@@ -1424,6 +1602,7 @@ fn turned_up(sounds: &[Alone], made: &[Made]) -> Vec<String> {
 fn a_sound_that_was_turned_up_is_named_with_the_way_it_was_heard() {
     let tone = Alone {
         sound: Steady::Tone(440.0),
+        lasts: Lasts::Always,
         rate: 16_000.0,
         level_db: -35.0,
         seed: 4,
@@ -1432,6 +1611,7 @@ fn a_sound_that_was_turned_up_is_named_with_the_way_it_was_heard() {
     };
     let noise = Alone {
         sound: Steady::Pink,
+        lasts: Lasts::Bursts(10.0, 5.0),
         rate: FS,
         suppressed: true,
         ..tone
@@ -1456,7 +1636,7 @@ fn a_sound_that_was_turned_up_is_named_with_the_way_it_was_heard() {
         ),
         [
             "Tone(440.0) at -35 dBFS, seed 4, 16000 Hz, noise suppression off: 3.25 dB",
-            "Pink at -35 dBFS, seed 4, 48000 Hz, noise suppression on: 0.50 dB",
+            "Pink in Bursts(10.0, 5.0) at -35 dBFS, seed 4, 48000 Hz, noise suppression on: 0.50 dB",
         ]
     );
     assert_eq!(
@@ -1498,6 +1678,7 @@ fn a_noise_the_suppression_lets_through_by_turns_is_not_turned_up() {
     ];
     let noises = TURNED_UP_BEFORE.map(|(rate, level_db, seed)| Alone {
         sound: Steady::Pink,
+        lasts: Lasts::Always,
         rate,
         level_db,
         seed,
@@ -1526,19 +1707,20 @@ fn a_noise_the_suppression_lets_through_by_turns_is_not_turned_up() {
 /// The claim itself: a sound that does not change is not turned up,
 /// however long it lasts and whatever the network makes of it. Hiss, pink
 /// noise and a fan at every level from -45 to -30 dBFS in steps of 1 dB,
-/// each level with one of three seeds in turn, two minutes each; two
-/// tones and a hum in turn at the same levels, a minute each (they
-/// repeat).
+/// each level with one of three seeds in turn; two tones and a hum in
+/// turn at the same levels; a minute each.
 ///
 /// There are four ways to hear each: with the noise suppression and
 /// without, at 48 and at 16 kHz. All four for every sound at every level
-/// are 7.5 hours of sound, which is more than a test run has time for,
-/// the one that measures the coverage least of all (it was done once, and
-/// at 44.1 and 8 kHz too, and nothing was turned up). So the ways take
-/// turns from level to level: every sound is heard each way at four
-/// levels 4 dB apart, and every level each way. Pink noise at 48 kHz with
-/// the noise suppression, which is where the stage went wrong, is heard
-/// at every level.
+/// for four minutes are more than a test run has time for, the one that
+/// measures the coverage least of all (it was done once for the rule as
+/// it stands, from -50 to -28 dBFS, in steps of 1 dB at 48 kHz and of
+/// 2 dB at 44.1 and 16 kHz, and nothing was turned up). So the
+/// ways take turns from level to level: every sound is heard each way at
+/// four levels 4 dB apart, and every level each way. Pink noise at 48 kHz
+/// with the noise suppression, which is where the stage went wrong, is
+/// heard at every level; the ten noises it went wrong with are heard for
+/// their four minutes in the test above.
 #[test]
 fn a_steady_sound_alone_is_never_turned_up() {
     const SOUNDS: [(&str, [Steady; 3]); 4] = [
@@ -1560,14 +1742,14 @@ fn a_steady_sound_alone_is_never_turned_up() {
             for (way, (rate, suppressed)) in WAYS.into_iter().enumerate() {
                 let always = sound == Steady::Pink && suppressed && rate == FS;
                 if way == in_turn || always {
-                    let noise = matches!(sound, Steady::Hiss | Steady::Pink | Steady::Fan);
                     sounds.push(Alone {
                         sound,
+                        lasts: Lasts::Always,
                         rate,
                         level_db: level_db as f32,
                         seed: SEEDS[step % 3],
                         suppressed,
-                        seconds: if noise { 120 } else { 60 },
+                        seconds: 60,
                     });
                 }
             }
@@ -1614,6 +1796,87 @@ fn a_steady_sound_alone_is_never_turned_up() {
         "  ({} sounds, {:.1} hours of sound, heard in {:.0} s)\n",
         sounds.len(),
         hours(&sounds),
+        started.elapsed().as_secs_f32()
+    );
+    assert_eq!(turned_up(&sounds, &made), [""; 0]);
+}
+
+/// The other half of the claim: a sound that lasts longer than a word
+/// and then ends is not turned up either. While a sound's time was
+/// counted in time taken for speech, it was: the network is sure of a
+/// noise only now and then, and behind the noise suppression there is
+/// nothing left to be sure of after a second, so that most noises had
+/// been taken for speech for less than a word's time when they ended.
+/// These are sounds that the stage turned up then, within the time given
+/// here and by the gain given (measured with the rule as it was, on these
+/// very signals): bursts of four lengths, swells, noises, tones and a
+/// held chord, with the noise suppression and without, at 48 and at
+/// 16 kHz, alone with the settings as they come.
+#[test]
+fn a_sound_that_lasts_longer_than_a_word_and_ends_is_not_turned_up() {
+    use Lasts::{Bursts, Swells};
+    use Steady::{Chord, Hiss, Hum, Pink, Tone};
+    // The sound, how it comes and goes, the rate, the level, the seed,
+    // whether the noise suppression is on, for how many seconds, and the
+    // gain it got before.
+    type Was = (Steady, Lasts, f32, f32, u32, bool, usize, f32);
+    const TURNED_UP_BEFORE: [Was; 16] = [
+        (Pink, Bursts(3.0, 2.0), FS, -42.0, 9, true, 30, 12.9),
+        (Pink, Bursts(2.5, 2.5), FS, -32.0, 77, true, 30, 11.8),
+        (Pink, Bursts(6.0, 2.0), FS, -38.0, 77, true, 30, 6.1),
+        (Pink, Bursts(10.0, 5.0), FS, -44.0, 77, true, 45, 4.4),
+        (Pink, Bursts(30.0, 10.0), FS, -34.0, 4, true, 45, 4.9),
+        (Hiss, Bursts(3.0, 2.0), FS, -36.0, 9, true, 30, 9.5),
+        (Hiss, Bursts(3.0, 2.0), FS, -36.0, 9, false, 30, 8.7),
+        (Hum, Bursts(10.0, 5.0), FS, -36.0, 9, false, 45, 8.4),
+        (Tone(300.0), Bursts(3.0, 2.0), FS, -40.0, 9, true, 45, 14.4),
+        (Tone(440.0), Bursts(10.0, 5.0), FS, -35.0, 9, false, 30, 6.2),
+        (Chord, Bursts(3.0, 2.0), 16_000.0, -42.0, 9, false, 30, 15.0),
+        (Chord, Bursts(6.0, 2.0), 16_000.0, -44.0, 9, true, 45, 15.0),
+        (Chord, Bursts(6.0, 2.0), 16_000.0, -44.0, 9, false, 45, 15.0),
+        (Pink, Swells(6.0, 10.0), FS, -38.0, 77, true, 30, 10.7),
+        (Pink, Swells(6.0, 10.0), FS, -38.0, 77, false, 30, 12.4),
+        (
+            Tone(440.0),
+            Swells(6.0, 10.0),
+            16_000.0,
+            -36.0,
+            9,
+            true,
+            30,
+            12.8,
+        ),
+    ];
+    let sounds = TURNED_UP_BEFORE.map(
+        |(sound, lasts, rate, level_db, seed, suppressed, seconds, _)| Alone {
+            sound,
+            lasts,
+            rate,
+            level_db,
+            seed,
+            suppressed,
+            seconds,
+        },
+    );
+    let started = Instant::now();
+    let made = on_a_few_cores(&sounds, Alone::heard);
+    println!("Sounds that last longer than a word and end, alone:");
+    println!(
+        "  sound                                                                    taken for speech    most gain   before"
+    );
+    for ((sound, made), was) in sounds.iter().zip(&made).zip(TURNED_UP_BEFORE) {
+        println!(
+            "  {:<72} {:>3.0} % of blocks     {:.2} dB     {:.1} dB",
+            sound.name(),
+            made.taken_for_speech,
+            made.held.max(made.applied),
+            was.7
+        );
+    }
+    println!(
+        "  ({} sounds, {:.0} minutes of sound, heard in {:.0} s)\n",
+        sounds.len(),
+        hours(&sounds) * 60.0,
         started.elapsed().as_secs_f32()
     );
     assert_eq!(turned_up(&sounds, &made), [""; 0]);
