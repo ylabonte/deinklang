@@ -221,6 +221,15 @@ pub struct App {
     bypass_sent: bool,
     /// A problem worth showing that is not about audio (saving failed).
     pub notice: Option<Notice>,
+    /// Whether the service this window is on has said that it could not
+    /// write the settings, and has not said since that it could. Not
+    /// what the window shows, which a click puts away, but what it
+    /// knows: its service may have been told more than is in its file.
+    unsaved: bool,
+    /// Whether something that was set here was dropped because the next
+    /// service kept another file ([`Self::arrive`]), and the user has
+    /// not put away the word about it yet.
+    pub left_behind: bool,
     /// Says everything the window shows, in the language in force.
     pub texts: Texts,
     /// The languages the system says its user wants, the most wanted
@@ -275,6 +284,8 @@ impl App {
             bypass: false,
             bypass_sent: false,
             notice: None,
+            unsaved: false,
+            left_behind: false,
             texts,
             wanted,
             microphone,
@@ -462,29 +473,68 @@ impl App {
     /// Takes in what the service says when a line to it has come up.
     ///
     /// Whose settings count is decided here, and by one rule: a service
-    /// knows best what is in its file. So the window shows what the
-    /// service has, and what it hands the service is never more than
-    /// what its user has set in it. The one exception is the successor
-    /// of the service this window was on, started a moment ago on the
-    /// same file and told nothing by anybody: it has what the file had,
-    /// which may be older than what the one before it had been told, and
-    /// gets all of what the window shows. A service that keeps another
-    /// file never does: that would write one file's settings into
-    /// another.
+    /// knows best what is in its file. The window shows what the service
+    /// has, and hands it one of three things.
+    ///
+    /// **Everything it shows**, where that can be the newest there is
+    /// and the service cannot have it. All of this has to hold:
+    ///
+    /// * It is not the first service this window meets. What a window
+    ///   read from a file itself is older than what any service read.
+    /// * The service keeps the file the window's settings are from
+    ///   ([`ServiceInfo::keeps`]).
+    /// * Nobody has told the service anything
+    ///   ([`ServiceInfo::untouched`]): it has what was in the file.
+    /// * The service before may have been told something that is not in
+    ///   the file. It went without a word, and this line took its place
+    ///   by itself and at once ([`Link::follows_a_crash`]); or it said
+    ///   that it could not write the file, and never that it could; or
+    ///   it kept no file.
+    ///
+    /// **What nobody was told yet**, set in what the service has, in
+    /// every other case on the same file. That is what was set here in
+    /// the frame in which the line went down; nothing else can be, see
+    /// [`Offer`]. A service that ended in order has written everything
+    /// it was told, so the window knows nothing that the file does not,
+    /// and the file may have changed since: somebody edited it, or
+    /// another window set something on another service. The same goes
+    /// for a line that the user asked for with the button, however the
+    /// service before had ended: that can be any time later.
+    ///
+    /// **Nothing**, if the service keeps another file. What was set
+    /// here and nobody was told was set in the settings of the file
+    /// before: it is dropped, and the window says so
+    /// ([`Self::left_behind`]). Nothing of one file reaches another, not
+    /// even one control.
+    ///
+    /// The microphone that was asked for when the window was started is
+    /// no setting of any file: it is asked of whatever service comes
+    /// first.
+    ///
+    /// [`ServiceInfo::keeps`]: deinklang_service::proto::ServiceInfo::keeps
+    /// [`ServiceInfo::untouched`]: deinklang_service::proto::ServiceInfo::untouched
     fn arrive(&mut self, welcome: Welcome) {
         let first = !self.welcomed;
         self.welcomed = true;
         let service = &welcome.service;
-        let successor = !first && service.untouched && service.keeps(self.origin.as_deref());
+        let same_file = service.keeps(self.origin.as_deref());
+        // Whether the service before can have been told something that
+        // is not in its file.
+        let ahead = self.link.follows_a_crash() || self.unsaved || self.origin.is_none();
         let theirs = *welcome.config;
-        if !successor {
-            // What was set here and could not be handed over: a change
-            // made in the frame in which the line went down. Nothing
-            // else can be, see [`Offer`].
+        if !first && same_file && service.untouched && ahead {
+            // Everything stays as the window shows it, and is handed
+            // over by the frame this is a part of.
+        } else if same_file {
             self.config = theirs.with_changes(&self.sent, &self.config);
             if self.bypass == self.bypass_sent {
                 self.bypass = welcome.status.bypass;
             }
+        } else {
+            let unsent = self.config != self.sent || self.bypass != self.bypass_sent;
+            self.left_behind |= unsent;
+            self.config = theirs.clone();
+            self.bypass = welcome.status.bypass;
         }
         self.sent = theirs;
         self.bypass_sent = welcome.status.bypass;
@@ -495,6 +545,7 @@ impl App {
             self.config.input = Some(input);
         }
         self.audio = welcome.status.audio;
+        self.unsaved = welcome.notice.is_some();
         self.notice = welcome.notice;
         self.microphone = welcome.microphone;
         // A measurement does not outlast the line it ran on, also if no
@@ -512,9 +563,9 @@ impl App {
     /// nothing to hand over then, because the controls cannot be used
     /// (see [`Offer`]): at the most what was set in the frame in which
     /// the line went down. That is kept, and handed to the next service
-    /// as a change to what that one has ([`Self::arrive`]). The window
-    /// writes no file itself: a file belongs to the service that keeps
-    /// it.
+    /// as a change to what that one has, if it keeps the same file
+    /// ([`Self::arrive`]). The window writes no file itself: a file
+    /// belongs to the service that keeps it.
     fn send_changes(&mut self) {
         let changed = self.welcomed && self.config != self.sent;
         let request = Request::SetConfig(Box::new(self.config.clone()));
@@ -556,6 +607,12 @@ impl App {
     fn tick(&mut self, ctx: &egui::Context) {
         let (dt, now) = ctx.input(|i| (i.stable_dt.min(0.1), i.time));
         self.pass(dt, now);
+        // A list that was open when the controls stopped being offered
+        // goes with them: an entry in it is a control like any other,
+        // and would set what nobody takes.
+        if self.offer != Offer::Usable {
+            egui::Popup::close_all(ctx);
+        }
     }
 
     /// What a frame does that comes `dt` seconds after the one before,
@@ -589,7 +646,10 @@ impl App {
                     self.bypass = status.bypass;
                     self.bypass_sent = status.bypass;
                 }
-                Event::Notice(notice) => self.notice = notice,
+                Event::Notice(notice) => {
+                    self.unsaved = notice.is_some();
+                    self.notice = notice;
+                }
                 Event::Inputs(devices) => self.devices = devices,
                 Event::Live(live) => {
                     if let Some(snapshot) = live.meters {
@@ -665,6 +725,7 @@ impl App {
             (_, Some(Notice::NotSaved(error))) => Some(texts.say(Message::NotSaved {
                 reason: &explain::configuration(texts, error),
             })),
+            (_, None) if self.left_behind => Some(texts.say(Message::LeftBehind)),
             (_, None) => None,
         };
         if let Some(problem) = problem {
@@ -953,7 +1014,10 @@ impl App {
                 }
             }
         } else if response.clicked() {
-            self.notice = None;
+            // What was on display: the one, or else the other.
+            if self.notice.take().is_none() {
+                self.left_behind = false;
+            }
         }
     }
 }
@@ -1053,6 +1117,9 @@ mod tests {
         events: VecDeque<Event>,
         /// What it was asked, but for what every window asks on arrival.
         asked: Vec<Request>,
+        /// Whether the line that is up took the place of one whose
+        /// service went without a word, by itself.
+        follows_a_crash: bool,
     }
 
     impl Played {
@@ -1062,7 +1129,12 @@ mod tests {
                 line,
                 events,
                 asked,
+                follows_a_crash: false,
             })))
+        }
+
+        fn follow_a_crash(&self, follows: bool) {
+            self.0.borrow_mut().follows_a_crash = follows;
         }
 
         fn say(&self, event: Event) {
@@ -1094,6 +1166,10 @@ mod tests {
 
         fn next_event(&mut self) -> Option<Event> {
             self.0.borrow_mut().events.pop_front()
+        }
+
+        fn follows_a_crash(&self) -> bool {
+            self.0.borrow().follows_a_crash
         }
 
         fn close(&mut self) {}
@@ -1180,45 +1256,123 @@ mod tests {
                 assert_eq!(line.asked(), [], "{file:?}");
             }
         }
-        // What the user had set before is kept: that, and nothing else
-        // of what the window showed.
+        // What the user had set before is kept, if the service keeps
+        // the file the window has read: that, and nothing else of what
+        // the window showed.
         let mut read = warmer(0.2);
         read.macros.presence = 0.4;
         let (mut app, line) = window(&read);
         app.config.macros.air = 0.7;
         app.set_bypass(true);
-        arrive(&mut app, &line, welcome(&warmer(0.9), Some(PODCAST), true));
+        arrive(&mut app, &line, welcome(&warmer(0.9), Some(USUAL), true));
         let mut wanted = warmer(0.9);
         wanted.macros.air = 0.7;
         assert_eq!(app.config, wanted);
         assert_eq!(line.asked(), [set(&wanted), Request::SetBypass(true)]);
-        assert!(app.bypass);
+        assert!(app.bypass && !app.left_behind);
+    }
+
+    /// What a service says when it could not write its file.
+    fn not_saved() -> Event {
+        Event::Notice(Some(Notice::NotSaved(deinklang_service::config::Error {
+            path: PODCAST.into(),
+            fault: deinklang_service::config::Fault::System("Read-only file system".into()),
+        })))
+    }
+
+    /// How a window comes from one service to the next.
+    #[derive(Clone, Copy, Debug)]
+    struct Change {
+        /// The file the service before kept, and the one the next keeps.
+        before: Option<&'static str>,
+        after: Option<&'static str>,
+        /// Whether nobody has told the next one anything.
+        untouched: bool,
+        /// Whether the service before went without a word and the line
+        /// took up with the next by itself.
+        by_itself: bool,
+        /// Whether the service before had said that it could not write
+        /// its file.
+        unsaved: bool,
+    }
+
+    /// The service a window is on has `warmer(0.9)` and was told to pass
+    /// on the original. It goes, and another answers that has
+    /// `warmer(0.3)`: what the window shows then, and what it hands
+    /// over.
+    fn next(change: Change) -> (Config, bool, Vec<Request>) {
+        let frame = egui::Context::default();
+        let (mut app, line) = window_on(&warmer(0.9), change.before);
+        app.set_bypass(true);
+        assert_eq!(line.asked(), [Request::SetBypass(true)]);
+        if change.unsaved {
+            line.say(not_saved());
+            app.tick(&frame);
+            // The user puts the message away. What the window knows is
+            // not what it shows.
+            assert!(app.notice.take().is_some());
+        }
+        line.set_line(Line::Connecting);
+        app.tick(&frame);
+        line.follow_a_crash(change.by_itself);
+        let theirs = welcome(&warmer(0.3), change.after, change.untouched);
+        arrive(&mut app, &line, theirs);
+        assert!(!app.left_behind, "{change:?}");
+        (app.config.clone(), app.bypass, line.asked())
     }
 
     #[test]
-    fn only_the_successor_on_the_same_file_is_handed_all_a_window_shows() {
-        // The service a window is on goes, and another answers.
-        let next = |before: Option<&str>, after: Option<&str>, untouched: bool| {
-            let (mut app, line) = window_on(&warmer(0.9), before);
-            app.set_bypass(true);
-            assert_eq!(line.asked(), [Request::SetBypass(true)]);
-            line.set_line(Line::Connecting);
-            app.tick(&egui::Context::default());
-            arrive(&mut app, &line, welcome(&warmer(0.3), after, untouched));
-            (app.config.clone(), app.bypass, line.asked())
-        };
-        let all = vec![set(&warmer(0.9)), Request::SetBypass(true)];
-        // One that has only just started on the same file: it has what
-        // was in the file, and the window knows what came after.
-        assert_eq!(
-            next(Some(PODCAST), Some(PODCAST), true),
-            (warmer(0.9), true, all.clone())
+    fn all_a_window_shows_is_handed_over_only_where_it_can_be_the_newest_there_is() {
+        let all = (
+            warmer(0.9),
+            true,
+            vec![set(&warmer(0.9)), Request::SetBypass(true)],
         );
-        // The same where no file is kept at all.
-        assert_eq!(next(None, None, true), (warmer(0.9), true, all));
-        // One that somebody has told something since: it knows best.
         let theirs = (warmer(0.3), false, Vec::new());
-        assert_eq!(next(Some(PODCAST), Some(PODCAST), false), theirs);
+        let orderly = Change {
+            before: Some(PODCAST),
+            after: Some(PODCAST),
+            untouched: true,
+            by_itself: false,
+            unsaved: false,
+        };
+        // The service before ended in order, or the user asked for the
+        // line: the file had everything that one was told, and may hold
+        // something newer by now.
+        assert_eq!(next(orderly), theirs);
+        // It went without a word, and the line took up with one that
+        // had only just started on the same file: that one has what was
+        // in the file, and the window knows what came after.
+        let crashed = Change {
+            by_itself: true,
+            ..orderly
+        };
+        assert_eq!(next(crashed), all);
+        // It had said that it could not write the file: then it does
+        // not matter how it ended, or how the line came back.
+        let unsaved = Change {
+            unsaved: true,
+            ..orderly
+        };
+        assert_eq!(next(unsaved), all);
+        // It kept no file, and neither does the next: nothing is
+        // written anywhere that could be newer.
+        let nowhere = Change {
+            before: None,
+            after: None,
+            ..orderly
+        };
+        assert_eq!(next(nowhere), all);
+
+        // One that somebody has told something since knows best,
+        // whatever came before.
+        for before in [orderly, crashed, unsaved, nowhere] {
+            let touched = Change {
+                untouched: false,
+                ..before
+            };
+            assert_eq!(next(touched), theirs, "{touched:?}");
+        }
         // One that keeps another file, or none where there was one, or
         // one where there was none: what the window shows is none of
         // its business, however new it is.
@@ -1228,18 +1382,58 @@ mod tests {
             (None, Some(USUAL)),
         ] {
             for untouched in [true, false] {
-                assert_eq!(
-                    next(before, after, untouched),
-                    theirs,
-                    "{before:?} {after:?}"
-                );
+                for (by_itself, unsaved) in [(false, false), (true, false), (false, true)] {
+                    let other = Change {
+                        before,
+                        after,
+                        untouched,
+                        by_itself,
+                        unsaved,
+                    };
+                    assert_eq!(next(other), theirs, "{other:?}");
+                }
             }
         }
     }
 
     #[test]
-    fn what_was_set_as_the_line_went_down_is_set_in_what_the_next_service_has() {
-        for (file, untouched) in [(USUAL, true), (USUAL, false), (PODCAST, false)] {
+    fn a_service_that_says_it_could_write_after_all_is_taken_at_its_word() {
+        // It could not write, and then it could: the file has all it
+        // was told, and the next service knows best again.
+        let frame = egui::Context::default();
+        let (mut app, line) = window_on(&warmer(0.9), Some(PODCAST));
+        line.say(not_saved());
+        app.tick(&frame);
+        assert!(app.notice.is_some());
+        line.say(Event::Notice(None));
+        app.tick(&frame);
+        assert!(app.notice.is_none());
+        line.set_line(Line::Down(Outage::Ended));
+        app.tick(&frame);
+        arrive(&mut app, &line, welcome(&warmer(0.3), Some(PODCAST), true));
+        assert_eq!(app.config, warmer(0.3));
+        assert_eq!(line.asked(), []);
+
+        // What a service says of its file when a window arrives counts
+        // the same as what it says later.
+        let mut unsaved = welcome(&warmer(0.9), Some(PODCAST), false);
+        if let (Event::Welcome(welcome), Event::Notice(notice)) = (&mut unsaved, not_saved()) {
+            welcome.notice = notice;
+        }
+        let (mut app, line) = window(&Config::default());
+        arrive(&mut app, &line, unsaved);
+        assert!(app.notice.is_some());
+        line.set_line(Line::Down(Outage::Ended));
+        app.tick(&frame);
+        arrive(&mut app, &line, welcome(&warmer(0.3), Some(PODCAST), true));
+        assert_eq!(app.config, warmer(0.9));
+        assert_eq!(line.asked(), [set(&warmer(0.9))]);
+        assert!(app.notice.is_none());
+    }
+
+    #[test]
+    fn what_was_set_as_the_line_went_down_is_set_in_what_the_next_service_on_that_file_has() {
+        for (untouched, by_itself) in [(true, false), (false, false), (false, true)] {
             let (mut app, line) = window_on(&warmer(0.9), Some(PODCAST));
             // The line goes down, and the window cannot know yet.
             line.set_line(Line::Connecting);
@@ -1249,12 +1443,128 @@ mod tests {
             assert_eq!(line.asked(), []);
             let mut theirs = warmer(0.3);
             theirs.macros.presence = 0.6;
-            arrive(&mut app, &line, welcome(&theirs, Some(file), untouched));
+            line.follow_a_crash(by_itself);
+            arrive(&mut app, &line, welcome(&theirs, Some(PODCAST), untouched));
             let mut wanted = theirs.clone();
             wanted.macros.air = 0.7;
-            assert_eq!(app.config, wanted, "{file}");
+            assert_eq!(app.config, wanted, "{untouched} {by_itself}");
             assert_eq!(line.asked(), [set(&wanted), Request::SetBypass(true)]);
+            assert!(!app.left_behind);
         }
+    }
+
+    #[test]
+    fn what_was_set_as_the_line_went_down_is_dropped_with_a_word_if_the_next_service_keeps_another_file()
+     {
+        let frame = egui::Context::default();
+        for (after, untouched, by_itself) in [
+            (Some(USUAL), true, false),
+            (Some(USUAL), false, true),
+            (None, true, true),
+        ] {
+            let mut theirs = warmer(0.3);
+            theirs.macros.presence = 0.6;
+            // A control, or the original that was to be passed on.
+            for control in [true, false] {
+                let (mut app, line) = window_on(&warmer(0.9), Some(PODCAST));
+                line.set_line(Line::Connecting);
+                if control {
+                    app.config.macros.air = 0.7;
+                } else {
+                    app.set_bypass(true);
+                }
+                app.tick(&frame);
+                line.follow_a_crash(by_itself);
+                arrive(&mut app, &line, welcome(&theirs, after, untouched));
+                // Nothing of it reaches the other file's service: the
+                // window shows what that one has, and says what became
+                // of the rest.
+                assert_eq!((&app.config, app.bypass), (&theirs, false), "{after:?}");
+                assert_eq!(line.asked(), []);
+                assert!(app.left_behind);
+                // Nothing is left to say when the window goes.
+                let mut said = Vec::new();
+                app.leave(&mut said);
+                assert_eq!(said, b"");
+            }
+        }
+        // With nothing set that nobody was told, nothing was dropped.
+        let (mut app, line) = window_on(&warmer(0.9), Some(PODCAST));
+        line.set_line(Line::Connecting);
+        app.tick(&frame);
+        arrive(&mut app, &line, welcome(&warmer(0.3), Some(USUAL), true));
+        assert!(!app.left_behind);
+        // Nor if the first service a window meets keeps another file
+        // than the window has read: nothing can have been set by then.
+        let (mut app, line) = window(&warmer(0.2));
+        arrive(&mut app, &line, welcome(&warmer(0.9), Some(PODCAST), true));
+        assert!(!app.left_behind);
+        // Had something been set all the same, it would go the same way.
+        let (mut app, line) = window(&warmer(0.2));
+        app.config.macros.air = 0.7;
+        arrive(&mut app, &line, welcome(&warmer(0.9), Some(PODCAST), true));
+        assert_eq!(app.config, warmer(0.9));
+        assert_eq!(line.asked(), []);
+        assert!(app.left_behind);
+    }
+
+    #[test]
+    fn what_other_windows_set_is_taken_from_a_new_service_as_from_the_one_before() {
+        // A window that has set something itself, and then comes to
+        // another service: that one counts this window's changes from
+        // none, and so does the window. Otherwise it would take every
+        // report of the new service for older than its own change.
+        let frame = egui::Context::default();
+        let (mut app, line) = window_on(&warmer(0.9), Some(PODCAST));
+        app.config.macros.air = 0.7;
+        app.tick(&frame);
+        assert_eq!(line.asked().len(), 1);
+        line.set_line(Line::Down(Outage::Ended));
+        app.tick(&frame);
+        arrive(&mut app, &line, welcome(&warmer(0.3), Some(PODCAST), false));
+        assert_eq!(line.asked(), []);
+        let config = Box::new(warmer(0.5));
+        line.say(Event::Config {
+            config,
+            answered: 0,
+        });
+        app.tick(&frame);
+        assert_eq!(app.config, warmer(0.5));
+        assert_eq!(line.asked(), []);
+    }
+
+    #[test]
+    fn a_report_that_is_older_than_a_change_made_here_does_not_undo_it() {
+        let frame = egui::Context::default();
+        let (mut app, line) = window_on(&warmer(0.9), Some(PODCAST));
+        let report = |warmth, answered| Event::Config {
+            config: Box::new(warmer(warmth)),
+            answered,
+        };
+        // A change of this window is on its way. What another window
+        // set before the service had it arrives after.
+        app.config.macros.air = 0.7;
+        app.tick(&frame);
+        let ours = app.config.clone();
+        assert_eq!(line.asked(), [set(&ours)]);
+        line.say(report(0.1, 0));
+        app.tick(&frame);
+        assert_eq!(app.config, ours);
+        // What was set after the service had it is newer, and taken.
+        line.say(report(0.2, 1));
+        app.tick(&frame);
+        assert_eq!(app.config, warmer(0.2));
+        // Nothing of it was said back to the service.
+        assert_eq!(line.asked(), []);
+
+        // A change that is still to be sent is not undone either, by a
+        // report that includes everything this window has said so far.
+        app.config.macros.air = 0.4;
+        let ours = app.config.clone();
+        line.say(report(0.6, 1));
+        app.tick(&frame);
+        assert_eq!(app.config, ours);
+        assert_eq!(line.asked(), [set(&ours)]);
     }
 
     #[test]

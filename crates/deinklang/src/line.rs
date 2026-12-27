@@ -44,19 +44,22 @@ pub fn service_command(program: &Path, lifetime: Lifetime, config: Option<&Path>
     command
 }
 
-/// What starts the program that `program` names as a service, each time
-/// one is needed. It is asked for the name each time, because the file
-/// can have been replaced meanwhile.
+/// What starts the program that `program` names as a service for the
+/// window that `start` describes, each time one is needed. It is asked
+/// for the name each time, because the file can have been replaced
+/// meanwhile.
 ///
-/// `told` is the configuration file the user told the window to use:
-/// then the service keeps that one, under the name the window knows it
-/// by. Otherwise it keeps the one that is ordered each time, which is
-/// the file of the service before it, or no file in particular: then
-/// the service chooses.
+/// If the user told the window which configuration file to use, the
+/// service keeps that one, under the name the window knows it by.
+/// Otherwise it keeps the one that is ordered each time, which is the
+/// file of the service before it, or no file in particular: then the
+/// service chooses. The file a window has read without being told to
+/// is not passed on: the window takes the service as it finds it.
 pub fn starting(
     program: fn() -> PathBuf,
-    told: Option<PathBuf>,
+    start: &Start,
 ) -> impl Fn(&Order) -> Command + Send + 'static {
+    let told = start.told_file().map(Path::to_owned);
     move |order| {
         let ordered = order.config_file.as_deref().map(Path::new);
         let config = told.as_deref().or(ordered);
@@ -92,6 +95,15 @@ pub struct Start {
     pub wanted: Vec<String>,
 }
 
+impl Start {
+    /// The configuration file the user told the window to use, if any.
+    /// Only that one binds the service: a file the window found by
+    /// itself is where it looked first, and no more.
+    pub fn told_file(&self) -> Option<&Path> {
+        self.path.as_deref().filter(|_| self.told)
+    }
+}
+
 /// The line of a window. `place` is how the service of this user is
 /// reached, or why it cannot be: then the window does the processing
 /// itself, as it would without a service, and says so on `log`.
@@ -107,7 +119,7 @@ pub fn of_a_window<D: Dialer, A: Audio + 'static>(
 ) -> Box<dyn Link> {
     match place {
         Ok(dialer) => {
-            let file = start.path.filter(|_| start.told);
+            let file = start.told_file();
             let file = file.map(|path| path.display().to_string());
             let window = hello(Role::Window);
             let patience = Patience::default();
@@ -212,26 +224,71 @@ mod tests {
         // What a window starts it with: the program as it is called at
         // that moment, and the file the window was told to use, whatever
         // file the service before it kept.
-        let start = starting(|| "/bin/dk".into(), Some("/my/config.toml".into()));
+        let told = start(Language::En, true);
+        assert_eq!(told.told_file(), Some(Path::new("/somewhere/config.toml")));
+        let start_it = starting(|| "/bin/dk".into(), &told);
         let ordered = |lifetime, file: Option<&str>| Order {
             lifetime,
             config_file: file.map(str::to_owned),
         };
         for file in [None, Some("/their/podcast.toml")] {
-            let command = start(&ordered(Lifetime::Stays, file));
+            let command = start_it(&ordered(Lifetime::Stays, file));
             assert_eq!(command.get_program(), "/bin/dk");
             let arguments: Vec<_> = command.get_args().collect();
-            assert_eq!(arguments, ["service", "--config", "/my/config.toml"]);
+            assert_eq!(arguments, ["service", "--config", "/somewhere/config.toml"]);
         }
-        // A window that was told none: the file of the service before,
-        // and the service's own choice if there was none.
-        let start = starting(|| "/bin/dk".into(), None);
-        let command = start(&ordered(Lifetime::Stays, Some("/their/podcast.toml")));
+        // A window that was told none, and has read the usual file: the
+        // file of the service before, and the service's own choice if
+        // there was none. Not the file the window has read.
+        let found = start(Language::En, false);
+        assert_eq!(found.told_file(), None);
+        let start_it = starting(|| "/bin/dk".into(), &found);
+        let command = start_it(&ordered(Lifetime::Stays, Some("/their/podcast.toml")));
         let arguments: Vec<_> = command.get_args().collect();
         assert_eq!(arguments, ["service", "--config", "/their/podcast.toml"]);
-        let command = start(&ordered(Lifetime::WithWindows, None));
+        let command = start_it(&ordered(Lifetime::WithWindows, None));
         let arguments: Vec<_> = command.get_args().collect();
         assert_eq!(arguments, ["service", "--for-window"]);
+        // Nor is there a file to tell where the window has none.
+        let nowhere = Start {
+            path: None,
+            ..start(Language::En, true)
+        };
+        assert_eq!(nowhere.told_file(), None);
+    }
+
+    #[test]
+    fn only_a_window_that_was_told_a_file_insists_on_a_service_that_keeps_it() {
+        use crate::cli::testing::Serving;
+
+        // A service that keeps another file than the window has read.
+        let theirs = "/their/podcast.toml";
+        let host = Memory::new();
+        let texts = Texts::new(Language::En);
+        let state = AudioState::Running;
+        let _service =
+            Serving::start_with(&host, texts, Lifetime::Stays, Some(theirs.into()), state);
+        let settled = |link: &dyn Link| {
+            let give_up = Instant::now() + Duration::from_secs(30);
+            while link.line() == Line::Connecting {
+                assert!(Instant::now() < give_up, "the line never made up its mind");
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            link.line()
+        };
+        let audio = Scripted::new(AudioState::Running);
+
+        // Told nothing, the window takes the service as it finds it.
+        let found = start(Language::En, false);
+        let (link, said) = line_of(Ok(host.clone()), &audio, found);
+        assert_eq!(settled(link.as_ref()), Line::Up);
+        // Told a file, it says that this is not the service it wants.
+        let told = start(Language::En, true);
+        let (link, _) = line_of(Ok(host.clone()), &audio, told);
+        let other = Outage::OtherConfiguration(theirs.into());
+        assert_eq!(settled(link.as_ref()), Line::Down(other));
+        // Either way it opened no microphone itself.
+        assert!(audio.script().starts.is_empty() && said.is_empty());
     }
 
     #[test]

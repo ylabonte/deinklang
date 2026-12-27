@@ -32,7 +32,11 @@
 //! * **Streams of bytes** in both directions ([`Stream`]) whose two halves
 //!   can be used from two threads, where a write to a peer that does not
 //!   read fails after a while instead of waiting for ever, and where
-//!   hanging up wakes whoever waits on either half.
+//!   hanging up wakes whoever waits on either half. A stream that is not
+//!   taken apart can be told one line and closed without any waiting
+//!   ([`Stream::turn_away`]): a service says so to whoever it has no room
+//!   for. (Linux: a write that does not block. Windows: a write to the
+//!   pipe that is not waited for.)
 //! * **Being told to end.** [`Host::on_stop`] calls back when the system
 //!   or the user asks the process to end. (Linux: SIGTERM, SIGINT and
 //!   SIGHUP. Windows: the console's control events and the end of the
@@ -127,6 +131,23 @@ pub enum Dial {
 pub trait Stream: Send + 'static {
     /// Takes it apart for two threads.
     fn split(self) -> std::io::Result<Halves>;
+    /// Says `last_words` to the other end and hangs up, without reading
+    /// anything and without ever waiting: for a connection that nobody
+    /// has the room to attend to. A connection that was only just made
+    /// takes a line at once. What it does not take at once is not said:
+    /// the other end then finds the end of the stream, after no line or
+    /// half of one. What the other end has said meanwhile is not read,
+    /// and does not keep it from reading this.
+    ///
+    /// A stream that has no way of saying something without waiting
+    /// leaves this as it is, and goes without a word: whoever asks then
+    /// cannot tell a service that is full from one that has just gone,
+    /// and looks again.
+    fn turn_away(self, _last_words: &[u8])
+    where
+        Self: Sized,
+    {
+    }
 }
 
 /// The two directions of a [`Stream`]. Neither waits for the other.

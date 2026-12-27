@@ -365,6 +365,17 @@ messages! {
         de: "was zuletzt im Fenster eingestellt wurde, hat den Dienst \
              nicht erreicht und bleibt nicht erhalten",
     }
+    /// Shown in a window that has come to a service on another
+    /// configuration file than the one it was on, with something set in
+    /// it that the service before was not told any more. A click puts it
+    /// away.
+    LeftBehind => {
+        en: "What was set last in the window is not kept: the service \
+             that is running now keeps another configuration file",
+        de: "Was zuletzt im Fenster eingestellt wurde, bleibt nicht \
+             erhalten: Der Dienst, der jetzt läuft, nutzt eine andere \
+             Konfigurationsdatei",
+    }
     /// Said when the window opens and cannot use a service. `reason` is
     /// one of the reasons above.
     WithoutService { reason: &'a str } => {

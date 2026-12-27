@@ -1205,8 +1205,10 @@ fn what_makes_no_sense_with_the_service_is_said_before_anything_is_started() {
 mod service {
     use std::io::{BufRead, BufReader, Read, Write};
     use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
-    use std::os::unix::net::UnixStream;
+    use std::os::unix::net::{UnixListener, UnixStream};
     use std::process::{Child, Stdio};
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
     use std::sync::mpsc::{Receiver, channel};
     use std::time::{Duration, Instant};
 
@@ -1217,7 +1219,8 @@ mod service {
     use deinklang_service::link::{Line, Link};
     use deinklang_service::proto::{Event, Lifetime, Request, Role};
     use deinklang_service::wire::{
-        self, Closing, FromClient, FromService, Hello, PROGRAM, PROTOCOL, Violation,
+        self, Closing, FromClient, FromService, Hello, PROGRAM, PROTOCOL, Refusal, Refused,
+        Violation,
     };
 
     use super::*;
@@ -1745,6 +1748,128 @@ mod service {
         drop(deaf);
         succeeded(&place.run(&["quit"]));
         assert_eq!(service.ended().0, Some(0));
+    }
+
+    #[test]
+    fn a_service_whose_places_are_taken_says_so_and_is_ended_once_it_can_listen() {
+        let place = Place::new();
+        let service = place.start(&[]);
+        // As many clients as it takes: commands that look in, and stay.
+        let tool = FromClient::Hello(Hello {
+            role: Role::Tool,
+            ..hello()
+        });
+        let looking_in = || {
+            let mut client = place.raw();
+            client.write_all(&wire::encode_client(&tool)).unwrap();
+            let mut welcome = String::new();
+            BufReader::new(&client).read_line(&mut welcome).unwrap();
+            let welcome = wire::decode_service(welcome.trim_end().as_bytes());
+            assert!(matches!(welcome, Ok(FromService::Event(Event::Welcome(_)))));
+            client
+        };
+        let clients: Vec<UnixStream> = (0..16).map(|_| looking_in()).collect();
+        // And as many more as it listens to: connections that say
+        // nothing. It gives up on those after a while, and has no room
+        // for another client then either.
+        let silent: Vec<UnixStream> = (0..8).map(|_| place.raw()).collect();
+
+        // Whoever asks next is told that, and not that nothing runs.
+        assert_eq!(
+            failed(&place.run(&["status"])),
+            "the service takes no more connections\n"
+        );
+        assert_eq!(
+            failed(&place.run_in_german(&["status"])),
+            "der Dienst nimmt keine weitere Verbindung an\n"
+        );
+        // Once it has room to listen, it can be told to end. It has
+        // when it says what is wrong with something that is not the
+        // protocol: one that it turns away it does not listen to.
+        drop(silent);
+        eventually("room to be listened to", || {
+            let mut probe = place.raw();
+            // Whether it still takes it does not matter.
+            let _ = probe.write_all(b"not the protocol\n");
+            let mut said = String::new();
+            let _ = probe.read_to_string(&mut said);
+            said.contains("\"violation\"").then_some(())
+        });
+        let asked = place.run(&["quit"]);
+        succeeded(&asked);
+        assert_eq!(stdout(&asked), "The service has ended.\n");
+        let (code, printed, rest) = service.ended();
+        assert_eq!((code, printed.as_str()), (Some(0), ""));
+        assert_eq!(rest, ["The service ends: it was asked to."]);
+        place.assert_no_service();
+        drop(clients);
+    }
+
+    #[test]
+    fn quit_does_not_take_a_service_that_turns_it_away_for_one_that_has_ended() {
+        // A service whose places are all taken, also those of whoever
+        // has not said hello yet, tells everybody who comes that there
+        // is no room and hangs up. No client can hold such a place for
+        // longer than `quit` goes on trying, so something stands in for
+        // that service here which does the same for as long as it is
+        // asked: with those words, and, as something else in its place
+        // might, without any.
+        for with_a_word in [true, false] {
+            let place = Place::new();
+            std::fs::DirBuilder::new()
+                .mode(0o700)
+                .create(place.runtime.join("deinklang"))
+                .unwrap();
+            let listener = UnixListener::bind(place.file("service.sock")).unwrap();
+            let full = wire::encode_service(&FromService::Refused(Refused {
+                reason: Refusal::Full,
+                protocol: PROTOCOL,
+                program: PROGRAM.into(),
+                process: std::process::id(),
+                lifetime: Lifetime::Stays,
+            }));
+            let turned_away = Arc::new(AtomicUsize::new(0));
+            let over = Arc::new(AtomicBool::new(false));
+            let standing_in = {
+                let (turned_away, over) = (turned_away.clone(), over.clone());
+                std::thread::spawn(move || {
+                    for stream in listener.incoming() {
+                        if over.load(Ordering::SeqCst) {
+                            break;
+                        }
+                        // Whether it still takes it does not matter. It
+                        // is closed with whatever it said unread.
+                        if let (Ok(mut stream), true) = (stream, with_a_word) {
+                            let _ = stream.write_all(&full);
+                        }
+                        turned_away.fetch_add(1, Ordering::SeqCst);
+                    }
+                })
+            };
+
+            // It tries for as long as a service is given to end, and
+            // then says what is the case: the service is there.
+            let asked = if with_a_word {
+                failed(&place.run(&["quit"]))
+            } else {
+                failed(&place.run_in_german(&["quit"]))
+            };
+            let said = if with_a_word {
+                "the service takes no more connections\n"
+            } else {
+                "der Dienst nimmt keine weitere Verbindung an\n"
+            };
+            assert_eq!(asked, said);
+            assert!(turned_away.load(Ordering::SeqCst) > 1);
+            if with_a_word {
+                // A command that looks in is told the same, at once.
+                assert_eq!(failed(&place.run(&["status"])), said);
+            }
+
+            over.store(true, Ordering::SeqCst);
+            drop(UnixStream::connect(place.file("service.sock")).unwrap());
+            standing_in.join().unwrap();
+        }
     }
 
     #[test]

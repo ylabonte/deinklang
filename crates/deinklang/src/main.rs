@@ -164,8 +164,7 @@ fn window(start: line::Start, input: Option<String>) -> Result<(), String> {
     let place = Native::for_this_user().and_then(|host| host.dialer());
     // The file the window has read, by the name a service would give it.
     let read = start.path.as_ref().map(|path| path.display().to_string());
-    let told = start.path.clone().filter(|_| start.told);
-    let launcher = NativeLauncher::new(line::starting(this_program, told));
+    let launcher = NativeLauncher::new(line::starting(this_program, &start));
     let launcher = Box::new(launcher);
     // What the line has to say goes where complaints go.
     let line = line::maker(place, launcher, System::new, start, std::io::stderr());

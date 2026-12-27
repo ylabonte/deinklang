@@ -87,11 +87,22 @@ pub struct ServiceInfo {
     /// comparing; nothing if it keeps it nowhere.
     pub config_file: Option<String>,
     /// Whether nobody has changed anything since it started: what it has
-    /// is what was in its file. A window that comes back to such a
-    /// service knows more than the service does, if the file is the one
-    /// its own settings are from ([`Self::keeps`]): then the service is
-    /// the successor of the one the window was on, and was not there
-    /// for what that one was told last.
+    /// is what was in its file when it read it.
+    ///
+    /// That alone does not say who knows more, such a service or a
+    /// window that comes to it from another. The service does, as a
+    /// rule: the one before it wrote what it was told when it ended, and
+    /// the file may have been changed since. A window knows more only
+    /// if all of this holds: the file is the one the window's settings
+    /// are from ([`Self::keeps`]); and what the service before was told
+    /// may never have reached that file, because it went without a word
+    /// and the window's line took up with this one by itself, at once
+    /// ([`crate::link::Link::follows_a_crash`]), or because it said that
+    /// it could not write the file, or kept none. Then the window hands
+    /// such a service everything it shows. In every other case it takes
+    /// what the service has, and adds at the most what was set in it
+    /// that no service was told; to a service on another file it hands
+    /// nothing at all.
     pub untouched: bool,
 }
 

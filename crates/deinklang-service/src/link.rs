@@ -18,9 +18,20 @@ pub trait Link {
     /// Tells the service what time it is: seconds on a steady clock. Call
     /// once per frame.
     fn advance(&mut self, now: f64);
-    /// What the service has reported, oldest first. After the line has
-    /// come up, the first is always [`Event::Welcome`].
+    /// What the service has reported, oldest first. Of a line that has
+    /// come up, the first is always [`Event::Welcome`]; what the line
+    /// before it had still reported comes before that.
     fn next_event(&mut self) -> Option<Event>;
+    /// Whether the line whose welcome was handed out last came up by
+    /// itself, at once, in place of one whose service had gone without a
+    /// word: then the window may know what that service was told and
+    /// had not written yet (see [`ServiceInfo::untouched`]). Not so for
+    /// a line that has one service for as long as it is there.
+    ///
+    /// [`ServiceInfo::untouched`]: crate::proto::ServiceInfo::untouched
+    fn follows_a_crash(&self) -> bool {
+        false
+    }
     /// The window is going away and will ask nothing more. What it has
     /// asked so far is handed over before this returns.
     fn close(&mut self);
@@ -201,9 +212,10 @@ mod tests {
         audio.script().state = AudioState::Connecting;
         link.advance(1.0);
         assert_eq!(events(&mut link).len(), 1);
-        // There is nothing to try again.
+        // There is nothing to try again, and nothing it could follow.
         link.retry();
         assert_eq!(link.line(), Line::Up);
+        assert!(!link.follows_a_crash());
     }
 
     #[test]

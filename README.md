@@ -337,7 +337,10 @@ session, whatever windows come and go meanwhile. It uses the settings
 made in a window, and a window changes them while it runs. `deinklang
 status` says whether a service is running, its process, how many windows
 are connected, whether it has sound, and what ends it. It ends with 0 if
-one is running and with 3 if none is.
+one is running and with 3 if none is. `deinklang quit` returns when the
+service has ended, or says that none was running. If the service is
+still there, it says why and ends with 1, so that `deinklang quit &&
+...` in a script does not go on next to a service that runs.
 
 ```
 deinklang                     open the window
@@ -370,13 +373,29 @@ again. Where there is no place for a service (no `XDG_RUNTIME_DIR`, or an
 operating system other than Linux), the window does the processing
 itself and says so on its error output.
 
+A window that comes to another service than the one it was on shows what
+that service has: a service knows best what is in its file. The window
+hands over everything it shows only where nothing newer can be there.
+That is the service it has just started in place of one that ended
+unexpectedly, and one that follows a service which had said that it
+could not save, or which kept no file. After a service was ended in
+order (`deinklang quit`, a signal, its last window closed), the file
+holds everything it was told, and may have been changed since, by hand
+or from another window. The same goes whenever you press "Reconnect",
+however the service before had ended: any amount of time can have
+passed. In all these cases the window shows what the service has read
+from the file.
+
 While a window has no connection to the service, because it is still
-looking for one or says why there is none, its controls cannot be used:
-nobody would take what is set with them, and nobody would keep it. So
-nothing that was set in a window is lost without a word. A window that is
-closed hands the service what was set last before it goes. Should the
-service have gone in that very moment, the window says on its error
-output that the last change was not kept.
+looking for one or says why there is none, its controls cannot be used,
+and a list that was open is closed: nobody would take what is set with
+them, and nobody would keep it. So nothing that was set in a window is
+lost without a word. A window that is closed hands the service what was
+set last before it goes. Should the service have gone in that very
+moment, the window says on its error output that the last change was not
+kept. If the window stays open, that last change goes to the next
+service it connects to, provided that one keeps the same file. If it
+keeps another, the change is dropped, and the window says so.
 
 Settings are stored in `~/.config/deinklang/config.toml`, by whoever does
 the processing: the service, or a window that does it itself. A window
@@ -385,8 +404,8 @@ another file; a window that is given one wants a service that keeps that
 file, and says so if the one that is running keeps another. A window
 that is given none takes the service as it finds it, whichever file that
 keeps, and shows what is in it. It never hands the settings of one file
-to a service that keeps another. `--input ID` on a window switches the
-service to that microphone.
+to a service that keeps another, not even one control. `--input ID` on a
+window switches the service to that microphone.
 
 The language is one of the settings: `language = "system"` follows the
 system (on Linux the variables `LANGUAGE`, `LC_ALL`, `LC_MESSAGES` and
@@ -631,7 +650,8 @@ The service and its protocol are tested without a sound system: on
 connections in memory, with an audio side that plays a script. So is the
 window on a line to such a service: connecting, a service that dies and
 is replaced, a service of another version, a service that keeps another
-configuration file. What Linux adds is tested on
+configuration file, and whose settings count after each way a service
+can end. What Linux adds is tested on
 sockets in a temporary directory, their permissions included, and
 `crates/deinklang/tests/command_line.rs` runs `service`, `status` and
 `quit` as the programs they are, with a runtime directory of their own
@@ -744,6 +764,16 @@ weekly run, which is why they wait less.
   the class `RR` or `FF` when it worked.
 * There is one service per user, and one program at a time has the
   virtual microphone: `headless` cannot run next to a service or a window.
+* A service takes sixteen clients at a time, windows and commands that
+  look in, and attends to eight connections more that have not said
+  hello or were refused. Whoever comes beyond that is told that it takes
+  no more connections: `deinklang status` and a window say so at once, and
+  `deinklang quit` after trying for five seconds, with the service still
+  running. A signal ends it all the same.
+* A window that you ask to reconnect after its service ended
+  unexpectedly twice in a row shows what the next service has read from
+  the file. What the last service had been told in its last second or so
+  may not have been written, and is then not in it.
 * Told to end (`deinklang quit`, Ctrl+C, the signals TERM and HUP), the
   service tells its windows, writes the settings that are not on disk
   yet, lets go of the microphone, and only then ends. A second Ctrl+C,

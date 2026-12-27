@@ -228,7 +228,6 @@ pub fn usable_input(input: &str) -> Result<(), Fault> {
     }
 }
 
-/// What the TOML side said about a text or a value that it would not take.
 /// Makes of `target` what the change from `before` to `after` makes of
 /// `before`, key by key: what is the same in both is left as `target`
 /// has it.
@@ -253,6 +252,7 @@ fn carry(target: &mut toml::Value, before: &toml::Value, after: &toml::Value) {
     }
 }
 
+/// What the TOML side said about a text or a value that it would not take.
 fn not_toml(said: impl std::fmt::Display) -> Fault {
     Fault::Toml(said.to_string())
 }

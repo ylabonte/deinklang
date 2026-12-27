@@ -211,6 +211,17 @@ impl Stream for SocketStream {
             }),
         })
     }
+
+    fn turn_away(self, last_words: &[u8]) {
+        // A socket that was only just made has room for a line. If this
+        // one has not, or cannot be told not to wait, it goes without.
+        if self.stream.set_nonblocking(true).is_ok() {
+            let _ = (&self.stream).write(last_words);
+        }
+        // Closed by letting go of it. What the other end wrote and nobody
+        // here read does not cost it this line: the system hands it what
+        // was written to it first, and only then says that nobody is there.
+    }
 }
 
 pub struct SocketListener {
@@ -864,6 +875,54 @@ mod tests {
             );
         };
         assert_eq!(stalled.kind(), ErrorKind::WouldBlock);
+    }
+
+    #[test]
+    fn a_connection_that_is_turned_away_is_told_why_and_never_waited_for() {
+        let place = Place::new();
+        let host = place.host();
+        let claim = host.claim().unwrap();
+        let listener = host.listen(&claim).unwrap();
+        // It has said something that nobody reads, and goes on saying
+        // so after it was let go of.
+        let mut client = host.dialer().unwrap().dial().unwrap().split().unwrap();
+        client.writer.write_all(b"hello\n").unwrap();
+        listener.accept().unwrap().turn_away(b"no room\n");
+        let _ = client.writer.write_all(b"quit\n");
+        let mut heard = [0; 16];
+        let count = client.reader.read(&mut heard).unwrap();
+        assert_eq!(&heard[..count], b"no room\n");
+        // After that there is nothing, or the news that nobody is there.
+        assert_eq!(client.reader.read(&mut heard).unwrap_or(0), 0);
+
+        // One that takes no more is not waited for: of something far
+        // longer than its socket has room for, the rest is left unsaid.
+        // Were it waited for, this would never come back.
+        let client = host.dialer().unwrap().dial().unwrap();
+        let service = listener.accept().unwrap();
+        let endless = vec![b'x'; 16 * 1024 * 1024];
+        let turning_away = std::thread::spawn(move || service.turn_away(&endless));
+        ended(turning_away);
+        drop(client);
+    }
+
+    #[test]
+    fn closing_the_listener_never_waits_however_often_it_is_asked_for() {
+        let place = Place::new();
+        let host = place.host();
+        let claim = host.claim().unwrap();
+        let listener = host.listen(&claim).unwrap();
+        let close = listener.closer();
+        // Nobody accepts, so nobody takes what the closer writes: more
+        // of it than any line holds. A closer that waited for room would
+        // never come back.
+        let closing = std::thread::spawn(move || {
+            for _ in 0..100_000 {
+                close();
+            }
+        });
+        ended(closing);
+        assert_eq!(listener.accept().err(), Some(Closed));
     }
 
     #[test]

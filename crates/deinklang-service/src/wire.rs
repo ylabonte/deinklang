@@ -26,7 +26,11 @@
 //! Across all numbers these stay as they are, so that any client can tell
 //! what it is talking to and can end it: the framing; `hello` with
 //! `protocol`; `welcome` and `refused` with `protocol`, `program` and
-//! `process`; `quit` after any `hello`; and `closing`.
+//! `process`; `quit` after any `hello`; and `closing`. A `hello` is
+//! always answered before the line is closed, whatever its sender says
+//! after it. And a line that ends without a `closing` says nothing about
+//! the service: it turns away whoever it has no room for, with `refused`
+//! and the reason `full`, and goes on.
 //!
 //! The types of the engine and the chain get no knowledge of this: the
 //! shapes on the line are private structs here, so that what the line
@@ -60,6 +64,15 @@ use crate::wizard::Phase;
 /// as a whole, so a window that does not know the key would put it back
 /// to its default with its next change, and a service that does not know
 /// it would not keep it.
+///
+/// Left for the first time this number is raised: `refused` does not
+/// say which configuration file the service keeps. So a window that
+/// replaces a service of an older protocol starts its own to go on as
+/// long as that one did ([`Refused::lifetime`]), but on the usual file,
+/// whatever file the old one kept. No settings are mixed by that, and
+/// while this is the first number there is no older service to replace.
+/// The field is to be added together with the next change that needs a
+/// new number, as one that may be missing.
 pub const PROTOCOL: u32 = 1;
 /// The longest line, in bytes, the line feed included.
 pub const MAX_LINE: usize = 65_536;
@@ -106,7 +119,9 @@ pub struct Refused {
 pub enum Refusal {
     /// The client speaks another protocol. It may still say `quit`.
     Protocol,
-    /// There are as many clients as the service takes.
+    /// There are as many clients as the service takes. It may still say
+    /// `quit`, unless the line is closed right after this: then there
+    /// was no room to listen to it either.
     Full,
     /// The first line was not a `hello`.
     HelloFirst,

@@ -11,6 +11,7 @@
 //! Like the service's loop, nothing here knows what a connection is made
 //! of ([`crate::host`]).
 
+use std::collections::VecDeque;
 use std::io::Write;
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, SyncSender, channel, sync_channel};
@@ -41,7 +42,8 @@ pub struct Patience {
     pub launches: u32,
     /// For what was asked last to be handed over when the line is closed.
     pub farewell: Duration,
-    /// For a service that was asked to end to be gone.
+    /// For a service that was asked to end to be gone; and for a line
+    /// to get through to one that turns away whoever asks it to end.
     pub quit: Duration,
     /// How long a service that is watched may say nothing before it is
     /// taken for stuck. The displays are reported thirty times a second.
@@ -420,34 +422,72 @@ pub enum Quit {
 
 /// Asks the service to end, whatever version it is, and waits until it
 /// has.
+///
+/// That it has ended is said for two reasons and no other: it said that
+/// it ends and then hung up, or nobody answers any more where it
+/// listened. A line that ends without such a word proves nothing. A
+/// service that has no room left turns a connection away like that, and
+/// goes on. So it is asked again, for as long as a service is given to
+/// end ([`Patience::quit`]); if no line got through to it by then, it
+/// takes no more connections ([`Outage::Full`]), and is still there.
 pub fn quit<D: Dialer>(dialer: &D, hello: &Hello, patience: &Patience) -> Result<Quit, Outage> {
-    quit_on(dialer.dial().map(Stream::split), hello, patience)
+    let dial = || dialer.dial().map(Stream::split);
+    quit_on(&dial, hello, patience)
 }
 
-fn quit_on(dialled: Dialled, hello: &Hello, patience: &Patience) -> Result<Quit, Outage> {
-    let halves = match dialled {
-        Ok(halves) => halves,
-        Err(Dial::Nobody) => return Ok(Quit::Nobody),
-        Err(Dial::Stranger) => return Err(Outage::Stranger),
-        Err(Dial::Fault(fault)) => return Err(Outage::Fault(fault)),
-    };
-    let connection = Connection::open(halves, &nobody())?;
-    connection.say(FromClient::Hello(hello.clone()));
-    match connection.first(Instant::now() + patience.welcome) {
-        // Whether it takes this client or not: it takes this request.
-        First::Welcome(_) => connection.say(FromClient::Request(Request::Quit)),
-        First::Refused(refused) if matches!(refused.reason, Refusal::Protocol | Refusal::Full) => {
-            connection.say(FromClient::Request(Request::Quit))
+fn quit_on(dial: &dyn Fn() -> Dialled, hello: &Hello, patience: &Patience) -> Result<Quit, Outage> {
+    let give_up = Instant::now() + patience.quit;
+    let mut met = false;
+    loop {
+        let halves = match dial() {
+            Ok(halves) => halves,
+            // There was none, or the one there was is gone.
+            Err(Dial::Nobody) if met => return Ok(Quit::Ended),
+            Err(Dial::Nobody) => return Ok(Quit::Nobody),
+            Err(Dial::Stranger) => return Err(Outage::Stranger),
+            Err(Dial::Fault(fault)) => return Err(Outage::Fault(fault)),
+        };
+        met = true;
+        let connection = Connection::open(halves, &nobody())?;
+        connection.say(FromClient::Hello(hello.clone()));
+        let to_be_asked = match connection.first(Instant::now() + patience.welcome) {
+            // Whether it takes this client or not: it takes this request.
+            First::Welcome(_) => true,
+            First::Refused(refused) => match refused.reason {
+                Refusal::Protocol | Refusal::Full => true,
+                Refusal::HelloFirst | Refusal::Late | Refusal::Unknown => {
+                    return Err(Outage::Dropped);
+                }
+            },
+            // It is ending already, or has hung up without a word.
+            First::Closing(Closing::Asked | Closing::Signal | Closing::Unused) | First::Ended => {
+                false
+            }
+            First::Closing(Closing::Violation(_) | Closing::Unknown) | First::Other => {
+                return Err(Outage::Dropped);
+            }
+            First::Nothing => return Err(Outage::Silent),
+        };
+        if to_be_asked {
+            connection.say(FromClient::Request(Request::Quit));
         }
-        // It is ending already.
-        First::Ended | First::Closing(Closing::Asked | Closing::Signal | Closing::Unused) => true,
-        First::Refused(_) | First::Closing(_) | First::Other => return Err(Outage::Dropped),
-        First::Nothing => return Err(Outage::Silent),
-    };
-    if connection.wait_for_the_end(Instant::now() + patience.quit) {
-        Ok(Quit::Ended)
-    } else {
-        Err(Outage::NotEnded)
+        if !connection.wait_for_the_end(Instant::now() + patience.quit) {
+            return Err(Outage::NotEnded);
+        }
+        match connection.closing() {
+            // A service hangs up on its clients when everything else is
+            // done: the end of a line on which it said that it ends is
+            // the end of the service.
+            Some(Closing::Asked | Closing::Signal | Closing::Unused) => return Ok(Quit::Ended),
+            Some(Closing::Violation(_) | Closing::Unknown) => return Err(Outage::Dropped),
+            // Turned away for want of room, with or without being told
+            // so; or it went without a word. What is there now?
+            None => {}
+        }
+        if Instant::now() >= give_up {
+            return Err(Outage::Full);
+        }
+        std::thread::sleep(patience.again);
     }
 }
 
@@ -463,8 +503,14 @@ struct State {
     line: Line,
     connection: Option<Connection>,
     /// The welcome of a connection that has just come up, until it is
-    /// handed out as its first report.
-    welcome: Option<Box<Welcome>>,
+    /// handed out as its first report; and whether that connection took
+    /// the place, unasked, of one whose service went without a word.
+    welcome: Option<(Box<Welcome>, bool)>,
+    /// What a connection that has ended had still reported, for a window
+    /// that has taken its welcome: handed out before anything of the
+    /// next. Whether the service could write the settings at its end is
+    /// among it.
+    last_words: VecDeque<Event>,
     command: Option<Command>,
     /// Whether the displays are being reported, which makes silence mean
     /// something.
@@ -534,10 +580,13 @@ impl<D: Dialer> Supervisor<D> {
         };
         let mut replace = false;
         // When a service was last started in place of one that had gone
-        // without a word.
+        // without a word, and whether the try that comes next is such a
+        // one: made unasked, and at once.
         let mut restarted: Option<Instant> = None;
+        let mut after_a_crash = false;
         while !shared.closed() {
-            let outage = match self.connect(&order, replace, &notify) {
+            let follows_a_crash = std::mem::take(&mut after_a_crash);
+            let outage = match self.connect(&order, replace, follows_a_crash, &notify) {
                 Err(outage) => outage,
                 Ok(theirs) => {
                     // The next one goes on the way this one does, and
@@ -565,6 +614,7 @@ impl<D: Dialer> Supervisor<D> {
                                 restarted.is_some_and(|at| at.elapsed() < self.patience.steady);
                             if !again {
                                 restarted = Some(Instant::now());
+                                after_a_crash = true;
                                 shared.set_line(Line::Connecting);
                                 continue;
                             }
@@ -599,8 +649,15 @@ impl<D: Dialer> Supervisor<D> {
 
     /// Brings the line up, starting a service as `order` says if there is
     /// none, and says what one in the place of the service it found would
-    /// have to be started as.
-    fn connect(&self, order: &Order, replace: bool, notify: &Notify) -> Result<Order, Outage> {
+    /// have to be started as. `follows_a_crash` is passed on with the
+    /// welcome ([`Link::follows_a_crash`]).
+    fn connect(
+        &self,
+        order: &Order,
+        replace: bool,
+        follows_a_crash: bool,
+        notify: &Notify,
+    ) -> Result<Order, Outage> {
         if replace {
             quit(&self.dialer, &self.hello, &self.patience)?;
         }
@@ -629,7 +686,7 @@ impl<D: Dialer> Supervisor<D> {
         // A window that went meanwhile gets no line.
         if state.command != Some(Command::Close) {
             state.connection = Some(connection);
-            state.welcome = Some(Box::new(welcome));
+            state.welcome = Some((Box::new(welcome), follows_a_crash));
             state.watching = false;
             state.line = Line::Up;
         }
@@ -643,18 +700,30 @@ impl<D: Dialer> Supervisor<D> {
         let shared = &self.shared;
         let mut state = locked(&shared.state);
         loop {
-            let Some(connection) = &state.connection else {
+            let State {
+                connection,
+                welcome,
+                last_words,
+                watching,
+                ..
+            } = &mut *state;
+            let Some(connection) = connection else {
                 return Up::Closed;
             };
-            // With the connection goes a welcome that nobody has taken
-            // yet: it is of a line that is no more.
             if connection.ended() {
                 let closing = connection.closing();
+                // With the connection goes a welcome that nobody has
+                // taken yet, and what came after it: it is of a line
+                // that is no more. What a line said last whose welcome
+                // was taken is the window's to hear.
+                if welcome.is_none() {
+                    last_words.extend(std::iter::from_fn(|| connection.next_event()));
+                }
                 state.connection = None;
                 state.welcome = None;
                 return Up::Ended(closing);
             }
-            if state.watching && connection.silent_for() >= self.patience.silence {
+            if *watching && connection.silent_for() >= self.patience.silence {
                 state.connection = None;
                 state.welcome = None;
                 return Up::Silent;
@@ -670,6 +739,8 @@ impl<D: Dialer> Supervisor<D> {
 pub struct Remote {
     shared: Arc<Shared>,
     patience: Patience,
+    /// What came with the welcome that was handed out last.
+    follows_a_crash: bool,
 }
 
 impl Remote {
@@ -691,6 +762,7 @@ impl Remote {
                 line: Line::Connecting,
                 connection: None,
                 welcome: None,
+                last_words: VecDeque::new(),
                 command: None,
                 watching: false,
             }),
@@ -709,7 +781,11 @@ impl Remote {
         if let Err(error) = builder.spawn(move || supervisor.run()) {
             shared.set_line(Line::Down(system_fault(error)));
         }
-        Self { shared, patience }
+        Self {
+            shared,
+            patience,
+            follows_a_crash: false,
+        }
     }
 }
 
@@ -744,10 +820,20 @@ impl Link for Remote {
 
     fn next_event(&mut self) -> Option<Event> {
         let mut state = locked(&self.shared.state);
+        if let Some(last) = state.last_words.pop_front() {
+            return Some(last);
+        }
         match state.welcome.take() {
-            Some(welcome) => Some(Event::Welcome(welcome)),
+            Some((welcome, follows_a_crash)) => {
+                self.follows_a_crash = follows_a_crash;
+                Some(Event::Welcome(welcome))
+            }
             None => state.connection.as_ref()?.next_event(),
         }
+    }
+
+    fn follows_a_crash(&self) -> bool {
+        self.follows_a_crash
     }
 
     fn close(&mut self) {
@@ -789,6 +875,7 @@ mod tests {
     use super::*;
     use crate::config::Config;
     use crate::host::memory::{self, Memory};
+    use crate::host::{Host, Listener};
     use crate::proto::{AudioState, Role, Status};
     use crate::server::testing::{PATIENCE, Raw, Service, Setup, eventually, impostor, welcome_in};
     use crate::server::{Ended, Limits};
@@ -1175,6 +1262,9 @@ mod tests {
         let order = its_own();
         let outcome = establish(&unusable, None, &window, &order, &brief(), &nobody());
         assert_eq!(outcome.err(), Some(refused("no second handle")));
+        // Nor can it be told anything without waiting: a stream that
+        // does not say how goes without a word.
+        Whole.turn_away(b"no room\n");
         assert_eq!(
             quit(&unusable, &window, &brief()),
             Err(refused("no second handle"))
@@ -1369,7 +1459,10 @@ mod tests {
         // The first is one that was started to stay.
         let first = Service::start(&host);
         let mut link = remote(&host, Some(launching(&host, &started)));
+        assert!(!link.follows_a_crash());
         assert_eq!(welcomed(&mut link).service.lifetime, Lifetime::Stays);
+        // The first line of a window follows nothing.
+        assert!(!link.follows_a_crash());
         link.send(Request::SetBypass(true));
         heard(&mut link, &status(true));
 
@@ -1381,8 +1474,10 @@ mod tests {
         // Started the way the one before was: it stays.
         assert_eq!(*locked(&started.asked), [Order::lasting(Lifetime::Stays)]);
         assert_eq!(welcome.service.lifetime, Lifetime::Stays);
-        // It knows nothing of what the first one was told.
+        // It knows nothing of what the first one was told, and the line
+        // says how it came to be: the window may know more than it.
         assert!(welcome.service.untouched && !welcome.status.bypass);
+        assert!(link.follows_a_crash());
         assert_eq!(link.line(), Line::Up);
         drop(first);
 
@@ -1393,9 +1488,13 @@ mod tests {
         assert_eq!(started.count(), 1);
         assert_eq!(link.next_event(), None);
 
-        // Asked to, the line tries again.
+        // Asked to, the line tries again. What comes of that is a line
+        // the user asked for, whenever that was: not one that took the
+        // place of another by itself.
+        assert!(link.follows_a_crash());
         link.retry();
         welcomed(&mut link);
+        assert!(!link.follows_a_crash());
         assert_eq!(started.count(), 2);
     }
 
@@ -1455,6 +1554,62 @@ mod tests {
         assert_ne!(link.line(), Line::Down(Outage::Ended));
         welcomed(&mut link);
         assert_eq!(started.count(), 2);
+        // It ended in order, and the next one was asked for.
+        assert!(!link.follows_a_crash());
+    }
+
+    #[test]
+    fn what_a_service_said_last_is_heard_after_its_line_has_ended() {
+        let saving_failed = || {
+            let error = crate::config::Error {
+                path: "/somewhere/config.toml".into(),
+                fault: crate::config::Fault::System("No space left on device".into()),
+            };
+            Event::Notice(Some(crate::proto::Notice::NotSaved(error)))
+        };
+        let host = Memory::new();
+        let (taken, welcome_taken) = channel::<()>();
+        let last_words = saving_failed();
+        let leaving = impostor(&host, move |client| {
+            let _ = client.heard();
+            let welcome = Service::welcome_of_a_test();
+            client.answer(&FromService::Event(Event::Welcome(Box::new(welcome))));
+            let _ = welcome_taken.recv();
+            // At its end it could not write what it had been told.
+            client.answer(&FromService::Event(last_words));
+            client.answer(&FromService::Closing(Closing::Asked));
+        });
+        let mut link = remote(&host, None);
+        welcomed(&mut link);
+        drop(taken);
+        leaving.join().unwrap();
+        // Nobody looked while the line went down. What it said last is
+        // there all the same, once, when somebody does.
+        assert_eq!(down(&link), Outage::Ended);
+        assert_eq!(link.next_event(), Some(saving_failed()));
+        assert_eq!(link.next_event(), None);
+
+        // It comes before the welcome of the line that is next.
+        let last_words = saving_failed();
+        let (taken, welcome_taken) = channel::<()>();
+        let leaving = impostor(&host, move |client| {
+            let _ = client.heard();
+            let welcome = Service::welcome_of_a_test();
+            client.answer(&FromService::Event(Event::Welcome(Box::new(welcome))));
+            let _ = welcome_taken.recv();
+            client.answer(&FromService::Event(last_words));
+            client.answer(&FromService::Closing(Closing::Signal));
+        });
+        link.retry();
+        welcomed(&mut link);
+        drop(taken);
+        leaving.join().unwrap();
+        assert_eq!(down(&link), Outage::Ended);
+        let _next = Service::start(&host);
+        link.retry();
+        eventually("the next line", || (link.line() == Line::Up).then_some(()));
+        assert_eq!(link.next_event(), Some(saving_failed()));
+        assert!(matches!(link.next_event(), Some(Event::Welcome(_))));
     }
 
     #[test]
@@ -1464,6 +1619,7 @@ mod tests {
             let _ = client.heard();
             let welcome = Service::welcome_of_a_test();
             client.answer(&FromService::Event(Event::Welcome(Box::new(welcome))));
+            client.answer(&FromService::Event(status(true)));
             client.answer(&FromService::Closing(Closing::Violation(
                 Violation::Unusable,
             )));
@@ -1473,7 +1629,8 @@ mod tests {
         assert_eq!(down(&link), Outage::Dropped);
         service.join().unwrap();
         assert_eq!(started.count(), 0);
-        // The welcome of a line that is gone is not handed out.
+        // The welcome of a line that is gone is not handed out, and
+        // neither is what came after it: nobody knows what it is about.
         assert_eq!(link.next_event(), None);
     }
 
@@ -1681,7 +1838,8 @@ mod tests {
         assert_eq!(service.ended().0, Ended::Asked);
 
         // One that has no room for another client takes this all the
-        // same, and so does one of another version.
+        // same, as long as it has room to listen; and so does one of
+        // another version.
         let limits = Limits {
             clients: 0,
             ..Limits::default()
@@ -1702,7 +1860,9 @@ mod tests {
         assert_eq!(quit(&host, &newer, &patient()), Ok(Quit::Ended));
         assert_eq!(service.ended().0, Ended::Asked);
 
-        // One that is just ending anyway has ended when this returns.
+        // One that is just ending anyway has ended when this returns:
+        // it says so and hangs up, or it leaves without a word and
+        // nobody answers in its place any more.
         for last_words in [Some(Closing::Signal), None] {
             let leaving = impostor(&host, move |client| {
                 let _ = client.heard();
@@ -1713,6 +1873,17 @@ mod tests {
             assert_eq!(quit(&host, &tool, &patient()), Ok(Quit::Ended));
             leaving.join().unwrap();
         }
+        // One that answers the request with something that is no line
+        // of the protocol has not said that it ends.
+        let odd = impostor(&host, |client| {
+            let _ = client.heard();
+            let welcome = Service::welcome_of_a_test();
+            client.answer(&FromService::Event(Event::Welcome(Box::new(welcome))));
+            assert_eq!(client.heard(), FromClient::Request(Request::Quit));
+            client.say("what?");
+        });
+        assert_eq!(quit(&host, &tool, &patient()), Err(Outage::Dropped));
+        odd.join().unwrap();
         // What cannot be talked to cannot be asked.
         let answers: [(Option<FromService>, Outage); 3] = [
             (None, Outage::Silent),
@@ -1739,6 +1910,68 @@ mod tests {
             assert_eq!(quit(&host, &tool, &patience), Err(outage));
             odd.join().unwrap();
         }
+    }
+
+    #[test]
+    fn a_service_whose_places_are_all_taken_is_said_to_be_full_and_not_to_have_ended() {
+        let host = Memory::new();
+        let tool = hello(Role::Tool);
+        // Room for one client and for one more that has not said hello
+        // yet, neither of whom is given up on while this test runs.
+        let limits = Limits {
+            clients: 1,
+            waiting: 1,
+            hello: PATIENCE * 100,
+            refused: PATIENCE * 100,
+            ..Limits::default()
+        };
+        let setup = Setup {
+            limits,
+            ..Setup::default()
+        };
+        let service = Service::start_with(&host, setup).unwrap();
+        let (mut client, _) = Raw::welcomed(&host, Role::Window);
+        let idle = Raw::dial(&host);
+
+        // Whoever comes now is turned away, and told why: a command
+        // that looks in, a window, and one that wants it to end. Every
+        // try of that one ends the same way, however long the answer
+        // takes, so it is not given long to go on trying.
+        let impatient = Patience {
+            quit: Duration::from_millis(400),
+            ..patient()
+        };
+        assert_eq!(connect(&host, Role::Tool).err(), Some(Outage::Full));
+        let window = remote(&host, None);
+        assert_eq!(down(&window), Outage::Full);
+        assert_eq!(quit(&host, &tool, &impatient), Err(Outage::Full));
+        // It has not ended, and goes on for the client it has.
+        assert!(!service.has_ended() && host.claimed());
+        client.ask(Request::SetBypass(true));
+        assert_eq!(client.hear(), FromService::Event(status(true)));
+
+        // Once there is room to listen to it, asking again gets through:
+        // as soon as the service has noticed, which is waited for.
+        drop(idle);
+        assert_eq!(quit(&host, &tool, &patient()), Ok(Quit::Ended));
+        assert_eq!(client.rest(), [FromService::Closing(Closing::Asked)]);
+        assert_eq!(service.ended().0, Ended::Asked);
+
+        // Something that hangs up on everybody without a word, and
+        // stays: whatever is wrong with it, it has not ended.
+        let claim = host.claim().unwrap();
+        let listener = host.listen(&claim).unwrap();
+        let close = listener.closer();
+        let rude = std::thread::spawn(move || {
+            while let Ok(stream) = listener.accept() {
+                drop(stream);
+            }
+            drop(claim);
+        });
+        assert_eq!(quit(&host, &tool, &impatient), Err(Outage::Full));
+        assert!(host.claimed());
+        close();
+        rude.join().unwrap();
     }
 
     #[test]

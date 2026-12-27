@@ -136,6 +136,17 @@ impl Stream for MemoryStream {
             }),
         })
     }
+
+    fn turn_away(self, last_words: &[u8]) {
+        let mut state = locked(&self.outgoing.state);
+        // All of it or nothing: half a line is no line.
+        let room = self.outgoing.capacity - state.bytes.len();
+        if !state.closed && room >= last_words.len() {
+            state.bytes.extend(last_words);
+        }
+        drop(state);
+        // Letting go of the stream closes it, and wakes whoever reads.
+    }
 }
 
 impl Drop for MemoryStream {
@@ -547,6 +558,31 @@ mod tests {
         let mut client = host.dial().unwrap().split().unwrap();
         drop(listener.accept().unwrap());
         assert_eq!(client.reader.read(&mut [0; 8]).unwrap(), 0);
+    }
+
+    #[test]
+    fn a_connection_that_is_turned_away_is_told_why_and_never_waited_for() {
+        // Lines that hold little, and writes that would wait for longer
+        // than a test runs.
+        let host = Memory::with_pipes(8, Duration::from_secs(3600));
+        let claim = host.claim().unwrap();
+        let listener = host.listen(&claim).unwrap();
+        // It has said something that nobody reads.
+        let mut client = host.dial().unwrap().split().unwrap();
+        client.writer.write_all(b"hello\n").unwrap();
+        listener.accept().unwrap().turn_away(b"no room\n");
+        let mut heard = Vec::new();
+        client.reader.read_to_end(&mut heard).unwrap();
+        assert_eq!(heard, b"no room\n");
+        // What does not fit is not waited for, and not said by halves.
+        let mut client = host.dial().unwrap().split().unwrap();
+        listener.accept().unwrap().turn_away(b"no room at all\n");
+        client.reader.read_to_end(&mut heard).unwrap();
+        assert_eq!(heard, b"no room\n");
+        // Nor is anything said to one that has gone already.
+        drop(host.dial().unwrap());
+        listener.accept().unwrap().turn_away(b"no room\n");
+        assert_eq!((host.given_up(), host.held_up()), (0, false));
     }
 
     #[test]

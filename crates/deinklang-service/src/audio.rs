@@ -1,8 +1,8 @@
 //! The audio side as the service sees it, so that everything above it can
 //! run without a sound system.
 
+use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::Duration;
 
 use deinklang_dsp::Settings;
 use deinklang_engine::{Engine, EngineConfig, InputDevice, MeterSnapshot, Names, StreamState};
@@ -136,9 +136,11 @@ pub struct Script {
     pub bypass: bool,
     pub meter_readings: usize,
     pub signal_readings: usize,
-    /// How long every opening of the microphone takes: a sound system
-    /// that is slow to answer.
-    pub start_takes: Duration,
+    /// Taken by the next opening of the microphone, which then waits
+    /// until the other end says something or is let go of: a sound
+    /// system that is slow to answer, for exactly as long as a test
+    /// needs it to be. That it was taken says that the opening has begun.
+    pub start_waits_for: Option<Receiver<()>>,
 }
 
 /// Stands in for the sound system where there is none: in tests, and for
@@ -168,7 +170,7 @@ impl Scripted {
             bypass: false,
             meter_readings: 0,
             signal_readings: 0,
-            start_takes: Duration::ZERO,
+            start_waits_for: None,
         })))
     }
 
@@ -182,8 +184,12 @@ impl Scripted {
 
 impl Audio for Scripted {
     fn start(&mut self, input: Option<&str>, settings: &Settings) {
-        let takes = self.script().start_takes;
-        std::thread::sleep(takes);
+        // Not waited for with the script in hand: whoever lets it go on
+        // may want to look at the script first.
+        let held = self.script().start_waits_for.take();
+        if let Some(held) = held {
+            let _ = held.recv();
+        }
         let mut script = self.script();
         script.starts.push(input.map(str::to_owned));
         script.settings = *settings;
