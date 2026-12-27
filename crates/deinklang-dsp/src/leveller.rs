@@ -12,10 +12,14 @@
 //!   suppression's network says somebody speaks and the signal rises and
 //!   falls as speech does, and the gain is what brings that level to the
 //!   one calibration aimed for ([`NOMINAL_SPEECH_DB`]). In a pause the
-//!   level stands still, and what is taken for speech moves it towards
+//!   level stands still unless something louder than the voice sounds in
+//!   it (see below), and what is taken for speech moves it towards
 //!   quieter only if it comes and goes as a word does, within two
-//!   seconds: a noise that lasts does not talk the gain up, whatever the
-//!   network makes of it. The level is slow, slower than the phrases of a
+//!   seconds: a noise that lasts and stays as it is does not talk the
+//!   gain up, whatever the network makes of it, and neither does one that
+//!   ends at last. (One that keeps growing and is cut off does: the two
+//!   seconds count from when the sound was last quiet against what it is
+//!   now. See `WORD_S`.) The level is slow, slower than the phrases of a
 //!   sentence, and the gain has play around what it asks for: it moves
 //!   when the speaker does, not with every word.
 //! * **What is turned up** is decided sample by sample, by level: only
@@ -47,9 +51,13 @@
 //! waiting for the network: a moment louder than speech at the level
 //! assumed so far ever is takes the gain back as far as that moment
 //! proves, within hundredths of a second, and the rest follows over the
-//! next second of speech. A word from close by that begins softly (with an
-//! "m" or an "s") cannot be told from a loud one from afar; it keeps the
-//! gain until its first syllable of ordinary strength.
+//! next second of speech. Whose moment it is the stage cannot ask: typing,
+//! a cough or a cup put down in a pause, louder than the voice as it
+//! arrives, takes gain back in the same way, and the voice has to talk on
+//! for seconds to have it again (how much and how long is in the tests of
+//! the chain). A word from close by that begins softly (with an "m" or an
+//! "s") cannot be told from a loud one from afar; it keeps the gain until
+//! its first syllable of ordinary strength.
 
 use serde::{Deserialize, Serialize};
 
@@ -98,10 +106,10 @@ const OPEN_RELEASE_S: f32 = 0.005;
 /// The network's probability from which a frame counts as speech, and for
 /// how long it has to say so without a break before the level is believed:
 /// three of its frames. The network is sure of a voice (over 0.99 on the
-/// vowels of the generated speech in the tests) and unsure of typing, a
-/// fan or a held chord. It is also sure of some things that are no voice,
-/// a steady hiss or a tone among them, which is why its word alone is not
-/// enough (see [`WORD_S`]).
+/// vowels of the generated speech in the tests) and unsure of keys that
+/// click, a fan or a held chord. It is also sure of some things that are
+/// no voice, a steady hiss, a tone or keys that thump among them, which is
+/// why its word alone is not enough (see [`WORD_S`]).
 const SPEECH_PROBABILITY: f32 = 0.9;
 const SPEECH_RUN_S: f32 = 0.03;
 
@@ -140,7 +148,9 @@ const LOUDER_S: f32 = 0.5;
 /// How far the loudest moments of speech (over a fiftieth of a second,
 /// [`LEVEL_WINDOW_S`]) stand above its level. A moment louder than that
 /// says that the voice has become louder, at once and without asking the
-/// network: a voice that has come close must not wait for an average. As
+/// network: a voice that has come close must not wait for an average. Any
+/// other sound that loud says the same, a cough or a key in a pause too:
+/// the stage cannot tell them from the speaker back at the microphone. As
 /// the ratio of the level to the power of such a moment (6 dB).
 const LOUD_TO_LEVEL: f32 = 0.251_188_64;
 
@@ -163,7 +173,27 @@ const REACH_DB: f32 = 24.0;
 /// only now and then (and the noise suppression takes a noise away after
 /// a second, which leaves nothing to say it of). A sound that is still
 /// there when its time is up is no word: what was gathered from it is
-/// forgotten, and nothing more is gathered until it has been quiet again.
+/// forgotten, and nothing more is gathered until a word begins again.
+///
+/// Whether one does is asked anew at every moment the sound is taken for
+/// speech, and quiet is measured against the sound as it is at that
+/// moment: a tenth of the level it has now ([`ENDED_TO_SPOKEN`]), and
+/// [`QUIET_TO_BEGUN`] of what it is this instant. A sound that stays as
+/// it is, wavers a little or dies away has to have been quiet again before
+/// anything more is gathered from it. A sound that keeps growing does
+/// not: if it grows by about 6 dB a second or more, it was a tenth of
+/// what it is now within the last two seconds at any moment of its
+/// growing. A word begins again as soon as the last one's time is up, and
+/// when the sound is cut off it ends as a word does, however long it has
+/// lasted: it is followed up to the limit. A hiss of which the network is
+/// sure all the time, growing for three seconds and cut off, by turns
+/// with silence, is turned up to the limit if it grows by 7 dB a second
+/// or more and not at all up to 6; one that falls as slowly as it grew is
+/// not (see the tests, here and of the chain). That is a motor that spins
+/// up and is switched off, a riser, a crescendo that stops. They are few,
+/// and telling them apart takes a rule that does not let a later, louder
+/// moment move the quiet a word began from: left until the stage has been
+/// heard on a real microphone, and said in the README.
 ///
 /// What comes and goes within this time and is taken for speech cannot
 /// be told from a word, and is followed like one: another voice, a tone
@@ -668,6 +698,9 @@ impl Leveller {
                     // A word begins here if the sound has come up within
                     // a word's time: if it was, that short a while ago,
                     // as quiet as it has to be again to have ended.
+                    // (Against what it is now: a sound that keeps
+                    // growing begins a word here again and again, see
+                    // `WORD_S`.)
                     let quiet = (self.sound_spoken * ENDED_TO_SPOKEN)
                         .min(self.sound_short * QUIET_TO_BEGUN);
                     self.word_left = self.time_left(quiet);
@@ -1938,9 +1971,12 @@ mod tests {
     }
 
     /// The other half of the rule: what lasts longer than a word is
-    /// forgotten, and counts for nothing when it ends at last. A hiss
-    /// that the network is sure of all the time it sounds: in bursts as
-    /// long as words it is followed like words, in longer ones it is not.
+    /// forgotten, and counts for nothing when it ends at last (unless it
+    /// has kept growing, see
+    /// `a_sound_that_keeps_growing_is_a_word_whenever_it_is_cut_off`). A
+    /// hiss that the network is sure of all the time it sounds: in bursts
+    /// as long as words it is followed like words, in longer ones it is
+    /// not.
     #[test]
     fn a_sound_that_lasts_longer_than_a_word_is_forgotten_when_it_ends() {
         let always = |on_s: f32| most_gain_for_bursts(on_s, |_, _| true);
@@ -1953,6 +1989,45 @@ mod tests {
         );
         assert!(words.iter().all(|&gain| gain > 10.0), "{words:?}");
         assert_eq!(longer, [0.0; 5]);
+    }
+
+    /// How long a word may be. Its time counts from the beginning of the
+    /// stretch in which the sound was last quiet, a quarter of a second:
+    /// a sound that begins late in such a stretch has that much less
+    /// than the two seconds. A hiss in bursts, one every 2.75 s (eleven
+    /// stretches, so that all bursts of a minute begin alike), which
+    /// takes a twentieth of a second more to fall. Beginning 0.2 s into
+    /// a stretch, a burst of 1.7 s is still a word and one of 1.8 s is
+    /// not; beginning with a stretch, one of 1.9 s is.
+    #[test]
+    fn a_word_s_time_is_cut_short_by_no_more_than_a_stretch() {
+        let most_gain = |on_s: f32, into_stretch_s: f32| {
+            let (sounding, period) = ((on_s * FS) as usize, 11 * SECOND / 4);
+            let begins = (into_stretch_s * FS) as usize;
+            let sounds = |n: usize| (n + period - begins) % period < sounding;
+            let mut hiss = noise(db_to_lin(-40.0) * 1.732, 60 * SECOND, 9);
+            for (n, x) in hiss.iter_mut().enumerate() {
+                if !sounds(n) {
+                    *x = 0.0;
+                }
+            }
+            let mut leveller = Leveller::new(FS, &on(), THRESHOLD_DB);
+            assert_eq!(period as u32 % leveller.stretch, 0);
+            let sure = |n: usize| if sounds(n) { 1.0 } else { 0.0 };
+            range(&hear(&mut leveller, &hiss, sure).gain).1
+        };
+        let (late, later, early) = (
+            most_gain(1.7, 0.2),
+            most_gain(1.8, 0.2),
+            most_gain(1.9, 0.0),
+        );
+        println!(
+            "a hiss in bursts that begin 0.2 s into a stretch: {late:.1} dB for 1.7 s, \
+             {later:.1} dB for 1.8 s; in bursts of 1.9 s that begin with one: {early:.1} dB"
+        );
+        assert!(late > 10.0, "{late}");
+        assert_eq!(later, 0.0);
+        assert!(early > 10.0, "{early}");
     }
 
     /// The time of a sound runs on the clock. The network is not sure of
@@ -1988,6 +2063,58 @@ mod tests {
         assert!(words.iter().all(|&gain| gain > 10.0), "{words:?}");
     }
 
+    /// A minute of a hiss that grows by `per_s` dB a second for three
+    /// seconds, up to -40 dBFS, and is then cut off or `falls` as slowly
+    /// as it grew, with three seconds of nothing before the next. The
+    /// network is sure of it for all the time it sounds. The largest
+    /// gain the stage settled on.
+    fn most_gain_for_a_hiss_that_grows(per_s: f32, falls: bool) -> f32 {
+        const GROWS_S: f32 = 3.0;
+        let sounds_s = if falls { 2.0 * GROWS_S } else { GROWS_S };
+        let (sounding, period) = ((sounds_s * FS) as usize, ((sounds_s + 3.0) * FS) as usize);
+        let mut hiss = noise(db_to_lin(-40.0) * 1.732, 60 * SECOND, 9);
+        for (n, x) in hiss.iter_mut().enumerate() {
+            let since = (n % period) as f32 / FS;
+            *x *= if n % period < sounding {
+                db_to_lin(-per_s * (GROWS_S - since).abs())
+            } else {
+                0.0
+            };
+        }
+        let mut leveller = Leveller::new(FS, &on(), THRESHOLD_DB);
+        let sure = |n: usize| if n % period < sounding { 1.0 } else { 0.0 };
+        range(&hear(&mut leveller, &hiss, sure).gain).1
+    }
+
+    /// Where "what lasts longer than a word is forgotten" ends. Whether
+    /// a word begins is asked again when the last one's time is up, and
+    /// quiet is measured against the sound as it is then: a sound that
+    /// has grown by 10 dB within the last two seconds was quiet within
+    /// them, by that measure, and a word begins. For as long as the sound
+    /// keeps growing like that it is one word after another, and when it
+    /// is cut off the last of them ends as a word does: the sound is
+    /// followed, although it lasted longer than a word. One that falls
+    /// as slowly as it grew has not fallen far enough when the time of
+    /// its last word is up, and is not followed. This is how the rule
+    /// stands, not how it is meant: the README and the comment on
+    /// `WORD_S` say so, and change with this test if the rule does.
+    #[test]
+    fn a_sound_that_keeps_growing_is_a_word_whenever_it_is_cut_off() {
+        const PER_S: [f32; 6] = [4.0, 5.0, 6.0, 7.0, 8.0, 10.0];
+        let cut_off = PER_S.map(|per_s| most_gain_for_a_hiss_that_grows(per_s, false));
+        let falling = PER_S.map(|per_s| most_gain_for_a_hiss_that_grows(per_s, true));
+        println!(
+            "a hiss that grows by 4, 5, 6, 7, 8 and 10 dB a second for three seconds, up to \
+             16 dB under the calibrated level, a minute of it: cut off {cut_off:.1?} dB, \
+             falling as it grew {falling:.1?} dB"
+        );
+        // Up to 5 dB a second it is a sound that lasts, from 8 dB a
+        // second on a word. (The line is between 6 and 7.)
+        assert_eq!(cut_off[..2], [0.0; 2]);
+        assert!(cut_off[4..].iter().all(|&gain| gain > 10.0), "{cut_off:?}");
+        assert_eq!(falling, [0.0; 6]);
+    }
+
     /// What is gathered is the word, not what it stands in. A hiss that
     /// does not change and that the network is sure of, and a louder
     /// sound on top of it for a fifth of every second: the hiss was there
@@ -1996,7 +2123,11 @@ mod tests {
     /// and the level went 6 dB down, as far as the knocks let it. The
     /// level of the syllables is still measured over all that is taken
     /// for speech, the hiss between the knocks too, which leaves it
-    /// 3.5 dB under the knocks: within the play of the gain.)
+    /// 3.5 dB under the knocks. That is a decibel more than the play of
+    /// the gain: there is 1.0 dB of gain where there is nothing to make
+    /// up. A steady sound under a voice that the network takes for
+    /// speech does the same to the voice's level, a held tone or a drone
+    /// more than a hiss; the README has it under "What it cannot do".)
     #[test]
     fn a_steady_sound_under_sounds_that_come_in_words_is_not_gathered() {
         let len = 60 * SECOND;
@@ -2055,6 +2186,52 @@ mod tests {
             })
             .collect();
         assert!(gains.iter().all(|&gain| gain == 0.0), "{gains:?}");
+    }
+
+    /// The size of that bound. A tone 9 to 10 dB under the level the
+    /// stage starts from, whose level goes up and down once a second, in
+    /// bursts of three and a half seconds; the network is sure of each
+    /// for its last second, from a crest on. Going up and down by 3 dB,
+    /// its troughs are quiet for the level remembered but not 4 dB under
+    /// its crests, and no word begins. (With 2 dB asked they began, and
+    /// the tone got 0.9 to 1.2 dB within a minute.) Going up and down by
+    /// 4.5 dB it does begin words, and is turned up: that is where the
+    /// bound ends.
+    #[test]
+    fn a_sound_that_wavers_by_less_than_4_db_does_not_begin_at_its_crests() {
+        const UNDER_DB: [f32; 3] = [9.0, 9.5, 10.0];
+        let (sounding, period) = (7 * SECOND / 2, 9 * SECOND / 2);
+        let crest = 5 * SECOND / 2;
+        let most_gain = |wavers_db: f32, under_db: f32| {
+            let level = db_to_lin(NOMINAL_SPEECH_DB - under_db) * 1.414;
+            let mut tone = sine(440.0, level, FS, 60 * SECOND);
+            for (n, x) in tone.iter_mut().enumerate() {
+                let since = (n % period) as f32 - crest as f32;
+                let wave = (std::f32::consts::TAU * since / FS).cos();
+                *x *= if n % period < sounding {
+                    db_to_lin(wavers_db / 2.0 * wave)
+                } else {
+                    0.0
+                };
+            }
+            let mut leveller = Leveller::new(FS, &on(), THRESHOLD_DB);
+            let heard = hear(&mut leveller, &tone, |n| {
+                if (crest..sounding).contains(&(n % period)) {
+                    1.0
+                } else {
+                    0.0
+                }
+            });
+            range(&heard.gain).1
+        };
+        let by_less = UNDER_DB.map(|under_db| most_gain(3.0, under_db));
+        let by_more = UNDER_DB.map(|under_db| most_gain(4.5, under_db));
+        println!(
+            "a tone 9, 9.5 and 10 dB under the calibrated level that wavers by 3 dB: \
+             {by_less:.2?} dB; by 4.5 dB: {by_more:.2?} dB"
+        );
+        assert_eq!(by_less, [0.0; 3]);
+        assert!(by_more.iter().all(|&gain| gain > 0.5), "{by_more:?}");
     }
 
     /// A word ends where the sound does: in front of the noise

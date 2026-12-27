@@ -1330,6 +1330,175 @@ fn keys_that_click_are_left_alone_and_keys_that_thump_are_taken_for_a_voice() {
     println!();
 }
 
+/// A second of typing whose keys click and do not thump, which the
+/// network does not take for speech (see the test above), at `level_db`
+/// (RMS over the second).
+fn a_second_of_typing(level_db: f32) -> Vec<f32> {
+    let second = FS as usize;
+    // The first key comes after a quarter of a second.
+    let keys = &typing(FS, 5 * second / 4, 0.012)[second / 4..];
+    let scale = db_to_lin(level_db) / rms(keys);
+    keys.iter().map(|sample| sample * scale).collect()
+}
+
+/// What a sound in a pause did to the gain a voice from afar had got.
+struct Disturbed {
+    /// In how many of a hundred blocks, from the sound to the end of the
+    /// pause, the network was sure to hear speech.
+    taken_for_speech: f32,
+    /// The gain the stage had settled on before the sound, and how much
+    /// of it was gone at the end of the pause, in dB.
+    before: f32,
+    lost: f32,
+    /// After how many seconds of the voice talking on the gain was within
+    /// 2.5 dB of what it had been (never, if it was not before the voice
+    /// ends, some twenty seconds on).
+    back_s: f32,
+}
+
+/// `voice` from 13 dB away, which pauses after twelve seconds for four
+/// seconds longer than it would have, with `sound` a second and a half
+/// into the pause, and then talks on to its end.
+fn disturbed(voice: &Talk, sound: &[f32], suppressed: bool) -> Disturbed {
+    let second = FS as usize;
+    let spoken = voice.spoken();
+    // The first moment after twelve seconds with nothing said for a
+    // fifth of a second around it.
+    let at = (12 * second..voice.samples.len())
+        .find(|&n| !spoken[n - second / 10..n + second / 10].contains(&true))
+        .unwrap();
+    let pause = 4 * second;
+    let far = voice.at(13.0);
+    let mut input = far[..at].to_vec();
+    input.resize(at + pause, 0.0);
+    input.extend_from_slice(&far[at..]);
+    let sound_at = at + 3 * second / 2;
+    for (sample, x) in input[sound_at..].iter_mut().zip(sound) {
+        *sample += x;
+    }
+    // Where the voice goes on.
+    let next = voice
+        .syllables
+        .iter()
+        .map(|&(start, _)| start)
+        .find(|&start| start >= at)
+        .unwrap();
+    let settings = up_to_the_gate(suppressed);
+    let heard = hear(
+        FS,
+        &settings,
+        &mixed(&input, &room(FS, input.len(), -70.0, 5)),
+    );
+    // The blocks in which the chain puts out the sound and what follows
+    // it in the pause, and the one in which the voice is there again.
+    let block = |n: usize| (n + settings.latency_samples(FS)) / BLOCK;
+    let (from, to) = (block(sound_at), block(next + pause));
+    let before = heard.held[from - 1];
+    let sure = heard.meters[from..to]
+        .iter()
+        .filter(|meters| meters.voice >= 0.9)
+        .count();
+    let back = heard.held[to..]
+        .iter()
+        .position(|&gain| gain >= before - 2.5);
+    Disturbed {
+        taken_for_speech: 100.0 * sure as f32 / (to - from) as f32,
+        before,
+        lost: before - heard.held[to - 1],
+        back_s: back.map_or(f32::INFINITY, |blocks| blocks as f32 / 100.0),
+    }
+}
+
+/// Where "it keeps its gain through pauses" ends. Gain that is too much
+/// has to go at once when the speaker comes close again, so the stage
+/// gives it back at the first fiftieth of a second that is louder than
+/// the voice it has been following ever is, and does not ask the network
+/// whose sound that is. Whatever sounds in a pause of the voice from afar
+/// and is louder than that voice therefore takes gain away as the voice
+/// from close by would: typing, a cough, a cup that is put down. Here it
+/// is a second of typing that the network does not take for speech, from
+/// 6 dB under the level at which the voice arrives to 10 dB over it. The
+/// voice gets the gain again by talking on, as slowly as it got it at
+/// first.
+#[test]
+fn typing_in_a_pause_that_is_louder_than_the_voice_from_afar_takes_gain_back() {
+    const OVER_DB: [f32; 5] = [-6.0, 0.0, 3.0, 6.0, 10.0];
+    let voices = [("plain", &*TALK), ("lively", &*LIVELY)];
+    let mut ways = Vec::new();
+    for suppressed in [true, false] {
+        for voice in 0..voices.len() {
+            ways.push((suppressed, voice));
+        }
+    }
+    let mut pauses = Vec::new();
+    for &way in &ways {
+        for over_db in OVER_DB {
+            pauses.push((way, over_db));
+        }
+    }
+    let made = on_a_few_cores(&pauses, |&((suppressed, voice), over_db)| {
+        let typing = a_second_of_typing(NOMINAL_SPEECH_DB - 13.0 + over_db);
+        disturbed(voices[voice].1, &typing, suppressed)
+    });
+    println!("A second of typing in a pause of a voice 13 dB away (-37 dBFS), 48 kHz:");
+    println!(
+        "  noise suppression   voice    typing against the voice   taken for speech   gain      \
+         lost      within 2.5 dB of it again after"
+    );
+    for (&((suppressed, voice), over_db), made) in pauses.iter().zip(&made) {
+        // A gain that has not gone that far has nothing to come back
+        // from.
+        let back = if made.lost > 2.5 {
+            format!("{:.1} s", made.back_s)
+        } else {
+            String::new()
+        };
+        println!(
+            "  {:<17}   {:<6}   {over_db:>+3} dB                     {:.1} % of blocks    {:>4.1} dB   \
+             {:>4.1} dB   {back}",
+            if suppressed { "on" } else { "off" },
+            voices[voice].0,
+            made.taken_for_speech,
+            made.before,
+            made.lost
+        );
+    }
+    println!();
+    for (&(suppressed, voice), made) in ways.iter().zip(made.chunks(OVER_DB.len())) {
+        let name = format!("{suppressed}, {}", voices[voice].0);
+        // The voice had its gain, and the network took next to none of
+        // the typing for speech.
+        for made in made {
+            assert!(made.before > 10.5, "{name}: {}", made.before);
+            let sure = made.taken_for_speech;
+            assert!(sure < 2.0, "{name}: {sure} %");
+        }
+        let lost: Vec<f32> = made.iter().map(|made| made.lost).collect();
+        // Typing that is quieter than the voice takes nothing, ...
+        assert_eq!(lost[0], 0.0, "{name}");
+        // ... typing as loud as the voice only without the noise
+        // suppression, which takes some of every click away, ...
+        let most = if suppressed { 0.5 } else { 4.5 };
+        assert!(lost[1] < most, "{name}: {lost:?}");
+        // ... and the louder it is, the more: 6 dB over the voice a
+        // quarter of the gain and more, 10 dB over it most of it.
+        let more = lost.windows(2).all(|pair| pair[1] >= pair[0]);
+        assert!(more, "{name}: {lost:?}");
+        assert!((3.0..10.5).contains(&lost[3]), "{name}: {lost:?}");
+        assert!(lost[4] > 7.0, "{name}: {lost:?}");
+        // Never all of it: what is louder than the calibrated voice
+        // counts as that, and around no gain at all there are 2.5 dB of
+        // play.
+        let left = made[4].before - lost[4];
+        assert!(left > 2.4, "{name}: {left} dB");
+        // The voice gets back what went, in seconds and not at once.
+        for made in made.iter().filter(|made| made.lost > 2.5) {
+            let back = made.back_s;
+            assert!((3.0..12.0).contains(&back), "{name}: {back} s");
+        }
+    }
+}
+
 /// The price of the word rule: for a word to be seen beginning and
 /// ending, the voice has to stand 10 dB above what does neither, the
 /// noise of the room, in front of the noise suppression. Its quieter
@@ -1493,6 +1662,12 @@ enum Lasts {
     /// It swells and dies away within so many seconds, as something that
     /// passes by does, every so many seconds.
     Swells(f32, f32),
+    /// It grows by so many dB within so many seconds, evenly in dB, and
+    /// is cut off within 5 ms; then there is nothing for so many seconds.
+    Grows(f32, f32, f32),
+    /// The same, but instead of being cut off it falls as slowly as it
+    /// grew.
+    GrowsAndFalls(f32, f32, f32),
 }
 
 impl Lasts {
@@ -1508,6 +1683,20 @@ impl Lasts {
             Self::Swells(swell, every) => {
                 let since = (seconds % every).min(swell);
                 0.5 - 0.5 * (std::f32::consts::TAU * since / swell).cos()
+            }
+            Self::Grows(db, grows, off) => {
+                let since = seconds % (grows + off);
+                let to_go = (1.0 - since / grows).max(0.0);
+                db_to_lin(-db * to_go) * (to_go * grows / 0.005).min(1.0)
+            }
+            Self::GrowsAndFalls(db, grows, off) => {
+                let since = seconds % (2.0 * grows + off);
+                let from_the_top = (1.0 - since / grows).abs();
+                if from_the_top < 1.0 {
+                    db_to_lin(-db * from_the_top)
+                } else {
+                    0.0
+                }
             }
         }
     }
@@ -1538,24 +1727,33 @@ struct Made {
     applied: f32,
 }
 
+/// The settings as they come with the leveller on, up to the gate: what
+/// stands behind that the leveller does not hear, and without it the
+/// chain takes half the time.
+fn up_to_the_gate(suppressed: bool) -> Settings {
+    let mut settings = with_leveller(defaults());
+    settings.denoise.enabled = suppressed;
+    settings.eq.enabled = false;
+    settings.compressor.enabled = false;
+    settings.deesser.enabled = false;
+    settings.limiter.enabled = false;
+    settings
+}
+
 impl Alone {
-    /// With the settings as they come and the leveller on, up to the
-    /// gate: what stands behind that the leveller does not hear, and
-    /// without it the chain takes half the time.
-    fn heard(&self) -> Made {
+    /// What the chain made of it, up to the gate.
+    fn listened_to(&self) -> Heard {
         let len = self.seconds * self.rate as usize;
         let mut sound = self.sound.sound(self.rate, self.level_db, len, self.seed);
         for (n, sample) in sound.iter_mut().enumerate() {
             *sample *= self.lasts.share(n as f32 / self.rate);
         }
         let input = mixed(&sound, &room(self.rate, len, -75.0, 6));
-        let mut settings = with_leveller(defaults());
-        settings.denoise.enabled = self.suppressed;
-        settings.eq.enabled = false;
-        settings.compressor.enabled = false;
-        settings.deesser.enabled = false;
-        settings.limiter.enabled = false;
-        let heard = hear(self.rate, &settings, &input);
+        hear(self.rate, &up_to_the_gate(self.suppressed), &input)
+    }
+
+    fn heard(&self) -> Made {
+        let heard = self.listened_to();
         let sure = heard
             .meters
             .iter()
@@ -1880,6 +2078,90 @@ fn a_sound_that_lasts_longer_than_a_word_and_ends_is_not_turned_up() {
         started.elapsed().as_secs_f32()
     );
     assert_eq!(turned_up(&sounds, &made), [""; 0]);
+}
+
+/// Where that claim ends. A word begins where the sound has come up out
+/// of quiet, and quiet is measured against the sound as it is at that
+/// moment: a tenth of the level it has now. A sound that keeps growing,
+/// by 6 dB a second or more, was that quiet a second or two before at
+/// any moment of its growing. So a word begins whenever the network
+/// takes it for speech, and again as soon as the last one's time is up,
+/// however long the sound has lasted; and when it stops dead it ends as
+/// a word does. Pink noise that grows by 30 dB in three seconds and is
+/// cut off, every six and a half seconds, is turned up like a voice of
+/// its level; the same noise falling as slowly as it grew is not. (A
+/// motor that spins up and is switched off, a riser, a crescendo that
+/// stops: the stage takes them for words, and the README says so. Should
+/// the rule be changed to tell them apart, this test and that sentence
+/// change with it.)
+#[test]
+fn a_sound_that_grows_and_is_cut_off_is_followed_and_one_that_falls_as_it_grew_is_not() {
+    use Lasts::{Grows, GrowsAndFalls};
+    // The level the noise grows to, and whether the noise suppression is
+    // on.
+    const NOISES: [(f32, bool); 2] = [(-32.0, true), (-35.0, false)];
+    let mut sounds = Vec::new();
+    for (level_db, suppressed) in NOISES {
+        for seed in [9, 4] {
+            for lasts in [Grows(30.0, 3.0, 3.5), GrowsAndFalls(30.0, 3.0, 3.5)] {
+                sounds.push(Alone {
+                    sound: Steady::Pink,
+                    lasts,
+                    rate: FS,
+                    level_db,
+                    seed,
+                    suppressed,
+                    seconds: 60,
+                });
+            }
+        }
+    }
+    // In how many of a hundred blocks the network was sure, the largest
+    // gain the stage settled on, and the block in which it first had any.
+    let made = on_a_few_cores(&sounds, |sound| {
+        let heard = sound.listened_to();
+        let sure = heard
+            .meters
+            .iter()
+            .filter(|meters| meters.voice >= 0.9)
+            .count();
+        (
+            100.0 * sure as f32 / heard.meters.len() as f32,
+            heard.held.iter().copied().fold(0.0, f32::max),
+            heard.held.iter().position(|&gain| gain > 0.0),
+        )
+    });
+    println!(
+        "Pink noise that grows by 30 dB in 3 s, by turns with 3.5 s of nothing, alone for a \
+         minute, 48 kHz:"
+    );
+    println!(
+        "  grows to    seed   noise suppression   then                   taken for speech    \
+         most gain   first"
+    );
+    for (sound, &(sure, gain, first)) in sounds.iter().zip(&made) {
+        let cut_off = matches!(sound.lasts, Grows(..));
+        println!(
+            "  {} dBFS   {:>2}     {:<17}   {:<20}   {sure:>3.0} % of blocks     {gain:>5.2} dB    {}",
+            sound.level_db,
+            sound.seed,
+            if sound.suppressed { "on" } else { "off" },
+            if cut_off {
+                "is cut off"
+            } else {
+                "falls as it grew"
+            },
+            first.map_or("never".into(), |block| format!("after {} s", block / 100))
+        );
+        // The network is sure of both for part of the time.
+        assert!(sure > 10.0, "{}: {sure} %", sound.name());
+        if cut_off {
+            assert!(gain > 10.0, "{}: {gain} dB", sound.name());
+        } else {
+            assert_eq!(gain, 0.0, "{}", sound.name());
+        }
+    }
+    println!();
 }
 
 /// What the stage costs. The times depend on the machine and on what
