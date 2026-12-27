@@ -88,12 +88,12 @@ impl Config {
 
     /// Reads a configuration from its text form.
     pub fn parse(text: &str) -> Result<Self, Fault> {
-        let config: Self = toml::from_str(text).map_err(|e| Fault::Toml(e.to_string()))?;
+        let config: Self = toml::from_str(text).map_err(not_toml)?;
         // TOML can spell "infinite" and "not a number", and the chain would
         // carry such a parameter straight into the signal. Looked for in
         // the text, so that it is also found under a key the program does
         // not know.
-        let table: toml::Table = toml::from_str(text).map_err(|e| Fault::Toml(e.to_string()))?;
+        let table: toml::Table = toml::from_str(text).map_err(not_toml)?;
         match unusable_number(&toml::Value::Table(table), "") {
             Some(key) => Err(Fault::UnusableNumber(key)),
             None => config.check().map(|()| config),
@@ -107,7 +107,7 @@ impl Config {
     /// [`Self::effective_settings`]), and the microphone's identifier has
     /// to be something that could name a microphone.
     pub fn check(&self) -> Result<(), Fault> {
-        let value = toml::Value::try_from(self).map_err(|e| Fault::Toml(e.to_string()))?;
+        let value = toml::Value::try_from(self).map_err(not_toml)?;
         if let Some(key) = unusable_number(&value, "") {
             return Err(Fault::UnusableNumber(key));
         }
@@ -204,6 +204,11 @@ pub fn usable_input(input: &str) -> Result<(), Fault> {
     } else {
         Ok(())
     }
+}
+
+/// What the TOML side said about a text or a value that it would not take.
+fn not_toml(said: impl std::fmt::Display) -> Fault {
+    Fault::Toml(said.to_string())
 }
 
 /// The key of the first number in `value` that is infinite, not a number,

@@ -373,6 +373,7 @@ mod tests {
     use crate::config::Config;
     use crate::core::SAVE_DELAY_S;
     use crate::proto::{AudioState, Live, Status};
+    use crate::server::testing::{only, welcome_in};
 
     fn hub_on(config: Config, lifetime: Lifetime) -> (Hub<Scripted>, Scripted) {
         let audio = Scripted::new(AudioState::Running);
@@ -491,10 +492,7 @@ mod tests {
             let tool = hub.connect(Role::Tool);
             let told = told(hub, tool);
             hub.disconnect(tool);
-            let [Event::Welcome(welcome)] = told.as_slice() else {
-                panic!("{told:?}");
-            };
-            welcome.service.untouched
+            welcome_in(only(&told)).service.untouched
         };
         let (mut hub, _audio) = hub();
         let window = arrived(&mut hub, Role::Window);
@@ -680,12 +678,17 @@ mod tests {
         );
         audio.script().input = sound(0.05, 8);
         hub.tick(2.0);
-        let reported = events(&mut hub);
-        let [(to, Event::Calibration { id: 7, phase, .. })] = reported.as_slice() else {
-            panic!("{reported:?}");
-        };
-        assert_eq!(*to, owner);
-        assert!(matches!(phase, Phase::Finished(Ok(_))), "{phase:?}");
+        let (to, it) = only(&events(&mut hub));
+        assert_eq!(to, owner);
+        let finished = matches!(
+            it,
+            Event::Calibration {
+                id: 7,
+                phase: Phase::Finished(Ok(_)),
+                ..
+            }
+        );
+        assert!(finished, "{it:?}");
         assert_eq!(hub.due_in(), Duration::from_secs(1));
 
         // The result stays until the owner lets go of it. Nobody else can.
@@ -910,10 +913,7 @@ mod tests {
         let file = Some(path.display().to_string());
         let mut hub = Hub::new(core, "Microphone".into(), file.clone(), Lifetime::Stays);
         let window = hub.connect(Role::Window);
-        let told = told(&mut hub, window);
-        let [Event::Welcome(welcome)] = told.as_slice() else {
-            panic!("{told:?}");
-        };
+        let welcome = welcome_in(only(&told(&mut hub, window)));
         assert_eq!(welcome.service.config_file, file);
 
         hub.handle(window, set(&warmer(0.3)));
@@ -950,23 +950,13 @@ mod tests {
         hub.tick(0.0);
         hub.tick(SAVE_DELAY_S);
         let reported = events(&mut hub);
-        let [
-            (a, Event::Notice(Some(notice))),
-            (b, Event::Notice(Some(same))),
-        ] = reported.as_slice()
-        else {
-            panic!("{reported:?}");
-        };
-        assert_eq!((*a, *b), (one, other));
-        assert_eq!(notice, same);
-        assert_eq!(hub.notice(), Some(notice));
+        let notice = hub.notice().cloned().expect("a problem with saving");
+        let told_of_it = Event::Notice(Some(notice.clone()));
+        assert_eq!(reported, [(one, told_of_it.clone()), (other, told_of_it)]);
 
         let late = hub.connect(Role::Window);
-        let told = told(&mut hub, late);
-        let [Event::Welcome(welcome)] = told.as_slice() else {
-            panic!("{told:?}");
-        };
-        assert_eq!(welcome.notice.as_ref(), Some(notice));
+        let welcome = welcome_in(only(&told(&mut hub, late)));
+        assert_eq!(welcome.notice, Some(notice));
         drop(hub);
         std::fs::remove_file(&blocker).unwrap();
     }

@@ -26,9 +26,7 @@ pub trait Slotted: Sized {
     fn slot(&self) -> usize;
     /// Takes the place of one of the same kind that was still waiting,
     /// or takes it in.
-    fn absorb(&mut self, newer: Self) {
-        *self = newer;
-    }
+    fn absorb(&mut self, newer: Self);
 }
 
 impl Slotted for Event {
@@ -278,11 +276,19 @@ mod tests {
         mailbox.put(live(-1.0, true));
         mailbox.put(live(-40.0, false));
         let taken = all(&mailbox);
-        let [Event::Live(merged)] = taken.as_slice() else {
-            panic!("{taken:?}");
-        };
-        assert_eq!(merged.meters.unwrap().input_peak_db, -1.0);
-        assert!(merged.bands.is_some());
+        assert_eq!(taken.len(), 1, "{taken:?}");
+        // The higher peak, and the spectrum that only one of them had.
+        assert_eq!(taken[0], live(-1.0, true));
+
+        // Whoever waits for what is said gets it, or nothing in time.
+        let mailbox: Latest<FromService> = Latest::new();
+        let soon = Instant::now() + std::time::Duration::from_millis(20);
+        assert_eq!(mailbox.take(Some(soon)), None);
+        mailbox.put(FromService::Unknown);
+        assert_eq!(mailbox.take(None), Some(FromService::Unknown));
+        mailbox.put(FromService::Unknown);
+        let soon = Instant::now() + std::time::Duration::from_secs(30);
+        assert_eq!(mailbox.take(Some(soon)), Some(FromService::Unknown));
     }
 
     #[test]
@@ -305,21 +311,13 @@ mod tests {
         mailbox.put(FromService::Unknown);
         assert!(mailbox.waiting() <= FromService::SLOTS);
         let taken: Vec<FromService> = std::iter::from_fn(|| mailbox.try_take()).collect();
-        let [
-            first,
-            second,
-            third,
-            FromService::Event(Event::Live(merged)),
-            last,
-        ] = taken.as_slice()
-        else {
-            panic!("{taken:?}");
-        };
-        assert_eq!(*first, FromService::Event(status(true)));
-        assert_eq!(*second, FromService::Closing(Closing::Asked));
-        assert_eq!(*third, refused);
-        assert_eq!(merged.meters.unwrap().input_peak_db, -1.0);
-        assert_eq!(*last, FromService::Unknown);
+        assert_eq!(taken.len(), 5, "{taken:?}");
+        assert_eq!(taken[0], FromService::Event(status(true)));
+        assert_eq!(taken[1], FromService::Closing(Closing::Asked));
+        assert_eq!(taken[2], refused);
+        // The two moments of the displays as one: the higher peak.
+        assert_eq!(taken[3], FromService::Event(live(-1.0, false)));
+        assert_eq!(taken[4], FromService::Unknown);
     }
 
     #[test]

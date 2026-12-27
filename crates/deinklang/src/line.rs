@@ -44,6 +44,16 @@ pub fn service_command(program: &Path, lifetime: Lifetime, config: Option<&Path>
     command
 }
 
+/// What starts the program that `program` names as a service, each time
+/// one is needed. It is asked for the name each time, because the file
+/// can have been replaced meanwhile.
+pub fn starting(
+    program: fn() -> PathBuf,
+    config: Option<PathBuf>,
+) -> impl Fn(Lifetime) -> Command + Send + 'static {
+    move |lifetime| service_command(&program(), lifetime, config.as_deref())
+}
+
 /// A line to a service of the window's own, on the audio side that
 /// `audio` makes of the names other programs are to list it under.
 pub fn local<A: Audio + 'static>(
@@ -109,6 +119,19 @@ pub fn of_a_window<D: Dialer, A: Audio + 'static>(
     }
 }
 
+/// What makes the line of a window once the window is there and can say
+/// how it is told that there is something new. The rest is as for
+/// [`of_a_window`].
+pub fn maker<D: Dialer, A: Audio + 'static>(
+    place: Result<D, Fault>,
+    launcher: Box<dyn Launcher>,
+    audio: impl FnOnce(Names) -> A + 'static,
+    start: Start,
+    mut log: impl Write + 'static,
+) -> impl FnOnce(Notify) -> Box<dyn Link> + 'static {
+    move |wake| of_a_window(place, launcher, audio, start, wake, &mut log)
+}
+
 #[cfg(test)]
 mod tests {
     use std::ffi::OsStr;
@@ -134,6 +157,27 @@ mod tests {
         }
     }
 
+    /// A launcher that stands for a program that is not there.
+    fn missing() -> Box<dyn Launcher> {
+        Box::new(memory::launcher(|lifetime| {
+            assert_eq!(lifetime, Lifetime::WithWindows);
+            Err("no such program".into())
+        }))
+    }
+
+    /// The line of a window whose audio side, should it need one of its
+    /// own, is `audio`; and what was said while it was made.
+    fn line_of(
+        place: Result<Memory, Fault>,
+        audio: &Scripted,
+        start: Start,
+    ) -> (Box<dyn Link>, String) {
+        let audio = audio.clone();
+        let mut said = Vec::new();
+        let link = of_a_window(place, missing(), |_| audio, start, nobody(), &mut said);
+        (link, String::from_utf8(said).unwrap())
+    }
+
     #[test]
     fn a_service_is_started_the_way_it_is_to_go_on() {
         let arguments = |lifetime, config: Option<&str>| {
@@ -151,6 +195,14 @@ mod tests {
             arguments(Lifetime::WithWindows, Some("/my/config.toml")),
             "service --for-window --config /my/config.toml"
         );
+
+        // What a window starts it with: the program as it is called at
+        // that moment, and the file the window was told to use.
+        let start = starting(|| "/bin/dk".into(), Some("/my/config.toml".into()));
+        let command = start(Lifetime::Stays);
+        assert_eq!(command.get_program(), "/bin/dk");
+        let arguments: Vec<_> = command.get_args().collect();
+        assert_eq!(arguments, ["service", "--config", "/my/config.toml"]);
     }
 
     #[test]
@@ -158,39 +210,24 @@ mod tests {
         for language in Language::ALL {
             let fault = Fault::NoPlace(NoPlace::NotSet("XDG_RUNTIME_DIR"));
             let audio = Scripted::new(AudioState::Running);
-            let side = audio.clone();
-            let never = memory::launcher(|_| Err("not needed".into()));
-            let mut said = Vec::new();
-            let mut link = of_a_window(
-                Err::<Memory, _>(fault),
-                Box::new(never),
-                |_| side,
-                start(language, false),
-                nobody(),
-                &mut said,
-            );
+            let (mut link, said) = line_of(Err(fault), &audio, start(language, false));
             // The line is there at once, and the microphone open.
             assert_eq!(link.line(), Line::Up);
             assert!(matches!(link.next_event(), Some(Event::Welcome(_))));
             assert_eq!(audio.script().starts.len(), 1);
-            let said = String::from_utf8(said).unwrap();
             assert_eq!(said.lines().count(), 1, "{said}");
             let stray = proof::stray_besides(&said, &[ID, "XDG_RUNTIME_DIR"]);
             assert_eq!(stray, None, "{said}");
         }
         let fault = Fault::NoPlace(NoPlace::Unsupported);
-        let never = memory::launcher(|_| Err("not needed".into()));
-        let mut said = Vec::new();
-        let texts = Texts::new(Language::En);
         let start = Start {
-            texts,
+            texts: Texts::new(Language::En),
             ..start(Language::En, false)
         };
-        let audio = |_| Scripted::new(AudioState::Running);
-        let place = Err::<Memory, _>(fault);
-        of_a_window(place, Box::new(never), audio, start, nobody(), &mut said);
+        let audio = Scripted::new(AudioState::Running);
+        let (_link, said) = line_of(Err(fault), &audio, start);
         assert_eq!(
-            String::from_utf8(said).unwrap(),
+            said,
             "deinklang: the window does the processing itself: the service is not supported \
              on this platform yet\n"
         );
@@ -198,22 +235,8 @@ mod tests {
 
     #[test]
     fn with_a_place_for_a_service_the_window_looks_for_one_and_starts_it() {
-        let host = Memory::new();
-        let refusing = memory::launcher(|lifetime| {
-            assert_eq!(lifetime, Lifetime::WithWindows);
-            Err("no such program".into())
-        });
         let audio = Scripted::new(AudioState::Running);
-        let side = audio.clone();
-        let mut said = Vec::new();
-        let link = of_a_window(
-            Ok(host),
-            Box::new(refusing),
-            |_| side,
-            start(Language::En, true),
-            nobody(),
-            &mut said,
-        );
+        let (link, said) = line_of(Ok(Memory::new()), &audio, start(Language::En, true));
         let give_up = Instant::now() + Duration::from_secs(30);
         while link.line() == Line::Connecting {
             assert!(Instant::now() < give_up, "the line never made up its mind");
@@ -223,5 +246,19 @@ mod tests {
         assert_eq!(link.line(), Line::Down(started));
         // The window opened no microphone itself, and had nothing to say.
         assert!(audio.script().starts.is_empty() && said.is_empty());
+
+        // The same when the line is made later, once there is a window.
+        let side = audio.clone();
+        let start = start(Language::En, false);
+        let make = maker(
+            Ok(Memory::new()),
+            missing(),
+            |_| side,
+            start,
+            std::io::sink(),
+        );
+        let link = make(nobody());
+        assert_ne!(link.line(), Line::Up);
+        assert!(audio.script().starts.is_empty());
     }
 }

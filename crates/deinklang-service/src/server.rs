@@ -244,23 +244,19 @@ fn attend<S: Stream>(
         }
     };
     let builder = |part: &str| std::thread::Builder::new().name(format!("deinklang-{part}-{id}"));
-    let started = builder("read")
-        .spawn(reading)
-        .and_then(|_| builder("write").spawn(writing));
-    match started {
-        Ok(_) => Some(Connection {
-            phase: Phase::Awaiting,
-            mailbox,
-            hang_up,
-            deadline: None,
-        }),
+    let started = builder("read").spawn(reading);
+    let started = started.and_then(|_| builder("write").spawn(writing));
+    if started.is_err() {
         // No thread to be had. One that reads, if that one is there,
         // ends with the line.
-        Err(_) => {
-            hang_up();
-            None
-        }
+        hang_up();
     }
+    started.ok().map(|_| Connection {
+        phase: Phase::Awaiting,
+        mailbox,
+        hang_up,
+        deadline: None,
+    })
 }
 
 /// The answer to a hello that is not welcome.
@@ -293,11 +289,10 @@ pub fn serve<A: Audio, L: Listener, C>(
     let accepting = {
         let inbox = inbox.clone();
         let accept = move || {
-            while let Ok(stream) = listener.accept() {
-                if inbox.send(Input::Arrived(stream)).is_err() {
-                    break;
-                }
-            }
+            // Until nobody listens, or nobody is there to hand them to.
+            while let Ok(stream) = listener.accept()
+                && inbox.send(Input::Arrived(stream)).is_ok()
+            {}
             // The listener goes here, and with it what it put in place.
         };
         let builder = std::thread::Builder::new().name("deinklang-accept".into());
@@ -594,10 +589,8 @@ pub(crate) mod testing {
             let core = Core::new(Scripted::new(AudioState::Running), Config::default(), None);
             let mut hub = Hub::new(core, "Microphone of a test".into(), None, Lifetime::Stays);
             hub.connect(Role::Window);
-            match hub.next_event() {
-                Some((_, Event::Welcome(welcome))) => *welcome,
-                other => panic!("{other:?} instead of a welcome"),
-            }
+            let (_, first) = hub.next_event().expect("a welcome");
+            welcome_in(first)
         }
 
         /// Whether it has ended by itself.
@@ -657,10 +650,8 @@ pub(crate) mod testing {
         pub fn welcomed(host: &Memory, role: Role) -> (Self, Welcome) {
             let mut client = Self::dial(host);
             client.hello(role);
-            match client.hear() {
-                FromService::Event(Event::Welcome(welcome)) => (client, *welcome),
-                other => panic!("{other:?} instead of a welcome"),
-            }
+            let welcome = welcome_in(report_in(client.hear()));
+            (client, welcome)
         }
 
         /// Writes a line as it stands, with its line feed. Whether the
@@ -695,14 +686,11 @@ pub(crate) mod testing {
         /// The next line; nothing at the end of the stream.
         #[track_caller]
         pub fn line(&mut self) -> Option<Vec<u8>> {
+            let heard = self.lines.recv_timeout(PATIENCE);
+            let late = matches!(heard, Err(std::sync::mpsc::RecvTimeoutError::Timeout));
+            assert!(!late, "nothing was said in time");
             // If the thread that reads is gone, so is the stream.
-            self.lines.recv_timeout(PATIENCE).unwrap_or_else(|error| {
-                assert!(
-                    error == std::sync::mpsc::RecvTimeoutError::Disconnected,
-                    "nothing was said in time"
-                );
-                None
-            })
+            heard.ok().flatten()
         }
 
         /// The next thing the service says. This end is a client's.
@@ -712,16 +700,10 @@ pub(crate) mod testing {
             wire::decode_service(&line).expect("a line of the protocol")
         }
 
-        /// The next report that `wanted` picks.
+        /// Listens until a report is `wanted`.
         #[track_caller]
-        pub fn hear_some<T>(&mut self, mut wanted: impl FnMut(Event) -> Option<T>) -> T {
-            loop {
-                if let FromService::Event(event) = self.hear()
-                    && let Some(found) = wanted(event)
-                {
-                    return found;
-                }
-            }
+        pub fn hear_some(&mut self, wanted: fn(Event) -> bool) {
+            while !wanted(report_in(self.hear())) {}
         }
 
         /// The next thing a client says. This end is a service's.
@@ -762,6 +744,29 @@ pub(crate) mod testing {
         })
     }
 
+    /// The report that the service said. Anything else fails the test.
+    #[track_caller]
+    pub fn report_in(said: FromService) -> Event {
+        let FromService::Event(report) = said else {
+            panic!("{said:?} is no report");
+        };
+        report
+    }
+
+    /// The welcome that a report is. Anything else fails the test.
+    #[track_caller]
+    pub fn welcome_in(event: Event) -> Welcome {
+        let Event::Welcome(it) = event else { panic!() };
+        *it
+    }
+
+    /// The one thing in `all`. More or fewer fail the test.
+    #[track_caller]
+    pub fn only<T: Clone + std::fmt::Debug>(all: &[T]) -> T {
+        assert_eq!(all.len(), 1, "{all:?}");
+        all[0].clone()
+    }
+
     /// Reads from `reader` until it ends.
     pub fn drain(mut reader: impl Read) {
         let mut sink = Vec::new();
@@ -773,7 +778,7 @@ pub(crate) mod testing {
 mod tests {
     use std::path::PathBuf;
 
-    use super::testing::{PATIENCE, Raw, Service, Setup, eventually};
+    use super::testing::{PATIENCE, Raw, Service, Setup, eventually, report_in};
     use super::*;
     use crate::audio::Scripted;
     use crate::config::Config;
@@ -1114,7 +1119,7 @@ mod tests {
         // A change that the service has taken in: the other client has
         // heard of it. It has not been written yet.
         window.ask(set(&warmer(0.7)));
-        tool.hear_some(|event| matches!(event, Event::Config { .. }).then_some(()));
+        tool.hear_some(|event| matches!(event, Event::Config { .. }));
         assert!(!path.exists());
 
         host.stop();
@@ -1200,10 +1205,10 @@ mod tests {
         let service = Service::start_with(&host, setup).unwrap();
         let (mut window, _) = Raw::welcomed(&host, Role::Window);
         window.ask(set(&warmer(0.2)));
-        let notice = window.hear_some(|event| match event {
-            Event::Notice(notice) => notice,
-            _ => None,
-        });
+        // Whoever asked knows what was asked: all it hears is what went
+        // wrong.
+        let told = report_in(window.hear());
+        assert!(matches!(told, Event::Notice(Some(_))), "{told:?}");
         // The way is clear again: the end writes it after all.
         std::fs::remove_file(&blocker).unwrap();
         window.ask(Request::Quit);
@@ -1211,15 +1216,13 @@ mod tests {
         assert_eq!(said.last(), Some(&FromService::Closing(Closing::Asked)));
         let (ended, notes) = service.ended();
         assert_eq!(ended, Ended::Asked);
-        assert_eq!(
-            notes,
-            [
-                Note::Started,
-                Note::Notice(Some(notice)),
-                Note::Notice(None),
-                Note::Ending(Ended::Asked)
-            ]
-        );
+        // What the window was told is what the log gets, and then that
+        // it is over.
+        let noted =
+            |note: &Note| matches!(note, Note::Notice(it) if Event::Notice(it.clone()) == told);
+        assert_eq!(notes.len(), 4, "{notes:?}");
+        assert!(notes[0] == Note::Started && noted(&notes[1]), "{notes:?}");
+        assert_eq!(notes[2..], [Note::Notice(None), Note::Ending(Ended::Asked)]);
         assert_eq!(
             Config::load(&blocker.join("config.toml")).unwrap(),
             warmer(0.2)

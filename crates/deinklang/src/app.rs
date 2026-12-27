@@ -291,8 +291,7 @@ impl App {
 
         let mut app = Self::new(Box::new(Down(outage)), config, None, Vec::new());
         // Nothing reads its script: there is nobody to play it.
-        let unheard = deinklang_service::audio::Scripted::new(AudioState::Connecting);
-        app.scripted = Some(unheard);
+        app.scripted = Some(crate::cli::testing::unheard());
         app
     }
 
@@ -880,6 +879,54 @@ mod tests {
         assert_eq!(viewport.app_id.as_deref(), Some(ID));
         assert_eq!(viewport.inner_size, Some(WINDOW_SIZE.into()));
         assert_eq!(viewport.min_inner_size, Some(MIN_WINDOW_SIZE.into()));
+    }
+
+    #[test]
+    fn a_change_made_here_is_not_undone_by_what_another_window_set_meanwhile() {
+        use deinklang_service::audio::Scripted;
+        use deinklang_service::core::Core;
+        use deinklang_service::hub::Hub;
+        use deinklang_service::link::Local;
+        use deinklang_service::proto::Lifetime;
+
+        let audio = Scripted::new(AudioState::Running);
+        let core = Core::new(audio, Config::default(), None);
+        let hub = Hub::new(core, "Microphone".into(), None, Lifetime::Stays);
+        let here = Local::new(hub);
+        let mut other = here.guest();
+        let mut app = App::new(Box::new(here), Config::default(), None, Vec::new());
+        let frame = egui::Context::default();
+        app.tick(&frame);
+        let set_at_the_other = |other: &mut Local<Scripted>| {
+            let heard = std::iter::from_fn(|| other.next_event());
+            let configs = heard.filter_map(|event| match event {
+                Event::Config { config, .. } => Some(*config),
+                _ => None,
+            });
+            configs.last()
+        };
+        assert_eq!(set_at_the_other(&mut other), None);
+
+        // The other window turns one control and this one another, before
+        // it has heard of that.
+        let mut theirs = Config::default();
+        theirs.macros.air = 0.9;
+        other.send(Request::SetConfig(Box::new(theirs.clone())));
+        app.config.macros.warmth = 0.8;
+        app.tick(&frame);
+        // The settings are set as a whole, and whoever set them last is
+        // heard: this window keeps what it shows, and the other gets it.
+        let mut ours = Config::default();
+        ours.macros.warmth = 0.8;
+        assert_eq!(app.config, ours);
+        assert_eq!(set_at_the_other(&mut other), Some(ours));
+
+        // With nothing changed here, what the other sets is taken.
+        theirs.macros.warmth = 0.1;
+        other.send(Request::SetConfig(Box::new(theirs.clone())));
+        app.tick(&frame);
+        assert_eq!(app.config, theirs);
+        assert_eq!(set_at_the_other(&mut other), None);
     }
 
     #[test]

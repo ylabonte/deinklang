@@ -590,7 +590,9 @@ pub fn encode_service(said: &FromService) -> Vec<u8> {
             line(&service_shape(said, limit, devices))
         })
         .find(|line| line.len() <= MAX_LINE)
-        .unwrap_or_else(|| b"\n".to_vec())
+        // There always is one: with nothing left of the texts and of the
+        // list, a line is far shorter than that.
+        .unwrap_or_default()
 }
 
 // --- Reading -------------------------------------------------------------
@@ -921,6 +923,14 @@ impl<R: Read> Lines<R> {
 mod tests {
     use super::*;
     use crate::config::Error as ConfigError;
+    use crate::server::testing::welcome_in;
+
+    /// The report in a line of the service. Anything else fails the test.
+    #[track_caller]
+    fn report_in(line: &[u8]) -> Event {
+        let said = decode_service(line).expect("a line of the protocol");
+        crate::server::testing::report_in(said)
+    }
 
     fn text(line: &[u8]) -> &str {
         std::str::from_utf8(line).unwrap()
@@ -1500,10 +1510,8 @@ stages.highpass stages.leveller stages.limiter";
         let mut config = Config::default();
         config.macros.air = -0.0;
         let line = encode_client(&FromClient::Request(Request::SetConfig(Box::new(config))));
-        let Ok(FromClient::Request(Request::SetConfig(back))) = decode_client(&line) else {
-            panic!("{}", text(&line));
-        };
-        assert!(back.macros.air.is_sign_negative());
+        let back = format!("{:?}", decode_client(&line));
+        assert!(back.contains("air: -0.0"), "{back}");
     }
 
     #[test]
@@ -1778,9 +1786,8 @@ stages.highpass stages.leveller stages.limiter";
             meters: Some(broken),
             bands: Some(bands),
         })));
-        let Ok(FromService::Event(Event::Live(live))) = decode_service(&line) else {
-            panic!("{}", text(&line));
-        };
+        let it = report_in(&line);
+        let Event::Live(live) = it else { panic!() };
         let meters = live.meters.unwrap();
         assert_eq!(meters.input_peak_db, SILENCE_DB);
         assert_eq!(meters.input_rms_db, f32::MIN);
@@ -1803,20 +1810,18 @@ stages.highpass stages.leveller stages.limiter";
             phase: Phase::Finished(Ok(odd)),
             progress: f32::NAN,
         }));
-        let Ok(FromService::Event(Event::Calibration {
-            id,
-            phase: Phase::Finished(Ok(report)),
-            progress,
-        })) = decode_service(&line)
-        else {
-            panic!("{}", text(&line));
+        let mut even = report();
+        even.noise_floor_db = SILENCE_DB;
+        even.speech_level_db = SILENCE_DB;
+        even.speech_peak_db = SILENCE_DB;
+        even.calibration.input_gain_db = 0.0;
+        even.calibration.noise_floor_db = SILENCE_DB;
+        let arrives = Event::Calibration {
+            id: MAX_ID,
+            phase: Phase::Finished(Ok(even)),
+            progress: 0.0,
         };
-        assert_eq!((id, progress), (MAX_ID, 0.0));
-        assert_eq!(report.noise_floor_db, SILENCE_DB);
-        assert_eq!(report.speech_level_db, SILENCE_DB);
-        assert_eq!(report.speech_peak_db, SILENCE_DB);
-        assert_eq!(report.calibration.input_gain_db, 0.0);
-        assert_eq!(report.calibration.noise_floor_db, SILENCE_DB);
+        assert_eq!(report_in(&line), arrives);
         // Progress beyond its ends is brought back to them.
         for (sent, arrives) in [(7.0, 1.0), (-7.0, 0.0), (f32::INFINITY, 1.0)] {
             let line = encode_service(&FromService::Event(Event::Calibration {
@@ -1850,31 +1855,34 @@ stages.highpass stages.leveller stages.limiter";
         long.config.input = Some("\"".repeat(config::MAX_INPUT));
         let line = encode_service(&FromService::Event(Event::Welcome(Box::new(long.clone()))));
         assert!(line.len() <= MAX_LINE, "{}", line.len());
-        let Ok(FromService::Event(Event::Welcome(arrived))) = decode_service(&line) else {
-            panic!("{}", text(&line));
-        };
+        let arrived = welcome_in(report_in(&line));
         // What matters arrives whole, and of the texts their beginning.
         assert_eq!(arrived.config, long.config);
         assert_eq!(arrived.service.process, 4242);
         assert_eq!(arrived.service.program, "\u{1}".repeat(MAX_PROGRAM));
         assert!(words.starts_with(&arrived.microphone) && !arrived.microphone.is_empty());
-        let AudioState::Failed(AudioError::Backend(said)) = &arrived.status.audio else {
-            panic!("{:?}", arrived.status);
-        };
-        assert!(words.starts_with(said.as_str()) && !said.is_empty());
+        let cut = matches!(
+            &arrived.status.audio,
+            AudioState::Failed(AudioError::Backend(said))
+                if words.starts_with(said.as_str()) && !said.is_empty()
+        );
+        assert!(cut, "{:?}", arrived.status);
 
         // Ordinary long words are cut where a character ends.
         let umlauts = "ä".repeat(3_000);
         let line = encode_service(&FromService::Event(Event::Status(failed(
             AudioError::Backend(umlauts.clone()),
         ))));
-        let Ok(FromService::Event(Event::Status(status))) = decode_service(&line) else {
-            panic!("{}", text(&line));
-        };
-        assert_eq!(
-            status,
-            failed(AudioError::Backend("ä".repeat(MAX_TEXT / 2)))
-        );
+        let cut = failed(AudioError::Backend("ä".repeat(MAX_TEXT / 2)));
+        assert_eq!(report_in(&line), Event::Status(cut));
+        // Also where the limit falls into the middle of one.
+        let odd = format!("x{umlauts}");
+        let line = encode_service(&FromService::Event(Event::Status(failed(
+            AudioError::Backend(odd),
+        ))));
+        let cut = format!("x{}", "ä".repeat(MAX_TEXT / 2 - 1));
+        let cut = failed(AudioError::Backend(cut));
+        assert_eq!(report_in(&line), Event::Status(cut));
 
         // A list of more microphones than fit keeps the first of them,
         // and one whose identifier nothing could be made of is left out.
@@ -1892,9 +1900,8 @@ stages.highpass stages.leveller stages.limiter";
         );
         let line = encode_service(&FromService::Event(Event::Inputs(devices.clone())));
         assert!(line.len() <= MAX_LINE, "{}", line.len());
-        let Ok(FromService::Event(Event::Inputs(arrived))) = decode_service(&line) else {
-            panic!("{}", text(&line));
-        };
+        let it = report_in(&line);
+        let Event::Inputs(arrived) = it else { panic!() };
         assert!(arrived.len() > 30 && arrived.len() < devices.len());
         // The identifiers whole, of the names what there was room for.
         assert_eq!(arrived[0].id, devices[0].id);

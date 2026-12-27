@@ -163,13 +163,10 @@ fn window(start: line::Start, input: Option<String>) -> Result<(), String> {
     let (config, wanted) = (start.config.clone(), start.wanted.clone());
     let place = Native::for_this_user().and_then(|host| host.dialer());
     let file = start.path.clone().filter(|_| start.told);
-    let launcher = NativeLauncher::new(move |lifetime| {
-        line::service_command(&this_program(), lifetime, file.as_deref())
-    });
-    let line = move |wake| {
-        let log = &mut std::io::stderr();
-        line::of_a_window(place, Box::new(launcher), System::new, start, wake, log)
-    };
+    let launcher = NativeLauncher::new(line::starting(this_program, file));
+    let launcher = Box::new(launcher);
+    // What the line has to say goes where complaints go.
+    let line = line::maker(place, launcher, System::new, start, std::io::stderr());
     app::run(line, config, input, wanted)
         .map_err(|detail| texts.say(Message::NoWindow { detail: &detail }))
 }

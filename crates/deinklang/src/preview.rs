@@ -2645,7 +2645,7 @@ mod with_a_service {
     use deinklang_service::wire::{self, FromClient, FromService, Lines, Next, Refusal, Refused};
 
     use super::*;
-    use crate::cli::testing::{Serving, eventually};
+    use crate::cli::testing::{Serving, eventually, unheard};
     use crate::cli::{self, ServiceStart};
     use crate::line;
 
@@ -2674,9 +2674,11 @@ mod with_a_service {
         let patience = Patience::default();
         let link = Remote::new(host.clone(), launcher, hello, None, patience, nobody());
         // Nothing plays this script: the audio side is the service's.
-        let unheard = Scripted::new(AudioState::Connecting);
         let input = input.map(str::to_owned);
-        harness(App::on_line(Box::new(link), config, input, unheard), false)
+        harness(
+            App::on_line(Box::new(link), config, input, unheard()),
+            false,
+        )
     }
 
     /// Draws frames until `look` finds what the test waits for.
@@ -2735,6 +2737,34 @@ mod with_a_service {
         cli::status(english(), host, &mut out).unwrap();
         let said = String::from_utf8(out).unwrap();
         said.lines().nth(1).unwrap().to_owned()
+    }
+
+    #[test]
+    fn a_window_without_a_line_says_why_and_stays_usable() {
+        let ended = App::preview(Config::default(), Status::Offline(Outage::Ended));
+        let mut window = harness(ended, false);
+        window.run_steps(3);
+        let reason = said(&window, Message::ServiceEnded);
+        let problem = said(&window, Message::NoConnection { reason: &reason });
+        assert!(find_painted(&window, &problem).is_some());
+        // Nothing is on its way: the status says that something is wrong.
+        assert!(find_painted(&window, &said(&window, Message::StatusFailed)).is_some());
+
+        // Trying again changes nothing while nothing has changed, and
+        // what is set meanwhile is kept by the window.
+        let reconnect = said(&window, Message::Reconnect);
+        window.get_by_label(&reconnect).click();
+        window.state_mut().config.macros.warmth = 0.9;
+        window.state_mut().set_bypass(true);
+        window.run_steps(3);
+        assert_eq!(window.state().status(), Status::Offline(Outage::Ended));
+        assert_eq!(window.state().config.macros.warmth, 0.9);
+        // A measurement cannot be started: there is nobody to make it.
+        window.state_mut().wizard = Some(Wizard::new());
+        window.state_mut().start_calibration();
+        window.run_steps(2);
+        assert!(window.state().wizard.is_none());
+        eframe::App::on_exit(window.state_mut());
     }
 
     #[test]

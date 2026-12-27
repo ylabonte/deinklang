@@ -122,12 +122,12 @@ pub struct Connection {
 impl Connection {
     /// Takes a stream into service. `notify` is called after everything
     /// that arrives, and at the end.
-    fn open(stream: impl Stream, notify: &Notify) -> std::io::Result<Self> {
+    fn open(halves: std::io::Result<Halves>, notify: &Notify) -> Result<Self, Outage> {
         let Halves {
             reader,
             mut writer,
             hang_up,
-        } = stream.split()?;
+        } = halves.map_err(system_fault)?;
         let hang_up: Arc<dyn Fn() + Send + Sync> = Arc::from(hang_up);
         let heard = Arc::new(Heard {
             events: Latest::new(),
@@ -196,20 +196,19 @@ impl Connection {
                 drop(done);
             }
         };
-        let builder = |part: &str| std::thread::Builder::new().name(format!("deinklang-{part}"));
-        let started = builder("hear")
-            .spawn(reading)
-            .and_then(|_| builder("say").spawn(writing));
-        if let Err(error) = started {
-            hang_up();
-            return Err(error);
-        }
-        Ok(Self {
+        // Made first: if a thread cannot be had, letting go of it hangs
+        // up, which ends the thread that is there.
+        let connection = Self {
             heard,
             requests,
             written,
             hang_up,
-        })
+        };
+        let builder = |part: &str| std::thread::Builder::new().name(format!("deinklang-{part}"));
+        let started = builder("hear").spawn(reading);
+        let started = started.and_then(|_| builder("say").spawn(writing));
+        started.map_err(system_fault)?;
+        Ok(connection)
     }
 
     /// Queues a line. `false` if the queue is full or the line is closed:
@@ -299,18 +298,30 @@ enum Greeting {
     Failed(Outage),
 }
 
-fn system_fault(error: &std::io::Error) -> Outage {
+/// What the system refused that is about no file: a thread, or the other
+/// half of a stream.
+fn system_fault(error: std::io::Error) -> Outage {
     Outage::Fault(Fault::System {
         path: PathBuf::new(),
         words: error.to_string(),
     })
 }
 
+/// A try to reach the service, as the two halves of a stream: what comes
+/// after it is the same for every kind of stream, and is written and
+/// compiled once.
+type Dialled = Result<std::io::Result<Halves>, Dial>;
+
 /// Says hello on a stream and waits for the answer.
-fn greet(stream: impl Stream, hello: &Hello, patience: &Patience, notify: &Notify) -> Greeting {
-    let connection = match Connection::open(stream, notify) {
+fn greet(
+    halves: std::io::Result<Halves>,
+    hello: &Hello,
+    patience: &Patience,
+    notify: &Notify,
+) -> Greeting {
+    let connection = match Connection::open(halves, notify) {
         Ok(connection) => connection,
-        Err(error) => return Greeting::Failed(system_fault(&error)),
+        Err(outage) => return Greeting::Failed(outage),
     };
     connection.say(FromClient::Hello(hello.clone()));
     Greeting::Failed(match connection.first(Instant::now() + patience.welcome) {
@@ -345,13 +356,25 @@ pub fn establish<D: Dialer>(
     patience: &Patience,
     notify: &Notify,
 ) -> Result<(Connection, Welcome), Outage> {
+    let dial = || dialer.dial().map(Stream::split);
+    establish_on(&dial, launcher, hello, lifetime, patience, notify)
+}
+
+fn establish_on(
+    dial: &dyn Fn() -> Dialled,
+    launcher: Option<&dyn Launcher>,
+    hello: &Hello,
+    lifetime: Lifetime,
+    patience: &Patience,
+    notify: &Notify,
+) -> Result<(Connection, Welcome), Outage> {
     let give_up = Instant::now() + patience.appear;
     let mut launched: Option<Box<dyn Launched>> = None;
     let mut launches = 0;
     let mut met = false;
     loop {
-        match dialer.dial() {
-            Ok(stream) => match greet(stream, hello, patience, notify) {
+        match dial() {
+            Ok(halves) => match greet(halves, hello, patience, notify) {
                 Greeting::Welcome(connection, welcome) => return Ok((connection, *welcome)),
                 Greeting::Failed(outage) => return Err(outage),
                 Greeting::Again => met = true,
@@ -376,11 +399,10 @@ pub fn establish<D: Dialer>(
             }
         }
         if Instant::now() >= give_up {
-            return Err(match (met, launched) {
-                (true, _) => Outage::Lost,
-                (false, Some(_)) => Outage::NotStarted(None),
-                (false, None) => Outage::NoService,
-            });
+            // What was there has gone and nothing came after it, or what
+            // was started never got as far as listening.
+            let never_started = Outage::NotStarted(None);
+            return Err(if met { Outage::Lost } else { never_started });
         }
         std::thread::sleep(patience.again);
     }
@@ -398,13 +420,17 @@ pub enum Quit {
 /// Asks the service to end, whatever version it is, and waits until it
 /// has.
 pub fn quit<D: Dialer>(dialer: &D, hello: &Hello, patience: &Patience) -> Result<Quit, Outage> {
-    let stream = match dialer.dial() {
-        Ok(stream) => stream,
+    quit_on(dialer.dial().map(Stream::split), hello, patience)
+}
+
+fn quit_on(dialled: Dialled, hello: &Hello, patience: &Patience) -> Result<Quit, Outage> {
+    let halves = match dialled {
+        Ok(halves) => halves,
         Err(Dial::Nobody) => return Ok(Quit::Nobody),
         Err(Dial::Stranger) => return Err(Outage::Stranger),
         Err(Dial::Fault(fault)) => return Err(Outage::Fault(fault)),
     };
-    let connection = Connection::open(stream, &nobody()).map_err(|e| system_fault(&e))?;
+    let connection = Connection::open(halves, &nobody())?;
     connection.say(FromClient::Hello(hello.clone()));
     match connection.first(Instant::now() + patience.welcome) {
         // Whether it takes this client or not: it takes this request.
@@ -666,8 +692,7 @@ impl Remote {
         };
         let builder = std::thread::Builder::new().name("deinklang-line".into());
         if let Err(error) = builder.spawn(move || supervisor.run()) {
-            let words = Some(error.to_string());
-            shared.set_line(Line::Down(Outage::NotStarted(words)));
+            shared.set_line(Line::Down(system_fault(error)));
         }
         Self { shared, patience }
     }
@@ -744,7 +769,7 @@ mod tests {
     use crate::config::Config;
     use crate::host::memory::{self, Memory};
     use crate::proto::{AudioState, Role, Status};
-    use crate::server::testing::{Raw, Service, Setup, eventually, impostor};
+    use crate::server::testing::{Raw, Service, Setup, eventually, impostor, welcome_in};
     use crate::server::{Ended, Limits};
     use crate::wire::{PROGRAM, Violation};
 
@@ -804,9 +829,7 @@ mod tests {
                 lifetime,
                 ..Setup::default()
             };
-            if let Some(service) = Service::start_with(&host, setup) {
-                locked(&started.services).push(service);
-            }
+            locked(&started.services).extend(Service::start_with(&host, setup));
             Ok(memory::on_thread(|| {}))
         }))
     }
@@ -826,11 +849,7 @@ mod tests {
     /// Waits for the line to be up and takes the welcome off it.
     #[track_caller]
     fn welcomed(link: &mut Remote) -> Welcome {
-        eventually("a welcome", || match link.next_event() {
-            Some(Event::Welcome(welcome)) => Some(*welcome),
-            Some(other) => panic!("{other:?} before the welcome"),
-            None => None,
-        })
+        welcome_in(eventually("a welcome", || link.next_event()))
     }
 
     #[track_caller]
@@ -1081,6 +1100,88 @@ mod tests {
         });
         assert_eq!(connect(&host, Role::Tool).err(), Some(Outage::Ended));
         service.join().unwrap();
+    }
+
+    /// A line whose streams cannot be taken apart.
+    struct Whole;
+
+    impl Stream for Whole {
+        fn split(self) -> std::io::Result<Halves> {
+            Err(std::io::Error::other("no second handle"))
+        }
+    }
+
+    /// A way to the service that leads to the given end.
+    struct Leading(fn() -> Result<Whole, Dial>);
+
+    impl Dialer for Leading {
+        type Stream = Whole;
+
+        fn dial(&self) -> Result<Whole, Dial> {
+            (self.0)()
+        }
+    }
+
+    #[test]
+    fn what_the_system_refuses_is_passed_on_as_it_said_it() {
+        let refused = |words: &str| {
+            Outage::Fault(Fault::System {
+                path: PathBuf::new(),
+                words: words.into(),
+            })
+        };
+        // A connection that is made and cannot be used.
+        let unusable = Leading(|| Ok(Whole));
+        let window = hello(Role::Window);
+        let lifetime = Lifetime::WithWindows;
+        let outcome = establish(&unusable, None, &window, lifetime, &brief(), &nobody());
+        assert_eq!(outcome.err(), Some(refused("no second handle")));
+        assert_eq!(
+            quit(&unusable, &window, &brief()),
+            Err(refused("no second handle"))
+        );
+
+        // A place that cannot be got at.
+        let closed = Leading(|| {
+            Err(Dial::Fault(Fault::System {
+                path: "/run/user/1/deinklang/service.sock".into(),
+                words: "Permission denied".into(),
+            }))
+        });
+        let fault = Outage::Fault(Fault::System {
+            path: "/run/user/1/deinklang/service.sock".into(),
+            words: "Permission denied".into(),
+        });
+        let outcome = establish(&closed, None, &window, lifetime, &brief(), &nobody());
+        assert_eq!(outcome.err(), Some(fault.clone()));
+        assert_eq!(quit(&closed, &window, &brief()), Err(fault.clone()));
+        // A window says so and leaves it at that.
+        let link = Remote::new(closed, None, window, None, brief(), nobody());
+        assert_eq!(down(&link), fault);
+    }
+
+    #[test]
+    fn a_service_that_gives_up_as_a_window_arrives_is_followed_by_the_next() {
+        let host = Memory::new();
+        // It welcomes the window, and has decided to end a moment before.
+        let leaving = impostor(&host, |client| {
+            let _ = client.heard();
+            let mut welcome = Service::welcome_of_a_test();
+            welcome.microphone = "Microphone of a service that leaves".into();
+            client.answer(&FromService::Event(Event::Welcome(Box::new(welcome))));
+            client.answer(&FromService::Closing(Closing::Unused));
+        });
+        let started = Started::default();
+        let mut link = remote(&host, Some(launching(&host, &started)));
+        eventually("the next service", || (started.count() == 1).then_some(()));
+        leaving.join().unwrap();
+        // Whichever welcome the window sees first, the last is of the
+        // service that goes on, and nothing was said of a problem.
+        eventually("the welcome of the next service", || {
+            let of_the_next = |event: &Event| matches!(event, Event::Welcome(it) if it.microphone == "Microphone of a test");
+            link.next_event().filter(of_the_next)
+        });
+        assert_eq!(link.line(), Line::Up);
     }
 
     #[test]

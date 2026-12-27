@@ -165,6 +165,7 @@ mod tests {
     use crate::config::Config;
     use crate::core::Core;
     use crate::proto::{AudioState, Status};
+    use crate::server::testing::{only, welcome_in};
 
     fn local() -> (Local<Scripted>, Scripted) {
         let audio = Scripted::new(AudioState::Running);
@@ -181,10 +182,7 @@ mod tests {
     fn a_window_on_a_hub_of_its_own_is_welcomed_and_served() {
         let (mut link, audio) = local();
         assert_eq!(link.line(), Line::Up);
-        let first = events(&mut link);
-        let [Event::Welcome(welcome)] = first.as_slice() else {
-            panic!("{first:?}");
-        };
+        let welcome = welcome_in(only(&events(&mut link)));
         assert_eq!(welcome.service.windows, 1);
         assert_eq!(welcome.service.lifetime, Lifetime::Stays);
 
@@ -210,10 +208,7 @@ mod tests {
         let (mut first, audio) = local();
         let mut second = first.guest();
         events(&mut first);
-        let welcomed = events(&mut second);
-        let [Event::Welcome(welcome)] = welcomed.as_slice() else {
-            panic!("{welcomed:?}");
-        };
+        let welcome = welcome_in(only(&events(&mut second)));
         assert_eq!(welcome.service.windows, 2);
 
         let mut config = Config::default();

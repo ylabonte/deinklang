@@ -211,10 +211,19 @@ pub fn service<H: Host, A: Audio>(
         say(log, &texts.say(line));
     };
     let ended = serve(hub, listener, claim, &stop, Limits::default(), &mut note);
-    ended.map(drop).map_err(|error| {
-        let detail = &error.to_string();
-        texts.say(Message::ServiceNotStartedBecause { detail })
-    })
+    ended.map(drop).map_err(|error| refused(texts, &error))
+}
+
+/// What was found at the place of the service, or what to tell the user
+/// about a place that cannot be used.
+fn at_its_place<T>(texts: Texts, found: Result<T, Fault>) -> Result<T, String> {
+    found.map_err(|fault| explain::place(texts, &fault))
+}
+
+/// What the system said when it would not let the service start.
+fn refused(texts: Texts, error: &std::io::Error) -> String {
+    let detail = &error.to_string();
+    texts.say(Message::ServiceNotStartedBecause { detail })
 }
 
 /// What becomes of a service that finds another one running.
@@ -248,9 +257,7 @@ fn taken<H: Host>(texts: Texts, host: &H, lifetime: Lifetime) -> Result<(), Stri
 /// Says whether a service is running, and how it is doing. Whether one
 /// is.
 pub fn status<H: Host>(texts: Texts, host: &H, out: &mut dyn Write) -> Result<bool, String> {
-    let dialer = host
-        .dialer()
-        .map_err(|fault| explain::place(texts, &fault))?;
+    let dialer = at_its_place(texts, host.dialer())?;
     let tool = line::hello(Role::Tool);
     let patience = Patience::default();
     let welcome = match establish(&dialer, None, &tool, Lifetime::Stays, &patience, &nobody()) {
@@ -315,9 +322,7 @@ pub fn status<H: Host>(texts: Texts, host: &H, out: &mut dyn Write) -> Result<bo
 
 /// Asks the service to end and waits until it has.
 pub fn quit<H: Host>(texts: Texts, host: &H, out: &mut dyn Write) -> Result<(), String> {
-    let dialer = host
-        .dialer()
-        .map_err(|fault| explain::place(texts, &fault))?;
+    let dialer = at_its_place(texts, host.dialer())?;
     let tool = line::hello(Role::Tool);
     let said = match client::quit(&dialer, &tool, &Patience::default()) {
         Ok(Quit::Ended) => Message::ServiceHasEnded,
@@ -409,6 +414,12 @@ pub mod testing {
 
     /// What the tests say other programs call the virtual microphone.
     pub const MICROPHONE: &str = "Microphone of a test";
+
+    /// An audio side that nothing plays to and nobody listens to: for
+    /// where one has to be named and none is used.
+    pub fn unheard() -> Scripted {
+        Scripted::new(AudioState::Connecting)
+    }
 
     /// How long anything may take before a test gives up. Nothing waits
     /// this long unless something is broken.
@@ -526,7 +537,7 @@ mod tests {
     use deinklang_service::wire::{self, FromService, PROTOCOL, Refusal, Refused};
     use deinklang_text::{Language, proof};
 
-    use super::testing::{MICROPHONE, Serving, eventually, window};
+    use super::testing::{MICROPHONE, Serving, eventually, unheard, window};
     use super::*;
 
     const SHORT: Duration = Duration::from_millis(1);
@@ -858,8 +869,7 @@ mod tests {
         };
         let another = |texts, lifetime| {
             let mut log = Vec::new();
-            let audio = || Scripted::new(AudioState::Running);
-            let ended = service(texts, &host, audio, start(lifetime), &mut log);
+            let ended = service(texts, &host, unheard, start(lifetime), &mut log);
             assert_eq!(log, b"");
             ended
         };
@@ -932,8 +942,7 @@ mod tests {
             path: None,
             lifetime: Lifetime::Stays,
         };
-        let audio = || Scripted::new(AudioState::Running);
-        let refused = service(english, &host, audio, start, &mut Vec::new());
+        let refused = service(english, &host, unheard, start, &mut Vec::new());
         assert_eq!(
             refused,
             Err(
@@ -985,6 +994,9 @@ mod tests {
         eventually("the problem with saving", || {
             matches!(window.next_event()?, Event::Notice(Some(_))).then_some(())
         });
+        // The way is clear again: at its end the service writes what it
+        // could not, and has nothing more to say about it.
+        std::fs::remove_file(&blocker).unwrap();
         host.stop();
         let (ended, log) = serving.ended();
         assert_eq!(ended, Ok(()));
@@ -993,7 +1005,54 @@ mod tests {
         let reason = format!("Could not save the settings: {}: ", blocker.display());
         assert!(log[1].starts_with(&reason), "{log:?}");
         assert_eq!(log[2], "The service ends: it received a signal.");
-        std::fs::remove_file(&blocker).unwrap();
+        assert!(path.exists());
+        std::fs::remove_dir_all(&blocker).unwrap();
+
+        // What a system says when it has no thread for the service.
+        let none = std::io::Error::other("Resource temporarily unavailable");
+        assert_eq!(
+            refused(english, &none),
+            "the service could not be started: Resource temporarily unavailable"
+        );
+        assert_eq!(
+            refused(Texts::new(Language::De), &none),
+            "der Dienst ließ sich nicht starten: Resource temporarily unavailable"
+        );
+    }
+
+    #[test]
+    fn status_stops_when_nobody_reads() {
+        let host = Memory::new();
+        let _serving = Serving::start(&host, Texts::new(Language::En), Lifetime::Stays);
+        // An output whose other end is closed.
+        let (reader, mut closed) = std::io::pipe().unwrap();
+        drop(reader);
+        let running = status(Texts::new(Language::En), &host, &mut closed);
+        assert_eq!(running, Ok(true));
+    }
+
+    /// A place that cannot be looked at is said to be that, by whoever
+    /// asks about the service in it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_place_that_cannot_be_looked_at_is_named() {
+        use deinklang_service::host::linux::Linux;
+
+        let id = deinklang_engine::identity::ID;
+        let missing = std::env::temp_dir().join(format!("{id}-cli-{}-missing", std::process::id()));
+        let host = Linux::at(missing.join(id));
+        for language in Language::ALL {
+            let texts = Texts::new(language);
+            let mut said = Vec::new();
+            let complaint = status(texts, &host, &mut said).unwrap_err();
+            assert!(
+                complaint.starts_with(&format!("{}: ", missing.display())),
+                "{complaint}"
+            );
+            assert_eq!(quit(texts, &host, &mut said), Err(complaint));
+            assert!(said.is_empty());
+        }
+        assert!(!missing.exists());
     }
 
     #[test]

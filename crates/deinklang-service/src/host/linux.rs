@@ -50,6 +50,15 @@ fn system(path: &Path, error: &std::io::Error) -> Fault {
     }
 }
 
+/// What the system answered about `path`, or what it refused.
+fn at<T>(path: &Path, answer: std::io::Result<T>) -> Result<T, Fault> {
+    answer.map_err(|error| system(path, &error))
+}
+
+fn not_private(path: &Path) -> Fault {
+    Fault::NoPlace(NoPlace::NotPrivate(path.to_owned()))
+}
+
 /// The service's place on Linux.
 pub struct Linux {
     /// The directory that holds the lock and the socket.
@@ -93,11 +102,11 @@ impl Linux {
     /// user only. That is what a runtime directory has to be.
     fn check_parent(&self) -> Result<(), Fault> {
         let parent = self.directory.parent().unwrap_or(Path::new("/"));
-        let found = std::fs::metadata(parent).map_err(|e| system(parent, &e))?;
+        let found = at(parent, std::fs::metadata(parent))?;
         if found.is_dir() && found.uid() == self.user && found.mode() & 0o022 == 0 {
             Ok(())
         } else {
-            Err(Fault::NoPlace(NoPlace::NotPrivate(parent.to_owned())))
+            Err(not_private(parent))
         }
     }
 
@@ -105,36 +114,45 @@ impl Linux {
     fn private_directory(&self) -> Result<(), Fault> {
         self.check_parent()?;
         let directory = &self.directory;
-        let not_private = || Fault::NoPlace(NoPlace::NotPrivate(directory.clone()));
-        match DirBuilder::new().mode(0o700).create(directory) {
-            Err(error) if error.kind() != ErrorKind::AlreadyExists => {
-                return Err(system(directory, &error));
-            }
-            _ => {}
-        }
+        let made = DirBuilder::new().mode(0o700).create(directory);
+        at(directory, made.or_else(unless(ErrorKind::AlreadyExists)))?;
         // Opened as what it has to be, and looked at through what was
         // opened: a link in its place is not followed.
         let flags = OFlags::DIRECTORY | OFlags::NOFOLLOW;
         let mut options = OpenOptions::new();
         options.read(true).custom_flags(flags.bits() as i32);
-        let opened = options.open(directory).map_err(|_| not_private())?;
-        let found = opened.metadata().map_err(|e| system(directory, &e))?;
+        let opened = options.open(directory).or(Err(not_private(directory)))?;
+        self.keep_private(&opened)
+    }
+
+    /// Whether what was opened as our directory is the user's. If it is,
+    /// it is closed to everybody else.
+    fn keep_private(&self, opened: &File) -> Result<(), Fault> {
+        let directory = &self.directory;
+        let found = at(directory, opened.metadata())?;
         if found.uid() != self.user {
-            return Err(not_private());
+            return Err(not_private(directory));
         }
-        if found.mode() & 0o077 != 0 {
-            // Ours, and more open than it should be: the audio side made
-            // it before there was a service.
-            let private = Permissions::from_mode(0o700);
-            opened
-                .set_permissions(private)
-                .map_err(|e| system(directory, &e))?;
-        }
-        Ok(())
+        // Ours. If it is more open than it should be, a version of the
+        // audio side that knew of no service made it.
+        let private = Permissions::from_mode(0o700);
+        at(directory, opened.set_permissions(private))
     }
 }
 
 /// Whether two files are the same one.
+/// Lets an error of the kind `expected` pass for success: what was to be
+/// done had been done already, or needed no doing.
+fn unless(expected: ErrorKind) -> impl Fn(std::io::Error) -> std::io::Result<()> {
+    move |error| {
+        if error.kind() == expected {
+            Ok(())
+        } else {
+            Err(error)
+        }
+    }
+}
+
 fn same_file(one: &std::fs::Metadata, other: &std::fs::Metadata) -> bool {
     (one.dev(), one.ino()) == (other.dev(), other.ino())
 }
@@ -275,29 +293,28 @@ impl Host for Linux {
     fn claim(&self) -> Result<Lock, Fault> {
         self.private_directory()?;
         let path = self.lock_file();
-        let not_private = || Fault::NoPlace(NoPlace::NotPrivate(path.clone()));
         let give_up = Instant::now() + CLAIM_PATIENCE;
         loop {
             let mut options = OpenOptions::new();
             let options = options.read(true).write(true).create(true).mode(0o600);
             let options = options.custom_flags(OFlags::NOFOLLOW.bits() as i32);
-            let file = options.open(&path).map_err(|e| system(&path, &e))?;
-            let found = file.metadata().map_err(|e| system(&path, &e))?;
+            let file = at(&path, options.open(&path))?;
+            let found = at(&path, file.metadata())?;
             if !found.is_file() || found.uid() != self.user {
-                return Err(not_private());
+                return Err(not_private(&path));
             }
             let kept = Permissions::from_mode(KEPT_AND_PRIVATE);
-            file.set_permissions(kept).map_err(|e| system(&path, &e))?;
+            at(&path, file.set_permissions(kept))?;
+            // The lock is on what was opened. If the file was removed
+            // meanwhile, that is not what the next one will open, and the
+            // lock is worth nothing.
+            let still_there = || {
+                let there = std::fs::symlink_metadata(&path);
+                there.is_ok_and(|there| same_file(&there, &found))
+            };
             match file.try_lock() {
-                // The lock is on what was opened. If the file was removed
-                // meanwhile, that is not what the next one will open.
-                Ok(()) => {
-                    let there = std::fs::symlink_metadata(&path);
-                    if there.is_ok_and(|there| same_file(&there, &found)) {
-                        return Ok(Lock { _file: file });
-                    }
-                }
-                Err(std::fs::TryLockError::WouldBlock) => {}
+                Ok(()) if still_there() => return Ok(Lock { _file: file }),
+                Ok(()) | Err(std::fs::TryLockError::WouldBlock) => {}
                 Err(std::fs::TryLockError::Error(error)) => return Err(system(&path, &error)),
             }
             if Instant::now() >= give_up {
@@ -315,18 +332,14 @@ impl Host for Linux {
         if UnixStream::connect(&path).is_ok() {
             return Err(Fault::Taken);
         }
-        match std::fs::remove_file(&path) {
-            Err(error) if error.kind() != ErrorKind::NotFound => {
-                return Err(system(&path, &error));
-            }
-            _ => {}
-        }
-        let listener = UnixListener::bind(&path).map_err(|e| system(&path, &e))?;
+        let removed = std::fs::remove_file(&path);
+        at(&path, removed.or_else(unless(ErrorKind::NotFound)))?;
+        let listener = at(&path, UnixListener::bind(&path))?;
         let kept = Permissions::from_mode(KEPT_AND_PRIVATE);
-        std::fs::set_permissions(&path, kept).map_err(|e| system(&path, &e))?;
-        let made = std::fs::symlink_metadata(&path).map_err(|e| system(&path, &e))?;
+        at(&path, std::fs::set_permissions(&path, kept))?;
+        let made = at(&path, std::fs::symlink_metadata(&path))?;
         if !made.file_type().is_socket() || made.uid() != self.user {
-            return Err(Fault::NoPlace(NoPlace::NotPrivate(path)));
+            return Err(not_private(&path));
         }
         Ok(SocketListener {
             listener,
@@ -349,13 +362,13 @@ impl Host for Linux {
 
     fn on_stop(&self, tell: Box<dyn Fn() + Send + Sync>) -> Result<(), Fault> {
         let about = Path::new("signals");
-        let mut signals = signal_hook::iterator::Signals::new([SIGTERM, SIGINT, SIGHUP])
-            .map_err(|e| system(about, &e))?;
+        let signals = signal_hook::iterator::Signals::new([SIGTERM, SIGINT, SIGHUP]);
+        let mut signals = at(about, signals)?;
         let listen = move || {
             let mut first: Option<Instant> = None;
             let mut interrupted = false;
             for signal in signals.forever() {
-                let since_first = first.map(|first| first.elapsed());
+                let since_first = first.as_ref().map(Instant::elapsed);
                 if impatient(signal == SIGINT, interrupted, since_first) {
                     // What the signal would have done without us.
                     let _ = signal_hook::low_level::emulate_default_handler(signal);
@@ -366,8 +379,7 @@ impl Host for Linux {
             }
         };
         let builder = std::thread::Builder::new().name("deinklang-signals".into());
-        builder.spawn(listen).map_err(|e| system(about, &e))?;
-        Ok(())
+        at(about, builder.spawn(listen)).map(drop)
     }
 
     fn detach(&self) {
@@ -424,7 +436,8 @@ impl Launcher for ProgramLauncher {
         let mut command = (self.command)(lifetime);
         // What it has to say goes where the window's own words go.
         command.stdin(Stdio::null()).stdout(Stdio::null());
-        let mut child = command.spawn().map_err(|error| error.to_string())?;
+        let words = |error: std::io::Error| error.to_string();
+        let mut child = command.spawn().map_err(words)?;
         let ended = Arc::new(AtomicBool::new(false));
         let wait = {
             let ended = ended.clone();
@@ -435,7 +448,7 @@ impl Launcher for ProgramLauncher {
             }
         };
         let builder = std::thread::Builder::new().name("deinklang-child".into());
-        builder.spawn(wait).map_err(|error| error.to_string())?;
+        builder.spawn(wait).map_err(words)?;
         Ok(Box::new(Program { ended }))
     }
 }
@@ -549,10 +562,15 @@ mod tests {
         let inside = Linux::at(file.join("deinklang"));
         assert_eq!(inside.claim().err(), Some(not_private(file.clone())));
         let nowhere = Linux::at(place.0.join("missing/deinklang"));
-        let Err(Fault::System { path, .. }) = nowhere.dialer().map(|_| ()) else {
-            panic!("a place that is not there was taken");
-        };
-        assert_eq!(path, place.0.join("missing"));
+        let missing = place.0.join("missing");
+        let refused = nowhere.dialer().err();
+        assert!(matches!(&refused, Some(Fault::System { path, .. }) if *path == missing));
+        // One in which the user cannot make a directory either.
+        let closed = place.0.join("closed");
+        DirBuilder::new().mode(0o500).create(&closed).unwrap();
+        let ours = closed.join("deinklang");
+        let refused = Linux::at(ours.clone()).claim().err();
+        assert!(matches!(&refused, Some(Fault::System { path, .. }) if *path == ours));
 
         // A link where our directory should be, also one to a directory
         // of ours: it is not followed.
@@ -580,9 +598,16 @@ mod tests {
         std::fs::set_permissions(place.ours(), Permissions::from_mode(0o700)).unwrap();
         let claim = nested.claim().unwrap();
         drop(claim);
-        let mut stranger = Linux::at(place.ours().join("deinklang"));
+        let theirs = place.ours().join("deinklang");
+        let mut stranger = Linux::at(theirs.clone());
         stranger.user += 1;
         assert!(stranger.check_parent().is_err());
+        // Nor is a directory of somebody else taken for ours, or touched.
+        std::fs::set_permissions(&theirs, Permissions::from_mode(0o750)).unwrap();
+        let opened = File::open(&theirs).unwrap();
+        let refused = stranger.keep_private(&opened).err();
+        assert_eq!(refused, Some(not_private(theirs.clone())));
+        assert_eq!(mode(&theirs) & 0o777, 0o750);
     }
 
     #[test]
@@ -600,6 +625,13 @@ mod tests {
         std::fs::remove_file(host.lock_file()).unwrap();
         DirBuilder::new().create(host.lock_file()).unwrap();
         assert!(host.claim().is_err());
+        // Something that can be opened and is no file: a pipe of that
+        // name.
+        std::fs::remove_dir(host.lock_file()).unwrap();
+        let pipe = rustix::fs::FileType::Fifo;
+        let mode = rustix::fs::Mode::from_raw_mode(0o600);
+        rustix::fs::mknodat(rustix::fs::CWD, host.lock_file(), pipe, mode, 0).unwrap();
+        assert_eq!(host.claim().err(), Some(not_private(host.lock_file())));
     }
 
     #[test]
@@ -795,23 +827,19 @@ mod tests {
         DirBuilder::new().mode(0o700).create(&deep).unwrap();
         let host = Linux::at(deep.join("deinklang"));
         let claim = host.claim().unwrap();
-        let Err(Fault::System { path, words }) = host.listen(&claim).map(|_| ()) else {
-            panic!("a socket with a path this long");
-        };
-        assert_eq!(path, host.socket_file());
-        assert!(!words.is_empty());
+        let refused = host.listen(&claim).err();
+        let socket = host.socket_file();
+        assert!(matches!(
+            &refused,
+            Some(Fault::System { path, words }) if *path == socket && !words.is_empty()
+        ));
     }
 
     #[test]
     fn the_place_is_where_the_session_says() {
-        let named = paths::runtime_dir();
-        match Linux::for_this_user() {
-            Ok(host) => assert_eq!(Some(host.directory), named),
-            Err(fault) => {
-                assert_eq!(named, None);
-                assert_eq!(fault, Fault::NoPlace(NoPlace::NotSet("XDG_RUNTIME_DIR")));
-            }
-        }
+        let place = Linux::for_this_user().map(|host| host.directory);
+        let missing = Fault::NoPlace(NoPlace::NotSet("XDG_RUNTIME_DIR"));
+        assert_eq!(place, paths::runtime_dir().ok_or(missing));
     }
 
     #[test]
