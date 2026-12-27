@@ -43,7 +43,8 @@ on Windows part of it runs inside the audio engine. So these matter most:
   that does not read is let go of, not waited for. What counts is
   getting more out of it than that: reaching it as another user, crashing
   or stalling the service or the sound, settings beyond their limits, a
-  file written somewhere else than the configuration file, or audio. On
+  file written somewhere else than the configuration file, or audio.
+  Keeping others out of it does not count, see below. On
   Windows it is the shared memory block between the effect and
   the tools: every user logged on to the machine can write it and so change
   the settings, by design, and nothing read from it is trusted. What counts
@@ -63,7 +64,12 @@ on Windows part of it runs inside the audio engine. So these matter most:
 
 Not a vulnerability in Deinklang: that the programs of a user can record the
 processed voice from Deinklang's microphone, which is what it is for; that
-they can change the settings of that user's service and end it; that
+they can change the settings of that user's service and end it; that they
+can keep that user's windows and `deinklang quit` out of the service by
+holding every connection it takes (sixteen clients, and eight more that
+have not said hello yet), while the service and the sound go on and a
+signal still ends it: the programs of one user are not protected from each
+other, and that is not a boundary Deinklang defends; that
 every user logged on to a Windows machine can change the effect's settings;
 that installing the Windows effect needs administrator rights; that Windows
 may refuse to load it because it is not signed; and that `install

@@ -352,21 +352,41 @@ deinklang process IN OUT      run a WAV file through the chain
 `headless` is no client of the service: it runs the chain itself, as
 before, and so cannot run next to a service or a window.
 
-A window and the service have to be of the same version. If the program
-was updated while a service was running, the window says so and offers to
-restart the service; `deinklang quit` ends it by hand. A service that is
-newer than the window is left alone. If the service ends unexpectedly,
-the window starts the next one and hands it the settings it shows; if
-that one ends as well, the window says so and waits to be told to try
+A window and the service have to speak the same protocol. That is a
+number of its own, which changes when what they say to each other does,
+and not with every version of the program. If the service that is running
+speaks an older protocol, the window says so and offers to restart it. One
+that speaks a newer protocol is left alone: the window says so, and that
+`deinklang quit` ends it. A program that was updated without a new
+protocol is not told apart yet: its window connects to the service that
+was running before the update without a word, and that service goes on as
+the version it was started as until it is ended (`deinklang quit`) and
+started again. `deinklang status` says which version is running.
+
+If the service ends unexpectedly, the window starts the next one, on the
+configuration file of the one before, and hands it the settings it shows;
+if that one ends as well, the window says so and waits to be told to try
 again. Where there is no place for a service (no `XDG_RUNTIME_DIR`, or an
 operating system other than Linux), the window does the processing
 itself and says so on its error output.
 
-Settings are stored in `~/.config/deinklang/config.toml`, by the service.
-`--config FILE` names another file; a window that is given one wants a
-service that keeps that file, and says so if the one that is running
-keeps another. `--input ID` on a window switches the service to that
-microphone.
+While a window has no connection to the service, because it is still
+looking for one or says why there is none, its controls cannot be used:
+nobody would take what is set with them, and nobody would keep it. So
+nothing that was set in a window is lost without a word. A window that is
+closed hands the service what was set last before it goes. Should the
+service have gone in that very moment, the window says on its error
+output that the last change was not kept.
+
+Settings are stored in `~/.config/deinklang/config.toml`, by whoever does
+the processing: the service, or a window that does it itself. A window
+that is the client of a service writes no file. `--config FILE` names
+another file; a window that is given one wants a service that keeps that
+file, and says so if the one that is running keeps another. A window
+that is given none takes the service as it finds it, whichever file that
+keeps, and shows what is in it. It never hands the settings of one file
+to a service that keeps another. `--input ID` on a window switches the
+service to that microphone.
 
 The language is one of the settings: `language = "system"` follows the
 system (on Linux the variables `LANGUAGE`, `LC_ALL`, `LC_MESSAGES` and
@@ -610,7 +630,8 @@ stands too close to one or does not fit its control.
 The service and its protocol are tested without a sound system: on
 connections in memory, with an audio side that plays a script. So is the
 window on a line to such a service: connecting, a service that dies and
-is replaced, a service of another version. What Linux adds is tested on
+is replaced, a service of another version, a service that keeps another
+configuration file. What Linux adds is tested on
 sockets in a temporary directory, their permissions included, and
 `crates/deinklang/tests/command_line.rs` runs `service`, `status` and
 `quit` as the programs they are, with a runtime directory of their own
@@ -727,6 +748,13 @@ weekly run, which is why they wait less.
   service tells its windows, writes the settings that are not on disk
   yet, lets go of the microphone, and only then ends. A second Ctrl+C,
   or a signal five seconds or more after the first, ends it at once.
+* A service whose runtime directory was removed under it (it outlived its
+  session) is not found by windows or by `deinklang quit` any more. A
+  signal still ends it in order.
+* After an update that did not change the protocol, the service that was
+  running goes on as the old version, and no window says so. `deinklang
+  status` names the version; `deinklang quit` ends the service, and the
+  next window starts the new one.
 * A service that a window started keeps the terminal the window was
   started from as its error output, and says there when it starts and why
   it ends. After an update of the program it is listed under the name
