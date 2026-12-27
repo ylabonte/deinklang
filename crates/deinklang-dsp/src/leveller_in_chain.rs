@@ -2167,44 +2167,66 @@ fn a_sound_that_grows_and_is_cut_off_is_followed_and_one_that_falls_as_it_grew_i
 }
 
 /// What the stage costs. The times depend on the machine and on what
-/// else it does, so nothing is asked of them but that the chain stays
-/// far faster than the sound it works on.
+/// else it does, so nothing is asked of them as such: what is asked is
+/// how they compare. The chain as it comes costs about a fifth more with
+/// the leveller, and that must not become half as much again.
+///
+/// Each chain is given the same sound a second at a time, one after the
+/// other, and all of it again and again; of every second, the best time
+/// counts. Time is only ever lost to what else the machine does, never
+/// won, so the best is the one least disturbed; and what disturbs the
+/// machine for longer than a second disturbs all four chains alike. It
+/// goes on until another round makes next to no difference.
 #[test]
 fn what_the_stage_costs() {
     let len = 20 * FS as usize;
     let input = mixed(&TALK.at(13.0)[..len], &room(FS, len, -70.0, 5));
-    let cost = |settings: &Settings| {
-        let mut chain = VoiceChain::new(FS, settings);
-        let mut output = vec![0.0; BLOCK];
-        // The best of three, which is the one least disturbed.
-        (0..3)
-            .map(|_| {
-                let started = Instant::now();
-                for block in input.chunks(BLOCK) {
-                    chain.process(block, &mut output);
-                }
-                started.elapsed().as_secs_f64() * 1e6 / (len / BLOCK) as f64
-            })
-            .fold(f64::MAX, f64::min)
-    };
     let mut bare = defaults();
     bare.denoise.enabled = false;
-    let rows = [
-        ("as it comes, leveller off", cost(&defaults())),
-        ("leveller on", cost(&with_leveller(defaults()))),
-        ("noise suppression off, leveller off", cost(&bare)),
-        (
-            "noise suppression off, leveller on",
-            cost(&with_leveller(bare)),
-        ),
+    let chains = [
+        ("as it comes, leveller off", defaults()),
+        ("leveller on", with_leveller(defaults())),
+        ("noise suppression off, leveller off", bare),
+        ("noise suppression off, leveller on", with_leveller(bare)),
     ];
+    let names = chains.map(|(name, _)| name);
+    let mut chains = chains.map(|(_, settings)| VoiceChain::new(FS, &settings));
+    let second = FS as usize;
+    let mut best = vec![[f64::MAX; 4]; len / second];
+    let total =
+        |best: &[[f64; 4]], chain: usize| -> f64 { best.iter().map(|second| second[chain]).sum() };
+    let mut output = vec![0.0; BLOCK];
+    for round in 0..40 {
+        let before: Vec<f64> = (0..4).map(|chain| total(&best, chain)).collect();
+        for (sound, best) in input.chunks(second).zip(&mut best) {
+            for (chain, best) in chains.iter_mut().zip(best) {
+                let started = Instant::now();
+                for block in sound.chunks(BLOCK) {
+                    chain.process(block, &mut output);
+                }
+                *best = best.min(started.elapsed().as_secs_f64());
+            }
+        }
+        // Three rounds at the least, as many as it takes for the times
+        // to stand still, and not for ever.
+        let settled = (0..4).all(|chain| total(&best, chain) > before[chain] * 0.99);
+        if round >= 2 && settled {
+            break;
+        }
+    }
+    let micros = |chain: usize| total(&best, chain) * 1e6 / (len / BLOCK) as f64;
+    let rows = [0, 1, 2, 3].map(|chain| (names[chain], micros(chain)));
     println!("Time for a block of 10 ms at 48 kHz, whole chain:");
     for (name, micros) in rows {
         println!(
             "  {name:<36} {micros:>7.1} µs  ({:.2} % of the block)",
             micros / 100.0
         );
-        assert!(micros < 5_000.0, "{name}: {micros} µs");
     }
     println!();
+    let (without, with) = (micros(0), micros(1));
+    assert!(
+        with < without * 1.5,
+        "the leveller makes {with:.1} µs of {without:.1} µs"
+    );
 }
