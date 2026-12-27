@@ -9,6 +9,7 @@
 use std::path::PathBuf;
 use std::process::Command;
 
+use deinklang_dsp::leveller::LevellerSettings;
 use deinklang_dsp::{Meters, Settings};
 use deinklang_windows::block::Counter;
 use deinklang_windows::{Control, Mode, State, mapping};
@@ -19,6 +20,11 @@ const FILE_VARIABLE: &str = "DEINKLANG_TEST_OTHER_SIDE";
 fn settings() -> Settings {
     Settings {
         output_gain_db: -7.5,
+        leveller: LevellerSettings {
+            enabled: true,
+            max_gain_db: 12.5,
+            bass_db: 1.5,
+        },
         ..Settings::default()
     }
 }
@@ -66,6 +72,7 @@ fn settings_cross_to_another_process_and_its_report_comes_back() {
     let levels = block.take_levels();
     assert_eq!(levels.input_peak, 0.75);
     assert_eq!(levels.output_peak, 0.5);
+    assert_eq!(levels.leveller_db, 9.25);
 
     // The file is the block: opening it again finds what both wrote.
     let again = mapping::open(&file).unwrap();
@@ -97,6 +104,7 @@ fn the_other_side_of_the_block() {
     block.publish(&Meters {
         input_peak: 0.75,
         output_peak: 0.5,
+        leveller_db: 9.25,
         ..Meters::default()
     });
 }

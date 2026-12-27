@@ -7,15 +7,25 @@
 //! an `f32`. Changing the order or the number of words needs a new
 //! [`crate::block::VERSION`].
 //!
+//! The words are in the order the signal passes the stages, but for the
+//! leveller, which came later and stands at the end: the words before it
+//! are where they were in version 1. An object that an audio engine loaded
+//! before an update keeps the block mapped, and `install` of the other
+//! version formats that memory anew. The object then goes on reading words
+//! that mean what they meant to it: an old one never gets to the
+//! leveller's, and a new one finds zeros there, which are a leveller that
+//! is off. Nothing else crosses between versions: whoever opens a block
+//! of another version refuses it ([`crate::block::Mismatch`]).
+//!
 //! Every local user may write the block. Decoding therefore trusts nothing:
 //! a number that is not finite becomes the default, and every number is
 //! brought into its range below. The ranges are wider than what the
 //! program's controls offer, so that settings made there cross unchanged,
 //! and narrow enough that the chain's arithmetic stays within what an `f32`
-//! holds whichever of them come together: at the most, input gain, four
-//! equaliser bands, make-up and output gain add up to 216 dB, a factor of
-//! 6 × 10^10. That is no promise of a sensible sound. The level of what
-//! leaves the object is bounded where it leaves
+//! holds whichever of them come together: at the most, input gain, the
+//! leveller with its bass, four equaliser bands, make-up and output gain
+//! add up to 240 dB, a factor of 10^12. That is no promise of a sensible
+//! sound. The level of what leaves the object is bounded where it leaves
 //! (`deinklang_apo::processing`).
 
 use std::ops::RangeInclusive;
@@ -26,10 +36,11 @@ use deinklang_dsp::deesser::DeEsserSettings;
 use deinklang_dsp::denoise::DenoiseSettings;
 use deinklang_dsp::eq::{BandSettings, EqSettings, HighpassSettings};
 use deinklang_dsp::expander::GateSettings;
+use deinklang_dsp::leveller::{LevellerSettings, MAX_BASS_DB, MAX_GAIN_DB};
 use deinklang_dsp::limiter::LimiterSettings;
 
 /// Number of words the settings take.
-pub const WORDS: usize = 41;
+pub const WORDS: usize = 44;
 
 /// Input, output and make-up gain in dB (the controls: -20 to 30).
 const GAIN: RangeInclusive<f32> = -40.0..=40.0;
@@ -62,6 +73,11 @@ const RATIO: RangeInclusive<f32> = 1.0..=100.0;
 const TIME: RangeInclusive<f32> = 0.01..=10_000.0;
 /// The gate's hold time in milliseconds, which may be none.
 const HOLD: RangeInclusive<f32> = 0.0..=10_000.0;
+/// The most the leveller turns up and the bass it brings back, in dB: what
+/// the stage itself takes, which is what the controls offer. A gain that
+/// sets itself gets no room beyond that.
+const LEVELLER_GAIN: RangeInclusive<f32> = 0.0..=MAX_GAIN_DB;
+const LEVELLER_BASS: RangeInclusive<f32> = 0.0..=MAX_BASS_DB;
 
 struct Writer {
     words: [u32; WORDS],
@@ -129,6 +145,7 @@ pub fn encode(settings: &Settings) -> [u32; WORDS] {
         input_gain_db,
         highpass,
         denoise,
+        leveller,
         gate,
         eq,
         compressor,
@@ -230,6 +247,16 @@ pub fn encode(settings: &Settings) -> [u32; WORDS] {
         w.number(ceiling_db);
         w.number(release_ms);
     }
+    {
+        let LevellerSettings {
+            enabled,
+            max_gain_db,
+            bass_db,
+        } = leveller;
+        w.switch(enabled);
+        w.number(max_gain_db);
+        w.number(bass_db);
+    }
 
     debug_assert_eq!(w.at, WORDS);
     w.words
@@ -240,6 +267,8 @@ pub fn decode(words: &[u32; WORDS]) -> Settings {
     let d = Settings::default();
     let mut r = Reader { words, at: 0 };
 
+    // The fields are read in the order they are written here, which is the
+    // order of the words: the leveller's come last.
     let settings = Settings {
         input_gain_db: r.number(GAIN, d.input_gain_db),
         highpass: HighpassSettings {
@@ -288,6 +317,11 @@ pub fn decode(words: &[u32; WORDS]) -> Settings {
             ceiling_db: r.number(LEVEL, d.limiter.ceiling_db),
             release_ms: r.number(TIME, d.limiter.release_ms),
         },
+        leveller: LevellerSettings {
+            enabled: r.switch(),
+            max_gain_db: r.number(LEVELLER_GAIN, d.leveller.max_gain_db),
+            bass_db: r.number(LEVELLER_BASS, d.leveller.bass_db),
+        },
     };
 
     debug_assert_eq!(r.at, WORDS);
@@ -303,9 +337,11 @@ mod tests {
     /// pair of words cannot go unnoticed: the defaults, each moved a little
     /// further than the one before.
     fn all_different() -> Settings {
-        let mut words = encode(&Settings::default());
+        let mut defaults = Settings::default();
+        defaults.leveller.enabled = true;
+        let mut words = encode(&defaults);
         for (index, word) in words.iter_mut().enumerate() {
-            // By default every stage is on, so a 1 is a switch.
+            // Every stage is on, so a 1 is a switch.
             if *word != 1 {
                 *word = (f32::from_bits(*word) + (index + 1) as f32 * 0.001).to_bits();
             }
@@ -350,6 +386,43 @@ mod tests {
         assert_eq!(words[24], settings.eq.air.q.to_bits());
         assert_eq!(words[37], settings.output_gain_db.to_bits());
         assert_eq!(words[40], settings.limiter.release_ms.to_bits());
+        assert_eq!(words[41], 0, "leveller off");
+        assert_eq!(words[42], settings.leveller.max_gain_db.to_bits());
+        assert_eq!(words[43], settings.leveller.bass_db.to_bits());
+        assert_eq!(WORDS, 44);
+    }
+
+    /// The leveller came with version 2 of the block and stands behind
+    /// everything version 1 had, so that the two versions cannot take each
+    /// other's words for something else.
+    #[test]
+    fn the_words_of_the_first_version_are_where_they_were() {
+        const FIRST_VERSION: usize = 41;
+        let settings = all_different();
+        let words = encode(&settings);
+        // What an object of the first version reads does not depend on
+        // the leveller ...
+        let mut without = settings;
+        without.leveller = LevellerSettings::default();
+        assert_eq!(words[..FIRST_VERSION], encode(&without)[..FIRST_VERSION]);
+        assert_ne!(words[FIRST_VERSION..], encode(&without)[FIRST_VERSION..]);
+
+        // ... and where a tool of the first version left zeros, an object
+        // of this one finds the leveller off.
+        let mut old = words;
+        old[FIRST_VERSION..].fill(0);
+        let read = decode(&old);
+        assert_eq!(
+            read.leveller,
+            LevellerSettings {
+                enabled: false,
+                max_gain_db: 0.0,
+                bass_db: 0.0
+            }
+        );
+        let mut rest = settings;
+        rest.leveller = read.leveller;
+        assert_eq!(read, rest);
     }
 
     #[test]
@@ -409,6 +482,11 @@ mod tests {
                 ceiling_db: -12.0,
                 release_ms: 20.0,
             },
+            leveller: LevellerSettings {
+                enabled: true,
+                max_gain_db: 0.0,
+                bass_db: 0.0,
+            },
         };
         let high = Settings {
             input_gain_db: 30.0,
@@ -458,6 +536,11 @@ mod tests {
                 ceiling_db: 0.0,
                 release_ms: 300.0,
             },
+            leveller: LevellerSettings {
+                enabled: false,
+                max_gain_db: 18.0,
+                bass_db: 6.0,
+            },
         };
         for settings in [low, high] {
             assert_eq!(decode(&encode(&settings)), settings);
@@ -499,8 +582,11 @@ mod tests {
         assert_eq!(high.compressor.knee_db, 48.0);
         assert_eq!(high.compressor.attack_ms, 10_000.0);
         assert_eq!(high.limiter.ceiling_db, 0.0);
+        assert_eq!(high.leveller.max_gain_db, 18.0);
+        assert_eq!(high.leveller.bass_db, 6.0);
         // Any word that is not zero switches on.
         assert!(high.limiter.enabled);
+        assert!(high.leveller.enabled);
 
         words = [f32::MIN.to_bits(); WORDS];
         let low = decode(&words);
@@ -512,6 +598,8 @@ mod tests {
         assert_eq!(low.compressor.knee_db, 0.0);
         assert_eq!(low.eq.air.q, 0.1);
         assert_eq!(low.gate.hold_ms, 0.0);
+        assert_eq!(low.leveller.max_gain_db, 0.0);
+        assert_eq!(low.leveller.bass_db, 0.0);
         // A time of nothing, or one too small to tell from it, is not
         // passed on.
         assert_eq!(low.limiter.release_ms, 0.01);

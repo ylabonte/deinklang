@@ -253,8 +253,8 @@ fn headless_prints_the_meters_of_the_chosen_microphone() {
         // A line every second. The first ones may be from before the
         // microphone was connected, or from the silence of the start; then
         // it is the hum, which has its peak at -20 dBFS.
-        let meters = "in  -20.0 dBFS | out  -26.0 dBFS | gate  0.0 | comp  0.0 | \
-                      de-ess  0.0 | limit  0.0 | voice   0%";
+        let meters = "in  -20.0 dBFS | out  -26.0 dBFS | level   0.0 | gate  0.0 | \
+                      comp  0.0 | de-ess  0.0 | limit  0.0 | voice   0%";
         eventually("the meters to show the hum", || {
             let line = lines.next().expect("the program has ended");
             println!("{line}");

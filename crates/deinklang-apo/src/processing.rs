@@ -966,8 +966,8 @@ mod tests {
         };
         let mut noise_seed = 11;
         for round in 0..6_000 {
-            // The settings are words 10 to 50 (see `deinklang_windows::block`).
-            for word in &words[10..51] {
+            // The settings are words 10 to 53 (see `deinklang_windows::block`).
+            for word in &words[10..10 + deinklang_windows::wire::WORDS] {
                 let unit = (next() >> 8) as f32 / (1 << 24) as f32;
                 // For the first half nothing but arbitrary bits, which as
                 // numbers are mostly far out of any range: block after

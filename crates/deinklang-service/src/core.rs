@@ -306,6 +306,7 @@ mod tests {
             compressor_db: 3.0,
             deesser_db: 0.0,
             limiter_db: 0.0,
+            leveller_db: 0.0,
             voice: 0.9,
             active: true,
         }

@@ -8,6 +8,7 @@ use crate::deesser::DeEsserSettings;
 use crate::denoise::{self, DenoiseSettings, FULL_REDUCTION_DB};
 use crate::eq::{BandSettings, EqSettings, HighpassSettings};
 use crate::expander::GateSettings;
+use crate::leveller::LevellerSettings;
 use crate::limiter::{self, LimiterSettings};
 
 /// Level (RMS while speaking, in dBFS) at which speech is expected after the
@@ -30,6 +31,8 @@ pub struct Settings {
     pub input_gain_db: f32,
     pub highpass: HighpassSettings,
     pub denoise: DenoiseSettings,
+    /// Makes up for the distance to the microphone. Off unless asked for.
+    pub leveller: LevellerSettings,
     pub gate: GateSettings,
     pub eq: EqSettings,
     pub compressor: CompressorSettings,
@@ -45,6 +48,7 @@ pub struct Settings {
 pub enum Stage {
     Highpass,
     Denoise,
+    Leveller,
     Gate,
     Compressor,
     Eq,
@@ -53,9 +57,10 @@ pub enum Stage {
 }
 
 impl Stage {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::Highpass,
         Self::Denoise,
+        Self::Leveller,
         Self::Gate,
         Self::Compressor,
         Self::Eq,
@@ -80,6 +85,7 @@ impl Settings {
         match stage {
             Stage::Highpass => self.highpass.enabled,
             Stage::Denoise => self.denoise.enabled,
+            Stage::Leveller => self.leveller.enabled,
             Stage::Gate => self.gate.enabled,
             Stage::Compressor => self.compressor.enabled,
             Stage::Eq => self.eq.enabled,
@@ -92,6 +98,7 @@ impl Settings {
         match stage {
             Stage::Highpass => self.highpass.enabled = enabled,
             Stage::Denoise => self.denoise.enabled = enabled,
+            Stage::Leveller => self.leveller.enabled = enabled,
             Stage::Gate => self.gate.enabled = enabled,
             Stage::Compressor => self.compressor.enabled = enabled,
             Stage::Eq => self.eq.enabled = enabled,
@@ -169,6 +176,10 @@ impl Default for Macros {
 pub struct Switches {
     pub highpass: bool,
     pub denoise: bool,
+    /// The one stage that is off until it is asked for, and the one whose
+    /// switch also switches on: no control of the simple view stands
+    /// behind it.
+    pub leveller: bool,
     pub gate: bool,
     pub compressor: bool,
     pub eq: bool,
@@ -181,6 +192,7 @@ impl Default for Switches {
         Self {
             highpass: true,
             denoise: true,
+            leveller: false,
             gate: true,
             compressor: true,
             eq: true,
@@ -195,6 +207,7 @@ impl Switches {
         match stage {
             Stage::Highpass => self.highpass,
             Stage::Denoise => self.denoise,
+            Stage::Leveller => self.leveller,
             Stage::Gate => self.gate,
             Stage::Compressor => self.compressor,
             Stage::Eq => self.eq,
@@ -207,6 +220,7 @@ impl Switches {
         *match stage {
             Stage::Highpass => &mut self.highpass,
             Stage::Denoise => &mut self.denoise,
+            Stage::Leveller => &mut self.leveller,
             Stage::Gate => &mut self.gate,
             Stage::Compressor => &mut self.compressor,
             Stage::Eq => &mut self.eq,
@@ -215,12 +229,16 @@ impl Switches {
         } = on;
     }
 
-    /// Switches off, in `settings`, every stage that is off here.
+    /// Switches off, in `settings`, every stage that is off here, and
+    /// switches the leveller on if it is on here.
     pub fn apply(&self, settings: &mut Settings) {
         for stage in Stage::ALL {
             if !self.get(stage) {
                 settings.set_stage_enabled(stage, false);
             }
+        }
+        if self.leveller {
+            settings.leveller.enabled = true;
         }
     }
 }
@@ -242,7 +260,7 @@ impl Macros {
             Stage::Denoise | Stage::Gate => (&mut self.denoise, defaults.denoise),
             Stage::Compressor => (&mut self.density, defaults.density),
             Stage::DeEsser => (&mut self.deess, defaults.deess),
-            Stage::Highpass | Stage::Eq | Stage::Limiter => return,
+            Stage::Highpass | Stage::Leveller | Stage::Eq | Stage::Limiter => return,
         };
         if *control <= CONTROL_OFF {
             *control = default;
@@ -285,6 +303,7 @@ impl Macros {
                 enabled: denoise > CONTROL_OFF,
                 reduction_db: denoise * FULL_REDUCTION_DB,
             },
+            leveller: defaults.leveller,
             gate,
             eq: EqSettings {
                 enabled: true,
@@ -350,9 +369,10 @@ mod tests {
     fn stages_are_switched_by_name() {
         // Each stage and the switch it stands for, spelled out.
         type Switch = fn(&Settings) -> bool;
-        let stages: [(Stage, Switch); 7] = [
+        let stages: [(Stage, Switch); 8] = [
             (Stage::Highpass, |s| s.highpass.enabled),
             (Stage::Denoise, |s| s.denoise.enabled),
+            (Stage::Leveller, |s| s.leveller.enabled),
             (Stage::Gate, |s| s.gate.enabled),
             (Stage::Compressor, |s| s.compressor.enabled),
             (Stage::Eq, |s| s.eq.enabled),
@@ -361,15 +381,19 @@ mod tests {
         ];
         assert_eq!(stages.map(|(stage, _)| stage), Stage::ALL);
 
+        // Every stage is on as it comes but the leveller.
+        let mut all_on = Settings::default();
+        assert!(!all_on.stage_enabled(Stage::Leveller));
+        all_on.set_stage_enabled(Stage::Leveller, true);
         for (stage, _) in stages {
-            let mut settings = Settings::default();
+            let mut settings = all_on;
             settings.set_stage_enabled(stage, false);
             for (other, enabled) in stages {
                 assert_eq!(enabled(&settings), other != stage, "{stage:?} / {other:?}");
                 assert_eq!(settings.stage_enabled(other), other != stage);
             }
             settings.set_stage_enabled(stage, true);
-            assert_eq!(settings, Settings::default());
+            assert_eq!(settings, all_on);
         }
     }
 
@@ -423,6 +447,31 @@ mod tests {
         assert!(!silent.deesser.enabled);
     }
 
+    /// The leveller is off as it comes, and no control of the simple view
+    /// would switch it on: its switch does both.
+    #[test]
+    fn the_leveller_s_switch_also_switches_on() {
+        let defaults = Macros::default().to_settings(&Calibration::default());
+        assert_eq!(defaults.leveller, LevellerSettings::default());
+        assert!(!defaults.leveller.enabled);
+        assert!(!Switches::default().leveller);
+
+        let mut switches = Switches::default();
+        switches.set(Stage::Leveller, true);
+        let mut settings = defaults;
+        switches.apply(&mut settings);
+        assert!(settings.leveller.enabled);
+        // Nothing else about it or about any other stage changed.
+        settings.leveller.enabled = false;
+        assert_eq!(settings, defaults);
+
+        switches.set(Stage::Leveller, false);
+        let mut settings = defaults;
+        settings.leveller.enabled = true;
+        switches.apply(&mut settings);
+        assert!(!settings.leveller.enabled);
+    }
+
     #[test]
     fn a_control_at_zero_can_be_revived() {
         let mut macros = Macros {
@@ -442,6 +491,7 @@ mod tests {
         let before = macros;
         macros.revive(Stage::Limiter);
         macros.revive(Stage::Highpass);
+        macros.revive(Stage::Leveller);
         macros.revive(Stage::Eq);
         assert_eq!(macros, before);
     }
@@ -515,9 +565,10 @@ mod tests {
     #[test]
     fn every_switch_belongs_to_one_stage() {
         type Switch = fn(&Switches) -> bool;
-        let switches: [(Stage, Switch); 7] = [
+        let switches: [(Stage, Switch); 8] = [
             (Stage::Highpass, |s| s.highpass),
             (Stage::Denoise, |s| s.denoise),
+            (Stage::Leveller, |s| s.leveller),
             (Stage::Gate, |s| s.gate),
             (Stage::Compressor, |s| s.compressor),
             (Stage::Eq, |s| s.eq),
@@ -526,15 +577,19 @@ mod tests {
         ];
         assert_eq!(switches.map(|(stage, _)| stage), Stage::ALL);
 
+        // Every switch is on as it comes but the leveller's.
+        let mut all_on = Switches::default();
+        assert!(!all_on.get(Stage::Leveller));
+        all_on.set(Stage::Leveller, true);
         for (stage, _) in switches {
-            let mut thrown = Switches::default();
+            let mut thrown = all_on;
             thrown.set(stage, false);
             for (other, on) in switches {
                 assert_eq!(on(&thrown), other != stage, "{stage:?} / {other:?}");
                 assert_eq!(thrown.get(other), other != stage);
             }
             thrown.set(stage, true);
-            assert_eq!(thrown, Switches::default());
+            assert_eq!(thrown, all_on);
         }
     }
 }

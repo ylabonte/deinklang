@@ -19,6 +19,7 @@ the window sets another one.
 | --- | --- |
 | Low cut | Removes rumble, desk bumps and the boom of speaking close to the microphone |
 | Noise filter | A neural network (RNNoise) takes out fans, keyboard and room noise |
+| Leveller (off until switched on) | Makes up for the distance to the microphone: turns a voice that has moved away back up to the level it was calibrated at |
 | Gate | Turns the remaining noise down further while nobody speaks |
 | Compressor | Evens out loud and quiet passages |
 | Tone (EQ) | Four bands named after what they do: warmth, mud, presence, air |
@@ -33,6 +34,108 @@ off. *Calibrate* (*Einmessen* in German) records the silent room and a few
 seconds of speech and derives the input gain and the gate threshold from
 them, so the controls behave the same whatever the microphone and the gain
 knob are set to.
+
+### Speaking from further away
+
+Calibration fits the chain to one distance. Lean back from 15 cm to a
+metre and the voice arrives 13 to 16 dB quieter, of which the compressor
+makes up 4 dB. The leveller makes up the rest. It is off until its stage
+in the signal path is clicked (or `leveller = true` stands under `[stages]`
+in the configuration file); none of the six controls touches it. While it
+is on, its stage shows the gain it adds right now, and so does the column
+`level` of `deinklang headless` (`Leveller` in German).
+
+* **What it does.** It compares the level of the speech it hears with the
+  level calibration aimed for, and turns up by the difference, no further
+  than its limit: 15 dB as it comes and at most 18 dB (*Max gain* in the
+  expert view, *Grenze* in German). It is slow on purpose. A voice that
+  has moved 13 dB away is within 2.5 dB of its level after four to seven
+  seconds of talking, and from then on the gain stays where it is for as
+  long as the speaker does (within 1 dB over a minute of lively speech):
+  it evens out the distance and leaves loud and soft syllables their
+  difference. It only listens while the network of the noise suppression
+  is sure to hear speech, and keeps its gain through pauses, noise and
+  silence. It never turns a voice down; a voice that is louder than the
+  calibrated level is the compressor's business.
+* **Words, not sounds.** That a voice has become quieter it believes only
+  of words: a sound counts once it has ended, by falling 15 dB, within two
+  seconds of sounding. A steady sound never does, whatever the network
+  takes it for: a hiss, a hum, a fan or a held tone alone is not turned up
+  (tried from -55 to -35 dBFS, with the noise suppression and without).
+  The price is that a voice has to stand out of a steady noise by more
+  than those 15 dB to be followed (it is with a hiss 20 dB under it, and
+  is not with one 7 dB under it).
+* **Coming back.** When the speaker comes close again, the first loud
+  syllable takes back at once as much of the gain as it proves to be too
+  much, and the next second of speech most of the rest: of 12.4 dB, 7.9 dB
+  are left after 30 ms, 4.9 dB after 100 ms and 2.3 dB after a second.
+  Behind the compressor that first word is 0.4 dB louder than it would
+  have been, and the two seconds around it 1 to 2 dB. A word that begins
+  softly, with an "m" or an "s" or a weak syllable, cannot be told from a
+  loud one from afar and keeps the gain until the first syllable of
+  ordinary strength. For up to a third of a second such a beginning comes
+  out 5 to 10 dB louder than it would have: about as loud as the loud
+  syllables of the voice (at most 1.6 dB over the loudest), and no louder
+  than the limiter lets anything be.
+* **Tone.** A directional microphone lifts the bass of a close voice (an
+  ideal cardioid by 6.3 dB at 100 Hz from 15 cm, by 1.1 dB from 50 cm, by
+  0.3 dB from a metre), and the voice thins out as it moves away. With the
+  gain, the leveller brings back a band below 120 Hz: in proportion to the
+  gain, all of it from 10 dB on, which is where four fifths of that lift
+  are gone. As it comes that is 3 dB at the very bottom (2.5 dB at 60 Hz,
+  2.0 dB at 100 Hz, 1.0 dB at 200 Hz), half of what theory says, because
+  not every microphone is a cardioid and the low cut and the "warmth" band
+  shape the same region; *Bass* in the expert view (*Tiefen* in German)
+  sets it from 0 (off) to 6 dB.
+* **Measured** at the output of the whole chain with the settings as they
+  come, on two kinds of generated speech that the network takes for
+  speech: a plain one, and a livelier one with stressed and unstressed
+  syllables, consonants, and peaks 17 to 19 dB over its level. A voice
+  that gets 13 dB quieter within four seconds comes out 8.8 dB quieter
+  without the leveller (the lively one up to 9.9 dB) and, from six seconds
+  after it has arrived, within 0.3 dB with it (0.8 dB). 16 dB quieter:
+  11.6 dB without and 0.5 dB with (12.8 dB and 1.0 dB). It is behind while
+  the voice moves that fast and for the first seconds after: by 5 to 6 dB
+  in the two seconds after the voice has arrived and by 2 dB in the next
+  two (16 dB quieter: by 6 to 9 dB and by 3 dB).
+* **Pauses.** Nothing that the gate would turn down is turned up: below
+  the top of the gate's knee (3 dB over its threshold) the gain is none,
+  and it comes in over the 10 dB above that. The gate itself listens to
+  the signal in front of the leveller and opens and closes exactly as
+  without it. In the test above, from 20 ms after the last sound of a
+  syllable no pause is louder with the leveller than without. In those
+  20 ms the end of the syllable is turned up with the syllable (the
+  detector holds on for 15 ms so that the gain does not follow the single
+  cycles of a low voice).
+* **What it cannot do.** It turns up what the microphone hears, and from a
+  distance more of that is the room: the reverberation comes up with the
+  voice, and no stage of the chain takes it out. In a room that answers
+  for 0.4 s, 14 to 20 dB under the close voice, what follows each word
+  from 13 dB away is 8 to 10 dB louder with the leveller for a fifth of a
+  second, as much as the word itself. It cannot tell the speaker from
+  another voice: somebody else in the room or a loudspeaker that talks is
+  followed up to the limit while the speaker is silent (and the speaker's
+  first loud syllable takes the gain back). Noise that is louder than the
+  gate's threshold is no pause to the gate nor to the leveller: in a room
+  louder than the one calibration measured, the noise after a word is
+  turned up with the voice until the noise suppression has taken it out
+  again (with a fan at -52 dBFS and the settings for a quiet room: by 3 to
+  5 dB on average and 11 dB at most in the first tenth of a second, by
+  1 dB on average and 6 dB at most after that); calibrating in that room
+  ends it. In a loud room that was calibrated in, the gate sits higher,
+  the quiet parts of a distant voice come to lie under it, and less of the
+  distance is made up: of 13 dB, all in a room at -70 dBFS, all but 1.2 dB
+  at -52 dBFS and all but 2.4 dB at -46 dBFS. A voice more than 24 dB
+  under the calibrated level is not taken for the speaker.
+* **What it costs.** No delay. A fifth more computing time than the chain
+  without it (15 µs for 10 ms of sound on the machine it was written on).
+  It needs the network: with the noise suppression switched off and the
+  leveller on, the network keeps running unheard, which costs its
+  computing time (about as much as the rest of the chain) but none of its
+  delay.
+
+The numbers are printed by
+`cargo test -p deinklang-dsp --lib leveller -- --nocapture --test-threads 1`.
 
 ## Building and running
 
@@ -172,7 +275,8 @@ and does nothing else, which is easy to hear and to measure. `mode chain`
 switches to the voice chain, `mode chain --config config.toml` with the
 settings of a Deinklang configuration file (from the Linux program),
 `mode bypass` to doing nothing. The switch takes effect at once, in
-running calls too.
+running calls too. The leveller is part of the settings of such a file
+(`leveller = true` under `[stages]`), and `status` shows the gain it adds.
 
 ### The switch for unsigned effects
 
@@ -216,6 +320,15 @@ was; `uninstall` puts that back.
   effects; then run `uninstall` and `install` again.
 * There are no meters and no calibration on Windows; `status` shows the
   levels of the last moment.
+* Effect and setup have to come from the same build. The memory they
+  share has a version, which the leveller raised to 2, and a block of
+  another version is not used: `mode` and `status` of the new setup say
+  which version they found and change nothing, and `install` does not
+  replace an effect that is installed. To update, run `uninstall` and then
+  the new `install`. An effect from before goes on working with the
+  settings it knows for as long as the audio engine keeps it loaded (it
+  never sees the leveller's); loaded anew without the update, it finds no
+  block it can use and stays in probe mode.
 * Only 64-bit Intel/AMD is built and tested.
 
 ## How the code is organised

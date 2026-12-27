@@ -63,6 +63,9 @@ const SPEECH: MeterSnapshot = MeterSnapshot {
     compressor_db: 4.6,
     deesser_db: 1.8,
     limiter_db: 0.0,
+    // From a little further away than at calibration, where the leveller
+    // is switched on.
+    leveller_db: 6.4,
     voice: 0.96,
     active: true,
 };
@@ -77,12 +80,13 @@ const SHOUTING: MeterSnapshot = MeterSnapshot {
     compressor_db: 9.8,
     deesser_db: 9.8,
     limiter_db: 9.8,
+    leveller_db: 14.8,
     voice: 1.0,
     active: true,
 };
 
 /// More than there should ever be: both meters at full scale, and every
-/// stage turning down as far as it can be set to.
+/// stage turning down, or up, as far as it can be set to.
 const CLIPPING: MeterSnapshot = MeterSnapshot {
     input_peak_db: 0.0,
     input_rms_db: -1.0,
@@ -92,6 +96,7 @@ const CLIPPING: MeterSnapshot = MeterSnapshot {
     compressor_db: 40.0,
     deesser_db: 18.0,
     limiter_db: 12.0,
+    leveller_db: 18.0,
     voice: 1.0,
     active: true,
 };
@@ -214,6 +219,11 @@ fn views(language: Language) -> Vec<(&'static str, App)> {
     });
     expert.config.set_expert(true);
 
+    // Further from the microphone than when calibrating, with the leveller
+    // making up for it.
+    let mut distant = speaking(speaks(language));
+    distant.config.toggle_stage(Stage::Leveller);
+
     let mut bypassed = speaking(speaks(language));
     bypassed.set_bypass(true);
 
@@ -254,6 +264,7 @@ fn views(language: Language) -> Vec<(&'static str, App)> {
     vec![
         ("simple", simple),
         ("expert", expert),
+        ("leveller", distant),
         ("bypassed", bypassed),
         ("stages-off", switched),
         ("failed", failed),
@@ -736,6 +747,170 @@ fn a_click_on_a_stage_switches_it() {
             ..Config::default()
         }
     );
+}
+
+#[test]
+fn the_leveller_is_switched_on_by_a_click_and_shows_what_it_adds() {
+    let mut harness = started();
+    let delay = harness.state().latency_ms();
+    assert!(!harness.state().config.effective_settings().leveller.enabled);
+    let far = MeterSnapshot {
+        leveller_db: 9.0,
+        ..SPEECH
+    };
+    let gain = "+9.0\u{a0}dB";
+    // Switched off it says so, whatever is measured.
+    animate(&mut harness, 4, &far);
+    assert!(find_painted(&harness, gain).is_none());
+
+    harness
+        .get_by_label(&stage(&harness, Message::Leveller))
+        .click();
+    animate(&mut harness, 4, &far);
+    let app = harness.state();
+    assert!(app.config.stages.leveller);
+    assert!(app.config.effective_settings().leveller.enabled);
+    // It costs no delay.
+    assert_eq!(app.latency_ms(), delay);
+    assert_eq!(app.meters.leveller_db, 9.0);
+    assert!(find_painted(&harness, gain).is_some());
+
+    // The expert view has its switch, its limit and its bass.
+    harness
+        .get_by_label(&said(&harness, Message::Expert))
+        .click();
+    settle(&mut harness);
+    assert!(harness.state().config.settings.leveller.enabled);
+    let limit = parameter(&harness, Message::Leveller, Message::MaxGain);
+    let bass = parameter(&harness, Message::Leveller, Message::Bass);
+    assert_eq!(
+        [limit.as_str(), bass.as_str()],
+        ["Leveller Max gain", "Leveller Bass"]
+    );
+    // They are further down than the window is high.
+    harness.get_by_label(&bass).scroll_to_me();
+    settle(&mut harness);
+    let place = harness.get_by_label(&limit).rect();
+    drag(&mut harness, place.center(), vec2(-40.0, 0.0));
+    let place = harness.get_by_label(&bass).rect();
+    drag(&mut harness, place.center(), vec2(40.0, 0.0));
+    let leveller = harness.state().config.settings.leveller;
+    assert!(leveller.max_gain_db < 13.0, "{leveller:?}");
+    assert!(leveller.max_gain_db >= 0.0, "{leveller:?}");
+    assert!(leveller.bass_db > 3.5, "{leveller:?}");
+    assert!(leveller.bass_db <= 6.0, "{leveller:?}");
+    harness
+        .get_by_label(&said(&harness, Message::Leveller))
+        .click();
+    settle(&mut harness);
+    assert!(!harness.state().config.settings.leveller.enabled);
+}
+
+/// The stages of the signal path share their row by what their texts
+/// need, and eight of them are a tight fit in the smallest window. What a
+/// stage needs must not depend on the number it shows right now: a row
+/// that gave "−10 dB" more room than "−9.9 dB" would move under the
+/// pointer while somebody speaks or turns a control.
+#[test]
+fn the_row_of_stages_stays_where_it_is_whatever_the_stages_show() {
+    let stages = [
+        Message::LowCut,
+        Message::NoiseFilter,
+        Message::Leveller,
+        Message::Gate,
+        Message::Compressor,
+        Message::Tone,
+        Message::DeEsser,
+        Message::Limiter,
+    ];
+    for language in Language::ALL {
+        // The expert view, where every number of the row can be set.
+        let mut app = speaking(speaks(language));
+        app.config.toggle_stage(Stage::Leveller);
+        app.config.set_expert(true);
+        let mut harness = sized_harness(app, false, MIN_WINDOW_SIZE);
+        let places = |harness: &Harness<'_, App>| -> Vec<Rect> {
+            let place = |name| harness.get_by_label(&stage(harness, name)).rect();
+            stages.map(place).to_vec()
+        };
+        // Whether `text` stands in the row.
+        let shows = |harness: &Harness<'_, App>, text: &str| {
+            let row = places(harness);
+            let row = row[0].union(row[7]);
+            let mut painted = painted(harness).into_iter();
+            painted.any(|(painted, rect)| painted == text && row.contains_rect(rect))
+        };
+        let texts = harness.state().texts;
+        // Somebody speaks, and no stage has anything to do yet.
+        let resting = MeterSnapshot {
+            gate_db: 0.0,
+            compressor_db: 0.0,
+            deesser_db: 0.0,
+            limiter_db: 0.0,
+            leveller_db: 0.0,
+            ..SPEECH
+        };
+        animate(&mut harness, 4, &resting);
+        let before = places(&harness);
+        // The row fills the card it is on, and no stage is left without
+        // room.
+        assert!(before[7].right() > MIN_WINDOW_SIZE[0] - 40.0, "{before:?}");
+        assert!(before.iter().all(|place| place.width() > 60.0));
+
+        // Every reading a stage can show: each tenth below ten decibels,
+        // whole decibels from there on. The meters only ever jump up, so
+        // rising readings show at once.
+        let tenths = (0..100).map(|tenth| tenth as f32 / 10.0);
+        let whole = (10..=40).map(|whole| whole as f32);
+        for db in tenths.chain(whole) {
+            let moment = MeterSnapshot {
+                gate_db: db,
+                compressor_db: db,
+                deesser_db: db,
+                limiter_db: db,
+                leveller_db: db,
+                ..resting
+            };
+            harness.state().script().meters = Some(moment);
+            harness.step();
+            // The readings are on display: the row that is looked at is
+            // the row with these numbers.
+            let decimals = usize::from((0.05..9.95).contains(&db));
+            for reading in [db, -db] {
+                let reading = texts.amount(Amount::decibels(reading, decimals).signed());
+                assert!(shows(&harness, &reading), "{language:?}: {reading}");
+            }
+            assert_eq!(places(&harness), before, "{language:?} at {db} dB");
+            assert_eq!(layout_faults(&harness), [""; 0], "{language:?} at {db} dB");
+        }
+
+        // And every value of the two stages that show a setting.
+        for hz in 40..=200 {
+            harness.state_mut().config.settings.highpass.freq_hz = hz as f32;
+            harness.step();
+            let frequency = Amount::frequency(hz as f32);
+            assert!(shows(&harness, &texts.amount(frequency)), "{hz} Hz");
+            assert_eq!(places(&harness), before, "{language:?} at {hz} Hz");
+            assert_eq!(layout_faults(&harness), [""; 0], "{language:?} at {hz} Hz");
+        }
+        for db in 0..=40 {
+            harness.state_mut().config.settings.denoise.reduction_db = db as f32;
+            harness.step();
+            let limit = texts.say(Message::UpTo {
+                amount: Amount::decibels(db as f32, 0),
+            });
+            assert!(shows(&harness, &limit), "{limit}");
+            assert_eq!(places(&harness), before, "{language:?} up to {db} dB");
+            assert_eq!(layout_faults(&harness), [""; 0], "{language:?} at {db} dB");
+        }
+
+        // A stage that is switched off takes the same place.
+        for name in stages {
+            harness.get_by_label(&stage(&harness, name)).click();
+            settle(&mut harness);
+            assert_eq!(places(&harness), before, "{language:?}: {name:?} off");
+        }
+    }
 }
 
 #[test]
@@ -1928,6 +2103,32 @@ fn every_text_on_display_comes_from_the_message_tables() {
         ]
         .join("\n");
         assert!(seen.contains(&lines_of_a_stage), "{language:?}");
+        // The leveller has been seen at work, and its parameters by name.
+        let lines_of_the_leveller = [
+            proof.say(Message::LevellerPurpose),
+            proof.say(Message::StageDoesNotDelay),
+            proof.say(Message::ClickSwitchesOff),
+        ]
+        .join("\n");
+        assert!(seen.contains(&lines_of_the_leveller), "{language:?}");
+        let leveller = proof.say(Message::Leveller);
+        for expected in [
+            proof.amount(Amount::decibels(SHOUTING.leveller_db, 0).signed()),
+            proof.say(Message::StageSwitch { name: &leveller }),
+            proof.say(Message::ParameterOf {
+                group: &leveller,
+                name: &proof.say(Message::MaxGain),
+            }),
+            proof.say(Message::ParameterOf {
+                group: &leveller,
+                name: &proof.say(Message::Bass),
+            }),
+        ] {
+            assert!(
+                seen.contains(&expected),
+                "{language:?}: {expected} never showed"
+            );
+        }
     }
 }
 

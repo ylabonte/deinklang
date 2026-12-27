@@ -189,6 +189,8 @@ fn unusable_number(value: &toml::Value, key: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    use deinklang_dsp::leveller::LevellerSettings;
+
     use super::*;
 
     fn temporary_file(name: &str) -> PathBuf {
@@ -205,6 +207,14 @@ mod tests {
                 "settings.gate.threshold_db",
             ),
             ("[macros]\nwarmth = inf", "macros.warmth"),
+            (
+                "[settings.leveller]\nmax_gain_db = nan",
+                "settings.leveller.max_gain_db",
+            ),
+            (
+                "[settings.leveller]\nbass_db = inf",
+                "settings.leveller.bass_db",
+            ),
             (
                 "[calibration]\ninput_gain_db = 1e60",
                 "calibration.input_gain_db",
@@ -411,17 +421,101 @@ mod tests {
     }
 
     #[test]
+    fn the_leveller_is_off_until_it_is_switched_on_in_either_view() {
+        let mut config = Config::default();
+        assert!(!config.stages.leveller);
+        assert!(!config.effective_settings().leveller.enabled);
+
+        config.toggle_stage(Stage::Leveller);
+        assert!(config.stages.leveller);
+        let simple = config.effective_settings();
+        assert!(simple.leveller.enabled);
+        // Nothing else changed, neither a control nor another stage.
+        assert_eq!(config.macros, Macros::default());
+        let mut without = simple;
+        without.leveller.enabled = false;
+        assert_eq!(without, Config::default().effective_settings());
+
+        // The expert view takes it over and has its own switch and limit.
+        config.set_expert(true);
+        assert!(config.settings.leveller.enabled);
+        config.settings.leveller.max_gain_db = 9.0;
+        config.toggle_stage(Stage::Leveller);
+        assert!(!config.effective_settings().leveller.enabled);
+        assert!(config.stages.leveller);
+        config.set_expert(false);
+        assert!(config.effective_settings().leveller.enabled);
+        assert_eq!(config.effective_settings().leveller.max_gain_db, 15.0);
+        config.toggle_stage(Stage::Leveller);
+        assert!(!config.effective_settings().leveller.enabled);
+    }
+
+    #[test]
+    fn a_file_from_before_the_leveller_loads_with_it_switched_off() {
+        let path = temporary_file("before-the-leveller.toml");
+        let mut config = Config::default();
+        config.set_expert(true);
+        config.toggle_stage(Stage::Limiter);
+        config.save(&path).unwrap();
+
+        // The same file as the program wrote it before: without the switch
+        // and without the stage's values.
+        let text = std::fs::read_to_string(&path).unwrap();
+        let mut file: toml::Table = text.parse().unwrap();
+        let removed = |file: &mut toml::Table, table: &str| {
+            let table = file[table].as_table_mut().unwrap();
+            table.remove("leveller").is_some()
+        };
+        assert!(removed(&mut file, "stages"));
+        assert!(removed(&mut file, "settings"));
+        let old = file.to_string();
+        assert!(!old.contains("leveller"), "{old}");
+        std::fs::write(&path, &old).unwrap();
+        let loaded = Config::load(&path).unwrap();
+        assert_eq!(loaded, config);
+        assert!(!loaded.stages.leveller);
+        assert_eq!(loaded.settings.leveller, LevellerSettings::default());
+
+        // Its values are stored like all others, and one alone is enough.
+        config.toggle_stage(Stage::Leveller);
+        config.settings.leveller.max_gain_db = 9.0;
+        config.save(&path).unwrap();
+        assert_eq!(Config::load(&path).unwrap(), config);
+        std::fs::write(&path, "[settings.leveller]\nenabled = true\n").unwrap();
+        let leveller = Config::load(&path).unwrap().settings.leveller;
+        assert_eq!(
+            leveller,
+            LevellerSettings {
+                enabled: true,
+                ..LevellerSettings::default()
+            }
+        );
+        std::fs::write(&path, "[stages]\nleveller = true\n").unwrap();
+        let stages = Config::load(&path).unwrap().stages;
+        assert!(stages.leveller && stages.limiter);
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
     fn calibration_reaches_both_views() {
         let mut config = Config::default();
         config.set_expert(true);
         config.settings.compressor.ratio = 8.0;
+        config.settings.leveller.enabled = true;
+        config.settings.leveller.max_gain_db = 9.0;
+        config.settings.leveller.bass_db = 1.5;
         config.apply_calibration(Calibration {
             input_gain_db: 14.0,
             noise_floor_db: -66.0,
         });
         assert_eq!(config.effective_settings().input_gain_db, 14.0);
         assert_eq!(config.effective_settings().gate.threshold_db, -42.0);
+        // What the expert had set otherwise is still there: a calibration
+        // must not switch the leveller off or put its limit back.
         assert_eq!(config.effective_settings().compressor.ratio, 8.0);
+        let leveller = config.effective_settings().leveller;
+        assert!(leveller.enabled);
+        assert_eq!((leveller.max_gain_db, leveller.bass_db), (9.0, 1.5));
         config.set_expert(false);
         assert_eq!(config.effective_settings().input_gain_db, 14.0);
     }

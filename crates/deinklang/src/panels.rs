@@ -4,6 +4,7 @@ use std::ops::RangeInclusive;
 
 use deinklang_dsp::calibration::{Error as CalibrationError, Report};
 use deinklang_dsp::eq::response_db;
+use deinklang_dsp::leveller::{MAX_BASS_DB, MAX_GAIN_DB};
 use deinklang_dsp::{Macros, Settings, Stage};
 use deinklang_engine::SAMPLE_RATE;
 use deinklang_engine::identity::NAME;
@@ -302,21 +303,69 @@ struct Chip {
     /// What the stage is for, in a sentence or two.
     purpose: Message<'static>,
     value: String,
+    /// The longest of what else can stand in the place of `value`: the
+    /// stage keeps room for it.
+    longest: Vec<String>,
     /// How hard the stage works right now (0..1) and in which colour.
     activity: Option<(f32, Color32)>,
 }
 
-/// A gain reduction for the narrow space of a chip: one decimal while it
-/// is small, whole decibels from ten on.
-fn reduction_text(texts: Texts, db: f32) -> String {
-    texts.amount(if db < 0.05 {
+/// How far the expert view lets the low cut and the noise filter be set.
+/// The signal path shows both values and keeps room for the longest.
+const LOW_CUT_HZ: RangeInclusive<f32> = 40.0..=200.0;
+const REDUCTION_DB: RangeInclusive<f32> = 0.0..=40.0;
+
+/// The longest readings of a stage that measures, in dB: with a decimal,
+/// and without one.
+const LONGEST_READINGS_DB: [f32; 2] = [9.9, 99.0];
+
+/// By how much a stage changes the level right now, for the narrow space
+/// of a chip: one decimal while it is small, whole decibels from ten on.
+fn change_text(texts: Texts, db: f32) -> String {
+    let size = db.abs();
+    texts.amount(if size < 0.05 {
         Amount::decibels(0.0, 0)
-    } else if db < 9.95 {
-        Amount::decibels(-db, 1)
+    } else if size < 9.95 {
+        Amount::decibels(db, 1).signed()
     } else {
-        Amount::decibels(-db, 0)
+        Amount::decibels(db, 0).signed()
     })
 }
+
+/// A gain reduction as a chip shows it.
+fn reduction_text(texts: Texts, db: f32) -> String {
+    change_text(texts, -db)
+}
+
+/// What the leveller adds, as short as a reduction and with its sign.
+fn gain_text(texts: Texts, db: f32) -> String {
+    change_text(texts, db)
+}
+
+/// `text` with `digit` in the place of every digit.
+fn with_digits(text: &str, digit: char) -> String {
+    text.chars()
+        .map(|character| {
+            if character.is_ascii_digit() {
+                digit
+            } else {
+                character
+            }
+        })
+        .collect()
+}
+
+/// Room between the edge of a chip and what stands on it, left and right.
+const CHIP_PADDING: f32 = 10.0;
+const LAMP_RADIUS: f32 = 3.0;
+/// What a chip needs besides the width of its name: the lamp behind it,
+/// and room between the two.
+const CHIP_NAME_ROOM: f32 = 2.0 * CHIP_PADDING + 2.0 * LAMP_RADIUS + 6.0;
+/// What a chip needs besides the widths of its value and its delay: the
+/// least room that keeps two texts on a line apart.
+const CHIP_VALUE_ROOM: f32 = 2.0 * CHIP_PADDING + 6.0;
+/// Room between two chips, for the arrow from one to the next.
+const CHIP_ARROW: f32 = 10.0;
 
 /// Delay a stage adds while it runs, in milliseconds.
 fn stage_delay_ms(stage: Stage) -> f32 {
@@ -330,12 +379,14 @@ pub fn chain(app: &mut App, ui: &mut Ui, s: &Settings) {
     widgets::card(ui, rect);
     let texts = app.texts;
     let m = &app.meters;
+    let reductions = LONGEST_READINGS_DB.map(|db| reduction_text(texts, db));
     let chips = [
         Chip {
             stage: Stage::Highpass,
             name: Message::LowCut,
             purpose: Message::LowCutPurpose,
             value: texts.amount(Amount::new(s.highpass.freq_hz, 0, Unit::Hertz)),
+            longest: vec![texts.amount(Amount::new(*LOW_CUT_HZ.end(), 0, Unit::Hertz))],
             activity: None,
         },
         Chip {
@@ -346,13 +397,30 @@ pub fn chain(app: &mut App, ui: &mut Ui, s: &Settings) {
             value: texts.say(Message::UpTo {
                 amount: Amount::decibels(s.denoise.reduction_db, 0),
             }),
+            longest: vec![texts.say(Message::UpTo {
+                amount: Amount::decibels(*REDUCTION_DB.end(), 0),
+            })],
             activity: None,
+        },
+        Chip {
+            stage: Stage::Leveller,
+            name: Message::Leveller,
+            purpose: Message::LevellerPurpose,
+            value: gain_text(texts, m.leveller_db),
+            longest: [LONGEST_READINGS_DB[0], MAX_GAIN_DB]
+                .map(|db| gain_text(texts, db))
+                .to_vec(),
+            activity: Some((
+                m.leveller_db / s.leveller.max_gain_db.max(1.0),
+                theme::ACCENT,
+            )),
         },
         Chip {
             stage: Stage::Gate,
             name: Message::Gate,
             purpose: Message::GatePurpose,
             value: reduction_text(texts, m.gate_db),
+            longest: reductions.to_vec(),
             activity: Some((m.gate_db / s.gate.range_db.max(1.0), theme::ACCENT)),
         },
         Chip {
@@ -360,6 +428,7 @@ pub fn chain(app: &mut App, ui: &mut Ui, s: &Settings) {
             name: Message::Compressor,
             purpose: Message::CompressorPurpose,
             value: reduction_text(texts, m.compressor_db),
+            longest: reductions.to_vec(),
             activity: Some((m.compressor_db / 12.0, theme::ACCENT)),
         },
         Chip {
@@ -367,6 +436,7 @@ pub fn chain(app: &mut App, ui: &mut Ui, s: &Settings) {
             name: Message::Tone,
             purpose: Message::EqualiserPurpose,
             value: texts.say(Message::Equaliser),
+            longest: Vec::new(),
             activity: None,
         },
         Chip {
@@ -374,6 +444,7 @@ pub fn chain(app: &mut App, ui: &mut Ui, s: &Settings) {
             name: Message::DeEsser,
             purpose: Message::DeEsserPurpose,
             value: reduction_text(texts, m.deesser_db),
+            longest: reductions.to_vec(),
             activity: Some((m.deesser_db / s.deesser.range_db.max(1.0), theme::ACCENT)),
         },
         Chip {
@@ -381,19 +452,58 @@ pub fn chain(app: &mut App, ui: &mut Ui, s: &Settings) {
             name: Message::Limiter,
             purpose: Message::LimiterPurpose,
             value: reduction_text(texts, m.limiter_db),
+            longest: reductions.to_vec(),
             activity: Some((m.limiter_db / 6.0, theme::BAD)),
         },
     ];
 
-    let inner = rect.shrink2(vec2(10.0, 9.0));
-    let arrow = 14.0;
-    let width = (inner.width() - arrow * (chips.len() - 1) as f32) / chips.len() as f32;
+    let inner = rect.shrink(9.0);
+    let name_font = theme::medium(12.5);
+    let value_font = theme::regular(11.5);
+    // Eight stages of the same width would be too narrow for the longest
+    // texts in the smallest window. Each gets what its texts need, and
+    // they share what is left over.
+    let text_width = |text: &str, font: &egui::FontId| {
+        let galley = ui
+            .painter()
+            .layout_no_wrap(text.to_owned(), font.clone(), theme::TEXT);
+        galley.size().x
+    };
+    // What a text needs must not depend on the number in it, or the whole
+    // row would move while someone speaks or turns a control. So a text
+    // is given the room it takes with the widest digit in the place of
+    // each of its digits (those of the typeface are not all of one
+    // width), and a stage the room of the longest text it can show.
+    let mut widest_digit = ('0', 0.0);
+    for digit in '0'..='9' {
+        let width = text_width(digit.encode_utf8(&mut [0; 4]), &value_font);
+        if width > widest_digit.1 {
+            widest_digit = (digit, width);
+        }
+    }
+    let room = |text: &str| text_width(&with_digits(text, widest_digit.0), &value_font);
+    let off = texts.say(Message::Off);
+    let needs = chips.each_ref().map(|chip| {
+        let value = chip
+            .longest
+            .iter()
+            .chain([&chip.value, &off])
+            .map(|text| room(text))
+            .fold(0.0, f32::max);
+        // A stage's delay is always the same.
+        let delay = texts.amount(Amount::delay(stage_delay_ms(chip.stage)));
+        let delay = text_width(&delay, &value_font);
+        let name = text_width(&texts.say(chip.name), &name_font) + CHIP_NAME_ROOM;
+        name.max(value + delay + CHIP_VALUE_ROOM)
+    });
+    let arrows = CHIP_ARROW * (chips.len() - 1) as f32;
+    let spare = inner.width() - arrows - needs.iter().sum::<f32>();
+    let mut left = inner.left();
     let mut clicked = None;
     for (index, chip) in chips.iter().enumerate() {
-        let cell = Rect::from_min_size(
-            pos2(inner.left() + (width + arrow) * index as f32, inner.top()),
-            vec2(width, inner.height()),
-        );
+        let width = needs[index] + spare / chips.len() as f32;
+        let cell = Rect::from_min_size(pos2(left, inner.top()), vec2(width, inner.height()));
+        left += width + CHIP_ARROW;
         let on = s.stage_enabled(chip.stage);
         let delay = Amount::delay(stage_delay_ms(chip.stage));
         let delays = stage_delay_ms(chip.stage) > 0.0;
@@ -439,39 +549,35 @@ pub fn chain(app: &mut App, ui: &mut Ui, s: &Settings) {
             (theme::TEXT_MUTED, theme::TEXT_MUTED)
         };
         painter.text(
-            cell.left_top() + vec2(11.0, 8.0),
+            cell.left_top() + vec2(CHIP_PADDING, 8.0),
             Align2::LEFT_TOP,
             name,
-            theme::medium(12.5),
+            name_font.clone(),
             name_color,
         );
         // A lamp that is lit while the stage runs.
-        let lamp = pos2(cell.right() - 13.0, cell.top() + 16.0);
+        let lamp = pos2(cell.right() - CHIP_PADDING - LAMP_RADIUS, cell.top() + 16.0);
         if on {
-            painter.circle_filled(lamp, 3.0, theme::ACCENT);
+            painter.circle_filled(lamp, LAMP_RADIUS, theme::ACCENT);
         } else {
             painter.circle_stroke(lamp, 2.6, Stroke::new(1.2, theme::TEXT_MUTED));
         }
 
         let second_row = cell.top() + 27.0;
         painter.text(
-            pos2(cell.left() + 11.0, second_row),
+            pos2(cell.left() + CHIP_PADDING, second_row),
             Align2::LEFT_TOP,
-            if on {
-                chip.value.clone()
-            } else {
-                texts.say(Message::Off)
-            },
-            theme::regular(11.5),
+            if on { chip.value.clone() } else { off.clone() },
+            value_font.clone(),
             value_color,
         );
         if on {
             // What the stage costs. A stage that is off costs nothing.
             painter.text(
-                pos2(cell.right() - 10.0, second_row),
+                pos2(cell.right() - CHIP_PADDING, second_row),
                 Align2::RIGHT_TOP,
                 texts.amount(delay),
-                theme::regular(11.5),
+                value_font.clone(),
                 if delays {
                     theme::WARN
                 } else {
@@ -481,8 +587,8 @@ pub fn chain(app: &mut App, ui: &mut Ui, s: &Settings) {
         }
         if let (Some((amount, color)), true) = (chip.activity, on) {
             let bar = Rect::from_min_max(
-                pos2(cell.left() + 11.0, cell.bottom() - 9.0),
-                pos2(cell.right() - 11.0, cell.bottom() - 6.0),
+                pos2(cell.left() + CHIP_PADDING, cell.bottom() - 9.0),
+                pos2(cell.right() - CHIP_PADDING, cell.bottom() - 6.0),
             );
             painter.rect_filled(bar, 1.5, track);
             if amount > 0.005 {
@@ -498,7 +604,7 @@ pub fn chain(app: &mut App, ui: &mut Ui, s: &Settings) {
         }
         if index + 1 < chips.len() {
             ui.painter().text(
-                pos2(cell.right() + arrow / 2.0, cell.center().y - 1.0),
+                pos2(cell.right() + CHIP_ARROW / 2.0, cell.center().y - 1.0),
                 Align2::CENTER_CENTER,
                 "›",
                 theme::regular(15.0),
@@ -861,7 +967,7 @@ fn expert(app: &mut App, ui: &mut Ui) {
                     parameter(
                         Message::Frequency,
                         &mut s.highpass.freq_hz,
-                        40.0..=200.0,
+                        LOW_CUT_HZ,
                         d.highpass.freq_hz,
                         Unit::Hertz,
                         0,
@@ -875,11 +981,33 @@ fn expert(app: &mut App, ui: &mut Ui) {
                 rows: vec![parameter(
                     Message::Reduction,
                     &mut s.denoise.reduction_db,
-                    0.0..=40.0,
+                    REDUCTION_DB,
                     d.denoise.reduction_db,
                     Unit::Decibels,
                     0,
                 )],
+            },
+            Section {
+                title: Message::Leveller,
+                enabled: Some(&mut s.leveller.enabled),
+                rows: vec![
+                    parameter(
+                        Message::MaxGain,
+                        &mut s.leveller.max_gain_db,
+                        0.0..=MAX_GAIN_DB,
+                        d.leveller.max_gain_db,
+                        Unit::Decibels,
+                        0,
+                    ),
+                    parameter(
+                        Message::Bass,
+                        &mut s.leveller.bass_db,
+                        0.0..=MAX_BASS_DB,
+                        d.leveller.bass_db,
+                        Unit::Decibels,
+                        1,
+                    ),
+                ],
             },
             Section {
                 title: Message::Gate,
@@ -1444,6 +1572,30 @@ mod tests {
         assert_eq!(reduction_text(english, 0.0), "0\u{a0}dB");
         assert_eq!(reduction_text(english, 4.56), "\u{2212}4.6\u{a0}dB");
         assert_eq!(reduction_text(english, 9.96), "\u{2212}10\u{a0}dB");
+    }
+
+    #[test]
+    fn gains_stay_short() {
+        let german = Texts::new(Language::De);
+        assert_eq!(gain_text(german, 0.0), "0\u{a0}dB");
+        assert_eq!(gain_text(german, 0.04), "0\u{a0}dB");
+        assert_eq!(gain_text(german, 4.56), "+4,6\u{a0}dB");
+        assert_eq!(gain_text(german, 9.96), "+10\u{a0}dB");
+        assert_eq!(gain_text(german, 14.8), "+15\u{a0}dB");
+        let english = Texts::new(Language::En);
+        assert_eq!(gain_text(english, 0.0), "0\u{a0}dB");
+        assert_eq!(gain_text(english, 4.56), "+4.6\u{a0}dB");
+        assert_eq!(gain_text(english, 9.96), "+10\u{a0}dB");
+    }
+
+    #[test]
+    fn a_text_keeps_its_shape_when_its_digits_are_replaced() {
+        assert_eq!(
+            with_digits("\u{2212}4,6\u{a0}dB", '0'),
+            "\u{2212}0,0\u{a0}dB"
+        );
+        assert_eq!(with_digits("≤\u{a0}40\u{a0}dB", '8'), "≤\u{a0}88\u{a0}dB");
+        assert_eq!(with_digits("EQ", '8'), "EQ");
     }
 
     #[test]

@@ -179,20 +179,27 @@ impl Shown for Amount {
 /// A number for a column of a terminal: right-aligned in `width`
 /// characters, with the language's decimal mark, and with the minus every
 /// terminal and every program reading along knows. Like an [`Amount`] it
-/// is never a "minus zero".
+/// is never a "minus zero", nor a "plus zero".
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Column {
     pub value: f32,
     pub width: usize,
     pub decimals: usize,
+    /// Whether a number above zero gets a plus: for a column that adds
+    /// among columns that take away.
+    pub plus: bool,
 }
 
 impl Shown for Column {
     fn shown(&self, language: Language) -> String {
         let digits = format!("{:.*}", self.decimals, self.value.abs());
         let is_zero = digits.chars().all(|c| c == '0' || c == '.');
-        let sign = if self.value < 0.0 && !is_zero {
+        let sign = if is_zero {
+            ""
+        } else if self.value < 0.0 {
             "-"
+        } else if self.plus {
+            "+"
         } else {
             ""
         };
@@ -347,6 +354,7 @@ mod tests {
             value,
             width: 6,
             decimals: 1,
+            plus: false,
         };
         assert_eq!(column(-20.0).shown(En), " -20.0");
         assert_eq!(column(-20.0).shown(De), " -20,0");
@@ -355,6 +363,7 @@ mod tests {
             value: 96.4,
             width: 3,
             decimals: 0,
+            plus: false,
         };
         assert_eq!(whole.shown(En), " 96");
         assert_eq!(whole.shown(De), " 96");
@@ -368,6 +377,7 @@ mod tests {
             value,
             width: 6,
             decimals: 1,
+            plus: false,
         };
         // A level just below full scale, as the meters report it.
         assert_eq!(column(-0.04).shown(De), "   0,0");
@@ -380,8 +390,27 @@ mod tests {
             value: -0.4,
             width: 3,
             decimals: 0,
+            plus: false,
         };
         assert_eq!(whole.shown(En), "  0");
+    }
+
+    #[test]
+    fn a_column_that_adds_says_so_with_a_plus() {
+        let gain = |value| Column {
+            value,
+            width: 5,
+            decimals: 1,
+            plus: true,
+        };
+        assert_eq!(gain(4.56).shown(En), " +4.6");
+        assert_eq!(gain(4.56).shown(De), " +4,6");
+        assert_eq!(gain(14.8).shown(En), "+14.8");
+        // Nothing is not a gain, and neither is what rounds to nothing.
+        assert_eq!(gain(0.0).shown(En), "  0.0");
+        assert_eq!(gain(0.04).shown(De), "  0,0");
+        // Below zero it reads as every other column does.
+        assert_eq!(gain(-1.0).shown(En), " -1.0");
     }
 
     #[test]

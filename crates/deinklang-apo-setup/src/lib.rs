@@ -150,6 +150,10 @@ mod tests {
         assert_eq!(settings.input_gain_db, 9.5);
         assert!(!settings.denoise.enabled);
         assert!(settings.limiter.enabled);
+        // The leveller is off unless the file switches it on.
+        assert!(!settings.leveller.enabled);
+        std::fs::write(&file, "[stages]\nleveller = true\n").unwrap();
+        assert!(chain_settings(Some(&file)).unwrap().leveller.enabled);
 
         let missing = chain_settings(Some(&scratch.0.join("nothing.toml")));
         assert!(missing.unwrap_err().ends_with("nothing.toml: no such file"));

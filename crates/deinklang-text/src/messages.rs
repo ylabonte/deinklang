@@ -327,6 +327,19 @@ messages! {
         en: "≤\u{a0}{amount}",
         de: "≤\u{a0}{amount}",
     }
+    /// The stage that makes up for the distance to the microphone.
+    Leveller => {
+        en: "Leveller",
+        de: "Leveller",
+    }
+    LevellerPurpose => {
+        en: "Turns the voice up when the distance to the microphone is \
+             greater than it was at calibration. Follows slowly, and only \
+             while somebody is speaking.",
+        de: "Hebt die Stimme an, wenn der Abstand zum Mikrofon größer ist \
+             als beim Einmessen. Folgt langsam und nur, solange gesprochen \
+             wird.",
+    }
     Gate => {
         en: "Gate",
         de: "Gate",
@@ -490,6 +503,16 @@ messages! {
     Reduction => {
         en: "Reduction",
         de: "Reduktion",
+    }
+    /// The most the leveller may turn the voice up.
+    MaxGain => {
+        en: "Max gain",
+        de: "Grenze",
+    }
+    /// How much bass the leveller brings back along with its gain.
+    Bass => {
+        en: "Bass",
+        de: "Tiefen",
     }
     Threshold => {
         en: "Threshold",
@@ -766,25 +789,28 @@ Optionen:
         en: "waiting for audio ...",
         de: "warte auf Ton ...",
     }
-    /// One line of meters of `headless`: the two levels, how far each
-    /// stage turns down, and how sure the noise filter is to hear a voice.
-    /// The levels are named as under the meters of the window; "Ein" and
-    /// "Aus" would read as on and off.
+    /// One line of meters of `headless`: the two levels, how far the
+    /// leveller turns up and each stage behind it turns down, and how sure
+    /// the noise filter is to hear a voice. The levels are named as under
+    /// the meters of the window; "Ein" and "Aus" would read as on and off.
+    /// The leveller's column is the only one with a sign, because it is
+    /// the only one that adds.
     Meters {
         input: Column,
         output: Column,
+        leveller: Column,
         gate: Column,
         compressor: Column,
         deesser: Column,
         limiter: Column,
         voice: Column,
     } => {
-        en: "in {input} dBFS | out {output} dBFS | gate {gate} | \
-             comp {compressor} | de-ess {deesser} | limit {limiter} | \
-             voice {voice}%",
-        de: "In {input} dBFS | Out {output} dBFS | Gate {gate} | \
-             Komp. {compressor} | De-Esser {deesser} | Limiter {limiter} | \
-             Stimme {voice} %",
+        en: "in {input} dBFS | out {output} dBFS | level {leveller} | \
+             gate {gate} | comp {compressor} | de-ess {deesser} | \
+             limit {limiter} | voice {voice}%",
+        de: "In {input} dBFS | Out {output} dBFS | Leveller {leveller} | \
+             Gate {gate} | Komp. {compressor} | De-Esser {deesser} | \
+             Limiter {limiter} | Stimme {voice} %",
     }
     /// A recording has a sample rate the chain cannot run at.
     RateNotSupported { file: &'a str, rate: u32, rates: OrList<'a> } => {
@@ -829,6 +855,7 @@ mod tests {
                 value: 7.0,
                 width: 1,
                 decimals: 0,
+                plus: false,
             }
         }
     }

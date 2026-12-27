@@ -6,6 +6,7 @@ use crate::deesser::DeEsser;
 use crate::denoise::{self, Denoiser};
 use crate::eq::{Equalizer, Highpass};
 use crate::expander::Expander;
+use crate::leveller::Leveller;
 use crate::limiter::Limiter;
 use crate::settings::Settings;
 use crate::util::{Smoothed, db_to_lin};
@@ -126,6 +127,9 @@ pub struct Meters {
     pub limiter_db: f32,
     /// Probability (0..1) that speech is present, from the noise suppression.
     pub voice: f32,
+    /// Largest gain of the leveller in dB (0 = none): what it added to the
+    /// voice to make up for the distance to the microphone.
+    pub leveller_db: f32,
 }
 
 pub struct VoiceChain {
@@ -137,6 +141,7 @@ pub struct VoiceChain {
     /// the rest of the chain runs without it.
     denoiser: Option<Denoiser>,
     denoiser_insert: Insert,
+    leveller: Leveller,
     gate: Expander,
     eq: Equalizer,
     compressor: Compressor,
@@ -166,6 +171,7 @@ impl VoiceChain {
                 denoise::warmup_samples(sample_rate),
                 sample_rate,
             ),
+            leveller: Leveller::new(sample_rate, &s.leveller, s.gate.threshold_db),
             gate: Expander::new(sample_rate, &s.gate),
             eq: Equalizer::new(sample_rate, &s.eq),
             compressor: Compressor::new(sample_rate, &s.compressor),
@@ -175,6 +181,12 @@ impl VoiceChain {
             limiter,
             bypass: Smoothed::new(0.0, FADE_S, sample_rate),
         }
+    }
+
+    /// The leveller, for tests that ask what it has settled on.
+    #[cfg(test)]
+    pub(crate) fn leveller(&self) -> &Leveller {
+        &self.leveller
     }
 
     pub fn settings(&self) -> &Settings {
@@ -194,6 +206,7 @@ impl VoiceChain {
             denoiser.set(&s.denoise);
         }
         self.denoiser_insert.set(s.denoise.enabled);
+        self.leveller.set(&s.leveller, s.gate.threshold_db);
         self.gate.set(&s.gate);
         self.eq.set(&s.eq);
         self.compressor.set(&s.compressor);
@@ -239,14 +252,27 @@ impl VoiceChain {
 
             let x = raw * self.input_gain.tick();
             let x = self.highpass.process(x);
-            let x = match &mut self.denoiser {
+            let (x, voice) = match &mut self.denoiser {
                 Some(denoiser) if self.denoiser_insert.active() => {
                     let cleaned = denoiser.process(x);
-                    self.denoiser_insert.blend(x, cleaned)
+                    let x = self.denoiser_insert.blend(x, cleaned);
+                    (x, denoiser.voice_probability())
                 }
-                _ => x,
+                // The leveller needs the network's judgement, not its
+                // signal: while the noise suppression is off the network
+                // listens on, and the signal goes around it undelayed.
+                Some(denoiser) if self.leveller.listens() => {
+                    denoiser.process(x);
+                    (x, denoiser.voice_probability())
+                }
+                _ => (x, 0.0),
             };
-            let x = self.gate.process(x);
+            // The gate judges the signal as it was before the leveller: it
+            // opens and closes exactly when it would without that stage.
+            let key = x;
+            let x = self.leveller.process(x, voice);
+            meters.leveller_db = meters.leveller_db.max(self.leveller.applied_db());
+            let x = self.gate.process_keyed(key, x);
             let x = self.eq.process_corrective(x);
             let x = self.compressor.process(x);
             let x = self.eq.process_tone(x);
@@ -276,7 +302,9 @@ impl VoiceChain {
         meters.output_power /= len;
         // A stage that does not run has nothing current to say.
         meters.voice = match &self.denoiser {
-            Some(denoiser) if self.denoiser_insert.active() => denoiser.voice_probability(),
+            Some(denoiser) if self.denoiser_insert.active() || self.leveller.listens() => {
+                denoiser.voice_probability()
+            }
             _ => 0.0,
         };
         meters

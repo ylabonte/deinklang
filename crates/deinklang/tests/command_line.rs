@@ -465,6 +465,74 @@ fn an_empty_recording_gives_an_empty_result() {
     assert_eq!(sandbox.process(&[], &[]), []);
 }
 
+/// Something the noise suppression's network takes for a voice: syllables
+/// of a fifth of a second, harmonics of a pitch that glides under two
+/// formants that change from one to the next, a pause after every fifth.
+fn talking(amplitude: f32, seconds: usize) -> Vec<f32> {
+    let rate = RATE as f32;
+    let mut samples = vec![0.0; seconds * RATE as usize];
+    let mut phases = [0.0_f32; 30];
+    let syllable = RATE as usize / 5;
+    for (n, sample) in samples.iter_mut().enumerate() {
+        let (index, within) = (n / syllable, (n % syllable) as f32 / syllable as f32);
+        if index % 7 >= 5 || within > 0.8 {
+            continue;
+        }
+        let envelope = (within / 0.1).min(1.0) * ((0.8 - within) / 0.25).min(1.0);
+        let pitch = 110.0 + 7.0 * (index % 5) as f32 + 12.0 * within;
+        let formants = [
+            400.0 + 90.0 * (index % 4) as f32,
+            1_100.0 + 300.0 * (index % 3) as f32,
+        ];
+        for (harmonic, phase) in phases.iter_mut().enumerate() {
+            let hz = pitch * (harmonic + 1) as f32;
+            *phase = (*phase + TAU * hz / rate) % TAU;
+            let near = |formant: f32, width: f32| (-((hz - formant) / width).powi(2)).exp();
+            let level = 0.25 / (harmonic + 1) as f32
+                + 0.8 * near(formants[0], 180.0)
+                + 0.35 * near(formants[1], 300.0);
+            *sample += amplitude * envelope * level * phase.sin();
+        }
+    }
+    samples
+}
+
+/// The leveller is a stage of the configuration like every other, and off
+/// unless it is switched on there.
+#[test]
+fn a_voice_from_further_away_is_turned_up_when_the_configuration_says_so() {
+    let sandbox = Sandbox::new();
+    // A voice some 13 dB under the level calibration aims for, and
+    // nothing else in the chain. The network listens although the noise
+    // suppression is off.
+    let voice = talking(0.012, 8);
+    sandbox.write("off.toml", NOTHING_ON);
+    sandbox.write("on.toml", &format!("{NOTHING_ON}leveller.enabled = true\n"));
+    sandbox.write(
+        "limited.toml",
+        &format!("{NOTHING_ON}leveller = {{ enabled = true, max_gain_db = 6.0, bass_db = 0.0 }}\n"),
+    );
+    let last = voice.len() - 2 * RATE as usize..voice.len();
+    let gain = |config: &str| {
+        let output = sandbox.process(&["--config", config], &voice);
+        assert_eq!(output.len(), voice.len());
+        gain_db(&voice[last.clone()], &output[last.clone()])
+    };
+    // (Switched off, the chain changes the phase and nothing else.)
+    let (off, on, limited) = (gain("off.toml"), gain("on.toml"), gain("limited.toml"));
+    assert_close(off, 0.0, 0.05);
+    assert!((9.0..15.5).contains(&on), "{on} dB");
+    assert_close(limited, 6.0, 0.2);
+
+    // In the simple view it is a switch among the others.
+    sandbox.write("simple.toml", "[stages]\nleveller = true\n");
+    sandbox.write("default.toml", "");
+    let simple = sandbox.process(&["--config", "simple.toml"], &voice);
+    let default = sandbox.process(&["--config", "default.toml"], &voice);
+    let lifted = gain_db(&default[last.clone()], &simple[last]);
+    assert!(lifted > 2.0, "{lifted} dB");
+}
+
 /// The rates a recording can have besides 48 kHz.
 const OTHER_RATES: [u32; 12] = [
     8_000, 11_025, 12_000, 16_000, 22_050, 24_000, 32_000, 44_100, 88_200, 96_000, 176_400, 192_000,

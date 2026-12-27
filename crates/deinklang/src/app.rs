@@ -91,6 +91,8 @@ pub struct MeterView {
     pub compressor_db: f32,
     pub deesser_db: f32,
     pub limiter_db: f32,
+    /// What the leveller adds, in dB.
+    pub leveller_db: f32,
 }
 
 impl MeterView {
@@ -108,6 +110,7 @@ impl MeterView {
             (&mut self.compressor_db, snapshot.compressor_db),
             (&mut self.deesser_db, snapshot.deesser_db),
             (&mut self.limiter_db, snapshot.limiter_db),
+            (&mut self.leveller_db, snapshot.leveller_db),
         ] {
             *shown = new.max(*shown - fall);
         }
@@ -125,6 +128,7 @@ impl MeterView {
                 compressor_db: 0.0,
                 deesser_db: 0.0,
                 limiter_db: 0.0,
+                leveller_db: 0.0,
                 voice: 0.0,
                 active: false,
             },
@@ -774,16 +778,19 @@ mod tests {
             compressor_db: 6.0,
             deesser_db: 0.0,
             limiter_db: 0.0,
+            leveller_db: 9.0,
             voice: 1.0,
             active: true,
         };
         view.update(&snapshot, 0.033);
         assert_eq!(view.compressor_db, 6.0);
+        assert_eq!(view.leveller_db, 9.0);
         snapshot.compressor_db = 0.0;
         view.update(&snapshot, 0.1);
         assert!((view.compressor_db - 3.6).abs() < 1e-3);
         view.decay(10.0);
         assert_eq!(view.compressor_db, 0.0);
+        assert_eq!(view.leveller_db, 0.0);
         assert_eq!(view.input.peak, SILENCE_DB);
     }
 }

@@ -1,9 +1,11 @@
 //! Ties the voice chain to the platform's audio and gives the rest of the
 //! program a thread-safe handle on it.
 
+use std::cell::Cell;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
+use deinklang_dsp::denoise::{self, DenoiseSettings, Denoiser};
 use deinklang_dsp::{Meters, Settings, VoiceChain};
 
 use crate::SAMPLE_RATE;
@@ -26,9 +28,26 @@ pub struct EngineConfig {
     pub settings: Settings,
 }
 
+thread_local! {
+    /// Whether this thread has run the noise suppression's network before.
+    /// The library behind it sets up its Fourier transform once per
+    /// thread, on the first frame, and that allocates.
+    static WARM: Cell<bool> = const { Cell::new(false) };
+}
+
+/// A noise suppression that is never heard. One frame through it in the
+/// first block makes the audio thread ready for the network, so that
+/// nothing is allocated when the chain comes to need it while audio runs:
+/// when the noise suppression is switched on later, or the leveller, which
+/// listens to the same network.
+fn warmup() -> Option<Denoiser> {
+    Denoiser::new(SAMPLE_RATE as f32, &DenoiseSettings::default())
+}
+
 /// The realtime half: owns the chain and is called by the platform layer.
 struct Processor {
     chain: VoiceChain,
+    warmup: Option<Denoiser>,
     settings: rtrb::Consumer<Settings>,
     shared: Arc<Shared>,
     input_tap: rtrb::Producer<f32>,
@@ -54,6 +73,7 @@ fn merge(a: &Meters, b: &Meters, done: usize, len: usize) -> Meters {
         deesser_db: a.deesser_db.max(b.deesser_db),
         limiter_db: a.limiter_db.max(b.limiter_db),
         voice: b.voice,
+        leveller_db: a.leveller_db.max(b.leveller_db),
     }
 }
 
@@ -66,6 +86,15 @@ fn tap(producer: &mut rtrb::Producer<f32>, samples: &[f32]) {
 
 impl AudioCallback for Processor {
     fn process(&mut self, input: &[f32], output: &mut [f32]) {
+        if let Some(warmup) = &mut self.warmup
+            && !WARM.get()
+        {
+            // One frame of the network: half its delay.
+            for _ in 0..denoise::latency_samples(SAMPLE_RATE as f32) / 2 {
+                warmup.process(0.0);
+            }
+            WARM.set(true);
+        }
         let mut newest = None;
         while let Ok(settings) = self.settings.pop() {
             newest = Some(settings);
@@ -143,6 +172,7 @@ impl<S> Engine<S> {
             },
             Box::new(Processor {
                 chain,
+                warmup: warmup(),
                 settings: settings_consumer,
                 shared: shared.clone(),
                 input_tap: input_producer,
@@ -222,8 +252,42 @@ fn drain(consumer: &mut rtrb::Consumer<f32>, into: &mut Vec<f32>) {
 
 #[cfg(test)]
 mod tests {
+    use std::alloc::{GlobalAlloc, Layout, System};
+
     use super::*;
     use deinklang_dsp::{Calibration, Macros};
+
+    thread_local! {
+        /// Allocations and reallocations made by this thread.
+        static ALLOCATIONS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    /// The allocator of the tests of this crate: the system's, counting
+    /// what each thread asks of it.
+    struct Counting;
+
+    // SAFETY: hands every request on to the system allocator unchanged.
+    unsafe impl GlobalAlloc for Counting {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            ALLOCATIONS.set(ALLOCATIONS.get() + 1);
+            // SAFETY: the caller's contract is passed on as it is.
+            unsafe { System.alloc(layout) }
+        }
+
+        unsafe fn dealloc(&self, pointer: *mut u8, layout: Layout) {
+            // SAFETY: as above.
+            unsafe { System.dealloc(pointer, layout) }
+        }
+
+        unsafe fn realloc(&self, pointer: *mut u8, layout: Layout, size: usize) -> *mut u8 {
+            ALLOCATIONS.set(ALLOCATIONS.get() + 1);
+            // SAFETY: as above.
+            unsafe { System.realloc(pointer, layout, size) }
+        }
+    }
+
+    #[global_allocator]
+    static ALLOCATOR: Counting = Counting;
 
     /// The realtime half with the other ends of its queues.
     struct Harness {
@@ -242,6 +306,7 @@ mod tests {
         Harness {
             processor: Processor {
                 chain: VoiceChain::new(SAMPLE_RATE as f32, settings),
+                warmup: warmup(),
                 settings: consumer,
                 shared: shared.clone(),
                 input_tap: input_producer,
@@ -276,6 +341,109 @@ mod tests {
         seen.clear();
         drain(&mut h.output_tap, &mut seen);
         assert_eq!(seen, output);
+    }
+
+    /// The audio thread must not wait for the allocator. The network of
+    /// the noise suppression allocates on the first frame a thread runs it
+    /// on, and with the noise suppression off at the start that frame
+    /// would come whenever it, or the leveller, is switched on.
+    #[test]
+    fn switching_the_network_on_while_audio_runs_does_not_allocate() {
+        type Switch = fn(&mut Settings);
+        let switches: [Switch; 2] = [
+            |settings| settings.denoise.enabled = true,
+            |settings| settings.leveller.enabled = true,
+        ];
+        for switch in switches {
+            // On a thread that has never run the network.
+            let allocated = std::thread::spawn(move || {
+                let mut settings = defaults();
+                settings.denoise.enabled = false;
+                let mut h = harness(&settings);
+                // A hiss, of which the network has an opinion.
+                let mut dice = 1_u32;
+                let input: [f32; 480] = std::array::from_fn(|_| {
+                    dice = dice.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    (dice >> 8) as f32 / (1 << 24) as f32 * 0.2 - 0.1
+                });
+                let mut output = [0.0_f32; 480];
+                // The first block makes the thread ready, and may allocate.
+                h.processor.process(&input, &mut output);
+                let before = ALLOCATIONS.get();
+                switch(&mut settings);
+                h.settings.push(settings).unwrap();
+                for _ in 0..50 {
+                    h.processor.process(&input, &mut output);
+                }
+                // The network has run.
+                assert!(h.shared.snapshot().voice > 0.0);
+                ALLOCATIONS.get() - before
+            })
+            .join()
+            .unwrap();
+            assert_eq!(allocated, 0);
+        }
+    }
+
+    #[test]
+    fn the_meters_of_the_parts_of_a_block_are_combined() {
+        // Every meter different in the two parts, and none like another.
+        let first = Meters {
+            input_peak: 0.5,
+            input_power: 0.04,
+            output_peak: 0.25,
+            output_power: 0.02,
+            gate_db: 1.0,
+            compressor_db: 2.0,
+            deesser_db: 3.0,
+            limiter_db: 4.0,
+            voice: 0.2,
+            leveller_db: 5.0,
+        };
+        let second = Meters {
+            input_peak: 0.125,
+            input_power: 0.01,
+            output_peak: 0.75,
+            output_power: 0.08,
+            gate_db: 11.0,
+            compressor_db: 0.5,
+            deesser_db: 13.0,
+            limiter_db: 0.25,
+            voice: 0.9,
+            leveller_db: 15.0,
+        };
+        // The largest of what is a peak or a gain, the mean of the powers
+        // by the lengths of the parts, and the newest word on the voice.
+        let expected = Meters {
+            input_peak: 0.5,
+            input_power: 0.02,
+            output_peak: 0.75,
+            output_power: 0.06,
+            gate_db: 11.0,
+            compressor_db: 2.0,
+            deesser_db: 13.0,
+            limiter_db: 4.0,
+            voice: 0.9,
+            leveller_db: 15.0,
+        };
+        let merged = merge(&first, &second, 100, 200);
+        assert!((merged.input_power - expected.input_power).abs() < 1e-7);
+        assert!((merged.output_power - expected.output_power).abs() < 1e-7);
+        assert_eq!(
+            Meters {
+                input_power: expected.input_power,
+                output_power: expected.output_power,
+                ..merged
+            },
+            expected
+        );
+        // The other way round the larger ones are in the first part.
+        let merged = merge(&second, &first, 200, 100);
+        assert_eq!(
+            (merged.compressor_db, merged.limiter_db, merged.leveller_db),
+            (2.0, 4.0, 15.0)
+        );
+        assert_eq!(merged.voice, 0.2);
     }
 
     #[test]
