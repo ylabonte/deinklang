@@ -49,13 +49,15 @@ gain it adds right now, and so does the column `level` of
 `deinklang headless` (`Leveller` in German).
 
 In short: the leveller is for one speaker who moves about in a fairly
-quiet room. Where a steady noise comes within 10 dB of the voice it does
-less or nothing. It can take another voice, music with short notes, a
+quiet room. Where a steady noise comes within 10 dB of the voice it may
+do less, or nothing. It can take another voice, music with short notes, a
 beeping tone or keys that thump for the speaker and turn them up while
-the speaker is silent, and any loud sound in a pause costs the voice its
-gain for some seconds. It has been measured on generated speech and a few
-recorded phrases and has not been heard on a real microphone yet, which
-is why it is off as it comes. The details follow.
+the speaker is silent. And a sound in a pause that is still louder than
+the voice behind the noise suppression takes some or all of the gain,
+until the voice has talked for a while again. It has been measured on
+generated speech and a few recorded phrases and has not been heard on a
+real microphone yet, which is why it is off as it comes. The details
+follow.
 
 In the configuration file the control is `levelling_db` under `[macros]`.
 A file saved in the expert view (`expert = true`) goes by `enabled` and
@@ -79,9 +81,9 @@ stage in the simple view: `false` switches the leveller off there, and
   loud and soft syllables their difference. It turns up only for what
   the network of the noise suppression is sure is speech, and keeps its
   gain through pauses, through silence and through noise that stays
-  under the voice as it arrives. What is clearly louder than that voice
-  takes gain back, whoever makes it and whatever the network takes it
-  for (see *Coming back*). It never turns a voice down; a voice that is
+  under the voice as it arrives. What is still clearly louder than that
+  voice behind the noise suppression takes gain back, whoever makes it
+  and whatever the network takes it for (see *Coming back*). It never turns a voice down; a voice that is
   louder than the calibrated level is the compressor's business.
 * **Words, not sounds.** That a voice has become quieter it believes only
   of words: of a sound that has come up out of quiet and gone back to it,
@@ -159,18 +161,18 @@ stage in the simple view: `false` switches the leveller off there, and
   some of every click away, it took 2.4 to 3.5 dB when as loud as the
   voice, 8.4 to 9.5 dB when 6 dB louder and 10.6 to 11.7 dB when 10 dB
   louder: all but 2.5 dB, which is the most a sound takes that the
-  network does not take for speech. One that it does take for speech can
-  take all of the gain: in a later review, a second of another voice
-  13 dB louder than the voice did, to within 0.2 dB, and so did keys
-  that thump, 13 to 15 dB louder.
-  Where more than 2.5 dB had gone, the voice had its gain within 2.5 dB
-  again after 5 to 8 s of talking on (up to 14 s in a longer trial of the
-  same voices). The review, with other signals, lost 3.3 to 10.1 dB to
-  key clicks 6 dB over the voice, up to 7.7 dB to one bang and up to
-  8.7 dB to a hiss 15 dB over it, and no more than 2.4 dB to a hiss or a
-  bang up to 6 dB over it; the gain was back after about 10 s with
-  recorded phrases, and after 24 to 44 s or not before the next pause
-  with a generated voice of its own.
+  network does not take for speech. After the typing, where more than
+  2.5 dB had gone, the voice had its gain within 2.5 dB again after 5 to
+  8 s of talking on (up to 14 s in a longer trial with the tests'
+  voices). The review, with other signals, lost 3.3 to 10.1 dB to key
+  clicks 6 dB over the voice, up to 7.7 dB to one bang and up to 8.7 dB
+  to a hiss 15 dB over it, and no more than 2.4 dB to a hiss or a bang up
+  to 6 dB over it; the gain was back after about 10 s with recorded
+  phrases, and after 24 to 44 s or not before the next pause with a
+  generated voice of its own. A sound that the network does take for
+  speech can take all of the gain: in a later review still, a second of
+  another voice 13 dB louder than the voice did, to within 0.2 dB, and
+  so did keys that thump, 13 to 15 dB louder.
 * **Tone.** A directional microphone lifts the bass of a close voice (an
   ideal cardioid by 6.3 dB at 100 Hz from 15 cm, by 1.1 dB from 50 cm, by
   0.3 dB from a metre), and the voice thins out as it moves away. With the
