@@ -7,13 +7,14 @@
 //! --nocapture --test-threads 1`.
 
 use std::sync::LazyLock;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
 use crate::biquad::test_util::{noise, peak, rms, sine};
 use crate::chain::{Meters, SAMPLE_RATES, VoiceChain, supports};
 use crate::leveller::LevellerSettings;
 use crate::leveller::test_util::{Sound, Talk, lively, mixed, room, talk};
-use crate::settings::{Calibration, Macros, Settings};
+use crate::settings::{Calibration, Macros, NOMINAL_SPEECH_DB, Settings};
 use crate::util::{db_to_lin, lin_to_db, power_to_db};
 
 const FS: f32 = 48_000.0;
@@ -433,6 +434,23 @@ fn noise_above_the_gate_s_threshold_is_turned_up_until_the_room_is_calibrated() 
     let rise = |pauses: &Pauses| pauses.with_db - pauses.without_db;
     assert!(rise(&uncalibrated[2]) > 1.0, "{}", rise(&uncalibrated[2]));
     assert!(rise(&uncalibrated[4]) < 2.0, "{}", rise(&uncalibrated[4]));
+
+    // With the noise suppression switched off nothing takes the fan out
+    // again: it stays turned up for as long as the gain is there.
+    let mut unsuppressed = defaults();
+    unsuppressed.denoise.enabled = false;
+    let heard = walked(&TALK, FS, &unsuppressed, 13.0, -52.0);
+    let left_in = pauses(
+        &TALK,
+        FS,
+        unsuppressed.latency_samples(FS),
+        &heard.with.output,
+        &heard.without.output,
+    );
+    print_pauses("The same without the noise suppression:", &left_in);
+    for pause in &left_in {
+        assert!(rise(pause) > 6.0, "{}: {}", pause.label, rise(pause));
+    }
 
     let settings = Macros::default().to_settings(&Calibration {
         noise_floor_db: -52.0,
@@ -1123,37 +1141,46 @@ fn what_is_not_a_voice_is_not_followed() {
 }
 
 /// Where the network's ear ends, and the stage's with it: what the
-/// network takes for a voice and comes in words, as another voice does,
-/// is followed like one, up to the limit. (The speaker's own voice takes
-/// the gain back with its first syllable.) A tune of plucked notes is
-/// printed for what it is worth: its notes are taken for speech, and
-/// whether they die away far enough to pass for words is a matter of a
-/// decibel.
+/// network takes for a voice and comes in words is followed like one, up
+/// to the limit. Another voice does, and so does music whose notes end
+/// as words do: of the two tunes here, the same eight plucked notes, the
+/// one whose notes ring on is left alone and the one whose notes die
+/// away is followed. (The speaker's own voice takes the gain back with
+/// its first syllable.)
 #[test]
 fn what_the_network_takes_for_a_voice_is_followed_like_one() {
     let len = 10 * FS as usize;
-    // Plucked notes, a tune of eight: harmonics that die away.
-    let tune: Vec<f32> = (0..len)
-        .map(|n| {
-            let note = n / 14_400;
-            let hz = [196.0, 220.0, 247.0, 262.0, 294.0, 262.0, 247.0, 220.0][note % 8];
-            let since = (n % 14_400) as f32 / FS;
-            (1..=6)
-                .map(|harmonic| {
-                    let phase = std::f32::consts::TAU * hz * harmonic as f32 * since;
-                    0.03 / harmonic as f32 * phase.sin()
-                })
-                .sum::<f32>()
-                * (-since * 6.0).exp()
-        })
-        .collect();
-    let signals: [(&str, Vec<f32>); 2] = [
-        ("somebody else, 20 dB under", TALK.at(20.0)[..len].to_vec()),
-        ("plucked tune, -38 dBFS", tune),
+    // Plucked notes, a tune of eight: harmonics that die away, by
+    // `decay` times 8.7 dB a second.
+    let tune = |decay: f32| -> Vec<f32> {
+        (0..len)
+            .map(|n| {
+                let note = n / 14_400;
+                let hz = [196.0, 220.0, 247.0, 262.0, 294.0, 262.0, 247.0, 220.0][note % 8];
+                let since = (n % 14_400) as f32 / FS;
+                (1..=6)
+                    .map(|harmonic| {
+                        let phase = std::f32::consts::TAU * hz * harmonic as f32 * since;
+                        0.03 / harmonic as f32 * phase.sin()
+                    })
+                    .sum::<f32>()
+                    * (-since * decay).exp()
+            })
+            .collect()
+    };
+    // Whether each is followed.
+    let signals: [(&str, Vec<f32>, bool); 3] = [
+        (
+            "somebody else, 20 dB under",
+            TALK.at(20.0)[..len].to_vec(),
+            true,
+        ),
+        ("tune, notes ring on", tune(6.0), false),
+        ("tune, notes die away", tune(12.0), true),
     ];
     println!("What the network can take for a voice, 48 kHz, ten seconds each:");
-    println!("  signal                      taken for speech   most gain");
-    for (name, signal) in &signals {
+    println!("  signal                      level        taken for speech   most gain");
+    for (name, signal, followed) in &signals {
         let input = mixed(signal, &room(FS, len, -75.0, 6));
         let heard = hear(FS, &with_leveller(defaults()), &input);
         let sure = heard
@@ -1163,14 +1190,433 @@ fn what_the_network_takes_for_a_voice_is_followed_like_one() {
             .count();
         let share = 100.0 * sure as f32 / heard.meters.len() as f32;
         let gain = most_gain(&heard);
-        println!("  {name:<26}  {share:>5.1} % of blocks   {gain:.2} dB");
+        println!(
+            "  {name:<26}  {:>5.1} dBFS   {share:>5.1} % of blocks   {gain:.2} dB",
+            lin_to_db(rms(signal))
+        );
         assert!(share > 10.0, "{name}: {share} %");
         assert!(gain <= 15.0, "{name}: {gain} dB");
-        if name.starts_with("somebody") {
-            assert!(gain > 10.0, "{name}: {gain} dB");
+        assert_eq!(gain > 10.0, *followed, "{name}: {gain} dB");
+    }
+    println!();
+}
+
+/// The price of the word rule: for a word to be seen ending, the voice
+/// has to stand 10 dB above what does not end, the noise of the room, in
+/// front of the noise suppression. Two voices 13 dB away (at -37 dBFS) in
+/// front of a fan, with the noise suppression and without: the gain once
+/// the stage has heard fourteen seconds of them, and how the voice left
+/// the chain against the same voice from close by in the same noise.
+#[test]
+fn a_voice_is_followed_while_it_stands_10_db_above_the_noise_of_the_room() {
+    const FANS_DB: [f32; 5] = [-57.0, -52.0, -47.0, -45.0, -42.0];
+    let second = FS as usize;
+    let len = 34 * second;
+    let voices = [("plain", &*TALK), ("lively", &*LIVELY)];
+    let mut rooms = Vec::new();
+    for suppressed in [true, false] {
+        for fan_db in FANS_DB {
+            for voice in 0..voices.len() {
+                rooms.push((suppressed, fan_db, voice));
+            }
+        }
+    }
+    // The lowest and the highest gain from fourteen seconds on, and the
+    // level of what was spoken from then on against the close voice.
+    let heard = on_a_few_cores(&rooms, |&(suppressed, fan_db, voice)| {
+        let talk = voices[voice].1;
+        let fan = room(FS, len, fan_db, 5);
+        let mut settings = defaults();
+        settings.denoise.enabled = suppressed;
+        let delay = settings.latency_samples(FS);
+        let close = hear(FS, &settings, &mixed(&talk.samples[..len], &fan));
+        let far = hear(
+            FS,
+            &with_leveller(settings),
+            &mixed(&talk.at(13.0)[..len], &fan),
+        );
+        let level = |heard: &Heard| spoken_level(talk, &heard.output, delay, 14 * second, len);
+        let (low, high) = far.held[1_400..]
+            .iter()
+            .fold((f32::MAX, 0.0_f32), |(low, high), &gain| {
+                (low.min(gain), high.max(gain))
+            });
+        (low, high, level(&far) - level(&close))
+    });
+    println!("A voice 13 dB away (-37 dBFS) in front of a fan, 48 kHz:");
+    println!(
+        "  noise suppression   fan         under the voice   voice    gain               against \
+         the close voice"
+    );
+    for (&(suppressed, fan_db, voice), &(low, high, level)) in rooms.iter().zip(&heard) {
+        let under = NOMINAL_SPEECH_DB - 13.0 - fan_db;
+        println!(
+            "  {:<17}   {fan_db} dBFS    {under:>2} dB             {:<6}   {low:>4.1} to {high:>4.1} dB   \
+             {level:>+5.1} dB",
+            if suppressed { "on" } else { "off" },
+            voices[voice].0
+        );
+        let name = format!("{suppressed}, {fan_db} dBFS, {}", voices[voice].0);
+        if under >= 10.0 {
+            // Followed, as in a quiet room.
+            assert!(low > 10.5 && high < 14.0, "{name}: {low} to {high} dB");
+            assert!(level.abs() < 1.5, "{name}: {level} dB");
+        } else if under <= 5.0 {
+            // Not followed at all.
+            assert_eq!(high, 0.0, "{name}");
         }
     }
     println!();
+}
+
+/// Does `job` for every one of `items` on a few cores, and returns what
+/// came of each, in their order. Some of these tests listen to hours of
+/// sound. No more than four at a time: the tests run side by side as it
+/// is, and more would only be in the way of each other and of the test
+/// that takes times.
+fn on_a_few_cores<T: Sync, R: Send>(items: &[T], job: impl Fn(&T) -> R + Sync) -> Vec<R> {
+    let next = AtomicUsize::new(0);
+    let cores = std::thread::available_parallelism().map_or(1, |cores| cores.get());
+    let mut done: Vec<(usize, R)> = std::thread::scope(|scope| {
+        let workers: Vec<_> = (0..cores.min(4).min(items.len()))
+            .map(|_| {
+                scope.spawn(|| {
+                    let mut done = Vec::new();
+                    loop {
+                        let index = next.fetch_add(1, Ordering::Relaxed);
+                        let Some(item) = items.get(index) else {
+                            break done;
+                        };
+                        done.push((index, job(item)));
+                    }
+                })
+            })
+            .collect();
+        workers
+            .into_iter()
+            .flat_map(|worker| worker.join().unwrap())
+            .collect()
+    });
+    done.sort_by_key(|&(index, _)| index);
+    done.into_iter().map(|(_, result)| result).collect()
+}
+
+/// A sound that does not change: what a room makes by itself.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Steady {
+    Hiss,
+    Pink,
+    Fan,
+    /// A tone of that many Hz.
+    Tone(f32),
+    /// The hum of the mains: 100 Hz and its next two harmonics.
+    Hum,
+}
+
+impl Steady {
+    /// `len` samples of it at `level_db` (RMS). `seed` chooses the noise.
+    fn sound(self, rate: f32, level_db: f32, len: usize, seed: u32) -> Vec<f32> {
+        let partials = |partials: &[(f32, f32)]| -> Vec<f32> {
+            let mut sound: Vec<f32> = (0..len)
+                .map(|n| {
+                    partials
+                        .iter()
+                        .map(|(hz, share)| {
+                            share * (std::f32::consts::TAU * hz * n as f32 / rate).sin()
+                        })
+                        .sum()
+                })
+                .collect();
+            let scale = db_to_lin(level_db) / rms(&sound);
+            for sample in &mut sound {
+                *sample *= scale;
+            }
+            sound
+        };
+        match self {
+            Self::Hiss => noise(db_to_lin(level_db) * 1.732, len, seed),
+            Self::Pink => pink(level_db, len, seed),
+            Self::Fan => room(rate, len, level_db, seed),
+            Self::Tone(hz) => partials(&[(hz, 1.0)]),
+            Self::Hum => partials(&[(100.0, 1.0), (200.0, 0.5), (300.0, 0.25)]),
+        }
+    }
+}
+
+/// One steady sound, and how the chain is to hear it.
+#[derive(Clone, Copy)]
+struct Alone {
+    sound: Steady,
+    rate: f32,
+    level_db: f32,
+    seed: u32,
+    /// Whether the noise suppression is on.
+    suppressed: bool,
+    seconds: usize,
+}
+
+/// What the leveller made of a sound that was alone.
+#[derive(Clone, Copy)]
+struct Made {
+    /// In how many of a hundred blocks the network was sure to hear
+    /// speech.
+    taken_for_speech: f32,
+    /// The largest gain the stage settled on, and the largest it applied,
+    /// in dB.
+    held: f32,
+    applied: f32,
+}
+
+impl Alone {
+    /// With the settings as they come and the leveller on, up to the
+    /// gate: what stands behind that the leveller does not hear, and
+    /// without it the chain takes half the time.
+    fn heard(&self) -> Made {
+        let len = self.seconds * self.rate as usize;
+        let sound = self.sound.sound(self.rate, self.level_db, len, self.seed);
+        let input = mixed(&sound, &room(self.rate, len, -75.0, 6));
+        let mut settings = with_leveller(defaults());
+        settings.denoise.enabled = self.suppressed;
+        settings.eq.enabled = false;
+        settings.compressor.enabled = false;
+        settings.deesser.enabled = false;
+        settings.limiter.enabled = false;
+        let heard = hear(self.rate, &settings, &input);
+        let sure = heard
+            .meters
+            .iter()
+            .filter(|meters| meters.voice >= 0.9)
+            .count();
+        Made {
+            taken_for_speech: 100.0 * sure as f32 / heard.meters.len() as f32,
+            held: heard.held.iter().copied().fold(0.0, f32::max),
+            applied: most_gain(&heard),
+        }
+    }
+
+    fn name(&self) -> String {
+        format!(
+            "{:?} at {} dBFS, seed {}, {} Hz, noise suppression {}",
+            self.sound,
+            self.level_db,
+            self.seed,
+            self.rate,
+            if self.suppressed { "on" } else { "off" }
+        )
+    }
+}
+
+/// Those of `sounds` that were turned up, and by how much.
+fn turned_up(sounds: &[Alone], made: &[Made]) -> Vec<String> {
+    sounds
+        .iter()
+        .zip(made)
+        .map(|(sound, made)| (sound, made.held.max(made.applied)))
+        .filter(|(_, gain)| *gain > 0.0)
+        .map(|(sound, gain)| format!("{}: {gain:.2} dB", sound.name()))
+        .collect()
+}
+
+/// What the two tests below say when they fail: which sound was turned
+/// up, heard which way, and by how much. A gain that was only applied
+/// counts as much as one that was held.
+#[test]
+fn a_sound_that_was_turned_up_is_named_with_the_way_it_was_heard() {
+    let tone = Alone {
+        sound: Steady::Tone(440.0),
+        rate: 16_000.0,
+        level_db: -35.0,
+        seed: 4,
+        suppressed: false,
+        seconds: 1,
+    };
+    let noise = Alone {
+        sound: Steady::Pink,
+        rate: FS,
+        suppressed: true,
+        ..tone
+    };
+    let left_alone = Made {
+        taken_for_speech: 50.0,
+        held: 0.0,
+        applied: 0.0,
+    };
+    let held = Made {
+        held: 3.25,
+        ..left_alone
+    };
+    let applied = Made {
+        applied: 0.5,
+        ..left_alone
+    };
+    assert_eq!(
+        turned_up(
+            &[tone, noise, tone, noise],
+            &[held, left_alone, left_alone, applied]
+        ),
+        [
+            "Tone(440.0) at -35 dBFS, seed 4, 16000 Hz, noise suppression off: 3.25 dB",
+            "Pink at -35 dBFS, seed 4, 48000 Hz, noise suppression on: 0.50 dB",
+        ]
+    );
+    assert_eq!(
+        turned_up(&[tone, noise], &[left_alone, left_alone]),
+        [""; 0]
+    );
+}
+
+/// The seeds of the noises.
+const SEEDS: [u32; 3] = [9, 4, 77];
+
+/// The hours of sound in `sounds`.
+fn hours(sounds: &[Alone]) -> f32 {
+    sounds.iter().map(|sound| sound.seconds).sum::<usize>() as f32 / 3_600.0
+}
+
+/// The claim of the word rule, tried where it failed. While the stage
+/// looked for the ends of words behind the noise suppression, it took a
+/// noise that the network let through and took away by turns for words,
+/// and turned it up. These are the ten pink noises it turned up then,
+/// alone for four minutes with the settings as they come, out of three
+/// seeds at each level from -40 to -35 dBFS: six at 48 kHz (by 1.0 to
+/// 9.1 dB, the first after 10 s and the last after 190 s) and four at
+/// 16 kHz (by 0.3 to 2.2 dB). In front of the suppression such a noise is
+/// steady, and that is where the stage looks now.
+#[test]
+fn a_noise_the_suppression_lets_through_by_turns_is_not_turned_up() {
+    const TURNED_UP_BEFORE: [(f32, f32, u32); 10] = [
+        (FS, -39.0, 4),
+        (FS, -38.0, 4),
+        (FS, -38.0, 77),
+        (FS, -37.0, 9),
+        (FS, -37.0, 77),
+        (FS, -36.0, 77),
+        (16_000.0, -39.0, 77),
+        (16_000.0, -38.0, 4),
+        (16_000.0, -37.0, 9),
+        (16_000.0, -37.0, 4),
+    ];
+    let noises = TURNED_UP_BEFORE.map(|(rate, level_db, seed)| Alone {
+        sound: Steady::Pink,
+        rate,
+        level_db,
+        seed,
+        suppressed: true,
+        seconds: 240,
+    });
+    let started = Instant::now();
+    let made = on_a_few_cores(&noises, Alone::heard);
+    println!("Pink noise alone, four minutes each, with the noise suppression:");
+    println!("  rate       level       seed   taken for speech    most gain");
+    for (noise, made) in noises.iter().zip(&made) {
+        println!(
+            "  {:>5} Hz   {} dBFS    {:>2}     {:>3.0} % of blocks     {:.2} dB",
+            noise.rate, noise.level_db, noise.seed, made.taken_for_speech, made.held
+        );
+    }
+    println!(
+        "  ({} noises, {:.1} hours of sound, heard in {:.0} s)\n",
+        noises.len(),
+        hours(&noises),
+        started.elapsed().as_secs_f32()
+    );
+    assert_eq!(turned_up(&noises, &made), [""; 0]);
+}
+
+/// The claim itself: a sound that does not change is not turned up,
+/// however long it lasts and whatever the network makes of it. Hiss, pink
+/// noise and a fan at every level from -45 to -30 dBFS in steps of 1 dB,
+/// each level with one of three seeds in turn, two minutes each; two
+/// tones and a hum in turn at the same levels, a minute each (they
+/// repeat).
+///
+/// There are four ways to hear each: with the noise suppression and
+/// without, at 48 and at 16 kHz. All four for every sound at every level
+/// are 7.5 hours of sound, which is more than a test run has time for,
+/// the one that measures the coverage least of all (it was done once, and
+/// at 44.1 and 8 kHz too, and nothing was turned up). So the ways take
+/// turns from level to level: every sound is heard each way at four
+/// levels 4 dB apart, and every level each way. Pink noise at 48 kHz with
+/// the noise suppression, which is where the stage went wrong, is heard
+/// at every level.
+#[test]
+fn a_steady_sound_alone_is_never_turned_up() {
+    const SOUNDS: [(&str, [Steady; 3]); 4] = [
+        ("hiss", [Steady::Hiss; 3]),
+        ("pink noise", [Steady::Pink; 3]),
+        ("fan", [Steady::Fan; 3]),
+        (
+            "tones and hum",
+            [Steady::Tone(300.0), Steady::Tone(440.0), Steady::Hum],
+        ),
+    ];
+    // The rate, and whether the noise suppression is on.
+    const WAYS: [(f32, bool); 4] = [(FS, true), (FS, false), (16_000.0, true), (16_000.0, false)];
+    let mut sounds = Vec::new();
+    for (kind, (_, kinds)) in SOUNDS.into_iter().enumerate() {
+        for (step, level_db) in (-45..=-30).enumerate() {
+            let sound = kinds[step % 3];
+            let in_turn = (step + kind) % WAYS.len();
+            for (way, (rate, suppressed)) in WAYS.into_iter().enumerate() {
+                let always = sound == Steady::Pink && suppressed && rate == FS;
+                if way == in_turn || always {
+                    let noise = matches!(sound, Steady::Hiss | Steady::Pink | Steady::Fan);
+                    sounds.push(Alone {
+                        sound,
+                        rate,
+                        level_db: level_db as f32,
+                        seed: SEEDS[step % 3],
+                        suppressed,
+                        seconds: if noise { 120 } else { 60 },
+                    });
+                }
+            }
+        }
+    }
+    let started = Instant::now();
+    let made = on_a_few_cores(&sounds, Alone::heard);
+    println!("Steady sounds alone, -45 to -30 dBFS in steps of 1 dB:");
+    println!(
+        "  sound           rate       noise suppression   levels   taken for speech       most gain"
+    );
+    for (name, kinds) in SOUNDS {
+        for (rate, suppressed) in WAYS {
+            let heard: Vec<&Made> = sounds
+                .iter()
+                .zip(&made)
+                .filter(|(sound, _)| {
+                    kinds.contains(&sound.sound)
+                        && sound.rate == rate
+                        && sound.suppressed == suppressed
+                })
+                .map(|(_, made)| made)
+                .collect();
+            let least = heard
+                .iter()
+                .fold(f32::MAX, |least, made| least.min(made.taken_for_speech));
+            let most = heard
+                .iter()
+                .fold(0.0_f32, |most, made| most.max(made.taken_for_speech));
+            let gain = heard.iter().fold(0.0_f32, |gain, made| gain.max(made.held));
+            println!(
+                "  {name:<13}   {rate:>5} Hz   {:<17}   {:>6}   {least:>3.0} to {most:>3.0} % of blocks   \
+                 {gain:.2} dB",
+                if suppressed { "on" } else { "off" },
+                heard.len()
+            );
+            // Every sound each way at four levels, and the pink noise
+            // at 48 kHz with the noise suppression at all sixteen.
+            let all = name == "pink noise" && suppressed && rate == FS;
+            assert_eq!(heard.len(), if all { 16 } else { 4 }, "{name}");
+        }
+    }
+    println!(
+        "  ({} sounds, {:.1} hours of sound, heard in {:.0} s)\n",
+        sounds.len(),
+        hours(&sounds),
+        started.elapsed().as_secs_f32()
+    );
+    assert_eq!(turned_up(&sounds, &made), [""; 0]);
 }
 
 /// What the stage costs. The times depend on the machine and on what

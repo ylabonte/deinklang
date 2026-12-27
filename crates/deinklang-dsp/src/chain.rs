@@ -99,6 +99,11 @@ impl Insert {
         } else {
             self.mix = (self.mix + self.step).min(1.0);
         }
+        self.blended(direct, staged)
+    }
+
+    /// The blend of the two as the fade stands, without advancing it.
+    fn blended(&self, direct: f32, staged: f32) -> f32 {
         // The ends exactly, so that a stage that is fully in the path is
         // not altered by rounding (the limiter's ceiling must hold).
         if self.mix >= 1.0 {
@@ -252,25 +257,30 @@ impl VoiceChain {
 
             let x = raw * self.input_gain.tick();
             let x = self.highpass.process(x);
-            let (x, voice) = match &mut self.denoiser {
+            // `sound` is the same moment of the signal as it was in front
+            // of the noise suppression, for the leveller: what the
+            // suppression held back while it worked, on the same way
+            // through or around the stage as the signal itself.
+            let (x, sound, voice) = match &mut self.denoiser {
                 Some(denoiser) if self.denoiser_insert.active() => {
                     let cleaned = denoiser.process(x);
-                    let x = self.denoiser_insert.blend(x, cleaned);
-                    (x, denoiser.voice_probability())
+                    let through = self.denoiser_insert.blend(x, cleaned);
+                    let sound = self.denoiser_insert.blended(x, denoiser.original());
+                    (through, sound, denoiser.voice_probability())
                 }
                 // The leveller needs the network's judgement, not its
                 // signal: while the noise suppression is off the network
                 // listens on, and the signal goes around it undelayed.
                 Some(denoiser) if self.leveller.listens() => {
                     denoiser.process(x);
-                    (x, denoiser.voice_probability())
+                    (x, x, denoiser.voice_probability())
                 }
-                _ => (x, 0.0),
+                _ => (x, x, 0.0),
             };
             // The gate judges the signal as it was before the leveller: it
             // opens and closes exactly when it would without that stage.
             let key = x;
-            let x = self.leveller.process(x, voice);
+            let x = self.leveller.process(x, sound, voice);
             meters.leveller_db = meters.leveller_db.max(self.leveller.applied_db());
             let x = self.gate.process_keyed(key, x);
             let x = self.eq.process_corrective(x);

@@ -123,6 +123,12 @@ fn said(harness: &Harness<'_, App>, message: Message<'_>) -> String {
     harness.state().texts.say(message)
 }
 
+/// What it calls a control of the simple view for screen readers: its
+/// name in one word, also where it stands under the control in two lines.
+fn control(harness: &Harness<'_, App>, name: Message<'_>) -> String {
+    said(harness, name).replace('\u{ad}', "")
+}
+
 /// What it calls the switch of the stage with this name.
 fn stage(harness: &Harness<'_, App>, name: Message<'_>) -> String {
     let name = said(harness, name);
@@ -220,9 +226,11 @@ fn views(language: Language) -> Vec<(&'static str, App)> {
     expert.config.set_expert(true);
 
     // Further from the microphone than when calibrating, with the leveller
-    // making up for it.
+    // making up for it: its control is turned up, where the other views
+    // show it at zero.
     let mut distant = speaking(speaks(language));
     distant.config.toggle_stage(Stage::Leveller);
+    assert_eq!(distant.config.macros.levelling_db, 15.0);
 
     let mut bypassed = speaking(speaks(language));
     bypassed.set_bypass(true);
@@ -768,7 +776,10 @@ fn the_leveller_is_switched_on_by_a_click_and_shows_what_it_adds() {
         .click();
     animate(&mut harness, 4, &far);
     let app = harness.state();
-    assert!(app.config.stages.leveller);
+    // Its control was at zero and has come to the limit the stage comes
+    // with; no switch was thrown.
+    assert_eq!(app.config.stages, Config::default().stages);
+    assert_eq!(app.config.macros.levelling_db, 15.0);
     assert!(app.config.effective_settings().leveller.enabled);
     // It costs no delay.
     assert_eq!(app.latency_ms(), delay);
@@ -960,6 +971,32 @@ fn a_control_without_a_stage_cannot_be_turned() {
         .center();
     drag(&mut harness, center, vec2(0.0, -60.0));
     assert!(harness.state().config.macros.density > 0.7);
+
+    // The leveller and its control are no different: turned up and then
+    // switched off at the stage, the control cannot be turned.
+    let center = harness
+        .get_by_label(&control(&harness, Message::Levelling))
+        .rect()
+        .center();
+    drag(&mut harness, center, vec2(0.0, -60.0));
+    let turned = harness.state().config.macros.levelling_db;
+    assert!(turned > 5.0, "{turned}");
+    harness
+        .get_by_label(&stage(&harness, Message::Leveller))
+        .click();
+    settle(&mut harness);
+    assert!(!harness.state().config.stages.leveller);
+    assert!(!harness.state().config.effective_settings().leveller.enabled);
+    drag(&mut harness, center, vec2(0.0, -60.0));
+    assert_eq!(harness.state().config.macros.levelling_db, turned);
+    harness
+        .get_by_label(&stage(&harness, Message::Leveller))
+        .click();
+    settle(&mut harness);
+    assert!(harness.state().config.effective_settings().leveller.enabled);
+    assert_eq!(harness.state().config.macros.levelling_db, turned);
+    drag(&mut harness, center, vec2(0.0, -30.0));
+    assert!(harness.state().config.macros.levelling_db > turned);
 }
 
 #[test]
@@ -977,6 +1014,116 @@ fn a_stage_whose_control_is_at_zero_comes_back_on_a_click() {
     let app = harness.state();
     assert!(app.config.effective_settings().deesser.enabled);
     assert_eq!(app.config.macros.deess, Macros::default().deess);
+
+    // The control for levelling is at zero as it comes. A click on its
+    // stage brings it to the limit the stage comes with.
+    assert_eq!(app.config.macros.levelling_db, 0.0);
+    assert!(!app.config.effective_settings().leveller.enabled);
+    harness
+        .get_by_label(&stage(&harness, Message::Leveller))
+        .click();
+    settle(&mut harness);
+    let app = harness.state();
+    assert_eq!(app.config.macros.levelling_db, 15.0);
+    let leveller = app.config.effective_settings().leveller;
+    assert!(leveller.enabled);
+    assert_eq!(leveller.max_gain_db, 15.0);
+}
+
+/// What is painted on the control with this name.
+fn painted_on(harness: &Harness<'_, App>, name: Message<'_>) -> Vec<String> {
+    let place = harness.get_by_label(&control(harness, name)).rect();
+    painted(harness)
+        .into_iter()
+        .filter(|(_, rect)| place.contains(rect.center()))
+        .map(|(text, _)| text)
+        .collect()
+}
+
+/// The seventh control of the simple view sets how much of a greater
+/// distance to the microphone is made up at the most. At zero, where it
+/// stands as it comes, the leveller is off; turned up, the leveller is on
+/// and the control is its limit, in whole decibels.
+#[test]
+fn the_control_for_levelling_switches_the_leveller_on_and_is_its_limit() {
+    let mut harness = started();
+    let texts = harness.state().texts;
+    let off = said(&harness, Message::Off);
+    // The limit reads as a number with its unit below it.
+    let reads = |db: f32| {
+        texts
+            .amount(Amount::decibels(db, 0).signed())
+            .replace('\u{a0}', "\n")
+    };
+    assert!(painted_on(&harness, Message::Levelling).contains(&off));
+    assert!(!harness.state().config.effective_settings().leveller.enabled);
+
+    // 170 pixels are the whole range of 18 dB; upwards is more.
+    let center = harness
+        .get_by_label(&control(&harness, Message::Levelling))
+        .rect()
+        .center();
+    drag(&mut harness, center, vec2(0.0, -85.0));
+    let app = harness.state();
+    let turned = app.config.macros.levelling_db;
+    assert!((turned - 9.0).abs() < 0.6, "{turned}");
+    let limit = turned.round();
+    let leveller = app.config.effective_settings().leveller;
+    assert!(leveller.enabled);
+    assert_eq!(leveller.max_gain_db, limit);
+    assert_eq!(leveller.bass_db, 3.0);
+    // No other control and no switch moved.
+    assert_eq!(
+        app.config.macros,
+        Macros {
+            levelling_db: turned,
+            ..Macros::default()
+        }
+    );
+    assert_eq!(app.config.stages, Config::default().stages);
+    let on_it = painted_on(&harness, Message::Levelling);
+    assert!(on_it.contains(&reads(limit)), "{on_it:?}");
+    assert!(!on_it.contains(&off), "{on_it:?}");
+
+    // The expert view shows the same limit in its own row.
+    harness
+        .get_by_label(&said(&harness, Message::Expert))
+        .click();
+    settle(&mut harness);
+    let leveller = harness.state().config.settings.leveller;
+    assert!(leveller.enabled);
+    assert_eq!(leveller.max_gain_db, limit);
+    harness
+        .get_by_label(&said(&harness, Message::Simple))
+        .click();
+    settle(&mut harness);
+
+    // Dragging far beyond an end stops at the end: the most there is,
+    // and nothing, which switches the stage off again.
+    drag(&mut harness, center, vec2(0.0, -400.0));
+    assert_eq!(harness.state().config.macros.levelling_db, 18.0);
+    assert!(painted_on(&harness, Message::Levelling).contains(&reads(18.0)));
+    drag(&mut harness, center, vec2(0.0, 400.0));
+    assert_eq!(harness.state().config.macros.levelling_db, 0.0);
+    assert!(!harness.state().config.effective_settings().leveller.enabled);
+    assert!(painted_on(&harness, Message::Levelling).contains(&off));
+
+    // A double click returns it to where it stands as it comes: zero.
+    drag(&mut harness, center, vec2(0.0, -60.0));
+    assert!(harness.state().config.effective_settings().leveller.enabled);
+    for _ in 0..2 {
+        harness
+            .get_by_label(&control(&harness, Message::Levelling))
+            .click();
+        harness.step();
+    }
+    settle(&mut harness);
+    let config = &harness.state().config;
+    assert_eq!(config.macros, Macros::default());
+    assert_eq!(
+        config.effective_settings(),
+        started().state().config.effective_settings()
+    );
 }
 
 #[test]
@@ -1726,10 +1873,11 @@ fn layout_faults(harness: &Harness<'_, App>) -> Vec<String> {
                     "{text:?} runs into the control {name:?}: {rect} and {seen}"
                 ));
             }
-            // The caption style shows a name in capitals.
-            let names_it = name
-                .as_ref()
-                .is_some_and(|name| name == text || name.to_uppercase() == *text);
+            // The caption style shows a name in capitals, and a name
+            // that is too long for one line stands in two.
+            let names_it = name.as_ref().is_some_and(|name| {
+                name == text || name.to_uppercase() == *text || *name == text.replace("-\n", "")
+            });
             if its_own && names_it && !within(*rect, *place) {
                 faults.push(format!(
                     "{text:?} does not fit its control: {rect} in {place}"
@@ -2103,6 +2251,23 @@ fn every_text_on_display_comes_from_the_message_tables() {
         ]
         .join("\n");
         assert!(seen.contains(&lines_of_a_stage), "{language:?}");
+        // The control for levelling has been seen at zero and turned up,
+        // under its name as it stands there and as it is read out.
+        let levelling = proof.say(Message::Levelling);
+        for expected in [
+            levelling.replace('\u{ad}', "-\n"),
+            levelling.replace('\u{ad}', ""),
+            proof.say(Message::LevellingHint),
+            proof.say(Message::Off),
+            proof
+                .amount(Amount::decibels(15.0, 0).signed())
+                .replace('\u{a0}', "\n"),
+        ] {
+            assert!(
+                seen.contains(&expected),
+                "{language:?}: {expected} never showed"
+            );
+        }
         // The leveller has been seen at work, and its parameters by name.
         let lines_of_the_leveller = [
             proof.say(Message::LevellerPurpose),

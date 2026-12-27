@@ -498,7 +498,7 @@ fn talking(amplitude: f32, seconds: usize) -> Vec<f32> {
 }
 
 /// The leveller is a stage of the configuration like every other, and off
-/// unless it is switched on there.
+/// unless the file turns it up.
 #[test]
 fn a_voice_from_further_away_is_turned_up_when_the_configuration_says_so() {
     let sandbox = Sandbox::new();
@@ -524,13 +524,33 @@ fn a_voice_from_further_away_is_turned_up_when_the_configuration_says_so() {
     assert!((9.0..15.5).contains(&on), "{on} dB");
     assert_close(limited, 6.0, 0.2);
 
-    // In the simple view it is a switch among the others.
-    sandbox.write("simple.toml", "[stages]\nleveller = true\n");
+    // In the simple view it is a control among the others: the limit,
+    // and off at zero. Its switch alone switches nothing on, and switches
+    // it off like every stage.
     sandbox.write("default.toml", "");
-    let simple = sandbox.process(&["--config", "simple.toml"], &voice);
     let default = sandbox.process(&["--config", "default.toml"], &voice);
-    let lifted = gain_db(&default[last.clone()], &simple[last]);
-    assert!(lifted > 2.0, "{lifted} dB");
+    let lifted = |name: &str, config: &str| {
+        sandbox.write(name, config);
+        let output = sandbox.process(&["--config", name], &voice);
+        gain_db(&default[last.clone()], &output[last.clone()])
+    };
+    let simple = lifted("simple.toml", "[macros]\nlevelling_db = 15.0\n");
+    assert!(simple > 2.0, "{simple} dB");
+    let less = lifted("less.toml", "[macros]\nlevelling_db = 4.0\n");
+    assert!(
+        less > 0.5 && less < simple - 1.0,
+        "{less} dB of {simple} dB"
+    );
+    for (name, nothing) in [
+        ("switch.toml", "[stages]\nleveller = true\n"),
+        ("zero.toml", "[macros]\nlevelling_db = 0.0\n"),
+        (
+            "switched-off.toml",
+            "[macros]\nlevelling_db = 15.0\n[stages]\nleveller = false\n",
+        ),
+    ] {
+        assert_eq!(lifted(name, nothing), 0.0, "{name}");
+    }
 }
 
 /// The rates a recording can have besides 48 kHz.

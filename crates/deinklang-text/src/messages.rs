@@ -334,11 +334,12 @@ messages! {
     }
     LevellerPurpose => {
         en: "Turns the voice up when the distance to the microphone is \
-             greater than it was at calibration. Follows slowly, and only \
-             while somebody is speaking.",
+             greater than it was at calibration: slowly, and only while \
+             somebody is speaking. Lets go at once when the voice comes \
+             close again.",
         de: "Hebt die Stimme an, wenn der Abstand zum Mikrofon größer ist \
-             als beim Einmessen. Folgt langsam und nur, solange gesprochen \
-             wird.",
+             als beim Einmessen: langsam und nur, solange gesprochen wird. \
+             Lässt sofort nach, wenn die Stimme wieder nah ist.",
     }
     Gate => {
         en: "Gate",
@@ -417,7 +418,7 @@ messages! {
         en: "Controls",
         de: "Regler",
     }
-    /// The view with six controls.
+    /// The view with seven controls.
     Simple => {
         en: "Simple",
         de: "Einfach",
@@ -427,7 +428,8 @@ messages! {
         en: "Expert",
         de: "Experte",
     }
-    /// The group of controls that take things out of the signal.
+    /// The group of controls that tidy the signal up: what they take out
+    /// of it, and how even it is.
     CleanUp => {
         en: "Clean up",
         de: "Aufräumen",
@@ -457,9 +459,24 @@ messages! {
         en: "Density",
         de: "Dichte",
     }
+    /// Brings loud and soft syllables closer together. (Not "level": the
+    /// control next to it evens out the level over the distance.)
     DensityHint => {
-        en: "more even level",
-        de: "gleichmäßiger Pegel",
+        en: "even out syllables",
+        de: "Silben angleichen",
+    }
+    /// The control that sets how much of a greater distance to the
+    /// microphone is made up for. A soft hyphen marks where the name is
+    /// broken: longer than its neighbours, it stands under its control in
+    /// two lines.
+    Levelling => {
+        en: "Levelling",
+        de: "Lautstärke\u{ad}ausgleich",
+    }
+    /// The same loudness whatever the distance to the microphone.
+    LevellingHint => {
+        en: "steady at any distance",
+        de: "bei jedem Abstand",
     }
     WarmthHint => {
         en: "body in the lows",

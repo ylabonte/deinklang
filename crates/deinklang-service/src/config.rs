@@ -420,18 +420,45 @@ mod tests {
         std::fs::remove_file(&path).unwrap();
     }
 
+    /// The leveller is a stage like the others: off while its control is
+    /// at zero, which is where the control stands as it comes, and
+    /// switched by a click on it.
     #[test]
-    fn the_leveller_is_off_until_it_is_switched_on_in_either_view() {
+    fn the_leveller_is_off_until_its_control_is_turned_up_or_its_stage_clicked() {
         let mut config = Config::default();
-        assert!(!config.stages.leveller);
+        assert!(config.stages.leveller);
         assert!(!config.effective_settings().leveller.enabled);
 
+        // Turned up, the control is the limit.
+        config.macros.levelling_db = 9.0;
+        let leveller = config.effective_settings().leveller;
+        assert!(leveller.enabled);
+        assert_eq!(leveller.max_gain_db, 9.0);
+        // A click switches the stage off and leaves the control alone,
+        // and another brings it back as it was.
         config.toggle_stage(Stage::Leveller);
-        assert!(config.stages.leveller);
+        assert!(!config.stages.leveller);
+        assert!(!config.effective_settings().leveller.enabled);
+        assert_eq!(config.macros.levelling_db, 9.0);
+        config.toggle_stage(Stage::Leveller);
+        assert_eq!(config.effective_settings().leveller, leveller);
+
+        // A click while the control is at zero has to do something: the
+        // control goes to the limit the stage comes with.
+        let mut config = Config::default();
+        config.toggle_stage(Stage::Leveller);
+        assert_eq!(config.stages, Switches::default());
+        assert_eq!(
+            config.macros,
+            Macros {
+                levelling_db: 15.0,
+                ..Macros::default()
+            }
+        );
         let simple = config.effective_settings();
         assert!(simple.leveller.enabled);
-        // Nothing else changed, neither a control nor another stage.
-        assert_eq!(config.macros, Macros::default());
+        assert_eq!(simple.leveller.max_gain_db, 15.0);
+        // Nothing else changed.
         let mut without = simple;
         without.leveller.enabled = false;
         assert_eq!(without, Config::default().effective_settings());
@@ -448,6 +475,15 @@ mod tests {
         assert_eq!(config.effective_settings().leveller.max_gain_db, 15.0);
         config.toggle_stage(Stage::Leveller);
         assert!(!config.effective_settings().leveller.enabled);
+
+        // From a simple view with the control at zero, the expert view
+        // finds the stage off and a limit to switch it on with.
+        let mut config = Config::default();
+        config.set_expert(true);
+        assert_eq!(config.settings.leveller, LevellerSettings::default());
+        config.toggle_stage(Stage::Leveller);
+        assert!(config.effective_settings().leveller.enabled);
+        assert_eq!(config.effective_settings().leveller.max_gain_db, 15.0);
     }
 
     #[test]
@@ -458,27 +494,33 @@ mod tests {
         config.toggle_stage(Stage::Limiter);
         config.save(&path).unwrap();
 
-        // The same file as the program wrote it before: without the switch
-        // and without the stage's values.
+        // The same file as the program wrote it before: without the
+        // stage's control, switch and values.
         let text = std::fs::read_to_string(&path).unwrap();
         let mut file: toml::Table = text.parse().unwrap();
-        let removed = |file: &mut toml::Table, table: &str| {
+        let removed = |file: &mut toml::Table, table: &str, key: &str| {
             let table = file[table].as_table_mut().unwrap();
-            table.remove("leveller").is_some()
+            table.remove(key).is_some()
         };
-        assert!(removed(&mut file, "stages"));
-        assert!(removed(&mut file, "settings"));
+        assert!(removed(&mut file, "macros", "levelling_db"));
+        assert!(removed(&mut file, "stages", "leveller"));
+        assert!(removed(&mut file, "settings", "leveller"));
         let old = file.to_string();
-        assert!(!old.contains("leveller"), "{old}");
+        assert!(!old.contains("levell"), "{old}");
         std::fs::write(&path, &old).unwrap();
         let loaded = Config::load(&path).unwrap();
         assert_eq!(loaded, config);
-        assert!(!loaded.stages.leveller);
+        assert_eq!(loaded.macros.levelling_db, 0.0);
         assert_eq!(loaded.settings.leveller, LevellerSettings::default());
+        // In the simple view too.
+        std::fs::write(&path, "[macros]\nwarmth = 0.4\n").unwrap();
+        let loaded = Config::load(&path).unwrap();
+        assert!(!loaded.effective_settings().leveller.enabled);
 
         // Its values are stored like all others, and one alone is enough.
         config.toggle_stage(Stage::Leveller);
         config.settings.leveller.max_gain_db = 9.0;
+        config.macros.levelling_db = 12.0;
         config.save(&path).unwrap();
         assert_eq!(Config::load(&path).unwrap(), config);
         std::fs::write(&path, "[settings.leveller]\nenabled = true\n").unwrap();
@@ -490,20 +532,29 @@ mod tests {
                 ..LevellerSettings::default()
             }
         );
+        // In the simple view the control is what switches it on. Its
+        // switch alone does not, as no stage's does.
+        std::fs::write(&path, "[macros]\nlevelling_db = 12.0\n").unwrap();
+        let leveller = Config::load(&path).unwrap().effective_settings().leveller;
+        assert!(leveller.enabled);
+        assert_eq!(leveller.max_gain_db, 12.0);
         std::fs::write(&path, "[stages]\nleveller = true\n").unwrap();
-        let stages = Config::load(&path).unwrap().stages;
-        assert!(stages.leveller && stages.limiter);
+        let loaded = Config::load(&path).unwrap();
+        assert!(loaded.stages.leveller && loaded.stages.limiter);
+        assert!(!loaded.effective_settings().leveller.enabled);
         std::fs::remove_file(&path).unwrap();
     }
 
     #[test]
     fn calibration_reaches_both_views() {
         let mut config = Config::default();
+        config.macros.levelling_db = 12.0;
         config.set_expert(true);
         config.settings.compressor.ratio = 8.0;
         config.settings.leveller.enabled = true;
         config.settings.leveller.max_gain_db = 9.0;
         config.settings.leveller.bass_db = 1.5;
+        let macros = config.macros;
         config.apply_calibration(Calibration {
             input_gain_db: 14.0,
             noise_floor_db: -66.0,
@@ -516,8 +567,14 @@ mod tests {
         let leveller = config.effective_settings().leveller;
         assert!(leveller.enabled);
         assert_eq!((leveller.max_gain_db, leveller.bass_db), (9.0, 1.5));
+        // Nor does it move a control of the simple view, the one for
+        // levelling included.
         config.set_expert(false);
+        assert_eq!(config.macros, macros);
         assert_eq!(config.effective_settings().input_gain_db, 14.0);
+        let leveller = config.effective_settings().leveller;
+        assert!(leveller.enabled);
+        assert_eq!(leveller.max_gain_db, 12.0);
     }
 
     #[test]

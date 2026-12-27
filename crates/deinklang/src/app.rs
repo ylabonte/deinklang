@@ -416,7 +416,7 @@ impl App {
         let controls_height = if self.config.expert {
             EXPERT_CONTROLS_HEIGHT
         } else {
-            SIMPLE_CONTROLS_HEIGHT
+            SIMPLE_CONTROLS_HEIGHT + panels::simple_extra_height(texts)
         };
         let controls =
             Rect::from_min_max(pos2(main.left(), main.bottom() - controls_height), main.max);

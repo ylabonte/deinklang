@@ -104,6 +104,9 @@ fn arc(center: Pos2, radius: f32, from: f32, to: f32) -> Vec<Pos2> {
 }
 
 pub struct Knob {
+    /// The name as the tables say it: a soft hyphen in it marks where it
+    /// is broken, and it then stands under the control in two lines (see
+    /// [`label_lines`]).
     pub label: String,
     /// One line below the label that says what the control does.
     pub hint: String,
@@ -112,12 +115,47 @@ pub struct Knob {
     /// Whether the value grows from the middle (tone controls) instead of
     /// from the left.
     pub bipolar: bool,
-    /// How the value reads in the middle of the control.
-    pub amount: fn(f32) -> Amount,
+    /// How the value reads in the middle of the control. A reading of
+    /// two lines is a number and, smaller below it, its unit: for what is
+    /// too wide to stand next to the pointer.
+    pub reading: fn(Texts, f32) -> String,
     pub enabled: bool,
+    /// How many lines the longest name in the row of this control takes.
+    /// The lines below the names stand under that many, in one row.
+    pub label_lines: usize,
 }
 
-pub const KNOB_SIZE: egui::Vec2 = egui::Vec2::new(112.0, 132.0);
+/// Where a name may be broken into two lines, with a hyphen.
+const SOFT_HYPHEN: char = '\u{ad}';
+
+/// How many lines a name takes under its control.
+pub fn label_lines(label: &str) -> usize {
+    1 + label.matches(SOFT_HYPHEN).count()
+}
+
+/// Distance between the lines of a name that takes more than one.
+const LABEL_LINE_HEIGHT: f32 = 16.0;
+
+/// Size of the line below a name: that of the scales and captions. Seven
+/// controls stand side by side in the smallest window, and the longest of
+/// these lines ("scharfe S-Laute zähmen") is wider than a seventh of the
+/// room; half a point larger, it and its neighbours would read as one.
+const HINT_SIZE: f32 = 10.5;
+
+/// The width of a rotary control: its dial and its name. The line below
+/// the name may be wider, and with seven controls side by side in the
+/// smallest window it then has to end in front of the next control.
+const KNOB_WIDTH: f32 = 104.0;
+
+/// The place a rotary control takes with a name of that many lines.
+pub fn knob_size(label_lines: usize) -> egui::Vec2 {
+    vec2(KNOB_WIDTH, 132.0 + more_lines(label_lines))
+}
+
+/// The room that names of `label_lines` lines take beyond a single line.
+pub fn more_lines(label_lines: usize) -> f32 {
+    LABEL_LINE_HEIGHT * label_lines.saturating_sub(1) as f32
+}
 
 /// A rotary control. Drag up and down to turn (Shift for fine steps),
 /// double-click to reset.
@@ -145,7 +183,9 @@ pub fn knob(ui: &mut Ui, rect: Rect, value: &mut f32, knob: &Knob, texts: Texts)
         *value = knob.default;
         response.mark_changed();
     }
-    response.widget_info(|| WidgetInfo::slider(knob.enabled, f64::from(*value), &knob.label));
+    // Read out, the name is one word.
+    let name = knob.label.replace(SOFT_HYPHEN, "");
+    response.widget_info(|| WidgetInfo::slider(knob.enabled, f64::from(*value), &name));
     if knob.enabled {
         response = response.on_hover_cursor(CursorIcon::ResizeVertical);
     }
@@ -207,26 +247,83 @@ pub fn knob(ui: &mut Ui, rect: Rect, value: &mut f32, knob: &Knob, texts: Texts)
             theme::TEXT_MUTED
         },
     );
-    painter.text(
-        center,
-        Align2::CENTER_CENTER,
-        texts.amount((knob.amount)(*value)),
-        theme::semibold(12.5),
-        theme::fade(theme::TEXT, dim.max(0.5)),
-    );
+    let reading = (knob.reading)(texts, *value);
+    let reading_color = theme::fade(theme::TEXT, dim.max(0.5));
+    match reading.split_once('\n') {
+        None => {
+            painter.text(
+                center,
+                Align2::CENTER_CENTER,
+                reading,
+                theme::semibold(12.5),
+                reading_color,
+            );
+        }
+        Some((number, unit)) => {
+            let mut job = egui::text::LayoutJob {
+                halign: egui::Align::Center,
+                ..Default::default()
+            };
+            job.append(
+                &format!("{number}\n"),
+                0.0,
+                egui::TextFormat {
+                    font_id: theme::semibold(12.5),
+                    color: reading_color,
+                    line_height: Some(14.0),
+                    ..Default::default()
+                },
+            );
+            job.append(
+                unit,
+                0.0,
+                egui::TextFormat {
+                    font_id: theme::medium(9.5),
+                    color: theme::fade(theme::TEXT_DIM, dim.max(0.5)),
+                    line_height: Some(11.0),
+                    ..Default::default()
+                },
+            );
+            let galley = painter.layout_job(job);
+            let top = center.y - galley.size().y / 2.0;
+            painter.galley(pos2(center.x, top), galley, reading_color);
+        }
+    }
 
+    let label_color = theme::fade(theme::TEXT, dim.max(0.5));
+    let own_lines = label_lines(&knob.label);
+    // A name with fewer lines than its neighbours stands in the middle of
+    // the room they take.
+    let label_top =
+        rect.top() + 91.0 + (more_lines(knob.label_lines) - more_lines(own_lines)) / 2.0;
+    if own_lines == 1 {
+        painter.text(
+            pos2(center.x, label_top),
+            Align2::CENTER_TOP,
+            &knob.label,
+            theme::medium(13.5),
+            label_color,
+        );
+    } else {
+        // One text of several lines, each of them centred.
+        let mut job = egui::text::LayoutJob::single_section(
+            knob.label.replace(SOFT_HYPHEN, "-\n"),
+            egui::TextFormat {
+                font_id: theme::medium(13.5),
+                color: label_color,
+                line_height: Some(LABEL_LINE_HEIGHT),
+                ..Default::default()
+            },
+        );
+        job.halign = egui::Align::Center;
+        let galley = painter.layout_job(job);
+        painter.galley(pos2(center.x, label_top), galley, label_color);
+    }
     painter.text(
-        pos2(center.x, rect.top() + 91.0),
-        Align2::CENTER_TOP,
-        &knob.label,
-        theme::medium(13.5),
-        theme::fade(theme::TEXT, dim.max(0.5)),
-    );
-    painter.text(
-        pos2(center.x, rect.top() + 110.0),
+        pos2(center.x, rect.top() + 110.0 + more_lines(knob.label_lines)),
         Align2::CENTER_TOP,
         &knob.hint,
-        theme::regular(11.0),
+        theme::regular(HINT_SIZE),
         theme::TEXT_MUTED,
     );
     response

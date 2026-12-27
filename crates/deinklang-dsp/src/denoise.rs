@@ -260,6 +260,8 @@ pub struct Denoiser {
     /// The original, held back by the delay of the stage.
     dry: Box<[f32]>,
     dry_pos: usize,
+    /// The original of the sample that went out last.
+    original: f32,
     wet: Smoothed,
 }
 
@@ -275,6 +277,7 @@ impl Denoiser {
             detour: (sample_rate != SAMPLE_RATE).then(|| Detour::new(sample_rate)),
             dry: vec![0.0; latency_samples(sample_rate)].into_boxed_slice(),
             dry_pos: 0,
+            original: 0.0,
             wet: Smoothed::new(0.0, 0.03, sample_rate),
         };
         denoiser.set(settings);
@@ -299,6 +302,14 @@ impl Denoiser {
         self.network.voice_probability
     }
 
+    /// What the sample that [`Self::process`] returned last was when it
+    /// came in: the original, held back by the delay of the stage. The
+    /// leveller judges by it whether a sound has ended, which the cleaned
+    /// signal cannot tell it (see [`crate::leveller`]).
+    pub fn original(&self) -> f32 {
+        self.original
+    }
+
     #[inline]
     pub fn process(&mut self, x: f32) -> f32 {
         let x = if x.is_finite() {
@@ -307,6 +318,7 @@ impl Denoiser {
             0.0
         };
         let original = self.dry[self.dry_pos];
+        self.original = original;
         self.dry[self.dry_pos] = x;
         self.dry_pos += 1;
         if self.dry_pos == self.dry.len() {
@@ -356,6 +368,28 @@ mod tests {
         );
         for n in NETWORK_LATENCY..input.len() {
             assert_eq!(output[n], input[n - NETWORK_LATENCY]);
+        }
+    }
+
+    /// The leveller looks at the original next to each cleaned sample: it
+    /// is the input, held back by the delay of the stage, at every rate,
+    /// and as it went to the network (what is not a number is silence).
+    #[test]
+    fn the_original_goes_out_with_the_sample_it_became() {
+        for rate in crate::chain::SAMPLE_RATES.map(|rate| rate as f32) {
+            let delay = latency_samples(rate);
+            let mut input = noise(0.1, delay + 2_000, 7);
+            input[100] = f32::NAN;
+            let mut denoiser = Denoiser::new(rate, &DenoiseSettings::default()).unwrap();
+            assert_eq!(denoiser.original(), 0.0);
+            for n in 0..input.len() {
+                denoiser.process(input[n]);
+                let expected = match n.checked_sub(delay) {
+                    None | Some(100) => 0.0,
+                    Some(then) => input[then],
+                };
+                assert_eq!(denoiser.original(), expected, "{rate} Hz, sample {n}");
+            }
         }
     }
 

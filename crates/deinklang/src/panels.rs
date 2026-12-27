@@ -5,6 +5,7 @@ use std::ops::RangeInclusive;
 use deinklang_dsp::calibration::{Error as CalibrationError, Report};
 use deinklang_dsp::eq::response_db;
 use deinklang_dsp::leveller::{MAX_BASS_DB, MAX_GAIN_DB};
+use deinklang_dsp::settings::levelling_limit_db;
 use deinklang_dsp::{Macros, Settings, Stage};
 use deinklang_engine::SAMPLE_RATE;
 use deinklang_engine::identity::NAME;
@@ -649,11 +650,63 @@ pub fn controls(app: &mut App, ui: &mut Ui) {
     }
 }
 
+/// How far a control that goes from nothing to all is turned.
+fn share_reading(texts: Texts, value: f32) -> String {
+    texts.amount(Amount::percent(value))
+}
+
 /// How far a control that goes both ways is turned: hundredths of its
 /// range, with a sign.
-fn tone_amount(value: f32) -> Amount {
-    Amount::new(value * 100.0, 0, Unit::None).signed()
+fn tone_reading(texts: Texts, value: f32) -> String {
+    texts.amount(Amount::new(value * 100.0, 0, Unit::None).signed())
 }
+
+/// What the control for levelling stands for: the most the leveller turns
+/// up, or that it is off. The limit takes two lines, the number and the
+/// unit: in one it would reach under the pointer of the control.
+fn levelling_reading(texts: Texts, value: f32) -> String {
+    match levelling_limit_db(value) {
+        Some(limit_db) => texts
+            .amount(Amount::decibels(limit_db, 0).signed())
+            .replace('\u{a0}', "\n"),
+        None => texts.say(Message::Off),
+    }
+}
+
+/// The names of the controls of the simple view, in their order: four that
+/// tidy the signal up, three that colour it.
+const SIMPLE_CONTROLS: [Message<'static>; 7] = [
+    Message::Noise,
+    Message::Sibilants,
+    Message::Density,
+    Message::Levelling,
+    Message::Warmth,
+    Message::Presence,
+    Message::Air,
+];
+/// How many of them stand in the first group.
+const CLEANING_CONTROLS: usize = 4;
+
+/// How many lines the longest of those names takes in this language.
+fn simple_label_lines(texts: Texts) -> usize {
+    SIMPLE_CONTROLS
+        .map(|name| widgets::label_lines(&texts.say(name)))
+        .into_iter()
+        .fold(1, usize::max)
+}
+
+/// By how much the card of the simple view is higher than with names of
+/// one line: a language with a name of two lines needs the room.
+pub fn simple_extra_height(texts: Texts) -> f32 {
+    widgets::more_lines(simple_label_lines(texts))
+}
+
+/// Room between the sides of a group and its outermost controls. The
+/// lines below the controls are centred under them and may be wider than
+/// a control; this keeps the longest at a side ("Offenheit in den Höhen")
+/// off the edge of its group in the smallest window, and still leaves
+/// the lines 10 pixels apart from each other there.
+const GROUP_PADDING: f32 = 6.0;
 
 fn simple(app: &mut App, ui: &mut Ui, body: Rect) {
     let defaults = Macros::default();
@@ -661,120 +714,104 @@ fn simple(app: &mut App, ui: &mut Ui, body: Rect) {
     let stages = app.config.stages;
     let cleaning = stages.denoise || stages.gate;
     let texts = app.texts;
+    let label_lines = simple_label_lines(texts);
     let m = &mut app.config.macros;
-    let groups: [(Message<'_>, [(&mut f32, Knob); 3]); 2] = [
+    // What each control turns, the line below its name, where it stands
+    // as it comes, and whether a stage it acts on is switched on.
+    let controls: [(&mut f32, Message<'_>, f32, bool); 7] = [
         (
-            Message::CleanUp,
-            [
-                (
-                    &mut m.denoise,
-                    Knob {
-                        label: texts.say(Message::Noise),
-                        hint: texts.say(Message::NoiseHint),
-                        range: 0.0..=1.0,
-                        default: defaults.denoise,
-                        bipolar: false,
-                        amount: Amount::percent,
-                        enabled: cleaning,
-                    },
-                ),
-                (
-                    &mut m.deess,
-                    Knob {
-                        label: texts.say(Message::Sibilants),
-                        hint: texts.say(Message::SibilantsHint),
-                        range: 0.0..=1.0,
-                        default: defaults.deess,
-                        bipolar: false,
-                        amount: Amount::percent,
-                        enabled: stages.deesser,
-                    },
-                ),
-                (
-                    &mut m.density,
-                    Knob {
-                        label: texts.say(Message::Density),
-                        hint: texts.say(Message::DensityHint),
-                        range: 0.0..=1.0,
-                        default: defaults.density,
-                        bipolar: false,
-                        amount: Amount::percent,
-                        enabled: stages.compressor,
-                    },
-                ),
-            ],
+            &mut m.denoise,
+            Message::NoiseHint,
+            defaults.denoise,
+            cleaning,
         ),
         (
-            Message::Colour,
-            [
-                (
-                    &mut m.warmth,
-                    Knob {
-                        label: texts.say(Message::Warmth),
-                        hint: texts.say(Message::WarmthHint),
-                        range: -1.0..=1.0,
-                        default: defaults.warmth,
-                        bipolar: true,
-                        amount: tone_amount,
-                        enabled: stages.eq,
-                    },
-                ),
-                (
-                    &mut m.presence,
-                    Knob {
-                        label: texts.say(Message::Presence),
-                        hint: texts.say(Message::PresenceHint),
-                        range: -1.0..=1.0,
-                        default: defaults.presence,
-                        bipolar: true,
-                        amount: tone_amount,
-                        enabled: stages.eq,
-                    },
-                ),
-                (
-                    &mut m.air,
-                    Knob {
-                        label: texts.say(Message::Air),
-                        hint: texts.say(Message::AirHint),
-                        range: -1.0..=1.0,
-                        default: defaults.air,
-                        bipolar: true,
-                        amount: tone_amount,
-                        enabled: stages.eq,
-                    },
-                ),
-            ],
+            &mut m.deess,
+            Message::SibilantsHint,
+            defaults.deess,
+            stages.deesser,
         ),
+        (
+            &mut m.density,
+            Message::DensityHint,
+            defaults.density,
+            stages.compressor,
+        ),
+        (
+            &mut m.levelling_db,
+            Message::LevellingHint,
+            defaults.levelling_db,
+            stages.leveller,
+        ),
+        (
+            &mut m.warmth,
+            Message::WarmthHint,
+            defaults.warmth,
+            stages.eq,
+        ),
+        (
+            &mut m.presence,
+            Message::PresenceHint,
+            defaults.presence,
+            stages.eq,
+        ),
+        (&mut m.air, Message::AirHint, defaults.air, stages.eq),
     ];
 
-    let group_width = (body.width() - GAP) / 2.0;
-    for (index, (name, knobs)) in groups.into_iter().enumerate() {
-        let group = Rect::from_min_size(
-            pos2(body.left() + (group_width + GAP) * index as f32, body.top()),
-            vec2(group_width, body.height()),
-        );
-        ui.painter().rect_filled(group, 10.0, theme::WELL);
-        widgets::caption(
-            ui,
-            group.left_top() + vec2(14.0, 12.0),
-            Align2::LEFT_TOP,
-            &texts.say(name),
-        );
-        let cell_width = group.width() / knobs.len() as f32;
-        for (position, (value, knob)) in knobs.into_iter().enumerate() {
-            // Below the caption of the group.
-            let rect = Rect::from_min_size(
-                pos2(
-                    group.left() + cell_width * (position as f32 + 0.5)
-                        - widgets::KNOB_SIZE.x / 2.0,
-                    group.top() + 32.0,
+    // Seven controls of the same width in two groups, four and three.
+    let cell_width = (body.width() - GAP - 4.0 * GROUP_PADDING) / controls.len() as f32;
+    let mut left = body.left();
+    for (index, (value, hint, default, enabled)) in controls.into_iter().enumerate() {
+        let name = SIMPLE_CONTROLS[index];
+        if index == 0 || index == CLEANING_CONTROLS {
+            let (caption, count) = if index == 0 {
+                (Message::CleanUp, CLEANING_CONTROLS)
+            } else {
+                left += GROUP_PADDING + GAP;
+                (Message::Colour, SIMPLE_CONTROLS.len() - CLEANING_CONTROLS)
+            };
+            let group = Rect::from_min_size(
+                pos2(left, body.top()),
+                vec2(
+                    cell_width * count as f32 + 2.0 * GROUP_PADDING,
+                    body.height(),
                 ),
-                widgets::KNOB_SIZE,
             );
-            let response = widgets::knob(ui, rect, value, &knob, texts);
-            if !knob.enabled {
-                response.on_hover_text(texts.say(Message::ControlOff));
-            }
+            ui.painter().rect_filled(group, 10.0, theme::WELL);
+            widgets::caption(
+                ui,
+                group.left_top() + vec2(14.0, 12.0),
+                Align2::LEFT_TOP,
+                &texts.say(caption),
+            );
+            left += GROUP_PADDING;
+        }
+        // What the control turns, by its name.
+        let (range, bipolar, reading): (_, _, fn(Texts, f32) -> String) = match name {
+            Message::Levelling => (0.0..=MAX_GAIN_DB, false, levelling_reading),
+            Message::Warmth | Message::Presence | Message::Air => (-1.0..=1.0, true, tone_reading),
+            _ => (0.0..=1.0, false, share_reading),
+        };
+        let knob = Knob {
+            label: texts.say(name),
+            hint: texts.say(hint),
+            range,
+            default,
+            bipolar,
+            reading,
+            enabled,
+            label_lines,
+        };
+        // Below the caption of the group.
+        let size = widgets::knob_size(label_lines);
+        let rect = Rect::from_min_size(
+            pos2(left + (cell_width - size.x) / 2.0, body.top() + 32.0),
+            size,
+        );
+        left += cell_width;
+        let response = widgets::knob(ui, rect, value, &knob, texts);
+        if !knob.enabled {
+            response.on_hover_text(texts.say(Message::ControlOff));
         }
     }
 }
@@ -1600,13 +1637,32 @@ mod tests {
 
     #[test]
     fn simple_controls_show_their_amount() {
-        for (language, half) in [(Language::De, "50\u{a0}%"), (Language::En, "50%")] {
+        for (language, half, off) in [
+            (Language::De, "50\u{a0}%", "aus"),
+            (Language::En, "50%", "off"),
+        ] {
             let texts = Texts::new(language);
-            assert_eq!(texts.amount(Amount::percent(0.5)), half);
-            assert_eq!(texts.amount(tone_amount(0.25)), "+25");
-            assert_eq!(texts.amount(tone_amount(-1.0)), "\u{2212}100");
-            assert_eq!(texts.amount(tone_amount(0.0)), "0");
+            assert_eq!(share_reading(texts, 0.5), half);
+            assert_eq!(tone_reading(texts, 0.25), "+25");
+            assert_eq!(tone_reading(texts, -1.0), "\u{2212}100");
+            assert_eq!(tone_reading(texts, 0.0), "0");
+            // The control for levelling reads the limit it stands for, in
+            // whole decibels, and says so where that is none.
+            assert_eq!(levelling_reading(texts, 0.0), off);
+            assert_eq!(levelling_reading(texts, 0.4), off);
+            assert_eq!(levelling_reading(texts, 0.6), "+1\ndB");
+            assert_eq!(levelling_reading(texts, 14.6), "+15\ndB");
+            assert_eq!(levelling_reading(texts, 18.0), "+18\ndB");
         }
+    }
+
+    #[test]
+    fn a_name_of_two_lines_makes_the_simple_view_higher() {
+        // The German name of the control for levelling is broken in two.
+        assert_eq!(simple_label_lines(Texts::new(Language::En)), 1);
+        assert_eq!(simple_label_lines(Texts::new(Language::De)), 2);
+        assert_eq!(simple_extra_height(Texts::new(Language::En)), 0.0);
+        assert_eq!(simple_extra_height(Texts::new(Language::De)), 16.0);
     }
 
     #[test]
