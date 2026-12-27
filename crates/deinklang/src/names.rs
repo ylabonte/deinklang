@@ -9,8 +9,12 @@ use deinklang_text::{Message, Preference, Texts};
 /// to: they stand in the lists of other programs, which speak the system's
 /// language. `wanted` are the languages the system says its user wants.
 ///
-/// A voice chat remembers the microphone by its identifier, which is the
-/// same in every language, so another name is not another device to it.
+/// The microphone's identifier is the same in every language, and what
+/// goes by it (PipeWire and PulseAudio clients, Chromium) keeps its choice
+/// when the name changes. Firefox goes by the name it shows, so there the
+/// microphone has to be picked again after a change. That is one more
+/// reason for the language of the system: it changes far less often than
+/// a setting in the window.
 pub fn in_the_language_of_the_system<Tag: AsRef<str>>(wanted: &[Tag]) -> Names {
     let texts = Texts::new(Preference::System.resolve(wanted));
     let microphone = texts.say(Message::VirtualMicrophone { program: NAME });

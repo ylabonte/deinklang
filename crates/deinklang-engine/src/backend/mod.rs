@@ -42,8 +42,9 @@ pub struct InputDevice {
 
 /// What the sound system is told to call the two ends of the stream. Other
 /// programs show these names, so whoever starts the stream gives them, in
-/// the language of the system. Programs remember a device by its
-/// identifier, which is fixed, and not by this name.
+/// the language of the system. The identifier of each end is fixed, and
+/// programs that go by it keep their choice when a name changes; some,
+/// Firefox among them, go by the name they show.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Names {
     /// The virtual microphone, as voice chats list it.

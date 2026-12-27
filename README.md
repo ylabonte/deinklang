@@ -50,7 +50,9 @@ Then:
 2. Click *Calibrate* and follow the two steps.
 3. Select **Deinklang Microphone** as the input device in the voice chat
    (**Deinklang Mikrofon** on a German system: the microphone is named in
-   the language of the system, because other programs list it).
+   the language of the system, because other programs list it). Should
+   the language of the system change, programs that go by the name, such
+   as Firefox, need the microphone picked again.
 
 The virtual microphone exists as long as Deinklang runs. Closing the window
 ends it; to keep it without a window, run `deinklang headless`, which uses
@@ -266,12 +268,11 @@ cargo test -p deinklang render_views -- --ignored
 
 The interface tests run without a display. Rendering the pictures needs a
 graphics adapter. Two of the interface tests look at every view in both
-languages: one
-draws them with all texts from the table marked and fails on a word or a
-number that is not (it was written into the interface code, or handed to
-a message as a word), the other goes through the scenes the pictures are
-taken of and fails when a text is cut off, overlaps another, stands too
-close to one or does not fit its control.
+languages: one draws them with all texts from the table marked and fails on a
+word or a number that is not (it was written into the interface code, or
+handed to a message as a word), the other goes through the scenes the
+pictures are taken of and fails when a text is cut off, overlaps another,
+stands too close to one or does not fit its control.
 
 The tests of the audio side (`crates/deinklang/tests/sound_system`) start a
 PipeWire server of their own for every test, with generated tones as

@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use deinklang_dsp::util::SILENCE_DB;
 use deinklang_engine::identity::{ID, NAME};
-use deinklang_engine::{InputDevice, MeterSnapshot, SAMPLE_RATE};
+use deinklang_engine::{InputDevice, MeterSnapshot, Names, SAMPLE_RATE};
 use deinklang_service::audio::{Audio, System};
 use deinklang_service::core::Core;
 use deinklang_service::link::{Link, Local};
@@ -175,19 +175,23 @@ impl App {
     /// and keeps the configuration at `config_path`. `wanted` are the
     /// languages the system says its user wants.
     pub fn new(config: Config, config_path: Option<PathBuf>, wanted: Vec<String>) -> Self {
-        let names = names::in_the_language_of_the_system(&wanted);
-        Self::on(System::new(names), config, config_path, wanted)
+        Self::on(System::new, config, config_path, wanted)
     }
 
-    fn on(
-        audio: impl Audio + 'static,
+    /// A window on the audio side that `audio` makes of the names other
+    /// programs are to list it under. The names are made here, once, so
+    /// that the window cannot tell the user to pick another name than
+    /// the one the sound system was given.
+    fn on<Side: Audio + 'static>(
+        audio: impl FnOnce(Names) -> Side,
         config: Config,
         config_path: Option<PathBuf>,
         wanted: Vec<String>,
     ) -> Self {
         let texts = Texts::new(config.language.resolve(&wanted));
-        let microphone = names::in_the_language_of_the_system(&wanted).microphone;
-        let core = Core::new(audio, config.clone(), config_path);
+        let names = names::in_the_language_of_the_system(&wanted);
+        let microphone = names.microphone.clone();
+        let core = Core::new(audio(names), config.clone(), config_path);
         let mut link: Box<dyn Link> = Box::new(Local::new(core));
         link.send(Request::Watch(true));
         link.send(Request::ListInputs);
@@ -221,7 +225,7 @@ impl App {
             Status::Connecting => AudioState::Connecting,
             Status::Failed(error) => AudioState::Failed(error),
         });
-        let mut app = Self::on(scripted.clone(), config, None, Vec::new());
+        let mut app = Self::on(|_| scripted.clone(), config, None, Vec::new());
         app.scripted = Some(scripted);
         app
     }
@@ -231,7 +235,7 @@ impl App {
     #[cfg(test)]
     pub fn preview_with_file(config: Config, path: PathBuf) -> Self {
         let scripted = deinklang_service::audio::Scripted::new(AudioState::Running);
-        let mut app = Self::on(scripted.clone(), config, Some(path), Vec::new());
+        let mut app = Self::on(|_| scripted.clone(), config, Some(path), Vec::new());
         app.scripted = Some(scripted);
         app
     }
@@ -242,7 +246,7 @@ impl App {
     pub fn preview_on_system(config: Config, wanted: &[&str]) -> Self {
         let scripted = deinklang_service::audio::Scripted::new(AudioState::Running);
         let wanted = wanted.iter().map(|tag| (*tag).to_owned()).collect();
-        let mut app = Self::on(scripted.clone(), config, None, wanted);
+        let mut app = Self::on(|_| scripted.clone(), config, None, wanted);
         app.scripted = Some(scripted);
         app
     }
