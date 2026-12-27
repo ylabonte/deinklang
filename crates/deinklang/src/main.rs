@@ -7,6 +7,7 @@
 mod app;
 mod cli;
 mod explain;
+mod names;
 mod panels;
 #[cfg(test)]
 mod preview;
@@ -161,7 +162,10 @@ fn run(arguments: Arguments, wanted: Vec<String>) -> Result<(), String> {
         (None, _) => app::run(config, path, wanted)
             .map_err(|detail| texts.say(Message::NoWindow { detail: &detail })),
         (Some("devices"), []) => cli::devices(texts, out),
-        (Some("headless"), []) => cli::headless(texts, &config, arguments.seconds, out),
+        (Some("headless"), []) => {
+            let names = names::in_the_language_of_the_system(&wanted);
+            cli::headless(texts, names, &config, arguments.seconds, out)
+        }
         (Some("process"), [input, output]) => {
             cli::process(texts, &config, input.as_ref(), output.as_ref())
         }

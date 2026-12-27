@@ -14,7 +14,7 @@ use crate::session::{
 };
 use crate::signal::{are_from_pipewire, turned_by};
 
-const ANNOUNCEMENT: &str = "Running. Select \"Deinklang Mikrofon\" as the microphone in your \
+const ANNOUNCEMENT: &str = "Running. Select \"Deinklang Microphone\" as the microphone in your \
      voice chat. Processing delay: 22.5 ms. Press Ctrl+C to stop.";
 const WAITING: &str = "waiting for audio ...\n";
 const SECOND_INSTANCE: &str = "deinklang: another instance of Deinklang is already running\n";
@@ -356,6 +356,19 @@ fn headless_announces_itself_in_german_and_prints_the_meters_with_a_comma() {
         let (program, mut lines) = listen(&mut headless, GERMAN_ANNOUNCEMENT);
         assert_eq!(lines.next().as_deref(), Some("warte auf Ton ..."));
 
+        // Other programs list the microphone under its German name, and
+        // know it by an identifier that is the same in every language.
+        let microphone = session.awaited(VIRTUAL_MIC_ID);
+        assert_eq!(
+            microphone.property("node.description"),
+            Some("Deinklang Mikrofon")
+        );
+        let capture = session.awaited("deinklang_capture");
+        assert_eq!(
+            capture.property("node.description"),
+            Some("Deinklang Mikrofon (Eingang)")
+        );
+
         // Before long it is the hum, which has its peak at -20 dBFS.
         session.connect(MICROPHONE_PORT, CAPTURE_PORT);
         eventually("the meters to show the hum", || {
@@ -377,13 +390,13 @@ fn headless_speaks_the_language_set_in_its_configuration() {
         headless
             .args(["headless", "--seconds", "0", "--config"])
             .arg(&configuration);
+        // The system names no language here, and it is the system that
+        // names the microphone: other programs list it.
+        let announcement =
+            GERMAN_ANNOUNCEMENT.replace("Deinklang Mikrofon", "Deinklang Microphone");
         assert_eq!(
             run(&mut headless),
-            outcome(
-                0,
-                &format!("{GERMAN_ANNOUNCEMENT}\nwarte auf Ton ...\n"),
-                ""
-            )
+            outcome(0, &format!("{announcement}\nwarte auf Ton ...\n"), "")
         );
     });
 }

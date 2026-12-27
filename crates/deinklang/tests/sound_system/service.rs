@@ -2,8 +2,7 @@
 //! interface that the rest of the service talks to.
 
 use deinklang_dsp::Settings;
-use deinklang_engine::VIRTUAL_MIC_ID;
-use deinklang_engine::identity::VIRTUAL_MIC_NAME;
+use deinklang_engine::{Names, VIRTUAL_MIC_ID};
 use deinklang_service::audio::{Audio, System};
 use deinklang_service::proto::AudioState;
 
@@ -20,9 +19,20 @@ fn wait_for(audio: &System, state: AudioState) {
     });
 }
 
+/// What the tests have other programs call the virtual microphone.
+const VIRTUAL_MICROPHONE: &str = "Virtual microphone of a test";
+
+/// An audio side that has not opened anything yet.
+fn audio() -> System {
+    System::new(Names {
+        microphone: VIRTUAL_MICROPHONE.to_owned(),
+        capture: "What a test records".to_owned(),
+    })
+}
+
 /// An audio side that is given the hum of the test microphone.
 fn running(session: &Session, settings: &Settings) -> System {
-    let mut audio = System::default();
+    let mut audio = audio();
     audio.start(None, settings);
     session.connect(MICROPHONE_PORT, CAPTURE_PORT);
     wait_for(&audio, AudioState::Running);
@@ -32,7 +42,7 @@ fn running(session: &Session, settings: &Settings) -> System {
 #[test]
 fn nothing_is_open_before_the_microphone_is_opened() {
     with_sound_server(|session| {
-        let mut audio = System::default();
+        let mut audio = audio();
         assert_eq!(audio.state(), AudioState::Connecting);
         assert_eq!(audio.meters(), None);
 
@@ -65,7 +75,7 @@ fn nothing_is_open_before_the_microphone_is_opened() {
 #[test]
 fn the_microphone_that_was_asked_for_is_opened_and_heard() {
     with_sound_server(|session| {
-        let mut audio = System::default();
+        let mut audio = audio();
         audio.start(Some(SPARE_MICROPHONE), &transparent());
         let capture = session.awaited("deinklang_capture");
         assert_eq!(capture.property("target.object"), Some(SPARE_MICROPHONE));
@@ -73,7 +83,7 @@ fn the_microphone_that_was_asked_for_is_opened_and_heard() {
         let microphone = session.awaited(VIRTUAL_MIC_ID);
         assert_eq!(
             microphone.property("node.description"),
-            Some(VIRTUAL_MIC_NAME)
+            Some(VIRTUAL_MICROPHONE)
         );
 
         assert_eq!(audio.state(), AudioState::Connecting);
@@ -147,7 +157,7 @@ fn opening_again_replaces_what_was_open() {
 #[test]
 fn an_opening_that_fails_shows_in_the_state() {
     without_sound_server(|_| {
-        let mut audio = System::default();
+        let mut audio = audio();
         audio.start(None, &transparent());
         let AudioState::Failed(reason) = audio.state() else {
             panic!("{:?}", audio.state());
@@ -170,7 +180,7 @@ fn another_instance_shows_in_the_state_until_it_has_gone() {
         let other = Running(other.spawn().unwrap());
         eventually("the other instance", || session.node(VIRTUAL_MIC_ID));
 
-        let mut audio = System::default();
+        let mut audio = audio();
         audio.start(None, &transparent());
         assert_eq!(
             audio.state(),

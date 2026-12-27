@@ -141,7 +141,9 @@ impl Amount {
 
     /// A frequency the way an axis names it: "100 Hz", "1 kHz", "2.5 kHz".
     pub fn frequency(hertz: f32) -> Self {
-        if hertz < 1_000.0 {
+        // Decided by what will be written: 999.6 is a kilohertz, not
+        // "1000 Hz".
+        if hertz.round() < 1_000.0 {
             Self::new(hertz, 0, Unit::Hertz)
         } else {
             Self::new(hertz / 1_000.0, 1, Unit::Kilohertz).short()
@@ -327,6 +329,8 @@ mod tests {
         for (hertz, english, german) in [
             (100.0, "100_Hz", "100_Hz"),
             (999.0, "999_Hz", "999_Hz"),
+            (999.4, "999_Hz", "999_Hz"),
+            (999.6, "1_kHz", "1_kHz"),
             (1_000.0, "1_kHz", "1_kHz"),
             (2_500.0, "2.5_kHz", "2,5_kHz"),
             (10_000.0, "10_kHz", "10_kHz"),

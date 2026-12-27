@@ -48,7 +48,9 @@ Then:
 
 1. Pick the microphone at the top right.
 2. Click *Calibrate* and follow the two steps.
-3. Select **Deinklang Mikrofon** as the input device in the voice chat.
+3. Select **Deinklang Microphone** as the input device in the voice chat
+   (**Deinklang Mikrofon** on a German system: the microphone is named in
+   the language of the system, because other programs list it).
 
 The virtual microphone exists as long as Deinklang runs. Closing the window
 ends it; to keep it without a window, run `deinklang headless`, which uses
@@ -227,7 +229,7 @@ was; `uninstall` puts that back.
 | `deinklang-apo` | The Windows effect: the chain as a library for the Windows audio engine |
 | `deinklang-apo-setup` | Attaches the effect to a microphone and removes it again |
 
-Every text a user reads is in one table,
+Every text of the window and the command line is in one table,
 `crates/deinklang-text/src/messages.rs`, with its wording in every language
 side by side and what it is filled in with as typed arguments. A message that
 lacks a language, or a wording whose placeholders do not match, does not
@@ -238,7 +240,8 @@ put them into words. To add a text, add a message and say it with
 and follow the compiler. Which languages the user wants is the one question
 that is asked differently on every system (`locale.rs`); Linux and other Unix
 systems are asked, Windows and macOS not yet, where the program speaks
-English unless told otherwise.
+English unless told otherwise. The Windows setup tool speaks English only
+and keeps its own texts.
 
 Everything else specific to an operating system is in
 `crates/deinklang-engine/src/backend`. A platform has to deliver the
@@ -262,7 +265,8 @@ cargo test -p deinklang render_views -- --ignored
 ```
 
 The interface tests run without a display. Rendering the pictures needs a
-graphics adapter. Two of them look at every view in both languages: one
+graphics adapter. Two of the interface tests look at every view in both
+languages: one
 draws them with all texts from the table marked and fails on a word or a
 number that is not (it was written into the interface code, or handed to
 a message as a word), the other goes through the scenes the pictures are

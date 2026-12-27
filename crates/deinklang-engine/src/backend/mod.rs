@@ -40,14 +40,26 @@ pub struct InputDevice {
     pub name: String,
 }
 
+/// What the sound system is told to call the two ends of the stream. Other
+/// programs show these names, so whoever starts the stream gives them, in
+/// the language of the system. Programs remember a device by its
+/// identifier, which is fixed, and not by this name.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Names {
+    /// The virtual microphone, as voice chats list it.
+    pub microphone: String,
+    /// The stream that records from the real microphone, as sound tools
+    /// list it.
+    pub capture: String,
+}
+
 #[derive(Clone, Debug)]
 pub struct StreamConfig {
     /// Identifier of the microphone, or `None` for the system default.
     pub input: Option<String>,
     /// Rate of the mono blocks handed to the callback.
     pub sample_rate: u32,
-    /// Name of the virtual microphone as shown in other programs.
-    pub virtual_mic_name: String,
+    pub names: Names,
 }
 
 /// Runs on the realtime audio thread: must not block, allocate or take locks.

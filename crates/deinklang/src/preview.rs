@@ -3,7 +3,7 @@
 
 use deinklang_dsp::calibration::{self, Hints, Report};
 use deinklang_dsp::{Calibration, Macros, Settings, Stage};
-use deinklang_engine::identity::{NAME, VIRTUAL_MIC_NAME};
+use deinklang_engine::identity::NAME;
 use deinklang_engine::{InputDevice, MeterSnapshot, SAMPLE_RATE};
 use deinklang_service::config::{Error as ConfigError, Fault};
 use deinklang_service::proto::Notice;
@@ -1756,7 +1756,7 @@ fn on_display(harness: &Harness<'_, App>) -> Vec<String> {
 /// said it about. They are known by their value from what the window was
 /// given, not from a list of texts.
 fn names_from_outside(app: &App) -> Vec<String> {
-    let mut names = vec![NAME.to_owned(), VIRTUAL_MIC_NAME.to_owned()];
+    let mut names = vec![NAME.to_owned(), app.microphone.clone()];
     names.extend(app.devices.iter().map(|device| device.name.clone()));
     // A microphone that is not plugged in is shown by its identifier.
     names.extend(app.config.input.clone());
@@ -1891,7 +1891,8 @@ fn every_text_on_display_comes_from_the_message_tables() {
             Message::CalibrateHint,
             Message::OriginalHint,
             Message::StatusHint {
-                microphone: VIRTUAL_MIC_NAME,
+                // The views stand on a system that names no language.
+                microphone: "Deinklang Microphone",
             },
             Message::ControlOff,
             Message::LanguageSetting,
@@ -2035,6 +2036,33 @@ fn the_lists_of_the_top_bar_give_their_entries_the_same_room() {
     assert!((languages.1 - languages.0).abs() < 1.5, "{languages:?}");
     // The room is the theme's, not that of a menu.
     assert!(languages.0 > 10.0, "{languages:?}");
+}
+
+#[test]
+fn the_virtual_microphone_is_named_in_the_language_of_the_system() {
+    // Not in the one the window is set to: other programs list it.
+    let named = |wanted: &[&str], config: Config| App::preview_on_system(config, wanted).microphone;
+    assert_eq!(
+        named(&["de_DE"], speaks(Language::En)),
+        "Deinklang Mikrofon"
+    );
+    assert_eq!(
+        named(&["en_GB"], speaks(Language::De)),
+        "Deinklang Microphone"
+    );
+    assert_eq!(named(&[], Config::default()), "Deinklang Microphone");
+
+    // The hint on the status quotes that name, in the window's language.
+    let mut harness = harness(
+        App::preview_on_system(speaks(Language::En), &["de_DE"]),
+        false,
+    );
+    settle(&mut harness);
+    let hint = harness.state().texts.say(Message::StatusHint {
+        microphone: "Deinklang Mikrofon",
+    });
+    assert!(hint.starts_with("Select “Deinklang Mikrofon” as the microphone"));
+    assert_eq!(harness.state().microphone, "Deinklang Mikrofon");
 }
 
 #[test]

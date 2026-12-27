@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use deinklang_dsp::util::SILENCE_DB;
-use deinklang_engine::identity::{ID, NAME, VIRTUAL_MIC_NAME};
+use deinklang_engine::identity::{ID, NAME};
 use deinklang_engine::{InputDevice, MeterSnapshot, SAMPLE_RATE};
 use deinklang_service::audio::{Audio, System};
 use deinklang_service::core::Core;
@@ -17,7 +17,7 @@ use crate::config::Config;
 use crate::spectrum::Spectrum;
 use crate::widgets::{self, ButtonKind};
 use crate::wizard::{Phase, Wizard};
-use crate::{explain, panels, theme};
+use crate::{explain, names, panels, theme};
 
 /// Space around and between the cards.
 pub const GAP: f32 = 14.0;
@@ -162,6 +162,9 @@ pub struct App {
     /// The languages the system says its user wants, the most wanted
     /// first. They decide while the language setting leaves it to them.
     wanted: Vec<String>,
+    /// What other programs call the virtual microphone, for telling the
+    /// user which one to pick.
+    pub microphone: String,
     /// The audio side of an instance made for looking at the interface.
     #[cfg(test)]
     scripted: Option<deinklang_service::audio::Scripted>,
@@ -172,7 +175,8 @@ impl App {
     /// and keeps the configuration at `config_path`. `wanted` are the
     /// languages the system says its user wants.
     pub fn new(config: Config, config_path: Option<PathBuf>, wanted: Vec<String>) -> Self {
-        Self::on(System::default(), config, config_path, wanted)
+        let names = names::in_the_language_of_the_system(&wanted);
+        Self::on(System::new(names), config, config_path, wanted)
     }
 
     fn on(
@@ -182,6 +186,7 @@ impl App {
         wanted: Vec<String>,
     ) -> Self {
         let texts = Texts::new(config.language.resolve(&wanted));
+        let microphone = names::in_the_language_of_the_system(&wanted).microphone;
         let core = Core::new(audio, config.clone(), config_path);
         let mut link: Box<dyn Link> = Box::new(Local::new(core));
         link.send(Request::Watch(true));
@@ -200,6 +205,7 @@ impl App {
             notice: None,
             texts,
             wanted,
+            microphone,
             #[cfg(test)]
             scripted: None,
         }
@@ -574,7 +580,7 @@ impl App {
         );
         if matches!(self.status(), Status::Running) {
             response.on_hover_text(texts.say(Message::StatusHint {
-                microphone: VIRTUAL_MIC_NAME,
+                microphone: &self.microphone,
             }));
         }
     }

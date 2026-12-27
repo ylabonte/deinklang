@@ -8,6 +8,3 @@ pub const ID: &str = "deinklang";
 
 /// The name as people read it.
 pub const NAME: &str = "Deinklang";
-
-/// The virtual microphone as other programs list it.
-pub const VIRTUAL_MIC_NAME: &str = "Deinklang Mikrofon";

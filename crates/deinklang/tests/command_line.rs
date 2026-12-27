@@ -622,7 +622,7 @@ fn a_recording_at_a_rate_the_chain_does_not_work_at_is_refused() {
         assert_eq!(
             failed(&sandbox.run(&["process", "in.wav", "out.wav"])),
             format!(
-                "in.wav: the recording has {rate} Hz, but the chain works at 8000, 11025, \
+                "in.wav: the recording is at {rate} Hz, but the chain works at 8000, 11025, \
                  12000, 16000, 22050, 24000, 32000, 44100, 48000, 88200, 96000, 176400 or \
                  192000 Hz\n"
             )

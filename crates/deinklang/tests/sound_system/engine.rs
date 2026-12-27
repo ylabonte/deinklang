@@ -2,7 +2,7 @@
 
 use deinklang_dsp::{Calibration, Macros, Settings};
 use deinklang_engine::{
-    Engine, EngineConfig, Error, InputDevice, StreamState, VIRTUAL_MIC_ID, inputs,
+    Engine, EngineConfig, Error, InputDevice, Names, StreamState, VIRTUAL_MIC_ID, inputs,
 };
 
 use crate::session::{
@@ -16,13 +16,18 @@ use crate::signal::{
     transparent, turned_by,
 };
 
-/// What the tests call the virtual microphone.
+/// What the tests call the virtual microphone, and the stream that
+/// records for it.
 const NAME: &str = "Microphone of a test";
+const CAPTURE: &str = "What a test records";
 
 fn configuration(input: Option<&str>, settings: Settings) -> EngineConfig {
     EngineConfig {
         input: input.map(str::to_owned),
-        virtual_mic_name: NAME.to_owned(),
+        names: Names {
+            microphone: NAME.to_owned(),
+            capture: CAPTURE.to_owned(),
+        },
         settings,
     }
 }
@@ -80,10 +85,7 @@ fn the_virtual_microphone_is_there_as_long_as_the_engine_is() {
         // The other half records, and is told apart by its name.
         let capture = session.awaited("deinklang_capture");
         assert_eq!(capture.property("media.class"), Some("Stream/Input/Audio"));
-        assert_eq!(
-            capture.property("node.description"),
-            Some("Microphone of a test (Eingang)")
-        );
+        assert_eq!(capture.property("node.description"), Some(CAPTURE));
         // It says what it records for, which is what a session manager
         // goes by, and asks to be connected to a microphone. The virtual
         // microphone does not ask: who wants it comes to it.

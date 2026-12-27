@@ -5,8 +5,7 @@ use std::cell::{RefCell, RefMut};
 use std::rc::Rc;
 
 use deinklang_dsp::Settings;
-use deinklang_engine::identity::VIRTUAL_MIC_NAME;
-use deinklang_engine::{Engine, EngineConfig, InputDevice, MeterSnapshot, StreamState};
+use deinklang_engine::{Engine, EngineConfig, InputDevice, MeterSnapshot, Names, StreamState};
 
 use crate::proto::AudioState;
 
@@ -33,11 +32,23 @@ pub trait Audio {
 }
 
 /// The real thing: the engine on the platform's audio system.
-#[derive(Default)]
 pub struct System {
+    /// What other programs are to call the virtual microphone and the
+    /// stream behind it.
+    names: Names,
     engine: Option<Engine>,
     /// Why the engine could not be started.
     error: Option<deinklang_engine::Error>,
+}
+
+impl System {
+    pub const fn new(names: Names) -> Self {
+        Self {
+            names,
+            engine: None,
+            error: None,
+        }
+    }
 }
 
 impl Audio for System {
@@ -48,7 +59,7 @@ impl Audio for System {
         self.error = None;
         match Engine::start(EngineConfig {
             input: input.map(str::to_owned),
-            virtual_mic_name: VIRTUAL_MIC_NAME.to_owned(),
+            names: self.names.clone(),
             settings: *settings,
         }) {
             Ok(engine) => self.engine = Some(engine),
