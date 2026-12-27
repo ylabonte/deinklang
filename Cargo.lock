@@ -820,6 +820,7 @@ dependencies = [
  "deinklang-dsp",
  "deinklang-engine",
  "deinklang-service",
+ "deinklang-text",
  "eframe",
  "egui_kittest",
  "hound",
@@ -874,9 +875,17 @@ version = "0.1.0"
 dependencies = [
  "deinklang-dsp",
  "deinklang-engine",
+ "deinklang-text",
  "rustfft",
  "serde",
  "toml",
+]
+
+[[package]]
+name = "deinklang-text"
+version = "0.1.0"
+dependencies = [
+ "serde",
 ]
 
 [[package]]

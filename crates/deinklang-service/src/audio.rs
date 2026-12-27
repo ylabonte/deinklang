@@ -37,7 +37,7 @@ pub trait Audio {
 pub struct System {
     engine: Option<Engine>,
     /// Why the engine could not be started.
-    error: Option<String>,
+    error: Option<deinklang_engine::Error>,
 }
 
 impl Audio for System {
@@ -52,17 +52,17 @@ impl Audio for System {
             settings: *settings,
         }) {
             Ok(engine) => self.engine = Some(engine),
-            Err(error) => self.error = Some(error.to_string()),
+            Err(error) => self.error = Some(error),
         }
     }
 
     fn state(&self) -> AudioState {
-        if let Some(message) = &self.error {
-            return AudioState::Failed(message.clone());
+        if let Some(error) = &self.error {
+            return AudioState::Failed(error.clone());
         }
         match self.engine.as_ref().map(Engine::state) {
             Some(StreamState::Running) => AudioState::Running,
-            Some(StreamState::Failed(message)) => AudioState::Failed(message),
+            Some(StreamState::Failed(error)) => AudioState::Failed(error),
             Some(StreamState::Connecting) | None => AudioState::Connecting,
         }
     }

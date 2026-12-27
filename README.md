@@ -1,33 +1,38 @@
 # Deinklang
 
-Makes a microphone sound good in voice chats. Deinklang takes the raw signal
-of an audio interface, runs it through the chain a sound engineer would set
-up for a voice, and offers the result to other programs as a microphone of
-its own.
+Makes a microphone sound good in voice chats and recordings. Deinklang takes
+the raw signal of an audio interface, runs it through the chain a sound
+engineer would set up for a spoken voice, and offers the result to other
+programs as a microphone of its own: a voice chat, a streaming program or a
+recorder picks it like any other. A recording that already exists goes
+through the same chain with `deinklang process`.
 
 ![The main window](docs/screenshot.png)
 
-Working title; the interface is in German for now.
+Working title. The window and the command line speak English and German.
+They follow the language of the system, and the globe at the top right of
+the window sets another one.
 
 ## What happens to the voice
 
 | Stage | What it is for |
 | --- | --- |
 | Low cut | Removes rumble, desk bumps and the boom of speaking close to the microphone |
-| Noise suppression | A neural network (RNNoise) takes out fans, keyboard and room noise |
+| Noise filter | A neural network (RNNoise) takes out fans, keyboard and room noise |
 | Gate | Turns the remaining noise down further while nobody speaks |
 | Compressor | Evens out loud and quiet passages |
-| Voice EQ | Four bands named after what they do: warmth, mud, presence, air |
+| Tone (EQ) | Four bands named after what they do: warmth, mud, presence, air |
 | De-esser | Turns down the treble only during loud "s" sounds |
 | Limiter | Guarantees that a laugh or a cough never clips |
 
 Six rotary controls describe the result instead of the processing ("noise",
 "sibilants", "density", "warmth", "presence", "air") and set all of the above.
 The expert view shows every parameter. The signal path between the two shows
-each stage at work and the delay it adds; a click switches a stage on or off. *Einmessen* (calibration) records the
-silent room and a few seconds of speech and derives the input gain and the
-gate threshold from them, so the controls behave the same whatever the
-microphone and the gain knob are set to.
+each stage at work and the delay it adds; a click switches a stage on or
+off. *Calibrate* (*Einmessen* in German) records the silent room and a few
+seconds of speech and derives the input gain and the gate threshold from
+them, so the controls behave the same whatever the microphone and the gain
+knob are set to.
 
 ## Building and running
 
@@ -42,7 +47,7 @@ cargo run --release
 Then:
 
 1. Pick the microphone at the top right.
-2. Click *Einmessen* and follow the two steps.
+2. Click *Calibrate* and follow the two steps.
 3. Select **Deinklang Mikrofon** as the input device in the voice chat.
 
 The virtual microphone exists as long as Deinklang runs. Closing the window
@@ -56,7 +61,11 @@ deinklang headless            run without a window and print the meters
 deinklang process IN OUT      run a WAV file through the chain
 ```
 
-Settings are stored in `~/.config/deinklang/config.toml`.
+Settings are stored in `~/.config/deinklang/config.toml`. The language is
+one of them: `language = "system"` follows the system (on Linux the
+variables `LANGUAGE`, `LC_ALL`, `LC_MESSAGES` and `LANG`, as gettext reads
+them), `"en"` and `"de"` set it. Anything but German is answered in
+English.
 
 ## Windows (experimental)
 
@@ -212,12 +221,26 @@ was; `uninstall` puts that back.
 | `deinklang-dsp` | The signal processing: plain arithmetic on samples, no devices, no threads, no operating system |
 | `deinklang-engine` | Runs the chain on the audio thread and talks to the audio system |
 | `deinklang-service` | What needs no window: the stored settings, the spectrum analysis, the calibration sequence |
+| `deinklang-text` | Everything the program says, in every language it speaks, and the choice of that language; knows nothing of a window |
 | `deinklang` | The window and the command line |
 | `deinklang-windows` | What the Windows effect and its setup share: names, and the block of memory through which settings go in and meters come out |
 | `deinklang-apo` | The Windows effect: the chain as a library for the Windows audio engine |
 | `deinklang-apo-setup` | Attaches the effect to a microphone and removes it again |
 
-Everything specific to an operating system is in
+Every text a user reads is in one table,
+`crates/deinklang-text/src/messages.rs`, with its wording in every language
+side by side and what it is filled in with as typed arguments. A message that
+lacks a language, or a wording whose placeholders do not match, does not
+build. Numbers and units are written there too (`numbers.rs`). The service
+and the engine report reasons, not sentences; the window and the command line
+put them into words. To add a text, add a message and say it with
+`Texts::say`; to add a language, add it to the list of languages in `lib.rs`
+and follow the compiler. Which languages the user wants is the one question
+that is asked differently on every system (`locale.rs`); Linux and other Unix
+systems are asked, Windows and macOS not yet, where the program speaks
+English unless told otherwise.
+
+Everything else specific to an operating system is in
 `crates/deinklang-engine/src/backend`. A platform has to deliver the
 microphone signal and offer the processed signal as a virtual microphone;
 the module documentation spells out the three items a new platform module
@@ -234,11 +257,17 @@ tested everywhere.
 
 ```sh
 cargo test                                         # everything
-cargo test -p deinklang render_views -- --ignored  # pictures of every view in target/preview
+# pictures of every view in both languages, in target/preview
+cargo test -p deinklang render_views -- --ignored
 ```
 
 The interface tests run without a display. Rendering the pictures needs a
-graphics adapter.
+graphics adapter. Two of them look at every view in both languages: one
+draws them with all texts from the table marked and fails on a word or a
+number that is not (it was written into the interface code, or handed to
+a message as a word), the other goes through the scenes the pictures are
+taken of and fails when a text is cut off, overlaps another, stands too
+close to one or does not fit its control.
 
 The tests of the audio side (`crates/deinklang/tests/sound_system`) start a
 PipeWire server of their own for every test, with generated tones as

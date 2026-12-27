@@ -3,7 +3,9 @@
 //!
 //! Nothing here may reach a sound system or open a window. Every program is
 //! started with an empty environment in which all places it looks at are
-//! private and empty (see [`Sandbox::program`]).
+//! private and empty (see [`Sandbox::program`]). That environment names no
+//! language either, whatever the machine the tests run on speaks: the
+//! program speaks English unless a test says otherwise.
 
 use std::f32::consts::TAU;
 use std::ffi::OsStr;
@@ -14,6 +16,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use hound::{SampleFormat, WavReader, WavSpec, WavWriter};
 
 const RATE: u32 = 48_000;
+
+/// What a German desktop sets `LANG` to.
+const GERMAN: &str = "de_DE.UTF-8";
 
 /// A configuration in which no stage is on, so that only the input gain
 /// changes the level.
@@ -93,6 +98,15 @@ impl Sandbox {
 
     fn run<S: AsRef<OsStr>>(&self, arguments: &[S]) -> Output {
         self.program().args(arguments).output().unwrap()
+    }
+
+    /// Runs the program on a system that is set to German.
+    fn run_in_german<S: AsRef<OsStr>>(&self, arguments: &[S]) -> Output {
+        self.program()
+            .env("LANG", GERMAN)
+            .args(arguments)
+            .output()
+            .unwrap()
     }
 
     /// Runs `input` through the chain, with `options` in front of the
@@ -295,7 +309,9 @@ fn arguments_that_make_no_sense_are_explained() {
             &["headless", "--seconds", "-1"],
             "--seconds needs a whole number",
         ),
-        (&["dance"], "unknown command"),
+        (&["dance"], "unknown command dance"),
+        // Whatever follows it.
+        (&["dance", "in.wav", "out.wav"], "unknown command dance"),
     ] {
         let text = failed(&sandbox.run(arguments));
         assert_eq!(text.trim_end(), format!("{message}\n\n{usage}").trim_end());
@@ -303,18 +319,24 @@ fn arguments_that_make_no_sense_are_explained() {
 }
 
 #[test]
-fn a_command_with_too_few_or_too_many_names_does_nothing() {
+fn a_command_with_too_few_or_too_many_names_says_so_and_does_nothing() {
     let sandbox = Sandbox::new();
     write_wav(&sandbox.path("in.wav"), &tone(0.1, 480));
-    for arguments in [
-        &["process"][..],
-        &["process", "in.wav"],
-        &["process", "in.wav", "out.wav", "more.wav"],
-        &["devices", "all"],
-        &["headless", "now"],
+    let usage = stdout(&sandbox.run(&["--help"]));
+    let two_files = "process needs two files: IN.wav and OUT.wav";
+    for (arguments, message) in [
+        (&["process"][..], two_files),
+        (&["process", "in.wav"], two_files),
+        (&["process", "in.wav", "out.wav", "more.wav"], two_files),
+        (&["devices", "all"], "unexpected argument all"),
+        (&["headless", "now", "then"], "unexpected argument now"),
     ] {
         let text = failed(&sandbox.run(arguments));
-        assert!(text.contains("Usage: deinklang"), "{arguments:?}: {text}");
+        assert_eq!(
+            text.trim_end(),
+            format!("{message}\n\n{usage}").trim_end(),
+            "{arguments:?}"
+        );
     }
     assert!(!sandbox.path("out.wav").exists());
 }
@@ -679,7 +701,7 @@ fn names_that_are_not_text_work() {
 
     // Where only text makes sense the usual messages apply.
     for (arguments, message) in [
-        ([name(b"\xfc"), "x".into()], "unknown command\n"),
+        ([name(b"\xfc"), "x".into()], "unknown command \u{fffd}\n"),
         ([name(b"-\xfc"), "x".into()], "unknown option -\u{fffd}\n"),
         (
             ["--seconds".into(), name(b"\xfc")],
@@ -801,4 +823,244 @@ fn without_a_sound_system_or_a_display_the_program_says_so() {
     }
     let text = failed(&sandbox.run::<&str>(&[]));
     assert!(text.contains("DISPLAY"), "{text}");
+}
+
+/// How the help begins in each language.
+const ENGLISH_HELP: &str = "Usage: deinklang [COMMAND]\n";
+const GERMAN_HELP: &str = "Aufruf: deinklang [BEFEHL]\n";
+
+#[test]
+fn the_help_is_in_the_language_of_the_system() {
+    let sandbox = Sandbox::new();
+    let help = sandbox.run_in_german(&["--help"]);
+    succeeded(&help);
+    let text = stdout(&help);
+    assert!(text.starts_with(GERMAN_HELP), "{text}");
+    // What is typed is the same in every language; what it is given is
+    // named in German.
+    for word in [
+        "devices",
+        "headless [--seconds N]",
+        "process EIN.wav AUS.wav",
+        "--input ID",
+        "--config DATEI",
+        "--help",
+        "Ohne Befehl öffnet sich das Fenster.",
+    ] {
+        assert!(text.contains(word), "{word} is missing in {text}");
+    }
+    assert_ne!(text, stdout(&sandbox.run(&["--help"])));
+
+    // The variables of a Unix system in their order, in the forms they
+    // come in.
+    for (variables, expected) in [
+        (&[("LANG", "de_DE.UTF-8")][..], GERMAN_HELP),
+        (&[("LANG", "de_AT@euro")], GERMAN_HELP),
+        (&[("LANG", "de")], GERMAN_HELP),
+        (
+            &[("LC_ALL", "de_CH.utf8"), ("LANG", "en_US.UTF-8")],
+            GERMAN_HELP,
+        ),
+        (
+            &[("LC_MESSAGES", "de_DE"), ("LANG", "en_US.UTF-8")],
+            GERMAN_HELP,
+        ),
+        (
+            &[("LANG", "en_US.UTF-8"), ("LANGUAGE", "de:en")],
+            GERMAN_HELP,
+        ),
+        (
+            &[("LANG", "fr_FR.UTF-8"), ("LANGUAGE", "fr:de:en")],
+            GERMAN_HELP,
+        ),
+        (&[("LANG", "en_GB.UTF-8")], ENGLISH_HELP),
+        (
+            &[("LANG", "de_DE.UTF-8"), ("LANGUAGE", "en_GB:de")],
+            ENGLISH_HELP,
+        ),
+        (
+            &[("LANG", "de_DE.UTF-8"), ("LC_MESSAGES", "en_US.UTF-8")],
+            ENGLISH_HELP,
+        ),
+        (&[("LANG", "de_DE.UTF-8"), ("LC_ALL", "C")], ENGLISH_HELP),
+        (&[("LANG", "POSIX"), ("LANGUAGE", "de")], ENGLISH_HELP),
+        (&[("LANG", "C.UTF-8"), ("LANGUAGE", "de")], ENGLISH_HELP),
+        // A language the program does not speak, and no system at all.
+        (&[("LANG", "fr_FR.UTF-8")], ENGLISH_HELP),
+        (&[("LANG", "")], ENGLISH_HELP),
+        (&[], ENGLISH_HELP),
+    ] {
+        let help = sandbox
+            .program()
+            .envs(variables.iter().copied())
+            .arg("-h")
+            .output();
+        let text = stdout(&help.unwrap());
+        assert!(text.starts_with(expected), "{variables:?}: {text}");
+    }
+}
+
+#[test]
+fn the_language_that_was_set_wins_over_the_system() {
+    let sandbox = Sandbox::new();
+    let english_help = stdout(&sandbox.run(&["--help"]));
+    let german_help = stdout(&sandbox.run_in_german(&["--help"]));
+
+    // German on a system that does not say, English on a German one.
+    sandbox.write("config/deinklang/config.toml", "language = \"de\"\n");
+    assert_eq!(stdout(&sandbox.run(&["--help"])), german_help);
+    assert_eq!(
+        failed(&sandbox.run(&["dance"])).trim_end(),
+        format!("unbekannter Befehl dance\n\n{german_help}").trim_end()
+    );
+    sandbox.write("config/deinklang/config.toml", "language = \"en\"\n");
+    assert_eq!(stdout(&sandbox.run_in_german(&["--help"])), english_help);
+    assert_eq!(
+        failed(&sandbox.run_in_german(&["--loud"])).trim_end(),
+        format!("unknown option --loud\n\n{english_help}").trim_end()
+    );
+    // Asked to follow the system, it does.
+    sandbox.write("config/deinklang/config.toml", "language = \"system\"\n");
+    assert_eq!(stdout(&sandbox.run_in_german(&["--help"])), german_help);
+    assert_eq!(stdout(&sandbox.run(&["--help"])), english_help);
+
+    // The configuration named on the command line decides for what is
+    // done with it.
+    sandbox.write("german.toml", "language = \"de\"\n");
+    write_wav(&sandbox.path("in.wav"), &tone(0.1, 480));
+    let complaint = failed(&sandbox.run(&[
+        "--config",
+        "german.toml",
+        "process",
+        "in.wav",
+        "nowhere/out.wav",
+    ]));
+    assert!(complaint.starts_with("nowhere/out.wav: "), "{complaint}");
+    let complaint = failed(&sandbox.run(&["--config", "german.toml", "dance"]));
+    assert!(
+        complaint.starts_with("unbekannter Befehl dance\n\nAufruf: "),
+        "{complaint}"
+    );
+}
+
+#[test]
+fn a_language_the_program_does_not_speak_is_not_taken_for_another() {
+    let sandbox = Sandbox::new();
+    write_wav(&sandbox.path("in.wav"), &tone(0.1, 480));
+    let path = sandbox.write("config/deinklang/config.toml", "language = \"fr\"\n");
+    let message = failed(&sandbox.run(&["process", "in.wav", "out.wav"]));
+    assert!(
+        message.starts_with(&format!("{}: ", path.display())),
+        "{message}"
+    );
+    // In the words of the library that read the file, which knows what
+    // would have been right.
+    for known in ["`system`", "`en`", "`de`"] {
+        assert!(message.contains(known), "{message}");
+    }
+    assert!(!sandbox.path("out.wav").exists());
+    // The help does not need the configuration, and falls back on the
+    // system.
+    assert!(stdout(&sandbox.run_in_german(&["--help"])).starts_with(GERMAN_HELP));
+}
+
+#[test]
+fn a_configuration_from_before_there_were_languages_still_works() {
+    let sandbox = Sandbox::new();
+    let signal = tone(0.1, 24_000);
+    // Written by a version that knew of no language.
+    sandbox.write("config/deinklang/config.toml", &only_gain(-20.0));
+    let output = sandbox.process(&[], &signal);
+    assert_close(gain_db(&signal, &output), -20.0, 0.05);
+    // It leaves the language to the system.
+    assert!(stdout(&sandbox.run_in_german(&["--help"])).starts_with(GERMAN_HELP));
+    assert!(stdout(&sandbox.run(&["--help"])).starts_with(ENGLISH_HELP));
+}
+
+#[test]
+fn arguments_that_make_no_sense_are_explained_in_german() {
+    let sandbox = Sandbox::new();
+    let usage = stdout(&sandbox.run_in_german(&["--help"]));
+    for (arguments, message) in [
+        (&["--loud"][..], "unbekannte Option --loud"),
+        (&["--input"], "--input braucht einen Wert"),
+        (&["devices", "--config"], "--config braucht einen Wert"),
+        (
+            &["headless", "--seconds", "bald"],
+            "--seconds braucht eine ganze Zahl",
+        ),
+        (&["tanzen"], "unbekannter Befehl tanzen"),
+        (
+            &["process", "in.wav"],
+            "process braucht zwei Dateien: EIN.wav und AUS.wav",
+        ),
+        (&["devices", "alle"], "unerwartetes Argument alle"),
+    ] {
+        let text = failed(&sandbox.run_in_german(arguments));
+        assert_eq!(text.trim_end(), format!("{message}\n\n{usage}").trim_end());
+    }
+}
+
+#[test]
+fn what_goes_wrong_with_a_file_is_said_in_german() {
+    let sandbox = Sandbox::new();
+    let spec = WavSpec {
+        sample_rate: 44_101,
+        ..MONO
+    };
+    WavWriter::create(sandbox.path("in.wav"), spec)
+        .unwrap()
+        .finalize()
+        .unwrap();
+    assert_eq!(
+        failed(&sandbox.run_in_german(&["process", "in.wav", "out.wav"])),
+        "in.wav: die Aufnahme hat 44101 Hz, die Kette arbeitet aber mit 8000, 11025, 12000, \
+         16000, 22050, 24000, 32000, 44100, 48000, 88200, 96000, 176400 oder 192000 Hz\n"
+    );
+
+    // What the system or a library says about a file stays in their
+    // words, behind the name of the file.
+    let english = failed(&sandbox.run(&["process", "missing.wav", "out.wav"]));
+    let german = failed(&sandbox.run_in_german(&["process", "missing.wav", "out.wav"]));
+    assert!(german.starts_with("missing.wav: "), "{german}");
+    assert_eq!(german, english);
+
+    let path = sandbox.write(
+        "config/deinklang/config.toml",
+        "[settings]\ninput_gain_db = nan",
+    );
+    assert_eq!(
+        failed(&sandbox.run_in_german(&["process", "in.wav", "out.wav"])),
+        format!(
+            "{}: settings.input_gain_db ist keine Zahl, mit der sich arbeiten lässt\n",
+            path.display()
+        )
+    );
+    assert_eq!(
+        failed(&sandbox.run(&["process", "in.wav", "out.wav"])),
+        format!(
+            "{}: settings.input_gain_db is not a number that can be used\n",
+            path.display()
+        )
+    );
+}
+
+/// The sandbox has neither a PipeWire socket nor a display.
+#[cfg(target_os = "linux")]
+#[test]
+fn without_a_sound_system_or_a_display_the_program_says_so_in_german() {
+    let sandbox = Sandbox::new();
+    // In the words of PipeWire, which are not ours to translate.
+    for arguments in [&["devices"][..], &["headless", "--seconds", "0"]] {
+        let text = failed(&sandbox.run_in_german(arguments));
+        assert!(text.starts_with("PipeWire: "), "{arguments:?}: {text}");
+    }
+    let text = failed(&sandbox.run_in_german::<&str>(&[]));
+    let detail = text.strip_prefix("das Fenster ließ sich nicht öffnen: ");
+    assert!(
+        detail.is_some_and(|detail| detail.contains("DISPLAY")),
+        "{text}"
+    );
+    let text = failed(&sandbox.run::<&str>(&[]));
+    assert!(text.starts_with("could not open the window: "), "{text}");
 }

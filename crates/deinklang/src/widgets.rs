@@ -4,44 +4,13 @@
 use std::f32::consts::PI;
 use std::ops::RangeInclusive;
 
+use deinklang_text::{Amount, Message, Texts, Unit};
 use eframe::egui::{
     self, Align2, Color32, CursorIcon, Pos2, Rect, Response, Role, Sense, Shape, Stroke,
     StrokeKind, Ui, WidgetInfo, pos2, vec2,
 };
 
 use crate::theme;
-
-/// A proper minus sign instead of a hyphen.
-pub const MINUS: &str = "\u{2212}";
-
-/// Formats a number with a sign and the given number of decimals, with a
-/// decimal comma and a typographic minus.
-pub fn signed(value: f32, decimals: usize) -> String {
-    let rounded = format!("{:.*}", decimals, value.abs());
-    let is_zero = rounded.chars().all(|c| c == '0' || c == '.');
-    let text = rounded.replace('.', ",");
-    if is_zero {
-        text
-    } else if value < 0.0 {
-        format!("{MINUS}{text}")
-    } else {
-        format!("+{text}")
-    }
-}
-
-/// Like [`signed`], without a plus for positive numbers.
-pub fn number(value: f32, decimals: usize) -> String {
-    let text = signed(value, decimals);
-    text.strip_prefix('+').map(str::to_owned).unwrap_or(text)
-}
-
-/// A delay for reading: milliseconds with one decimal, which is left out
-/// when it is zero. That way the delays of the stages add up to the total
-/// shown.
-pub fn milliseconds(ms: f32) -> String {
-    let text = number(ms.max(0.0), 1);
-    format!("{} ms", text.strip_suffix(",0").unwrap_or(&text))
-}
 
 /// The background of a group of controls.
 pub fn card(ui: &Ui, rect: Rect) {
@@ -54,22 +23,74 @@ pub fn card(ui: &Ui, rect: Rect) {
     );
 }
 
-/// Small spaced-out capitals that name a card or a group.
-pub fn caption(ui: &Ui, pos: Pos2, anchor: Align2, text: &str) {
+/// `text` in small spaced-out capitals, laid out and not yet painted.
+fn caption_galley(ui: &Ui, text: &str, color: Color32) -> std::sync::Arc<egui::Galley> {
     let mut job = egui::text::LayoutJob::default();
     job.append(
         &text.to_uppercase(),
         0.0,
         egui::TextFormat {
             font_id: theme::medium(10.5),
-            color: theme::TEXT_MUTED,
+            color,
             extra_letter_spacing: 1.1,
             ..Default::default()
         },
     );
-    let galley = ui.painter().layout_job(job);
+    ui.painter().layout_job(job)
+}
+
+/// Small spaced-out capitals that name a card or a group.
+pub fn caption(ui: &Ui, pos: Pos2, anchor: Align2, text: &str) {
+    let galley = caption_galley(ui, text, theme::TEXT_MUTED);
     let rect = anchor.anchor_size(pos, galley.size());
     ui.painter().galley(rect.min, galley, theme::TEXT_MUTED);
+}
+
+/// A button without a body, for what is rarely needed: a small globe and
+/// `text` in the capitals of a caption. `name` is what it is for, which
+/// screen readers read and a pointer resting on it shows. Takes the space
+/// it needs from the layout it is in.
+pub fn quiet_button(ui: &mut Ui, text: &str, name: &str) -> Response {
+    const GLOBE_RADIUS: f32 = 6.0;
+    const GLOBE_GAP: f32 = 6.0;
+    let width = 2.0 * GLOBE_RADIUS + GLOBE_GAP + caption_galley(ui, text, theme::TEXT).size().x;
+    let (rect, response) = ui.allocate_exact_size(vec2(width, 30.0), Sense::click());
+    let response = response.on_hover_cursor(CursorIcon::PointingHand);
+    response.widget_info(|| WidgetInfo::labeled(Role::Button, true, name));
+    let color = if response.hovered() || response.has_focus() {
+        theme::TEXT_DIM
+    } else {
+        theme::TEXT_MUTED
+    };
+
+    // The globe: its outline, the equator and one meridian.
+    let painter = ui.painter();
+    let center = pos2(rect.left() + GLOBE_RADIUS, rect.center().y);
+    let stroke = Stroke::new(1.0, color);
+    painter.circle_stroke(center, GLOBE_RADIUS, stroke);
+    painter.line_segment(
+        [
+            center - vec2(GLOBE_RADIUS, 0.0),
+            center + vec2(GLOBE_RADIUS, 0.0),
+        ],
+        stroke,
+    );
+    let meridian: Vec<Pos2> = arc(Pos2::ZERO, 1.0, 0.0, 2.0 * PI)
+        .into_iter()
+        .map(|point| center + vec2(0.42 * GLOBE_RADIUS * point.x, GLOBE_RADIUS * point.y))
+        .collect();
+    painter.add(Shape::closed_line(meridian, stroke));
+
+    let galley = caption_galley(ui, text, color);
+    painter.galley(
+        pos2(
+            rect.right() - galley.size().x,
+            rect.center().y - galley.size().y / 2.0,
+        ),
+        galley,
+        color,
+    );
+    response.on_hover_text(name)
 }
 
 fn arc(center: Pos2, radius: f32, from: f32, to: f32) -> Vec<Pos2> {
@@ -82,16 +103,17 @@ fn arc(center: Pos2, radius: f32, from: f32, to: f32) -> Vec<Pos2> {
         .collect()
 }
 
-pub struct Knob<'a> {
-    pub label: &'a str,
+pub struct Knob {
+    pub label: String,
     /// One line below the label that says what the control does.
-    pub hint: &'a str,
+    pub hint: String,
     pub range: RangeInclusive<f32>,
     pub default: f32,
     /// Whether the value grows from the middle (tone controls) instead of
     /// from the left.
     pub bipolar: bool,
-    pub format: fn(f32) -> String,
+    /// How the value reads in the middle of the control.
+    pub amount: fn(f32) -> Amount,
     pub enabled: bool,
 }
 
@@ -99,7 +121,7 @@ pub const KNOB_SIZE: egui::Vec2 = egui::Vec2::new(112.0, 132.0);
 
 /// A rotary control. Drag up and down to turn (Shift for fine steps),
 /// double-click to reset.
-pub fn knob(ui: &mut Ui, rect: Rect, value: &mut f32, knob: &Knob<'_>) -> Response {
+pub fn knob(ui: &mut Ui, rect: Rect, value: &mut f32, knob: &Knob, texts: Texts) -> Response {
     let (min, max) = (*knob.range.start(), *knob.range.end());
     let sense = if knob.enabled {
         Sense::click_and_drag()
@@ -123,7 +145,7 @@ pub fn knob(ui: &mut Ui, rect: Rect, value: &mut f32, knob: &Knob<'_>) -> Respon
         *value = knob.default;
         response.mark_changed();
     }
-    response.widget_info(|| WidgetInfo::slider(knob.enabled, f64::from(*value), knob.label));
+    response.widget_info(|| WidgetInfo::slider(knob.enabled, f64::from(*value), &knob.label));
     if knob.enabled {
         response = response.on_hover_cursor(CursorIcon::ResizeVertical);
     }
@@ -188,7 +210,7 @@ pub fn knob(ui: &mut Ui, rect: Rect, value: &mut f32, knob: &Knob<'_>) -> Respon
     painter.text(
         center,
         Align2::CENTER_CENTER,
-        (knob.format)(*value),
+        texts.amount((knob.amount)(*value)),
         theme::semibold(12.5),
         theme::fade(theme::TEXT, dim.max(0.5)),
     );
@@ -196,14 +218,14 @@ pub fn knob(ui: &mut Ui, rect: Rect, value: &mut f32, knob: &Knob<'_>) -> Respon
     painter.text(
         pos2(center.x, rect.top() + 91.0),
         Align2::CENTER_TOP,
-        knob.label,
+        &knob.label,
         theme::medium(13.5),
         theme::fade(theme::TEXT, dim.max(0.5)),
     );
     painter.text(
         pos2(center.x, rect.top() + 110.0),
         Align2::CENTER_TOP,
-        knob.hint,
+        &knob.hint,
         theme::regular(11.0),
         theme::TEXT_MUTED,
     );
@@ -418,12 +440,12 @@ pub fn switch(ui: &mut Ui, rect: Rect, on: &mut bool, label: &str) -> Response {
 
 pub struct Slider<'a> {
     /// What the parameter belongs to; with the label it forms the name read
-    /// by screen readers ("Kompressor Schwelle").
+    /// by screen readers ("Compressor Threshold").
     pub group: &'a str,
     pub label: &'a str,
     pub range: RangeInclusive<f32>,
     pub default: f32,
-    pub unit: &'a str,
+    pub unit: Unit,
     pub decimals: usize,
     /// Frequencies and times feel right on a logarithmic scale.
     pub logarithmic: bool,
@@ -436,7 +458,13 @@ pub const SLIDER_HEIGHT: f32 = 26.0;
 
 /// One labelled parameter: name, track, value. Drag to change (Shift for
 /// fine steps), double-click to reset.
-pub fn slider(ui: &mut Ui, rect: Rect, value: &mut f32, slider: &Slider<'_>) -> Response {
+pub fn slider(
+    ui: &mut Ui,
+    rect: Rect,
+    value: &mut f32,
+    slider: &Slider<'_>,
+    texts: Texts,
+) -> Response {
     let (min, max) = (*slider.range.start(), *slider.range.end());
     let to_t = |v: f32| {
         if slider.logarithmic {
@@ -488,7 +516,10 @@ pub fn slider(ui: &mut Ui, rect: Rect, value: &mut f32, slider: &Slider<'_>) -> 
         WidgetInfo::slider(
             slider.enabled,
             f64::from(*value),
-            format!("{} {}", slider.group, slider.label),
+            texts.say(Message::ParameterOf {
+                group: slider.group,
+                name: slider.label,
+            }),
         )
     });
     if slider.enabled {
@@ -533,38 +564,17 @@ pub fn slider(ui: &mut Ui, rect: Rect, value: &mut f32, slider: &Slider<'_>) -> 
         },
     );
 
-    let text = if slider.from_zero {
-        signed(*value, slider.decimals)
-    } else {
-        number(*value, slider.decimals)
-    };
+    let amount = Amount::new(*value, slider.decimals, slider.unit);
     painter.text(
         pos2(rect.right(), rect.center().y),
         Align2::RIGHT_CENTER,
-        format!("{text} {}", slider.unit),
+        texts.amount(if slider.from_zero {
+            amount.signed()
+        } else {
+            amount
+        }),
         theme::medium(12.5),
         theme::fade(theme::TEXT, dim.max(0.5)),
     );
     response
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn numbers_are_formatted_for_reading() {
-        assert_eq!(signed(3.0, 1), "+3,0");
-        assert_eq!(signed(-3.26, 1), format!("{MINUS}3,3"));
-        assert_eq!(signed(0.0, 1), "0,0");
-        // No "minus zero" for values that round to nothing.
-        assert_eq!(signed(-0.04, 1), "0,0");
-        assert_eq!(number(12.0, 0), "12");
-        assert_eq!(milliseconds(0.0), "0 ms");
-        assert_eq!(milliseconds(2.479), "2,5 ms");
-        assert_eq!(milliseconds(20.0), "20 ms");
-        assert_eq!(milliseconds(22.479), "22,5 ms");
-        assert_eq!(milliseconds(0.04), "0 ms");
-        assert_eq!(number(-12.5, 1), format!("{MINUS}12,5"));
-    }
 }

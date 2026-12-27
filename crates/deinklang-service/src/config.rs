@@ -4,6 +4,7 @@
 use std::path::{Path, PathBuf};
 
 use deinklang_dsp::{Calibration, Macros, Settings, Stage, Switches};
+use deinklang_text::Preference;
 use serde::{Deserialize, Serialize};
 
 use crate::paths;
@@ -16,12 +17,49 @@ pub struct Config {
     /// Whether the expert parameters are in charge instead of the simple
     /// controls.
     pub expert: bool,
+    /// The language the user is spoken to in: the system's, or one that
+    /// was set.
+    pub language: Preference,
     pub calibration: Calibration,
     pub macros: Macros,
     /// Which stages run in the simple view.
     pub stages: Switches,
     /// The expert parameters. Only used while `expert` is set.
     pub settings: Settings,
+}
+
+/// What is wrong with a configuration.
+///
+/// This is a reason, not a sentence: what the user reads is put into words
+/// where the user's language is known, which is not here. Only what the
+/// operating system or the TOML library said is carried along as text, in
+/// their words.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Fault {
+    /// The operating system did not read or write the file; what it said.
+    System(String),
+    /// The text is not a configuration; what the TOML library said.
+    Toml(String),
+    /// The number under this key is infinite, not a number, or too large
+    /// for the precision the chain works with.
+    UnusableNumber(String),
+}
+
+/// A configuration that could not be read or written.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Error {
+    /// The file or the directory it is about.
+    pub path: PathBuf,
+    pub fault: Fault,
+}
+
+impl Error {
+    fn at(path: &Path, fault: Fault) -> Self {
+        Self {
+            path: path.to_owned(),
+            fault,
+        }
+    }
 }
 
 impl Config {
@@ -31,37 +69,39 @@ impl Config {
     }
 
     /// Loads the configuration; a missing file gives the defaults.
-    pub fn load(path: &Path) -> Result<Self, String> {
+    pub fn load(path: &Path) -> Result<Self, Error> {
         match std::fs::read_to_string(path) {
-            Ok(text) => Self::parse(&text).map_err(|e| format!("{}: {e}", path.display())),
+            Ok(text) => Self::parse(&text).map_err(|fault| Error::at(path, fault)),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
-            Err(e) => Err(format!("{}: {e}", path.display())),
+            Err(e) => Err(Error::at(path, Fault::System(e.to_string()))),
         }
     }
 
     /// Reads a configuration from its text form.
-    pub fn parse(text: &str) -> Result<Self, String> {
-        let config = toml::from_str(text).map_err(|e| e.to_string())?;
+    pub fn parse(text: &str) -> Result<Self, Fault> {
+        let config = toml::from_str(text).map_err(|e| Fault::Toml(e.to_string()))?;
         // TOML can spell "infinite" and "not a number", and the chain would
         // carry such a parameter straight into the signal.
-        let table: toml::Table = toml::from_str(text).map_err(|e| e.to_string())?;
+        let table: toml::Table = toml::from_str(text).map_err(|e| Fault::Toml(e.to_string()))?;
         match unusable_number(&toml::Value::Table(table), "") {
-            Some(key) => Err(format!("{key} is not a number that can be used")),
+            Some(key) => Err(Fault::UnusableNumber(key)),
             None => Ok(config),
         }
     }
 
-    pub fn save(&self, path: &Path) -> Result<(), String> {
-        let text = toml::to_string_pretty(self).map_err(|e| e.to_string())?;
+    pub fn save(&self, path: &Path) -> Result<(), Error> {
+        let text = toml::to_string_pretty(self)
+            .map_err(|e| Error::at(path, Fault::Toml(e.to_string())))?;
         if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+            std::fs::create_dir_all(dir)
+                .map_err(|e| Error::at(dir, Fault::System(e.to_string())))?;
         }
         // Write next to the target and rename, so a crash cannot leave half
         // a file behind.
         let temporary = path.with_extension("toml.tmp");
         std::fs::write(&temporary, text)
             .and_then(|()| std::fs::rename(&temporary, path))
-            .map_err(|e| format!("{}: {e}", path.display()))
+            .map_err(|e| Error::at(path, Fault::System(e.to_string())))
     }
 
     /// What the controls and switches of the simple view amount to.
@@ -170,12 +210,12 @@ mod tests {
                 "calibration.input_gain_db",
             ),
         ] {
-            let error = Config::parse(text).unwrap_err();
-            assert!(error.starts_with(key), "{text:?} gave {error:?}");
+            let fault = Config::parse(text).unwrap_err();
+            assert_eq!(fault, Fault::UnusableNumber(key.to_owned()), "{text:?}");
         }
         // Also in keys the program does not know, down to the place in a list.
-        let error = Config::parse("[future]\nbands = [1.0, 2.0, nan]").unwrap_err();
-        assert!(error.starts_with("future.bands[2] "), "{error:?}");
+        let fault = Config::parse("[future]\nbands = [1.0, 2.0, nan]").unwrap_err();
+        assert_eq!(fault, Fault::UnusableNumber("future.bands[2]".to_owned()));
         assert!(Config::parse("[future]\nbands = [1.0, 2.0]").is_ok());
         // Ordinary numbers pass, whole ones included.
         let config = Config::parse("[settings]\ninput_gain_db = 6").unwrap();
@@ -218,8 +258,52 @@ mod tests {
         assert_eq!(config.macros.warmth, 0.4);
         assert_eq!(config.macros.deess, Macros::default().deess);
 
+        // What is wrong is said in the words of the library that read
+        // the file, with the file it is about.
         std::fs::write(&path, "macros = 3").unwrap();
-        assert!(Config::load(&path).is_err());
+        let error = Config::load(&path).unwrap_err();
+        assert_eq!(error.path, path);
+        let in_its_words =
+            matches!(&error.fault, Fault::Toml(words) if words.contains("invalid type"));
+        assert!(in_its_words, "{error:?}");
+        std::fs::write(&path, "[macros\nwarmth = 0.4").unwrap();
+        let fault = Config::load(&path).unwrap_err().fault;
+        assert!(matches!(fault, Fault::Toml(_)), "{fault:?}");
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn the_language_is_stored_and_optional() {
+        let path = temporary_file("language.toml");
+        // A file from before there was a choice: the system decides.
+        std::fs::write(&path, "expert = true\n[macros]\nwarmth = 0.4\n").unwrap();
+        let old = Config::load(&path).unwrap();
+        assert_eq!(old.language, Preference::System);
+        assert!(old.expert);
+
+        for (language, word) in [
+            (Preference::System, "system"),
+            (Preference::En, "en"),
+            (Preference::De, "de"),
+        ] {
+            let config = Config {
+                language,
+                ..Config::default()
+            };
+            config.save(&path).unwrap();
+            let text = std::fs::read_to_string(&path).unwrap();
+            let line = format!("language = \"{word}\"");
+            assert!(text.lines().any(|l| l == line), "{text}");
+            assert_eq!(Config::load(&path).unwrap(), config);
+        }
+
+        // A language there is none of is not quietly taken for another.
+        std::fs::write(&path, "language = \"fr\"\n").unwrap();
+        let fault = Config::load(&path).unwrap_err().fault;
+        for known in ["`system`", "`en`", "`de`"] {
+            let names_it = matches!(&fault, Fault::Toml(words) if words.contains(known));
+            assert!(names_it, "{fault:?}");
+        }
         std::fs::remove_file(&path).unwrap();
     }
 
@@ -359,11 +443,23 @@ mod tests {
         // Unlike a file that is missing, one that cannot be read must not
         // pass for the defaults: they would be written over it.
         let error = Config::load(&path).unwrap_err();
-        assert!(error.starts_with(path.to_str().unwrap()), "{error:?}");
+        assert_eq!(error.path, path);
+        assert!(matches!(error.fault, Fault::System(_)), "{error:?}");
         let error = Config::default().save(&path).unwrap_err();
-        assert!(error.starts_with(path.to_str().unwrap()), "{error:?}");
+        assert_eq!(error.path, path);
+        assert!(matches!(error.fault, Fault::System(_)), "{error:?}");
         assert!(path.is_dir());
         std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+
+        // A file where its directory should be: the directory is named.
+        let blocker = temporary_file("not-a-directory");
+        std::fs::write(&blocker, "").unwrap();
+        let error = Config::default()
+            .save(&blocker.join("config.toml"))
+            .unwrap_err();
+        assert_eq!(error.path, blocker);
+        assert!(matches!(error.fault, Fault::System(_)), "{error:?}");
+        std::fs::remove_file(&blocker).unwrap();
 
         // No file name at all.
         assert!(Config::default().save(Path::new("")).is_err());

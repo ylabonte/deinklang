@@ -24,6 +24,7 @@ serde = { version = "1.0.230", features = ["derive"] }
 deinklang-dsp = { version = "0.1.0", path = "../deinklang-dsp" }
 deinklang-engine = { version = "0.1.0", path = "../deinklang-engine" }
 deinklang-service = { version = "0.1.0", path = "../deinklang-service" }
+deinklang-text = { version = "0.1.0", path = "../deinklang-text" }
 toml = "1.2.3"
 # Not used directly. eframe passes winit's default features on only through
 # its own defaults, and without them a window on Wayland has no title bar

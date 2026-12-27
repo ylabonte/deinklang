@@ -1,0 +1,858 @@
+//! The table of texts.
+//!
+//! Every message stands here once, with its wording in every language side
+//! by side. What a message is filled in with is a part of it: each
+//! placeholder has a name and a type, and the caller hands over values,
+//! not words. The compiler checks all of it. A message without a wording
+//! in one language does not build, and neither does a wording that names a
+//! placeholder the message does not have, or leaves one out.
+//!
+//! The wording addresses the user directly and informally, in German with
+//! "du". Names of controls are the words on audio gear.
+//!
+//! Between a number and its unit, or what it counts, stands a no-break
+//! space (`\u{a0}`) in the texts of the window, which wraps its texts. What
+//! is printed on a terminal keeps the ordinary space that programs reading
+//! along expect.
+
+use crate::Language;
+use crate::numbers::{Amount, Column, OrList, Shown};
+
+/// Declares [`Message`] and its wordings. To add a language, add it to
+/// [`Language`]: the compiler then asks for its wording here, in the
+/// pattern and in every message.
+macro_rules! messages {
+    ($(
+        $(#[$about:meta])*
+        $name:ident $({ $($field:ident: $type:ty),+ $(,)? })? => {
+            en: $en:literal,
+            de: $de:literal $(,)?
+        }
+    )+) => {
+        /// Everything Deinklang can say, with what it is filled in with.
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        pub enum Message<'a> {
+            $(
+                $(#[$about])*
+                $name $({ $($field: $type),+ })?,
+            )+
+        }
+
+        impl Message<'_> {
+            /// The message in the words of `language`. For a `proof`
+            /// (see [`crate::proof`]) the words it is filled in with step
+            /// outside the marks the caller puts around it.
+            pub(crate) fn text(&self, language: Language, proof: bool) -> String {
+                let filled = |value: &dyn Shown| {
+                    if proof {
+                        value.proven(language)
+                    } else {
+                        value.shown(language)
+                    }
+                };
+                match self {
+                    $(
+                        Self::$name $({ $($field),+ })? => match language {
+                            Language::En => format!(
+                                $en $($(, $field = filled($field))+)?
+                            ),
+                            Language::De => format!(
+                                $de $($(, $field = filled($field))+)?
+                            ),
+                        },
+                    )+
+                }
+            }
+        }
+
+        /// One of every message, filled in with something.
+        #[cfg(test)]
+        fn one_of_each() -> Vec<Message<'static>> {
+            vec![$( Message::$name $({ $($field: tests::Sample::sample()),+ })?, )+]
+        }
+    };
+}
+
+messages! {
+    // --- Top bar ---------------------------------------------------------
+
+    /// The line next to the program's name.
+    Tagline => {
+        en: "Your microphone, polished for voice chats",
+        de: "Dein Mikrofon, aufbereitet für Voice-Chats",
+    }
+    /// The button that opens the calibration.
+    Calibrate => {
+        en: "Calibrate",
+        de: "Einmessen",
+    }
+    CalibrateHint => {
+        en: "Measures the room and your voice and sets the levels to match.",
+        de: "Misst Raum und Stimme und stellt die Pegel darauf ein.",
+    }
+    /// The entry of the microphone list that leaves the choice to the
+    /// system.
+    SystemDefault => {
+        en: "System default",
+        de: "Systemstandard",
+    }
+    /// A microphone that was chosen once and is not plugged in now.
+    NotConnected { id: &'a str } => {
+        en: "{id} (not connected)",
+        de: "{id} (nicht verbunden)",
+    }
+    /// Names the microphone list, and the level display of the calibration.
+    Microphone => {
+        en: "Microphone",
+        de: "Mikrofon",
+    }
+    /// Audio is flowing; `delay` is what the processing adds.
+    StatusActive { delay: Amount } => {
+        en: "Active · {delay}",
+        de: "Aktiv · {delay}",
+    }
+    StatusConnecting => {
+        en: "Connecting …",
+        de: "Verbinde …",
+    }
+    StatusFailed => {
+        en: "Error",
+        de: "Fehler",
+    }
+    /// Shown on the status while audio is flowing. `microphone` is the name
+    /// under which other programs list the virtual microphone.
+    StatusHint { microphone: &'a str } => {
+        en: "Select “{microphone}” as the microphone in your voice chat.\n\
+             The number is the delay the processing adds; it depends on which \
+             stages of the chain are switched on. The audio system adds one \
+             block on top, typically\u{a0}5\u{a0}ms.",
+        de: "Wähle im Voice-Chat „{microphone}“ als Mikrofon.\n\
+             Die Zahl ist die Verzögerung durch die Bearbeitung; sie hängt \
+             davon ab, welche Stufen der Kette eingeschaltet sind. Dazu \
+             kommt ein Block des Audiosystems, typisch\u{a0}5\u{a0}ms.",
+    }
+    /// Names the control that sets the language.
+    LanguageSetting => {
+        en: "Language",
+        de: "Sprache",
+    }
+    /// The language in two letters, on the control that sets it.
+    LanguageCode => {
+        en: "EN",
+        de: "DE",
+    }
+    /// The entry of the language list that leaves the choice to the
+    /// system. `language` is what the system chooses, in that language's
+    /// own words.
+    SystemLanguage { language: &'a str } => {
+        en: "System ({language})",
+        de: "System ({language})",
+    }
+    /// The languages in the list: each in its own words, whoever reads.
+    English => {
+        en: "English",
+        de: "English",
+    }
+    German => {
+        en: "Deutsch",
+        de: "Deutsch",
+    }
+
+    // --- Problems --------------------------------------------------------
+
+    /// The microphone could not be opened, or the stream has ended.
+    /// `reason` is one of the reasons below, or the audio system's words.
+    NoSound { reason: &'a str } => {
+        en: "No sound: {reason}",
+        de: "Kein Ton: {reason}",
+    }
+    /// The button next to [`Self::NoSound`].
+    Reconnect => {
+        en: "Reconnect",
+        de: "Neu verbinden",
+    }
+    /// `name` is the program's name.
+    AlreadyRunning { name: &'a str } => {
+        en: "another instance of {name} is already running",
+        de: "es läuft schon eine andere Instanz von {name}",
+    }
+    AudioUnsupported => {
+        en: "audio is not supported on this platform yet",
+        de: "auf diesem System wird Audio noch nicht unterstützt",
+    }
+    AudioNoAnswer => {
+        en: "the audio system did not answer in time",
+        de: "das Audiosystem hat nicht rechtzeitig geantwortet",
+    }
+    /// `detail` is what the operating system said.
+    AudioThreadNotStarted { detail: &'a str } => {
+        en: "could not start the audio thread: {detail}",
+        de: "der Audio-Thread ließ sich nicht starten: {detail}",
+    }
+    AudioThreadEnded => {
+        en: "the audio thread ended unexpectedly",
+        de: "der Audio-Thread hat sich unerwartet beendet",
+    }
+    AudioFormat => {
+        en: "could not describe the audio format",
+        de: "das Audioformat ließ sich nicht beschreiben",
+    }
+    /// The configuration could not be written. `reason` is one of the two
+    /// below.
+    NotSaved { reason: &'a str } => {
+        en: "Could not save the settings: {reason}",
+        de: "Einstellungen konnten nicht gespeichert werden: {reason}",
+    }
+    /// Something went wrong with a file; `detail` is what the operating
+    /// system or the library that reads the file said.
+    FileProblem { file: &'a str, detail: &'a str } => {
+        en: "{file}: {detail}",
+        de: "{file}: {detail}",
+    }
+    /// A configuration file holds a number that is infinite or no number
+    /// at all; `key` is where.
+    UnusableNumber { file: &'a str, key: &'a str } => {
+        en: "{file}: {key} is not a number that can be used",
+        de: "{file}: {key} ist keine Zahl, mit der sich arbeiten lässt",
+    }
+
+    // --- Levels ----------------------------------------------------------
+
+    /// The card with the level meters, and the panel of the two gains.
+    Levels => {
+        en: "Levels",
+        de: "Pegel",
+    }
+    /// Under the meter of the microphone signal.
+    MeterIn => {
+        en: "IN",
+        de: "IN",
+    }
+    /// Under the meter of the processed signal.
+    MeterOut => {
+        en: "OUT",
+        de: "OUT",
+    }
+    /// The button that switches to the unprocessed signal.
+    HearOriginal => {
+        en: "Hear original",
+        de: "Original hören",
+    }
+    /// The same button while the unprocessed signal is passed on.
+    OriginalOn => {
+        en: "Original on",
+        de: "Original aktiv",
+    }
+    OriginalHint => {
+        en: "Switches to the unprocessed microphone signal, to compare.",
+        de: "Schaltet zum Vergleich auf das unbearbeitete Mikrofonsignal um.",
+    }
+
+    // --- Tone ------------------------------------------------------------
+
+    /// The card with the curve, the equaliser's stage and its panel.
+    Tone => {
+        en: "Tone",
+        de: "Klang",
+    }
+    /// In the legend: the spectrum of what leaves the chain.
+    LegendOutput => {
+        en: "Output",
+        de: "Ausgang",
+    }
+    /// In the legend: what low cut and equaliser do.
+    LegendCurve => {
+        en: "Tone curve",
+        de: "Klangkurve",
+    }
+    /// The four bands of the equaliser, and the controls for three of them.
+    Warmth => {
+        en: "Warmth",
+        de: "Wärme",
+    }
+    Mud => {
+        en: "Mud",
+        de: "Mulm",
+    }
+    Presence => {
+        en: "Presence",
+        de: "Präsenz",
+    }
+    Air => {
+        en: "Air",
+        de: "Luft",
+    }
+
+    // --- Signal path -----------------------------------------------------
+
+    LowCut => {
+        en: "Low cut",
+        de: "Hochpass",
+    }
+    LowCutPurpose => {
+        en: "Removes rumble and desk bumps below the voice.",
+        de: "Entfernt Rumpeln und Trittschall unterhalb der Stimme.",
+    }
+    NoiseFilter => {
+        en: "Noise filter",
+        de: "Rauschfilter",
+    }
+    NoiseFilterPurpose => {
+        en: "Removes fan, keyboard and room noise. \
+             Works in blocks of 10\u{a0}ms to do so.",
+        de: "Nimmt Lüfter, Tastatur und Raumrauschen heraus. \
+             Arbeitet dafür in Blöcken von 10\u{a0}ms.",
+    }
+    /// The most the noise filter may take out: a limit, not a reading. It
+    /// shares a narrow line with the stage's delay, so it has to be short:
+    /// in the smallest window a word in front of the number ("up to", "bis")
+    /// leaves no room between the two.
+    UpTo { amount: Amount } => {
+        en: "≤\u{a0}{amount}",
+        de: "≤\u{a0}{amount}",
+    }
+    Gate => {
+        en: "Gate",
+        de: "Gate",
+    }
+    GatePurpose => {
+        en: "Turns the microphone down while nobody is speaking.",
+        de: "Dreht das Mikrofon leiser, solange niemand spricht.",
+    }
+    Compressor => {
+        en: "Compressor",
+        de: "Kompressor",
+    }
+    CompressorPurpose => {
+        en: "Evens out loud and quiet passages.",
+        de: "Gleicht laute und leise Stellen einander an.",
+    }
+    /// What the equaliser's stage shows where the others show a reading.
+    Equaliser => {
+        en: "EQ",
+        de: "EQ",
+    }
+    EqualiserPurpose => {
+        en: "Four bands for mud, warmth, presence and air.",
+        de: "Vier Bänder für Mulm, Wärme, Präsenz und Luft.",
+    }
+    DeEsser => {
+        en: "De-esser",
+        de: "De-Esser",
+    }
+    DeEsserPurpose => {
+        en: "Turns the treble down only during harsh S sounds.",
+        de: "Senkt die Höhen nur während scharfer S-Laute ab.",
+    }
+    Limiter => {
+        en: "Limiter",
+        de: "Limiter",
+    }
+    LimiterPurpose => {
+        en: "Catches peaks so that nothing clips. \
+             Looks slightly ahead to do so.",
+        de: "Fängt Spitzen ab, damit nichts übersteuert. \
+             Schaut dafür ein Stück voraus.",
+    }
+    /// What a stage shows while it is switched off.
+    Off => {
+        en: "off",
+        de: "aus",
+    }
+    /// A stage of the chain as a switch, for screen readers. `name` is the
+    /// stage's name.
+    StageSwitch { name: &'a str } => {
+        en: "{name} stage",
+        de: "Stufe {name}",
+    }
+    StageDelays { delay: Amount } => {
+        en: "Delays the signal by {delay}.",
+        de: "Verzögert das Signal um {delay}.",
+    }
+    StageDoesNotDelay => {
+        en: "Does not delay the signal.",
+        de: "Verzögert das Signal nicht.",
+    }
+    ClickSwitchesOff => {
+        en: "Click to switch this stage off.",
+        de: "Ein Klick schaltet die Stufe aus.",
+    }
+    ClickSwitchesOn => {
+        en: "Click to switch this stage on.",
+        de: "Ein Klick schaltet die Stufe ein.",
+    }
+
+    // --- Controls --------------------------------------------------------
+
+    Controls => {
+        en: "Controls",
+        de: "Regler",
+    }
+    /// The view with six controls.
+    Simple => {
+        en: "Simple",
+        de: "Einfach",
+    }
+    /// The view with every parameter.
+    Expert => {
+        en: "Expert",
+        de: "Experte",
+    }
+    /// The group of controls that take things out of the signal.
+    CleanUp => {
+        en: "Clean up",
+        de: "Aufräumen",
+    }
+    /// The group of controls that shape the tone.
+    Colour => {
+        en: "Colour",
+        de: "Klangfarbe",
+    }
+    Noise => {
+        en: "Noise",
+        de: "Rauschen",
+    }
+    NoiseHint => {
+        en: "quieter background",
+        de: "Hintergrund leiser",
+    }
+    Sibilants => {
+        en: "Sibilants",
+        de: "Zischlaute",
+    }
+    SibilantsHint => {
+        en: "tame harsh S sounds",
+        de: "scharfe S-Laute zähmen",
+    }
+    Density => {
+        en: "Density",
+        de: "Dichte",
+    }
+    DensityHint => {
+        en: "more even level",
+        de: "gleichmäßiger Pegel",
+    }
+    WarmthHint => {
+        en: "body in the lows",
+        de: "Fülle in den Tiefen",
+    }
+    PresenceHint => {
+        en: "clarity",
+        de: "Verständlichkeit",
+    }
+    AirHint => {
+        en: "openness in the highs",
+        de: "Offenheit in den Höhen",
+    }
+    /// On a control whose stages are all switched off.
+    ControlOff => {
+        en: "Switched off. Click the stage in the chain above to switch it \
+             back on.",
+        de: "Ausgeschaltet. Ein Klick auf die Stufe in der Kette darüber \
+             schaltet sie wieder ein.",
+    }
+    /// A parameter of the expert view for screen readers: the panel or
+    /// band it belongs to, then its own name.
+    ParameterOf { group: &'a str, name: &'a str } => {
+        en: "{group} {name}",
+        de: "{group} {name}",
+    }
+    InputGain => {
+        en: "Input gain",
+        de: "Vorverstärkung",
+    }
+    /// The gain at the end of the chain.
+    Output => {
+        en: "Output",
+        de: "Ausgang",
+    }
+    Frequency => {
+        en: "Frequency",
+        de: "Frequenz",
+    }
+    /// How much the noise filter may take out.
+    Reduction => {
+        en: "Reduction",
+        de: "Reduktion",
+    }
+    Threshold => {
+        en: "Threshold",
+        de: "Schwelle",
+    }
+    /// How far a gate or the de-esser turns down at the most.
+    Range => {
+        en: "Range",
+        de: "Absenkung",
+    }
+    Ratio => {
+        en: "Ratio",
+        de: "Verhältnis",
+    }
+    Attack => {
+        en: "Attack",
+        de: "Ansprechen",
+    }
+    Hold => {
+        en: "Hold",
+        de: "Halten",
+    }
+    Release => {
+        en: "Release",
+        de: "Abklingen",
+    }
+    Knee => {
+        en: "Knee",
+        de: "Knie",
+    }
+    /// The gain behind the compressor that makes up for what it took.
+    MakeUp => {
+        en: "Make-up",
+        de: "Aufholen",
+    }
+    /// Where the de-esser splits the signal.
+    SplitFrequency => {
+        en: "Crossover",
+        de: "Trennfrequenz",
+    }
+    /// From which share of treble on the de-esser takes a sound for an "s".
+    Detection => {
+        en: "Detection",
+        de: "Erkennung",
+    }
+    /// The level the de-esser turns sibilants down to.
+    TargetLevel => {
+        en: "Target level",
+        de: "Zielpegel",
+    }
+    /// The level the limiter lets nothing above.
+    Ceiling => {
+        en: "Ceiling",
+        de: "Decke",
+    }
+    /// How far a band of the equaliser boosts or cuts.
+    Gain => {
+        en: "Gain",
+        de: "Pegel",
+    }
+    /// How narrow a band of the equaliser is.
+    Quality => {
+        en: "Q",
+        de: "Güte",
+    }
+
+    // --- Calibration -----------------------------------------------------
+
+    CalibrationTitle => {
+        en: "Calibration",
+        de: "Einmessen",
+    }
+    /// `name` is the program's name; `silence` and `speech` are seconds.
+    CalibrationIntro { name: &'a str, silence: u32, speech: u32 } => {
+        en: "{name} first listens to the silent room for \
+             {silence}\u{a0}seconds and then to your voice for \
+             {speech}\u{a0}seconds. From the two it works out the input gain \
+             and the gate threshold – the basis all the controls build on.",
+        de: "{name} hört erst {silence}\u{a0}Sekunden in den stillen Raum \
+             und danach {speech}\u{a0}Sekunden auf deine Stimme. Daraus \
+             ergeben sich Vorverstärkung und Gate-Schwelle – die Grundlage, \
+             auf der alle Regler arbeiten.",
+    }
+    CalibrationTip => {
+        en: "Tip: Before you start, turn up the gain knob on your interface \
+             until the input meter stays in the green while you speak.",
+        de: "Tipp: Dreh vorher den Gain-Regler am Interface so weit auf, \
+             dass die Eingangsanzeige beim Sprechen im grünen Bereich \
+             bleibt.",
+    }
+    Cancel => {
+        en: "Cancel",
+        de: "Abbrechen",
+    }
+    StartMeasuring => {
+        en: "Start measuring",
+        de: "Messung starten",
+    }
+    SilenceTitle => {
+        en: "Quiet for a moment, please …",
+        de: "Bitte kurz still sein …",
+    }
+    SilenceBody => {
+        en: "Measuring the noise of the room.",
+        de: "Gemessen wird das Grundrauschen im Raum.",
+    }
+    SpeechTitle => {
+        en: "Speak now",
+        de: "Jetzt sprechen",
+    }
+    SpeechBody => {
+        en: "Keep talking normally until the bar is full – as loud and as \
+             close as you are in a voice chat.",
+        de: "Sprich ganz normal weiter, bis der Balken voll ist – in der \
+             Lautstärke und dem Abstand, die du auch im Voice-Chat hast.",
+    }
+    ResultTitle => {
+        en: "Measurement complete",
+        de: "Fertig gemessen",
+    }
+    /// The level of speech in the result.
+    Voice => {
+        en: "Voice",
+        de: "Stimme",
+    }
+    /// The level of the silent room in the result.
+    RoomNoise => {
+        en: "Room noise",
+        de: "Raumrauschen",
+    }
+    HintClipping => {
+        en: "The signal is clipping. Turn the gain knob on your interface \
+             down a little and measure again.",
+        de: "Das Signal übersteuert. Dreh den Gain-Regler am Interface \
+             etwas zurück und miss noch einmal.",
+    }
+    HintTooQuiet => {
+        en: "Your voice is very quiet. Turn up the gain knob on your \
+             interface or move closer to the microphone – that sounds \
+             cleaner than boosting it in software.",
+        de: "Die Stimme kommt sehr leise an. Dreh den Gain-Regler am \
+             Interface weiter auf oder geh näher ans Mikrofon – das \
+             klingt sauberer als Verstärkung in der Software.",
+    }
+    HintNoisy => {
+        en: "Your voice is not much louder than the room noise. Moving \
+             closer to the microphone helps more than any filter.",
+        de: "Zwischen Stimme und Raumrauschen liegt wenig Abstand. Näher \
+             ans Mikrofon zu gehen hilft mehr als jeder Filter.",
+    }
+    Discard => {
+        en: "Discard",
+        de: "Verwerfen",
+    }
+    Repeat => {
+        en: "Repeat",
+        de: "Wiederholen",
+    }
+    Apply => {
+        en: "Apply",
+        de: "Übernehmen",
+    }
+    FailedTitle => {
+        en: "That did not work",
+        de: "Das hat nicht geklappt",
+    }
+    NoSpeech => {
+        en: "No voice was heard in the second part. Is the right microphone \
+             selected at the top, and is the gain knob on your interface \
+             turned up?",
+        de: "Im zweiten Teil war keine Stimme zu erkennen. Ist oben das \
+             richtige Mikrofon gewählt, und ist der Gain-Regler am \
+             Interface aufgedreht?",
+    }
+    TooShort => {
+        en: "The recording was too short. Please try again.",
+        de: "Die Aufnahme war zu kurz. Bitte noch einmal versuchen.",
+    }
+    Close => {
+        en: "Close",
+        de: "Schließen",
+    }
+
+    // --- Command line ----------------------------------------------------
+
+    /// The help. `program` is the name of the command. The names of the
+    /// commands and options are what is typed and stay as they are.
+    Usage { program: &'a str } => {
+        en: "\
+Usage: {program} [COMMAND]
+
+Without a command the window opens.
+
+Commands:
+  devices                     List the microphones that can be used
+  headless [--seconds N]      Run without a window and print the meters
+  process IN.wav OUT.wav      Run a recording through the chain
+
+Options:
+  --input ID                  Use this microphone (see `devices`)
+  --config FILE               Use this configuration file
+  -h, --help                  Show this help
+",
+        de: "\
+Aufruf: {program} [BEFEHL]
+
+Ohne Befehl öffnet sich das Fenster.
+
+Befehle:
+  devices                     Die Mikrofone auflisten, die sich nutzen lassen
+  headless [--seconds N]      Ohne Fenster laufen und die Pegel ausgeben
+  process EIN.wav AUS.wav     Eine Aufnahme durch die Kette schicken
+
+Optionen:
+  --input ID                  Dieses Mikrofon nutzen (siehe `devices`)
+  --config DATEI              Diese Konfigurationsdatei nutzen
+  -h, --help                  Diese Hilfe anzeigen
+",
+    }
+    /// How the program reports a failure on the command line: who is
+    /// speaking, then one of the messages here.
+    Complaint { program: &'a str, problem: &'a str } => {
+        en: "{program}: {problem}",
+        de: "{program}: {problem}",
+    }
+    UnknownOption { option: &'a str } => {
+        en: "unknown option {option}",
+        de: "unbekannte Option {option}",
+    }
+    UnknownCommand { command: &'a str } => {
+        en: "unknown command {command}",
+        de: "unbekannter Befehl {command}",
+    }
+    /// `process` was given fewer or more than its two files.
+    ProcessNeedsTwoFiles => {
+        en: "process needs two files: IN.wav and OUT.wav",
+        de: "process braucht zwei Dateien: EIN.wav und AUS.wav",
+    }
+    /// A command that takes nothing more was given something.
+    UnexpectedArgument { argument: &'a str } => {
+        en: "unexpected argument {argument}",
+        de: "unerwartetes Argument {argument}",
+    }
+    NeedsValue { option: &'a str } => {
+        en: "{option} needs a value",
+        de: "{option} braucht einen Wert",
+    }
+    NeedsWholeNumber { option: &'a str } => {
+        en: "{option} needs a whole number",
+        de: "{option} braucht eine ganze Zahl",
+    }
+    /// `detail` is what the window system said.
+    NoWindow { detail: &'a str } => {
+        en: "could not open the window: {detail}",
+        de: "das Fenster ließ sich nicht öffnen: {detail}",
+    }
+    NoMicrophones => {
+        en: "No microphones found.",
+        de: "Keine Mikrofone gefunden.",
+    }
+    /// What `headless` prints first. `microphone` is the name under which
+    /// other programs list the virtual microphone. The English wording
+    /// keeps to plain quotation marks, as all English on the command line
+    /// keeps to ASCII: it is what a terminal gets that says nothing about
+    /// itself (`LANG=C`), and that need not know any other characters.
+    Announcement { microphone: &'a str, delay: Column } => {
+        en: "Running. Select \"{microphone}\" as the microphone in your voice \
+             chat. Processing delay: {delay} ms. Press Ctrl+C to stop.",
+        de: "Läuft. Wähle im Voice-Chat „{microphone}“ als Mikrofon. \
+             Verzögerung durch die Bearbeitung: {delay} ms. Beenden mit \
+             Strg+C.",
+    }
+    WaitingForAudio => {
+        en: "waiting for audio ...",
+        de: "warte auf Ton ...",
+    }
+    /// One line of meters of `headless`: the two levels, how far each
+    /// stage turns down, and how sure the noise filter is to hear a voice.
+    /// The levels are named as under the meters of the window; "Ein" and
+    /// "Aus" would read as on and off.
+    Meters {
+        input: Column,
+        output: Column,
+        gate: Column,
+        compressor: Column,
+        deesser: Column,
+        limiter: Column,
+        voice: Column,
+    } => {
+        en: "in {input} dBFS | out {output} dBFS | gate {gate} | \
+             comp {compressor} | de-ess {deesser} | limit {limiter} | \
+             voice {voice}%",
+        de: "In {input} dBFS | Out {output} dBFS | Gate {gate} | \
+             Komp. {compressor} | De-Esser {deesser} | Limiter {limiter} | \
+             Stimme {voice} %",
+    }
+    /// A recording has a sample rate the chain cannot run at.
+    RateNotSupported { file: &'a str, rate: u32, rates: OrList<'a> } => {
+        en: "{file}: the recording has {rate} Hz, but the chain works at \
+             {rates} Hz",
+        de: "{file}: die Aufnahme hat {rate} Hz, die Kette arbeitet aber \
+             mit {rates} Hz",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::numbers::Unit;
+
+    /// Something to fill a message in with that is found again in it.
+    pub(super) trait Sample {
+        fn sample() -> Self;
+    }
+
+    impl Sample for &str {
+        fn sample() -> Self {
+            "<filled in>"
+        }
+    }
+
+    impl Sample for u32 {
+        fn sample() -> Self {
+            7
+        }
+    }
+
+    impl Sample for Amount {
+        fn sample() -> Self {
+            Amount::new(7.0, 0, Unit::None)
+        }
+    }
+
+    impl Sample for Column {
+        fn sample() -> Self {
+            Column {
+                value: 7.0,
+                width: 1,
+                decimals: 0,
+            }
+        }
+    }
+
+    impl Sample for OrList<'_> {
+        fn sample() -> Self {
+            OrList(&[7])
+        }
+    }
+
+    #[test]
+    fn every_message_says_something_in_every_language() {
+        let messages = one_of_each();
+        assert!(messages.len() > 100);
+        for message in &messages {
+            for language in Language::ALL {
+                let text = message.text(language, false);
+                assert!(!text.trim().is_empty(), "{message:?} in {language:?}");
+                // What it was filled in with is in it, in every language.
+                let filled = format!("{message:?}").contains('{');
+                let shows = text.contains("<filled in>") || text.contains('7');
+                assert_eq!(filled, shows, "{message:?} in {language:?}: {text}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_help_lines_up_in_both_languages() {
+        for language in Language::ALL {
+            let help = Message::Usage { program: "x" }.text(language, false);
+            let explained: Vec<&str> = help.lines().filter(|line| line.starts_with("  ")).collect();
+            assert_eq!(explained.len(), 6);
+            for line in explained {
+                // What a line explains begins in the same column, and the
+                // line fits a terminal.
+                assert!(line.is_char_boundary(30), "{line}");
+                assert_eq!(&line[28..30], "  ", "{line}");
+                assert!(!line[30..].starts_with(' '), "{line}");
+                assert!(line.chars().count() <= 80, "{line}");
+            }
+        }
+    }
+}

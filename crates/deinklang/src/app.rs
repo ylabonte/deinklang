@@ -10,13 +10,14 @@ use deinklang_service::audio::{Audio, System};
 use deinklang_service::core::Core;
 use deinklang_service::link::{Link, Local};
 use deinklang_service::proto::{AudioState, Event, Notice, Request};
+use deinklang_text::{Amount, Language, Message, Preference, Texts};
 use eframe::egui::{self, Align, Align2, Layout, Rect, Sense, Ui, UiBuilder, pos2, vec2};
 
 use crate::config::Config;
 use crate::spectrum::Spectrum;
 use crate::widgets::{self, ButtonKind};
 use crate::wizard::{Phase, Wizard};
-use crate::{panels, theme};
+use crate::{explain, panels, theme};
 
 /// Space around and between the cards.
 pub const GAP: f32 = 14.0;
@@ -30,6 +31,9 @@ const EXPERT_CONTROLS_HEIGHT: f32 = 372.0;
 pub const WINDOW_SIZE: [f32; 2] = [1120.0, 800.0];
 /// The smallest the window can be made.
 pub const MIN_WINDOW_SIZE: [f32; 2] = [1060.0, 740.0];
+
+/// Space between the line next to the name and the controls to its right.
+const TAGLINE_CLEARANCE: f32 = 24.0;
 
 const FRAME_INTERVAL: Duration = Duration::from_millis(33);
 
@@ -134,7 +138,7 @@ impl MeterView {
 pub enum Status {
     Running,
     Connecting,
-    Failed(String),
+    Failed(deinklang_engine::Error),
 }
 
 pub struct App {
@@ -152,7 +156,12 @@ pub struct App {
     pub wizard: Option<Wizard>,
     pub bypass: bool,
     /// A problem worth showing that is not about audio (saving failed).
-    notice: Option<String>,
+    pub notice: Option<Notice>,
+    /// Says everything the window shows, in the language in force.
+    pub texts: Texts,
+    /// The languages the system says its user wants, the most wanted
+    /// first. They decide while the language setting leaves it to them.
+    wanted: Vec<String>,
     /// The audio side of an instance made for looking at the interface.
     #[cfg(test)]
     scripted: Option<deinklang_service::audio::Scripted>,
@@ -160,12 +169,19 @@ pub struct App {
 
 impl App {
     /// A window on a service core of its own, which opens the microphone
-    /// and keeps the configuration at `config_path`.
-    pub fn new(config: Config, config_path: Option<PathBuf>) -> Self {
-        Self::on(System::default(), config, config_path)
+    /// and keeps the configuration at `config_path`. `wanted` are the
+    /// languages the system says its user wants.
+    pub fn new(config: Config, config_path: Option<PathBuf>, wanted: Vec<String>) -> Self {
+        Self::on(System::default(), config, config_path, wanted)
     }
 
-    fn on(audio: impl Audio + 'static, config: Config, config_path: Option<PathBuf>) -> Self {
+    fn on(
+        audio: impl Audio + 'static,
+        config: Config,
+        config_path: Option<PathBuf>,
+        wanted: Vec<String>,
+    ) -> Self {
+        let texts = Texts::new(config.language.resolve(&wanted));
         let core = Core::new(audio, config.clone(), config_path);
         let mut link: Box<dyn Link> = Box::new(Local::new(core));
         link.send(Request::Watch(true));
@@ -182,21 +198,24 @@ impl App {
             wizard: None,
             bypass: false,
             notice: None,
+            texts,
+            wanted,
             #[cfg(test)]
             scripted: None,
         }
     }
 
     /// An instance whose audio side shows the given status and plays back
-    /// what it is told to; it never touches audio or the disk.
+    /// what it is told to; it never touches audio or the disk. Its system
+    /// does not say which language its user wants.
     #[cfg(test)]
     pub fn preview(config: Config, status: Status) -> Self {
         let scripted = deinklang_service::audio::Scripted::new(match status {
             Status::Running => AudioState::Running,
             Status::Connecting => AudioState::Connecting,
-            Status::Failed(message) => AudioState::Failed(message),
+            Status::Failed(error) => AudioState::Failed(error),
         });
-        let mut app = Self::on(scripted.clone(), config, None);
+        let mut app = Self::on(scripted.clone(), config, None, Vec::new());
         app.scripted = Some(scripted);
         app
     }
@@ -206,7 +225,18 @@ impl App {
     #[cfg(test)]
     pub fn preview_with_file(config: Config, path: PathBuf) -> Self {
         let scripted = deinklang_service::audio::Scripted::new(AudioState::Running);
-        let mut app = Self::on(scripted.clone(), config, Some(path));
+        let mut app = Self::on(scripted.clone(), config, Some(path), Vec::new());
+        app.scripted = Some(scripted);
+        app
+    }
+
+    /// Like [`Self::preview`] with audio running, on a system that says
+    /// its user wants the languages `wanted`.
+    #[cfg(test)]
+    pub fn preview_on_system(config: Config, wanted: &[&str]) -> Self {
+        let scripted = deinklang_service::audio::Scripted::new(AudioState::Running);
+        let wanted = wanted.iter().map(|tag| (*tag).to_owned()).collect();
+        let mut app = Self::on(scripted.clone(), config, None, wanted);
         app.scripted = Some(scripted);
         app
     }
@@ -224,7 +254,7 @@ impl App {
         match &self.audio {
             AudioState::Running => Status::Running,
             AudioState::Connecting => Status::Connecting,
-            AudioState::Failed(message) => Status::Failed(message.clone()),
+            AudioState::Failed(error) => Status::Failed(error.clone()),
         }
     }
 
@@ -296,11 +326,7 @@ impl App {
                     self.audio = status.audio;
                     self.bypass = status.bypass;
                 }
-                Event::Notice(notice) => {
-                    self.notice = notice.map(|Notice::NotSaved(reason)| {
-                        format!("Einstellungen konnten nicht gespeichert werden: {reason}")
-                    });
-                }
+                Event::Notice(notice) => self.notice = notice,
                 Event::Inputs(devices) => self.devices = devices,
                 Event::Live(live) => {
                     if let Some(snapshot) = live.meters {
@@ -322,6 +348,12 @@ impl App {
             self.meters.decay(dt);
         }
         self.spectrum.update(dt);
+
+        // The setting may have changed, in this window or in what the
+        // service reported. What is drawn from here on is in the language
+        // it asks for.
+        let language = self.config.language.resolve(&self.wanted);
+        self.texts = self.texts.in_language(language);
     }
 
     /// Draws one frame into `ui`, which is expected to span the window.
@@ -335,9 +367,15 @@ impl App {
         let (top, mut rest) = split_top(content, TOP_BAR_HEIGHT);
         place(ui, top, |ui| self.top_bar(ui));
 
-        let problem = match self.status() {
-            Status::Failed(message) => Some(format!("Kein Ton: {message}")),
-            _ => self.notice.clone(),
+        let texts = self.texts;
+        let problem = match (self.status(), &self.notice) {
+            (Status::Failed(error), _) => Some(texts.say(Message::NoSound {
+                reason: &explain::audio(texts, &error),
+            })),
+            (_, Some(Notice::NotSaved(error))) => Some(texts.say(Message::NotSaved {
+                reason: &explain::configuration(texts, error),
+            })),
+            (_, None) => None,
         };
         if let Some(problem) = problem {
             let (banner, below) = split_top(rest, 40.0);
@@ -376,6 +414,7 @@ impl App {
 
     fn top_bar(&mut self, ui: &mut Ui) {
         let rect = ui.max_rect();
+        let texts = self.texts;
         let painter = ui.painter();
 
         // Mark: a rounded square with a little waveform.
@@ -396,26 +435,23 @@ impl App {
             theme::semibold(18.5),
             theme::TEXT,
         );
-        painter.text(
-            pos2(title.right() + 12.0, rect.center().y + 1.5),
-            Align2::LEFT_CENTER,
-            "Dein Mikrofon, aufbereitet für Voice-Chats",
-            theme::regular(12.5),
-            theme::TEXT_MUTED,
-        );
 
-        ui.scope_builder(
+        let controls = ui.scope_builder(
             UiBuilder::new()
                 .max_rect(rect)
                 .layout(Layout::right_to_left(Align::Center)),
             |ui| {
                 ui.spacing_mut().item_spacing.x = 10.0;
 
-                let text = "Einmessen";
-                let size = vec2(widgets::button_width(ui, text), 32.0);
+                self.language_selector(ui);
+                // The selector has no body, so it wants a little more air.
+                ui.add_space(4.0);
+
+                let text = texts.say(Message::Calibrate);
+                let size = vec2(widgets::button_width(ui, &text), 32.0);
                 let (button, _) = ui.allocate_exact_size(size, Sense::hover());
-                if widgets::button(ui, button, text, ButtonKind::Secondary)
-                    .on_hover_text("Misst Raum und Stimme und stellt die Pegel darauf ein.")
+                if widgets::button(ui, button, &text, ButtonKind::Secondary)
+                    .on_hover_text(texts.say(Message::CalibrateHint))
                     .clicked()
                 {
                     self.close_calibration();
@@ -426,17 +462,69 @@ impl App {
                 self.status_display(ui);
             },
         );
+
+        // The line that says what the program is for is the first thing
+        // to go when the bar gets full: in a narrow window, with a long
+        // status, in a language with longer words.
+        let tagline = ui.painter().layout_no_wrap(
+            texts.say(Message::Tagline),
+            theme::regular(12.5),
+            theme::TEXT_MUTED,
+        );
+        let left = title.right() + 12.0;
+        if left + tagline.size().x + TAGLINE_CLEARANCE <= controls.response.rect.left() {
+            ui.painter().galley(
+                pos2(left, rect.center().y + 1.5 - tagline.size().y / 2.0),
+                tagline,
+                theme::TEXT_MUTED,
+            );
+        }
+    }
+
+    /// The language: a quiet two letters at the end of the bar, with the
+    /// choices behind them. It is set once, if ever.
+    fn language_selector(&mut self, ui: &mut Ui) {
+        let texts = self.texts;
+        let button = widgets::quiet_button(
+            ui,
+            &texts.say(Message::LanguageCode),
+            &texts.say(Message::LanguageSetting),
+        );
+        // What the system chooses, so that its entry says what it stands
+        // for while another language is set.
+        let system = texts.say(name_of(Preference::System.resolve(&self.wanted)));
+        let mut choice = self.config.language;
+        egui::Popup::menu(&button)
+            .align(egui::RectAlign::BOTTOM_END)
+            .gap(4.0)
+            // A list like that of the microphones next to it, with the
+            // theme's room around each entry, not the tight rows of a menu.
+            .style(egui::style::StyleModifier::default())
+            .show(|ui| {
+                for preference in Preference::all() {
+                    let name = match preference.language() {
+                        None => texts.say(Message::SystemLanguage { language: &system }),
+                        Some(language) => texts.say(name_of(language)),
+                    };
+                    ui.selectable_value(&mut choice, preference, name);
+                }
+            });
+        self.config.language = choice;
     }
 
     fn input_selector(&mut self, ui: &mut Ui) {
-        const DEFAULT: &str = "Systemstandard";
+        let texts = self.texts;
+        let default = texts.say(Message::SystemDefault);
         let current = match &self.config.input {
-            None => DEFAULT.to_owned(),
+            None => default.clone(),
             Some(id) => self
                 .devices
                 .iter()
                 .find(|device| &device.id == id)
-                .map_or_else(|| format!("{id} (nicht verbunden)"), |d| d.name.clone()),
+                .map_or_else(
+                    || texts.say(Message::NotConnected { id }),
+                    |d| d.name.clone(),
+                ),
         };
         let mut choice = self.config.input.clone();
         let combo = egui::ComboBox::from_id_salt("input")
@@ -444,13 +532,15 @@ impl App {
             .truncate()
             .selected_text(current)
             .show_ui(ui, |ui| {
-                ui.selectable_value(&mut choice, None, DEFAULT);
+                ui.selectable_value(&mut choice, None, default);
                 for device in &self.devices {
                     ui.selectable_value(&mut choice, Some(device.id.clone()), &device.name);
                 }
             });
         let opened = combo.response.clicked();
-        combo.response.accessible_name("Mikrofon");
+        combo
+            .response
+            .accessible_name(texts.say(Message::Microphone));
         if opened {
             // Opening the list: see what is plugged in right now.
             self.refresh_devices();
@@ -459,17 +549,20 @@ impl App {
     }
 
     fn status_display(&self, ui: &mut Ui) {
+        let texts = self.texts;
         let (color, text) = match self.status() {
             Status::Running => (
                 theme::GOOD,
-                format!("Aktiv · {}", widgets::milliseconds(self.latency_ms())),
+                Message::StatusActive {
+                    delay: Amount::delay(self.latency_ms()),
+                },
             ),
-            Status::Connecting => (theme::WARN, "Verbinde …".to_owned()),
-            Status::Failed(_) => (theme::BAD, "Fehler".to_owned()),
+            Status::Connecting => (theme::WARN, Message::StatusConnecting),
+            Status::Failed(_) => (theme::BAD, Message::StatusFailed),
         };
-        let galley = ui
-            .painter()
-            .layout_no_wrap(text, theme::medium(12.5), theme::TEXT_DIM);
+        let galley =
+            ui.painter()
+                .layout_no_wrap(texts.say(text), theme::medium(12.5), theme::TEXT_DIM);
         let (rect, response) =
             ui.allocate_exact_size(vec2(galley.size().x + 18.0, 30.0), Sense::hover());
         ui.painter()
@@ -480,12 +573,9 @@ impl App {
             theme::TEXT_DIM,
         );
         if matches!(self.status(), Status::Running) {
-            response.on_hover_text(format!(
-                "Wähle im Voice-Chat „{VIRTUAL_MIC_NAME}“ als Mikrofon.\n\
-                 Die Zahl ist die Verzögerung durch die Bearbeitung; sie hängt \
-                 davon ab, welche Stufen der Kette eingeschaltet sind. Dazu \
-                 kommt ein Block des Audiosystems, typisch 5 ms."
-            ));
+            response.on_hover_text(texts.say(Message::StatusHint {
+                microphone: VIRTUAL_MIC_NAME,
+            }));
         }
     }
 
@@ -508,24 +598,45 @@ impl App {
         } else {
             rect.right() - 14.0
         };
-        let galley = ui.painter().layout(
+        // One line. A reason can be longer than the window is wide (the
+        // name of a file, what a system said): then the line ends in an
+        // ellipsis, and the pointer resting on it shows all of it.
+        let left = rect.left() + 14.0;
+        let mut line = egui::text::LayoutJob::simple_singleline(
             message.to_owned(),
             theme::regular(12.5),
             theme::TEXT,
-            f32::INFINITY,
         );
-        let clip = Rect::from_min_max(rect.min, pos2(text_right, rect.bottom()));
-        ui.painter().with_clip_rect(clip).galley(
-            pos2(rect.left() + 14.0, rect.center().y - galley.size().y / 2.0),
+        line.wrap = egui::text::TextWrapping::truncate_at_width(text_right - left);
+        let galley = ui.painter().layout_job(line);
+        let shortened = galley.elided;
+        ui.painter().galley(
+            pos2(left, rect.center().y - galley.size().y / 2.0),
             galley,
             theme::TEXT,
         );
+        // Where the message stands; a click anywhere on the banner puts
+        // away one that has no button.
+        let (area, sense) = if retry {
+            let beside_the_button = pos2(text_right, rect.bottom());
+            (
+                Rect::from_min_max(rect.min, beside_the_button),
+                Sense::hover(),
+            )
+        } else {
+            (rect, Sense::click())
+        };
+        let mut response = ui.allocate_rect(area, sense);
+        if shortened {
+            response = response.on_hover_text(message);
+        }
         if retry {
-            if widgets::button(ui, button, "Neu verbinden", ButtonKind::Secondary).clicked() {
+            let text = self.texts.say(Message::Reconnect);
+            if widgets::button(ui, button, &text, ButtonKind::Secondary).clicked() {
                 self.refresh_devices();
                 self.link.send(Request::RestartAudio);
             }
-        } else if ui.allocate_rect(rect, Sense::click()).clicked() {
+        } else if response.clicked() {
             self.notice = None;
         }
     }
@@ -543,6 +654,15 @@ impl eframe::App for App {
     }
 }
 
+/// What a language is called in the list of languages: each in its own
+/// words, whoever reads.
+const fn name_of(language: Language) -> Message<'static> {
+    match language {
+        Language::En => Message::English,
+        Language::De => Message::German,
+    }
+}
+
 /// Cuts a strip of the given height off the top, with a gap below it.
 fn split_top(rect: Rect, height: f32) -> (Rect, Rect) {
     let top = Rect::from_min_max(rect.min, pos2(rect.right(), rect.top() + height));
@@ -555,13 +675,26 @@ pub fn place<R>(ui: &mut Ui, rect: Rect, add: impl FnOnce(&mut Ui) -> R) -> R {
     ui.scope_builder(UiBuilder::new().max_rect(rect), add).inner
 }
 
-pub fn run(config: Config, config_path: Option<PathBuf>) -> Result<(), String> {
+/// What the window system is told about the window. Its title is the
+/// program's name, which is the same in every language.
+fn viewport() -> egui::ViewportBuilder {
+    egui::ViewportBuilder::default()
+        .with_title(NAME)
+        .with_app_id(ID)
+        .with_inner_size(WINDOW_SIZE)
+        .with_min_inner_size(MIN_WINDOW_SIZE)
+}
+
+/// Opens the window and returns when it has been closed, or with what the
+/// window system said if it could not be opened. `wanted` are the
+/// languages the system says its user wants.
+pub fn run(
+    config: Config,
+    config_path: Option<PathBuf>,
+    wanted: Vec<String>,
+) -> Result<(), String> {
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title(NAME)
-            .with_app_id(ID)
-            .with_inner_size(WINDOW_SIZE)
-            .with_min_inner_size(MIN_WINDOW_SIZE),
+        viewport: viewport(),
         ..Default::default()
     };
     eframe::run_native(
@@ -569,7 +702,7 @@ pub fn run(config: Config, config_path: Option<PathBuf>) -> Result<(), String> {
         options,
         Box::new(move |context| {
             theme::install(&context.egui_ctx);
-            Ok(Box::new(App::new(config, config_path)))
+            Ok(Box::new(App::new(config, config_path, wanted)))
         }),
     )
     .map_err(|e| e.to_string())
@@ -578,6 +711,17 @@ pub fn run(config: Config, config_path: Option<PathBuf>) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_window_is_called_by_the_name_of_the_program_and_nothing_else() {
+        // The title is the one text the window system shows and no test of
+        // the interface sees. A sentence there would need the tables.
+        let viewport = viewport();
+        assert_eq!(viewport.title.as_deref(), Some(NAME));
+        assert_eq!(viewport.app_id.as_deref(), Some(ID));
+        assert_eq!(viewport.inner_size, Some(WINDOW_SIZE.into()));
+        assert_eq!(viewport.min_inner_size, Some(MIN_WINDOW_SIZE.into()));
+    }
 
     #[test]
     fn meter_rises_at_once_and_falls_slowly() {
