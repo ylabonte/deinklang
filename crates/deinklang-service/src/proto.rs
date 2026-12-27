@@ -88,8 +88,26 @@ pub struct ServiceInfo {
     pub config_file: Option<String>,
     /// Whether nobody has changed anything since it started: what it has
     /// is what was in its file. A window that comes back to such a
-    /// service knows more than the service does.
+    /// service knows more than the service does, if the file is the one
+    /// its own settings are from ([`Self::keeps`]): then the service is
+    /// the successor of the one the window was on, and was not there
+    /// for what that one was told last.
     pub untouched: bool,
+}
+
+impl ServiceInfo {
+    /// Whether it keeps its configuration in `file`; nowhere, if that is
+    /// none. A name that is no text has lost in being made text what told
+    /// it from other names: a file of such a name is taken for no file's
+    /// equal, not even its own.
+    pub fn keeps(&self, file: Option<&str>) -> bool {
+        self.config_file.as_deref() == file && file.is_none_or(told_apart)
+    }
+}
+
+/// Whether the name of a file, as text, still tells it from every other.
+pub fn told_apart(file: &str) -> bool {
+    !file.contains(char::REPLACEMENT_CHARACTER)
 }
 
 /// Everything somebody who has just arrived needs to know.
@@ -183,6 +201,28 @@ impl Live {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_service_keeps_the_file_it_names_and_no_other() {
+        let service = |file: Option<&str>| ServiceInfo {
+            process: 1,
+            program: "0.1.0".into(),
+            lifetime: Lifetime::Stays,
+            windows: 0,
+            config_file: file.map(str::to_owned),
+            untouched: true,
+        };
+        let podcast = service(Some("/home/anna/podcast.toml"));
+        assert!(podcast.keeps(Some("/home/anna/podcast.toml")));
+        assert!(!podcast.keeps(Some("/home/anna/.config/deinklang/config.toml")));
+        assert!(!podcast.keeps(None));
+        // One that keeps it nowhere.
+        assert!(service(None).keeps(None));
+        assert!(!service(None).keeps(Some("/home/anna/podcast.toml")));
+        // Two names that are no text can read the same as text.
+        let unreadable = "/home/anna/\u{fffd}.toml";
+        assert!(!service(Some(unreadable)).keeps(Some(unreadable)));
+    }
 
     #[test]
     fn two_moments_of_the_displays_read_as_one() {

@@ -149,6 +149,12 @@ pub struct Script {
 pub struct Scripted(Arc<Mutex<Script>>);
 
 impl Scripted {
+    /// How many copies share the script. A test that holds one tells
+    /// from this whether whoever it gave another has let go of it.
+    pub fn shared_by(&self) -> usize {
+        Arc::strong_count(&self.0)
+    }
+
     pub fn new(state: AudioState) -> Self {
         Self(Arc::new(Mutex::new(Script {
             state,

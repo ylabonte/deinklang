@@ -8,7 +8,7 @@
 //! given the directory.
 
 use std::fs::{DirBuilder, File, OpenOptions, Permissions};
-use std::io::ErrorKind;
+use std::io::{ErrorKind, Write};
 use std::net::Shutdown;
 use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -18,14 +18,14 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+use rustix::event::{PollFd, PollFlags};
 use rustix::fs::OFlags;
 use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
 
 use super::{
-    Closed, Dial, Dialer, Fault, Halves, Host, Launched, Launcher, Listener, NoPlace, Stream,
+    Closed, Dial, Dialer, Fault, Halves, Host, Launched, Launcher, Listener, NoPlace, Order, Stream,
 };
 use crate::paths;
-use crate::proto::Lifetime;
 
 const LOCK: &str = "service.lock";
 const SOCKET: &str = "service.sock";
@@ -68,6 +68,8 @@ pub struct Linux {
     user: u32,
     peers: u32,
     stall: Duration,
+    /// How long a claim waits for a service that is just ending.
+    patience: Duration,
 }
 
 impl Linux {
@@ -86,6 +88,7 @@ impl Linux {
             user,
             peers: user,
             stall: STALL,
+            patience: CLAIM_PATIENCE,
         }
     }
 
@@ -140,7 +143,6 @@ impl Linux {
     }
 }
 
-/// Whether two files are the same one.
 /// Lets an error of the kind `expected` pass for success: what was to be
 /// done had been done already, or needed no doing.
 fn unless(expected: ErrorKind) -> impl Fn(std::io::Error) -> std::io::Result<()> {
@@ -153,8 +155,26 @@ fn unless(expected: ErrorKind) -> impl Fn(std::io::Error) -> std::io::Result<()>
     }
 }
 
+/// Whether two files are the same one.
 fn same_file(one: &std::fs::Metadata, other: &std::fs::Metadata) -> bool {
     (one.dev(), one.ino()) == (other.dev(), other.ino())
+}
+
+/// Takes the lock on `file`, which was opened at `path`. Whether this
+/// process is the holder now: not if somebody else is, and not if the
+/// file is no longer the one at `path`. The lock is on what was opened;
+/// if that was removed meanwhile, it is not what the next one will open,
+/// and the lock is worth nothing.
+fn take(file: &File, path: &Path) -> std::io::Result<bool> {
+    match file.try_lock() {
+        Ok(()) => {
+            let opened = file.metadata()?;
+            let there = std::fs::symlink_metadata(path);
+            Ok(there.is_ok_and(|there| same_file(&there, &opened)))
+        }
+        Err(std::fs::TryLockError::WouldBlock) => Ok(false),
+        Err(std::fs::TryLockError::Error(error)) => Err(error),
+    }
 }
 
 /// The lock that makes a process the one service of its user. The kernel
@@ -194,7 +214,14 @@ impl Stream for SocketStream {
 }
 
 pub struct SocketListener {
+    /// Asked without waiting: the waiting is done in `accept`, for a
+    /// client and for the closer at once.
     listener: UnixListener,
+    /// The two ends of a line from the closer to whoever accepts. What
+    /// wakes an `accept` must not depend on the socket's place in the
+    /// file system: that may be gone by then, or lead to another service.
+    wake: Arc<UnixStream>,
+    woken: UnixStream,
     path: PathBuf,
     /// The socket file as it was made, to remove that one and no other.
     made: std::fs::Metadata,
@@ -208,13 +235,25 @@ impl Listener for SocketListener {
 
     fn accept(&self) -> Result<SocketStream, Closed> {
         loop {
-            let accepted = self.listener.accept();
+            // Until a client knocks or the closer has written its byte.
+            let mut waiting = [
+                PollFd::new(&self.listener, PollFlags::IN),
+                PollFd::new(&self.woken, PollFlags::IN),
+            ];
+            let ready = rustix::event::poll(&mut waiting, None);
             if self.closed.load(Ordering::SeqCst) {
                 return Err(Closed);
             }
+            let accepted = ready
+                .map_err(std::io::Error::from)
+                .and_then(|_| self.listener.accept());
             match accepted {
                 // Somebody else's process is let go of without a word.
-                Ok((stream, _)) if peer_is(&stream, self.peers) => {
+                // Where a connection takes after its listener, it does
+                // not in this: its reads and writes wait.
+                Ok((stream, _))
+                    if peer_is(&stream, self.peers) && stream.set_nonblocking(false).is_ok() =>
+                {
                     let stall = self.stall;
                     return Ok(SocketStream { stream, stall });
                 }
@@ -226,11 +265,12 @@ impl Listener for SocketListener {
     }
 
     fn closer(&self) -> Box<dyn Fn() + Send + Sync> {
-        let (closed, path) = (self.closed.clone(), self.path.clone());
+        let (closed, wake) = (self.closed.clone(), self.wake.clone());
         Box::new(move || {
             closed.store(true, Ordering::SeqCst);
-            // Wakes an `accept` that is waiting.
-            let _ = UnixStream::connect(&path);
+            // Wakes an `accept` that is waiting. It never waits itself:
+            // if the byte does not fit, enough of them are there already.
+            let _ = (&*wake).write(&[0]);
         })
     }
 }
@@ -293,7 +333,7 @@ impl Host for Linux {
     fn claim(&self) -> Result<Lock, Fault> {
         self.private_directory()?;
         let path = self.lock_file();
-        let give_up = Instant::now() + CLAIM_PATIENCE;
+        let give_up = Instant::now() + self.patience;
         loop {
             let mut options = OpenOptions::new();
             let options = options.read(true).write(true).create(true).mode(0o600);
@@ -305,17 +345,8 @@ impl Host for Linux {
             }
             let kept = Permissions::from_mode(KEPT_AND_PRIVATE);
             at(&path, file.set_permissions(kept))?;
-            // The lock is on what was opened. If the file was removed
-            // meanwhile, that is not what the next one will open, and the
-            // lock is worth nothing.
-            let still_there = || {
-                let there = std::fs::symlink_metadata(&path);
-                there.is_ok_and(|there| same_file(&there, &found))
-            };
-            match file.try_lock() {
-                Ok(()) if still_there() => return Ok(Lock { _file: file }),
-                Ok(()) | Err(std::fs::TryLockError::WouldBlock) => {}
-                Err(std::fs::TryLockError::Error(error)) => return Err(system(&path, &error)),
+            if at(&path, take(&file, &path))? {
+                return Ok(Lock { _file: file });
             }
             if Instant::now() >= give_up {
                 return Err(Fault::Taken);
@@ -335,6 +366,9 @@ impl Host for Linux {
         let removed = std::fs::remove_file(&path);
         at(&path, removed.or_else(unless(ErrorKind::NotFound)))?;
         let listener = at(&path, UnixListener::bind(&path))?;
+        at(&path, listener.set_nonblocking(true))?;
+        let (wake, woken) = at(&path, UnixStream::pair())?;
+        at(&path, wake.set_nonblocking(true))?;
         let kept = Permissions::from_mode(KEPT_AND_PRIVATE);
         at(&path, std::fs::set_permissions(&path, kept))?;
         let made = at(&path, std::fs::symlink_metadata(&path))?;
@@ -343,6 +377,8 @@ impl Host for Linux {
         }
         Ok(SocketListener {
             listener,
+            wake: Arc::new(wake),
+            woken,
             path,
             made,
             closed: Arc::new(AtomicBool::new(false)),
@@ -408,13 +444,12 @@ fn startable(program: Option<PathBuf>) -> PathBuf {
 
 /// Starts services as programs.
 pub struct ProgramLauncher {
-    command: Box<dyn Fn(Lifetime) -> Command + Send>,
+    command: Box<dyn Fn(&Order) -> Command + Send>,
 }
 
 impl ProgramLauncher {
-    /// A launcher that runs what `command` makes for the lifetime that is
-    /// asked for.
-    pub fn new(command: impl Fn(Lifetime) -> Command + Send + 'static) -> Self {
+    /// A launcher that runs what `command` makes of an order.
+    pub fn new(command: impl Fn(&Order) -> Command + Send + 'static) -> Self {
         Self {
             command: Box::new(command),
         }
@@ -432,8 +467,8 @@ impl Launched for Program {
 }
 
 impl Launcher for ProgramLauncher {
-    fn launch(&self, lifetime: Lifetime) -> Result<Box<dyn Launched>, String> {
-        let mut command = (self.command)(lifetime);
+    fn launch(&self, order: &Order) -> Result<Box<dyn Launched>, String> {
+        let mut command = (self.command)(order);
         // What it has to say goes where the window's own words go.
         command.stdin(Stdio::null()).stdout(Stdio::null());
         let words = |error: std::io::Error| error.to_string();
@@ -460,6 +495,7 @@ mod tests {
     use std::sync::atomic::AtomicUsize;
 
     use super::*;
+    use crate::proto::Lifetime;
 
     /// A runtime directory of a test's own, removed at the end. Under the
     /// system's temporary directory and with a short name: the path of a
@@ -501,6 +537,15 @@ mod tests {
 
     fn not_private(path: PathBuf) -> Fault {
         Fault::NoPlace(NoPlace::NotPrivate(path))
+    }
+
+    /// What a thread came to. If it does not end, that fails the test
+    /// instead of holding it up for ever.
+    #[track_caller]
+    fn ended<T>(thread: std::thread::JoinHandle<T>) -> T {
+        let done = || thread.is_finished().then_some(());
+        crate::server::testing::eventually("the thread to end", done);
+        thread.join().unwrap()
     }
 
     /// Both ends of a connection to `listener`.
@@ -644,12 +689,20 @@ mod tests {
         // Not without waiting a moment for a service that is just ending.
         assert!(started.elapsed() >= CLAIM_PATIENCE);
 
-        // One that ends meanwhile makes room.
+        // One that ends meanwhile makes room. The one that waits for it
+        // here waits for as long as it takes: how soon "meanwhile" comes
+        // is up to the machine, and so is whether it is waiting already
+        // or about to.
+        let (trying, tried) = std::sync::mpsc::channel();
         let waiting = std::thread::spawn({
-            let host = place.host();
-            move || host.claim().is_ok()
+            let mut host = place.host();
+            host.patience = Duration::from_secs(600);
+            move || {
+                trying.send(()).unwrap();
+                host.claim().is_ok()
+            }
         });
-        std::thread::sleep(Duration::from_millis(100));
+        tried.recv().unwrap();
         drop(claim);
         assert!(waiting.join().unwrap());
         // And then the claim is there for the taking.
@@ -657,12 +710,43 @@ mod tests {
     }
 
     #[test]
+    fn a_lock_on_a_file_that_is_no_longer_in_its_place_is_not_taken() {
+        let place = Place::new();
+        let host = place.host();
+        host.private_directory().unwrap();
+        let path = host.lock_file();
+        let holder = File::create(&path).unwrap();
+        assert_eq!(take(&holder, &path).ok(), Some(true));
+        // Held: nobody else gets it, through whichever opening.
+        let again = File::open(&path).unwrap();
+        assert_eq!(take(&again, &path).ok(), Some(false));
+        drop((holder, again));
+
+        // Somebody tidies the runtime directory between the opening and
+        // the locking: nobody holds a lock on what was opened, but the
+        // next one would open another file, and both would hold "the"
+        // lock.
+        let opened = File::open(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(take(&opened, &path).ok(), Some(false));
+        let replaced = File::create(&path).unwrap();
+        assert_eq!(take(&opened, &path).ok(), Some(false));
+        assert_eq!(take(&replaced, &path).ok(), Some(true));
+    }
+
+    #[test]
     fn what_a_service_that_crashed_left_behind_is_cleared_away() {
         let place = Place::new();
         let host = place.host();
-        // A socket nobody listens on.
+        // A socket nobody listens on. Never listened on in this process
+        // either: a test next to this one may be starting a program, and
+        // what that takes along for a moment would answer.
         host.private_directory().unwrap();
-        drop(UnixListener::bind(host.socket_file()).unwrap());
+        let family = rustix::net::AddressFamily::UNIX;
+        let socket = rustix::net::socket(family, rustix::net::SocketType::STREAM, None).unwrap();
+        let address = rustix::net::SocketAddrUnix::new(host.socket_file()).unwrap();
+        rustix::net::bind(&socket, &address).unwrap();
+        drop(socket);
         assert!(host.socket_file().exists());
         assert_eq!(host.dialer().unwrap().dial().err(), Some(Dial::Nobody));
 
@@ -791,9 +875,97 @@ mod tests {
         let close = listener.closer();
         let accepting = std::thread::spawn(move || listener.accept().err());
         close();
-        assert_eq!(accepting.join().unwrap(), Some(Closed));
+        assert_eq!(ended(accepting), Some(Closed));
         // The listener went with the thread, and the socket with it.
         assert!(!host.socket_file().exists());
+    }
+
+    #[test]
+    fn closing_the_listener_needs_no_way_to_the_socket() {
+        // The socket file is gone: somebody has tidied the directory.
+        let place = Place::new();
+        let host = place.host();
+        let claim = host.claim().unwrap();
+        let listener = host.listen(&claim).unwrap();
+        let close = listener.closer();
+        let accepting = std::thread::spawn(move || listener.accept().err());
+        std::fs::remove_file(host.socket_file()).unwrap();
+        close();
+        assert_eq!(ended(accepting), Some(Closed));
+
+        // The whole directory is gone, as after the end of a session
+        // that the service outlived, and another service has taken the
+        // place. Closing the first is none of the second's business.
+        let place = Place::new();
+        let host = place.host();
+        let claim = host.claim().unwrap();
+        let listener = host.listen(&claim).unwrap();
+        let close = listener.closer();
+        let accepting = std::thread::spawn(move || listener.accept().err());
+        std::fs::remove_dir_all(place.ours()).unwrap();
+        let second = place.host();
+        let second_claim = second.claim().unwrap();
+        let second_listener = second.listen(&second_claim).unwrap();
+        close();
+        assert_eq!(ended(accepting), Some(Closed));
+        // The second was not asked for anything, and still listens: the
+        // one that comes now is the first it hears of.
+        assert!(second.socket_file().exists());
+        let (mut client, mut service) = connected(&second, &second_listener);
+        client.writer.write_all(b"hello\n").unwrap();
+        let mut heard = [0; 6];
+        service.reader.read_exact(&mut heard).unwrap();
+        assert_eq!(&heard, b"hello\n");
+        // More than once is no more than once.
+        close();
+        close();
+    }
+
+    #[test]
+    fn a_service_whose_socket_file_is_gone_still_ends_when_it_is_told_or_asked_to() {
+        use crate::audio::Scripted;
+        use crate::config::Config;
+        use crate::core::Core;
+        use crate::hub::Hub;
+        use crate::proto::{AudioState, Request, Role};
+        use crate::server::testing::{Raw, eventually};
+        use crate::server::{Ended, Limits, Stop, serve};
+        use crate::wire::{Closing, FromService};
+
+        for asked in [false, true] {
+            let place = Place::new();
+            let host = place.host();
+            let claim = host.claim().unwrap();
+            let listener = host.listen(&claim).unwrap();
+            let stop = Stop::new();
+            let service = std::thread::spawn({
+                let stop = stop.clone();
+                move || {
+                    let audio = Scripted::new(AudioState::Running);
+                    let core = Core::new(audio, Config::default(), None);
+                    let hub = Hub::new(core, "Microphone".into(), None, Lifetime::Stays);
+                    serve(hub, listener, claim, &stop, Limits::default(), &mut |_| {})
+                }
+            });
+            // A window that has been there since before.
+            let mut window = Raw::on(host.dialer().unwrap().dial().unwrap());
+            window.hello(Role::Window);
+            assert!(matches!(window.hear(), FromService::Event(_)));
+            std::fs::remove_file(host.socket_file()).unwrap();
+
+            let (closing, ended) = if asked {
+                window.ask(Request::Quit);
+                (Closing::Asked, Ended::Asked)
+            } else {
+                stop.ask();
+                (Closing::Signal, Ended::Signal)
+            };
+            assert_eq!(window.rest(), [FromService::Closing(closing)]);
+            eventually("the service to end", || service.is_finished().then_some(()));
+            assert_eq!(service.join().unwrap().unwrap(), ended);
+            // The claim is free for the next one.
+            let _next = host.claim().unwrap();
+        }
     }
 
     #[test]
@@ -812,7 +984,7 @@ mod tests {
         let mut refused = host.dialer().unwrap().dial().unwrap().split().unwrap();
         assert_eq!(refused.reader.read(&mut [0; 8]).unwrap_or(0), 0);
         close();
-        assert_eq!(accepting.join().unwrap(), Some(Closed));
+        assert_eq!(ended(accepting), Some(Closed));
 
         // A client that finds somebody else listening does not talk.
         let listener = host.listen(&claim).unwrap();
@@ -866,18 +1038,22 @@ mod tests {
 
     #[test]
     fn a_program_that_is_started_is_waited_for() {
-        let launcher = ProgramLauncher::new(|lifetime| {
+        let launcher = ProgramLauncher::new(|order| {
             let mut command = Command::new("sh");
-            let code = match lifetime {
+            let code = match order.lifetime {
                 Lifetime::Stays => "exit 0",
-                Lifetime::WithWindows => "read -r _",
+                Lifetime::WithWindows => "read -r _ && test \"$1\" = podcast.toml",
             };
-            command.args(["-c", code]);
+            command.args(["-c", code, "sh"]).args(&order.config_file);
             command
         });
         // Its input is nothing, so both end at once.
         for lifetime in [Lifetime::Stays, Lifetime::WithWindows] {
-            let mut launched = launcher.launch(lifetime).unwrap();
+            let order = Order {
+                lifetime,
+                config_file: Some("podcast.toml".into()),
+            };
+            let mut launched = launcher.launch(&order).unwrap();
             let started = Instant::now();
             while !launched.ended() {
                 assert!(started.elapsed() < Duration::from_secs(30));
@@ -885,7 +1061,8 @@ mod tests {
             }
         }
         let nothing = ProgramLauncher::new(|_| Command::new("/nonexistent/program"));
-        let said = nothing.launch(Lifetime::Stays).err().unwrap();
+        let order = Order::lasting(Lifetime::Stays);
+        let said = nothing.launch(&order).err().unwrap();
         assert!(!said.is_empty());
     }
 

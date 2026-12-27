@@ -9,7 +9,7 @@ use std::process::Command;
 use deinklang_engine::Names;
 use deinklang_engine::identity::ID;
 use deinklang_service::audio::Audio;
-use deinklang_service::client::{Notify, Patience, Remote};
+use deinklang_service::client::{Notify, Order, Patience, Remote};
 use deinklang_service::config::Config;
 use deinklang_service::core::Core;
 use deinklang_service::host::{Dialer, Fault, Launcher};
@@ -47,11 +47,21 @@ pub fn service_command(program: &Path, lifetime: Lifetime, config: Option<&Path>
 /// What starts the program that `program` names as a service, each time
 /// one is needed. It is asked for the name each time, because the file
 /// can have been replaced meanwhile.
+///
+/// `told` is the configuration file the user told the window to use:
+/// then the service keeps that one, under the name the window knows it
+/// by. Otherwise it keeps the one that is ordered each time, which is
+/// the file of the service before it, or no file in particular: then
+/// the service chooses.
 pub fn starting(
     program: fn() -> PathBuf,
-    config: Option<PathBuf>,
-) -> impl Fn(Lifetime) -> Command + Send + 'static {
-    move |lifetime| service_command(&program(), lifetime, config.as_deref())
+    told: Option<PathBuf>,
+) -> impl Fn(&Order) -> Command + Send + 'static {
+    move |order| {
+        let ordered = order.config_file.as_deref().map(Path::new);
+        let config = told.as_deref().or(ordered);
+        service_command(&program(), order.lifetime, config)
+    }
 }
 
 /// A line to a service of the window's own, on the audio side that
@@ -159,8 +169,11 @@ mod tests {
 
     /// A launcher that stands for a program that is not there.
     fn missing() -> Box<dyn Launcher> {
-        Box::new(memory::launcher(|lifetime| {
-            assert_eq!(lifetime, Lifetime::WithWindows);
+        Box::new(memory::launcher(|order| {
+            // A window's own, on the file the window was told, if any.
+            assert_eq!(order.lifetime, Lifetime::WithWindows);
+            let told = Some("/somewhere/config.toml");
+            assert!(order.config_file.is_none() || order.config_file.as_deref() == told);
             Err("no such program".into())
         }))
     }
@@ -197,12 +210,28 @@ mod tests {
         );
 
         // What a window starts it with: the program as it is called at
-        // that moment, and the file the window was told to use.
+        // that moment, and the file the window was told to use, whatever
+        // file the service before it kept.
         let start = starting(|| "/bin/dk".into(), Some("/my/config.toml".into()));
-        let command = start(Lifetime::Stays);
-        assert_eq!(command.get_program(), "/bin/dk");
+        let ordered = |lifetime, file: Option<&str>| Order {
+            lifetime,
+            config_file: file.map(str::to_owned),
+        };
+        for file in [None, Some("/their/podcast.toml")] {
+            let command = start(&ordered(Lifetime::Stays, file));
+            assert_eq!(command.get_program(), "/bin/dk");
+            let arguments: Vec<_> = command.get_args().collect();
+            assert_eq!(arguments, ["service", "--config", "/my/config.toml"]);
+        }
+        // A window that was told none: the file of the service before,
+        // and the service's own choice if there was none.
+        let start = starting(|| "/bin/dk".into(), None);
+        let command = start(&ordered(Lifetime::Stays, Some("/their/podcast.toml")));
         let arguments: Vec<_> = command.get_args().collect();
-        assert_eq!(arguments, ["service", "--config", "/my/config.toml"]);
+        assert_eq!(arguments, ["service", "--config", "/their/podcast.toml"]);
+        let command = start(&ordered(Lifetime::WithWindows, None));
+        let arguments: Vec<_> = command.get_args().collect();
+        assert_eq!(arguments, ["service", "--for-window"]);
     }
 
     #[test]

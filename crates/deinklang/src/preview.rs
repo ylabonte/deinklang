@@ -8,6 +8,7 @@ use deinklang_engine::{InputDevice, MeterSnapshot, SAMPLE_RATE};
 use deinklang_service::config::{Error as ConfigError, Fault};
 use deinklang_service::link::Outage;
 use deinklang_service::proto::{Lifetime, Notice};
+use deinklang_service::wire::PROTOCOL;
 use deinklang_text::{Amount, Language, Message, Preference, Texts, proof};
 use eframe::egui::{self, Event, Key, Modifiers, Pos2, Rect, Shape, Vec2, vec2};
 use egui_kittest::Harness;
@@ -267,15 +268,17 @@ fn views(language: Language) -> Vec<(&'static str, App)> {
     }));
 
     // No line to the service: it was ended, it is of an older version
-    // (which can be replaced), and it keeps a file somewhere else, which
-    // makes a long line.
+    // (which can be replaced) or of a newer one (which is left alone),
+    // and it keeps a file somewhere else, which makes a long line.
     let offline = |outage| App::preview(speaks(language), Status::Offline(outage));
-    let older = Outage::OtherVersion {
-        protocol: 0,
-        program: "0.0.9".into(),
+    let version = |protocol, program: &str| Outage::OtherVersion {
+        protocol,
+        program: program.into(),
         process: 4711,
         lifetime: Lifetime::Stays,
     };
+    let older = version(0, "0.0.9");
+    let newer = version(PROTOCOL + 1, "10.12.3");
     let elsewhere = Outage::OtherConfiguration(ELSEWHERE.into());
 
     let wizard = move |prepare: fn(&mut Wizard)| {
@@ -297,6 +300,7 @@ fn views(language: Language) -> Vec<(&'static str, App)> {
         ("not-saved", unsaved),
         ("service-ended", offline(Outage::Ended)),
         ("service-older", offline(older)),
+        ("service-newer", offline(newer)),
         ("service-other-file", offline(elsewhere)),
         ("wizard-intro", wizard(|_| {})),
         (
@@ -2638,14 +2642,20 @@ mod with_a_service {
     use std::sync::{Arc, Mutex};
 
     use deinklang_service::audio::Scripted;
-    use deinklang_service::client::{Patience, Remote, nobody};
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use deinklang_engine::identity::ID;
+    use deinklang_service::client::{Order, Patience, Remote, establish, nobody};
     use deinklang_service::host::memory::{self, Memory};
     use deinklang_service::host::{Host, Launcher, Listener, Stream};
-    use deinklang_service::proto::{AudioState, Request, Role};
+    use deinklang_service::proto::{AudioState, Request, Role, Welcome};
     use deinklang_service::wire::{self, FromClient, FromService, Lines, Next, Refusal, Refused};
 
+    use eframe::egui::pos2;
+
     use super::*;
-    use crate::cli::testing::{Serving, eventually, unheard};
+    use crate::cli::testing::{PATIENCE, Serving, eventually, unheard};
     use crate::cli::{self, ServiceStart};
     use crate::line;
 
@@ -2660,28 +2670,42 @@ mod with_a_service {
         launcher: Option<Box<dyn Launcher>>,
         config: Config,
     ) -> Harness<'static, App> {
-        window_with(host, launcher, config, None)
+        window_with(host, launcher, config, None, None)
     }
 
-    /// The same, started with `--input`.
+    /// The same, which read `config` from `file` without having been
+    /// told to, and was started with `--input`.
     fn window_with(
         host: &Memory,
         launcher: Option<Box<dyn Launcher>>,
         config: Config,
+        file: Option<&Path>,
         input: Option<&str>,
     ) -> Harness<'static, App> {
         let hello = line::hello(Role::Window);
-        let patience = Patience::default();
+        // Whatever is waited for is waited for: how long a busy machine
+        // takes is not what these tests are about.
+        let patience = Patience {
+            appear: PATIENCE,
+            welcome: PATIENCE,
+            farewell: PATIENCE,
+            quit: PATIENCE,
+            silence: PATIENCE,
+            ..Patience::default()
+        };
         let link = Remote::new(host.clone(), launcher, hello, None, patience, nobody());
         // Nothing plays this script: the audio side is the service's.
         let input = input.map(str::to_owned);
+        let file = file.map(|file| file.display().to_string());
         harness(
-            App::on_line(Box::new(link), config, input, unheard()),
+            App::on_line(Box::new(link), config, file, input, unheard()),
             false,
         )
     }
 
-    /// Draws frames until `look` finds what the test waits for.
+    /// Draws frames until `look` finds what the test waits for. What it
+    /// looks at is the window as the last frame drew it: the window goes
+    /// by one state of its line per frame.
     #[track_caller]
     fn frames_until<T>(
         harness: &mut Harness<'_, App>,
@@ -2694,12 +2718,12 @@ mod with_a_service {
         })
     }
 
-    /// The services a launcher has started, and how each was asked to go
-    /// on.
+    /// The services a launcher has started, and what each was ordered
+    /// as.
     #[derive(Clone, Default)]
     struct Started {
         services: Arc<Mutex<Vec<Serving>>>,
-        asked: Arc<Mutex<Vec<Lifetime>>>,
+        asked: Arc<Mutex<Vec<Order>>>,
     }
 
     impl Started {
@@ -2721,15 +2745,94 @@ mod with_a_service {
     ) -> Box<dyn Launcher> {
         let (host, started) = (host.clone(), started.clone());
         let gate = Mutex::new(gate);
-        Box::new(memory::launcher(move |lifetime| {
+        Box::new(memory::launcher(move |order| {
             if let Some(gate) = gate.lock().unwrap().take() {
                 let _ = gate.recv();
             }
-            started.asked.lock().unwrap().push(lifetime);
-            let serving = Serving::start(&host, english(), lifetime);
+            started.asked.lock().unwrap().push(order.clone());
+            let serving = match &order.config_file {
+                Some(file) => keeping(&host, Path::new(file), order.lifetime),
+                None => Serving::start(&host, english(), order.lifetime),
+            };
             started.services.lock().unwrap().push(serving);
             Ok(memory::on_thread(|| {}))
         }))
+    }
+
+    /// A service on `host` that keeps `file`, started the way the program
+    /// starts: with what it finds in the file.
+    fn keeping(host: &Memory, file: &Path, lifetime: Lifetime) -> Serving {
+        let start = ServiceStart {
+            microphone: cli::testing::MICROPHONE.into(),
+            config: Config::load(file).unwrap(),
+            path: Some(file.to_owned()),
+            lifetime,
+        };
+        Serving::start_from(host, english(), start, AudioState::Running)
+    }
+
+    /// A configuration file of a test's own, holding `warmth` and nothing
+    /// else of note.
+    fn file_with(name: &str, warmth: f32) -> PathBuf {
+        static COUNT: AtomicUsize = AtomicUsize::new(0);
+        let count = COUNT.fetch_add(1, Ordering::Relaxed);
+        let name = format!("{ID}-window-{}-{count}-{name}", std::process::id());
+        let path = std::env::temp_dir().join(name);
+        warmer(warmth).save(&path).unwrap();
+        path
+    }
+
+    fn warmer(warmth: f32) -> Config {
+        let mut config = Config::default();
+        config.macros.warmth = warmth;
+        config
+    }
+
+    fn warmth_in(file: &Path) -> f32 {
+        Config::load(file).unwrap().macros.warmth
+    }
+
+    /// Uses whatever the window offers outside `spared`: a click and a
+    /// pull at every spot of a grid that no control slips through.
+    fn use_everything(window: &mut Harness<'_, App>, spared: Rect) {
+        let size = window.ctx.content_rect();
+        let step = 22.0;
+        let mut y = size.top() + step / 2.0;
+        while y < size.bottom() {
+            let mut x = size.left() + step / 2.0;
+            while x < size.right() {
+                let at = pos2(x, y);
+                if !spared.expand(step).contains(at) {
+                    window.hover_at(at);
+                    window.drag_at(at);
+                    window.drop_at(at);
+                    window.step();
+                    window.drag_at(at);
+                    window.step();
+                    window.hover_at(at + vec2(9.0, -31.0));
+                    window.step();
+                    window.drop_at(at + vec2(9.0, -31.0));
+                    window.step();
+                }
+                x += step;
+            }
+            y += step;
+        }
+        window.remove_cursor();
+        window.step();
+    }
+
+    /// What of a window a user can set.
+    fn set_in(window: &Harness<'_, App>) -> (Config, bool, bool) {
+        let app = window.state();
+        (app.config.clone(), app.bypass, app.wizard.is_some())
+    }
+
+    /// Closes the window: what it had to say about that.
+    fn closed(window: &mut Harness<'_, App>) -> String {
+        let mut said = Vec::new();
+        window.state_mut().leave(&mut said);
+        String::from_utf8(said).unwrap()
     }
 
     fn windows_of(host: &Memory) -> String {
@@ -2740,7 +2843,7 @@ mod with_a_service {
     }
 
     #[test]
-    fn a_window_without_a_line_says_why_and_stays_usable() {
+    fn a_window_without_a_line_says_why_and_offers_nothing_that_could_not_take_effect() {
         let ended = App::preview(Config::default(), Status::Offline(Outage::Ended));
         let mut window = harness(ended, false);
         window.run_steps(3);
@@ -2750,21 +2853,44 @@ mod with_a_service {
         // Nothing is on its way: the status says that something is wrong.
         assert!(find_painted(&window, &said(&window, Message::StatusFailed)).is_some());
 
-        // Trying again changes nothing while nothing has changed, and
-        // what is set meanwhile is kept by the window.
+        // Trying again changes nothing while nothing has changed.
         let reconnect = said(&window, Message::Reconnect);
         window.get_by_label(&reconnect).click();
-        window.state_mut().config.macros.warmth = 0.9;
-        window.state_mut().set_bypass(true);
         window.run_steps(3);
         assert_eq!(window.state().status(), Status::Offline(Outage::Ended));
-        assert_eq!(window.state().config.macros.warmth, 0.9);
-        // A measurement cannot be started: there is nobody to make it.
+
+        // Nothing can be set: there is nobody to take it, and nobody
+        // who would keep it. Not with the pointer anywhere in the window,
+        // the button of the banner aside, ...
+        let before = set_in(&window);
+        let button = window.get_by_label(&reconnect).rect();
+        use_everything(&mut window, button);
+        assert_eq!(set_in(&window), before);
+        // ... and not by name, as a screen reader would.
+        for name in [Message::HearOriginal, Message::Calibrate] {
+            let name = said(&window, name);
+            window.get_by_label(&name).click();
+            window.run_steps(3);
+        }
+        let expert = said(&window, Message::Expert);
+        window.get_by_label(&expert).click();
+        window.run_steps(3);
+        assert_eq!(set_in(&window), before);
+        // A measurement cannot be started either, whoever tries.
         window.state_mut().wizard = Some(Wizard::new());
         window.state_mut().start_calibration();
         window.run_steps(2);
         assert!(window.state().wizard.is_none());
-        eframe::App::on_exit(window.state_mut());
+        // So nothing is lost when the window goes, and it has nothing to
+        // say about it.
+        assert_eq!(closed(&mut window), "");
+
+        // The same pointer in a window with a line sets a lot: it is not
+        // for want of trying that nothing happened above.
+        let mut usable = started();
+        let before = set_in(&usable);
+        use_everything(&mut usable, Rect::NOTHING);
+        assert_ne!(set_in(&usable).0, before.0);
     }
 
     #[test]
@@ -2825,7 +2951,7 @@ mod with_a_service {
         // is started with a microphone to use has the service switch to
         // it, and leaves the rest as it finds it.
         let asked_for = Some("usb-mic".to_owned());
-        let mut later = window_with(&host, None, Config::default(), Some("usb-mic"));
+        let mut later = window_with(&host, None, Config::default(), None, Some("usb-mic"));
         frames_until(&mut later, "a later window", |_| {
             (serving.audio.script().starts.last() == Some(&asked_for)).then_some(())
         });
@@ -2852,7 +2978,8 @@ mod with_a_service {
         frames_until(&mut window, "the service", |app| {
             (app.status() == Status::Running).then_some(())
         });
-        assert_eq!(*started.asked.lock().unwrap(), [Lifetime::WithWindows]);
+        let its_own = Order::lasting(Lifetime::WithWindows);
+        assert_eq!(*started.asked.lock().unwrap(), [its_own]);
 
         // The user sets things, and is in the middle of a measurement.
         window.state_mut().config.macros.warmth = 0.8;
@@ -2868,13 +2995,13 @@ mod with_a_service {
         // The service dies. The next one is there without the user doing
         // anything, and is told what the one before knew.
         host.kill();
-        frames_until(&mut window, "the next service", |_| {
+        frames_until(&mut window, "the next service", |app| {
             let script = (started.count() == 2).then(|| started.audio(1))?;
             let script = script.script();
-            (script.settings == wanted && script.bypass).then_some(())
+            let told = script.settings == wanted && script.bypass;
+            (told && app.status() == Status::Running).then_some(())
         });
         let app = window.state();
-        assert_eq!(app.status(), Status::Running);
         assert_eq!(app.config.macros.warmth, 0.8);
         assert!(app.bypass);
         // The measurement went with the service that ran it.
@@ -2895,18 +3022,264 @@ mod with_a_service {
         assert!(find_painted(&window, &said(&window, Message::StatusFailed)).is_some());
         assert_eq!(started.count(), 2);
 
-        // What is set meanwhile is kept for when there is a line again.
+        // The controls are not offered meanwhile. What was set in the
+        // moment the line went down, before the window could know, is
+        // kept for when there is a line again.
         window.state_mut().config.macros.air = 0.9;
         window.step();
         let wanted = window.state().config.effective_settings();
         window.get_by_label(&reconnect).click();
-        frames_until(&mut window, "the service that was asked for", |_| {
+        frames_until(&mut window, "the service that was asked for", |app| {
             let script = (started.count() == 3).then(|| started.audio(2))?;
             let script = script.script();
-            (script.settings == wanted && script.bypass).then_some(())
+            let told = script.settings == wanted && script.bypass;
+            (told && app.status() == Status::Running).then_some(())
         });
-        assert_eq!(window.state().status(), Status::Running);
         assert!(window.query_by_label(&reconnect).is_none());
+    }
+
+    /// What the service on `host` tells a command that looks in: asked
+    /// after everything a window that has gone had said was taken in.
+    fn looked_in(host: &Memory) -> Welcome {
+        eventually("the service to see the window go", || {
+            (windows_of(host) == "Windows: 0").then_some(())
+        });
+        let tool = line::hello(Role::Tool);
+        let order = Order::lasting(Lifetime::Stays);
+        let patience = Patience::default();
+        let (_line, welcome) = establish(host, None, &tool, &order, &patience, &nobody()).unwrap();
+        welcome
+    }
+
+    #[test]
+    fn a_window_never_hands_the_settings_of_one_file_to_a_service_that_keeps_another() {
+        // A service that the user started on a file of its own, and a
+        // window that was told no file and has read the usual one.
+        let podcast = file_with("podcast.toml", 0.91);
+        let usual = file_with("config.toml", 0.11);
+        let host = Memory::new();
+        let first = keeping(&host, &podcast, Lifetime::Stays);
+        // Whatever the window orders, the next service keeps the usual
+        // file: as if somebody else had started it, or as the program
+        // did when a window did not say which file it was on.
+        let next = Started::default();
+        let launcher = {
+            let (host, next, usual) = (host.clone(), next.clone(), usual.clone());
+            memory::launcher(move |order| {
+                let serving = keeping(&host, &usual, order.lifetime);
+                next.services.lock().unwrap().push(serving);
+                Ok(memory::on_thread(|| {}))
+            })
+        };
+        let read = Config::load(&usual).unwrap();
+        let mut window = window_with(&host, Some(Box::new(launcher)), read, Some(&usual), None);
+        // The service knows best what is in its file.
+        frames_until(&mut window, "the service", |app| {
+            (app.status() == Status::Running).then_some(())
+        });
+        assert_eq!(window.state().config, warmer(0.91));
+        window.state_mut().set_bypass(true);
+        frames_until(&mut window, "the service to hear of it", |_| {
+            first.audio.script().bypass.then_some(())
+        });
+
+        // That service dies, and the next one is there without the user
+        // doing anything. It has read another file, and nobody has told
+        // it anything: the window shows what it has, and tells it
+        // nothing, however long it is given to.
+        host.kill();
+        frames_until(
+            &mut window,
+            "the window to show what the next service has",
+            |app| (app.config == warmer(0.11)).then_some(()),
+        );
+        assert_eq!(next.count(), 1);
+        assert_eq!(window.state().status(), Status::Running);
+        assert!(!window.state().bypass);
+        window.run_steps(5);
+        assert_eq!(closed(&mut window), "");
+        let welcome = looked_in(&host);
+        assert!(welcome.service.untouched);
+        assert_eq!(*welcome.config, warmer(0.11));
+        assert!(!welcome.status.bypass);
+        // When all is over and written, each file holds what it held.
+        drop((first, next));
+        assert_eq!(warmth_in(&usual), 0.11);
+        assert_eq!(warmth_in(&podcast), 0.91);
+        for file in [usual, podcast] {
+            std::fs::remove_file(file).unwrap();
+        }
+    }
+
+    #[test]
+    fn the_service_a_window_starts_in_place_of_another_keeps_the_file_of_that_one() {
+        let podcast = file_with("podcast.toml", 0.91);
+        let usual = file_with("config.toml", 0.11);
+        let host = Memory::new();
+        let first = keeping(&host, &podcast, Lifetime::Stays);
+        let started = Started::default();
+        let launcher = launching(&host, &started, None);
+        let read = Config::load(&usual).unwrap();
+        let mut window = window_with(&host, Some(launcher), read, Some(&usual), None);
+        frames_until(&mut window, "the service", |app| {
+            (app.status() == Status::Running).then_some(())
+        });
+        // Something the service is told and has not written yet.
+        window.state_mut().config.macros.air = 0.7;
+        let wanted = window.state().config.clone();
+        frames_until(&mut window, "the service to hear of it", |_| {
+            (first.audio.script().settings == wanted.effective_settings()).then_some(())
+        });
+
+        // The next one is started to go on as the first did, on the
+        // file of the first, and is handed what the window shows: it
+        // has only what was in the file.
+        host.kill();
+        frames_until(&mut window, "the next service", |_| {
+            let script = (started.count() == 1).then(|| started.audio(0))?;
+            (script.script().settings == wanted.effective_settings()).then_some(())
+        });
+        let order = Order {
+            lifetime: Lifetime::Stays,
+            config_file: Some(podcast.display().to_string()),
+        };
+        assert_eq!(*started.asked.lock().unwrap(), [order]);
+        assert_eq!(window.state().config, wanted);
+        assert_eq!(closed(&mut window), "");
+        assert_eq!(*looked_in(&host).config, wanted);
+        // The usual file is none of this window's business.
+        drop((first, started));
+        assert_eq!(Config::load(&podcast).unwrap(), wanted);
+        assert_eq!(Config::load(&usual).unwrap(), warmer(0.11));
+        for file in [usual, podcast] {
+            std::fs::remove_file(file).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_window_that_comes_back_to_a_service_on_another_file_takes_what_that_one_has() {
+        let podcast = file_with("podcast.toml", 0.91);
+        let other = file_with("other.toml", 0.33);
+        let host = Memory::new();
+        let first = keeping(&host, &podcast, Lifetime::Stays);
+        let read = Config::load(&podcast).unwrap();
+        let mut window = window_with(&host, None, read, Some(&podcast), None);
+        frames_until(&mut window, "the service", |app| {
+            (app.status() == Status::Running).then_some(())
+        });
+
+        // The user ends the service, and starts one on another file.
+        let mut out = Vec::new();
+        cli::quit(english(), &host, &mut out).unwrap();
+        frames_until(&mut window, "the window to say so", |app| {
+            (app.status() == Status::Offline(Outage::Ended)).then_some(())
+        });
+        // The one thing that was set in the window as the line went
+        // down, before it could know.
+        window.state_mut().config.macros.air = 0.9;
+        let second = keeping(&host, &other, Lifetime::Stays);
+        let reconnect = said(&window, Message::Reconnect);
+        window.get_by_label(&reconnect).click();
+        frames_until(&mut window, "the other service", |app| {
+            (app.status() == Status::Running).then_some(())
+        });
+
+        // The window shows what that service has, with what its user
+        // set in it and nothing else of what it showed before.
+        let mut wanted = warmer(0.33);
+        wanted.macros.air = 0.9;
+        assert_eq!(window.state().config, wanted);
+        frames_until(&mut window, "the service to hear of it", |_| {
+            (second.audio.script().settings == wanted.effective_settings()).then_some(())
+        });
+        assert_eq!(closed(&mut window), "");
+        assert_eq!(*looked_in(&host).config, wanted);
+        drop((first, second));
+        assert_eq!(Config::load(&other).unwrap(), wanted);
+        assert_eq!(Config::load(&podcast).unwrap(), warmer(0.91));
+        for file in [other, podcast] {
+            std::fs::remove_file(file).unwrap();
+        }
+    }
+
+    #[test]
+    fn before_its_first_connection_a_window_offers_no_controls_and_then_shows_what_the_service_has()
+    {
+        let host = Memory::new();
+        let started = Started::default();
+        let (go, gate) = channel();
+        let launcher = launching(&host, &started, Some(gate));
+        let mut read = Config::default();
+        read.macros.presence = 0.2;
+        let mut window = window_on(&host, Some(launcher), read.clone());
+
+        // The service is on its way. Whatever the user does with the
+        // window meanwhile sets nothing: it would be gone a moment
+        // later, when the service says how things stand.
+        window.step();
+        assert_eq!(window.state().status(), Status::Connecting);
+        let before = set_in(&window);
+        use_everything(&mut window, Rect::NOTHING);
+        assert_eq!(window.state().status(), Status::Connecting);
+        assert_eq!(set_in(&window), before);
+
+        // A change that got in all the same, before the window could
+        // know better, is not thrown away: it is the user's, and is set
+        // in what the service has.
+        window.state_mut().config.macros.warmth = 0.87;
+        go.send(()).unwrap();
+        frames_until(&mut window, "the service", |app| {
+            (app.status() == Status::Running).then_some(())
+        });
+        let wanted = warmer(0.87);
+        assert_eq!(window.state().config, wanted);
+        frames_until(&mut window, "the service to hear of it", |_| {
+            (started.audio(0).script().settings == wanted.effective_settings()).then_some(())
+        });
+
+        // From here on the controls are there to be used.
+        let original = said(&window, Message::HearOriginal);
+        window.get_by_label(&original).click();
+        frames_until(&mut window, "the service to pass on the original", |_| {
+            started.audio(0).script().bypass.then_some(())
+        });
+        assert_eq!(closed(&mut window), "");
+    }
+
+    #[test]
+    fn a_window_that_closes_without_a_line_writes_no_file_and_says_what_it_could_not_hand_over() {
+        let file = file_with("config.toml", 0.5);
+        let host = Memory::new();
+        let service = keeping(&host, &file, Lifetime::Stays);
+        let read = Config::load(&file).unwrap();
+        let mut window = window_with(&host, None, read, Some(&file), None);
+        frames_until(&mut window, "the service", |app| {
+            (app.status() == Status::Running).then_some(())
+        });
+        let mut out = Vec::new();
+        cli::quit(english(), &host, &mut out).unwrap();
+        let (ended, _) = service.ended();
+        assert_eq!(ended, Ok(()));
+        frames_until(&mut window, "the window to say so", |app| {
+            (app.status() == Status::Offline(Outage::Ended)).then_some(())
+        });
+
+        // Closed as it is, nothing is lost, and nothing said.
+        let written = std::fs::read(&file).unwrap();
+        // What was set as the line went down is all that can be left,
+        // and nobody is there to take it. The file is the service's to
+        // write, the next one's as it was the last one's: the window
+        // says what becomes of the change, and leaves the file alone.
+        window.state_mut().config.macros.warmth = 0.8;
+        window.run_steps(3);
+        assert_eq!(
+            closed(&mut window),
+            "deinklang: what was set last in the window did not reach the service and is not \
+             kept\n"
+        );
+        assert_eq!(std::fs::read(&file).unwrap(), written);
+        assert_eq!(warmth_in(&file), 0.5);
+        std::fs::remove_file(file).unwrap();
     }
 
     #[test]
@@ -2969,7 +3342,8 @@ mod with_a_service {
         });
         old.join().unwrap();
         // It goes on the way the one it replaced did.
-        assert_eq!(*started.asked.lock().unwrap(), [Lifetime::Stays]);
+        let stays = Order::lasting(Lifetime::Stays);
+        assert_eq!(*started.asked.lock().unwrap(), [stays]);
         assert!(window.query_by_label(&restart).is_none());
     }
 }

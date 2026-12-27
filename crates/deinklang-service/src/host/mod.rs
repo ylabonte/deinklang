@@ -24,7 +24,11 @@
 //!   out no stream of anybody else, and a [`Dialer`] answers
 //!   [`Dial::Stranger`] if somebody else listens. (Linux: a Unix socket
 //!   in a directory of the user's own. Windows: a named pipe with an
-//!   access list for the user.)
+//!   access list for the user.) Waiting for a client can be ended from
+//!   another thread without a way to that place, which may be gone by
+//!   then. (Linux: `poll` on the socket and on a line of the listener's
+//!   own, which works on every Unix. Windows: an event next to the
+//!   overlapped wait for a client.)
 //! * **Streams of bytes** in both directions ([`Stream`]) whose two halves
 //!   can be used from two threads, where a write to a peer that does not
 //!   read fails after a while instead of waiting for ever, and where
@@ -91,7 +95,11 @@ pub trait Listener: Send + 'static {
     /// may pass is waited out in here. [`Closed`] once [`Self::closer`]
     /// was called.
     fn accept(&self) -> Result<Self::Stream, Closed>;
-    /// A way to end a waiting [`Self::accept`] from another thread.
+    /// A way to end a waiting [`Self::accept`] from another thread. It
+    /// works whatever has become of the place meanwhile, and never
+    /// waits: the place may be gone when a service ends (a session that
+    /// the service outlived takes its directory along), or lead to
+    /// another service. So it does not go through the place.
     fn closer(&self) -> Box<dyn Fn() + Send + Sync>;
 }
 
@@ -134,11 +142,31 @@ pub struct Halves {
     pub hang_up: Box<dyn Fn() + Send + Sync>,
 }
 
+/// What a service is started as, if one has to be started.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Order {
+    /// How long it goes on.
+    pub lifetime: Lifetime,
+    /// Where it keeps its configuration; where it chooses to, if no file
+    /// is named.
+    pub config_file: Option<String>,
+}
+
+impl Order {
+    /// A service that keeps its configuration where it chooses to.
+    pub const fn lasting(lifetime: Lifetime) -> Self {
+        Self {
+            lifetime,
+            config_file: None,
+        }
+    }
+}
+
 /// Starts a service for a window.
 pub trait Launcher: Send + 'static {
-    /// Starts one that goes on for `lifetime`. What the system said if it
-    /// could not be started.
-    fn launch(&self, lifetime: Lifetime) -> Result<Box<dyn Launched>, String>;
+    /// Starts one as `order` says. What the system said if it could not
+    /// be started.
+    fn launch(&self, order: &Order) -> Result<Box<dyn Launched>, String>;
 }
 
 /// A service that was started.

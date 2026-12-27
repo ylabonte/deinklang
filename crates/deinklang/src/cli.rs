@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use deinklang_dsp::{SAMPLE_RATES, VoiceChain};
 use deinklang_engine::{InputDevice, Names, SAMPLE_RATE};
 use deinklang_service::audio::{Audio, System};
-use deinklang_service::client::{self, Patience, Quit, establish, nobody};
+use deinklang_service::client::{self, Order, Patience, Quit, establish, nobody};
 use deinklang_service::config::Config;
 use deinklang_service::core::{Core, Report};
 use deinklang_service::host::{Fault, Host};
@@ -236,11 +236,12 @@ fn taken<H: Host>(texts: Texts, host: &H, lifetime: Lifetime) -> Result<(), Stri
     }
     let theirs = host.dialer().ok().and_then(|dialer| {
         let tool = line::hello(Role::Tool);
+        let order = Order::lasting(lifetime);
         establish(
             &dialer,
             None,
             &tool,
-            lifetime,
+            &order,
             &Patience::default(),
             &nobody(),
         )
@@ -260,7 +261,9 @@ pub fn status<H: Host>(texts: Texts, host: &H, out: &mut dyn Write) -> Result<bo
     let dialer = at_its_place(texts, host.dialer())?;
     let tool = line::hello(Role::Tool);
     let patience = Patience::default();
-    let welcome = match establish(&dialer, None, &tool, Lifetime::Stays, &patience, &nobody()) {
+    // Nothing is started by asking, so nothing is ordered.
+    let order = Order::lasting(Lifetime::Stays);
+    let welcome = match establish(&dialer, None, &tool, &order, &patience, &nobody()) {
         Ok((_connection, welcome)) => welcome,
         Err(Outage::NoService) => {
             say(out, &texts.say(Message::NoService));
@@ -824,9 +827,10 @@ mod tests {
         );
 
         let serving = Serving::start(&host, english, Lifetime::Stays);
-        assert_eq!(serving.audio.script().starts, [None]);
         let (running, said) = asked(english, &host);
         assert_eq!(running, Ok(true));
+        // A service that answers has opened the microphone, once.
+        assert_eq!(serving.audio.script().starts, [None]);
         assert_eq!(
             said,
             format!(
@@ -900,6 +904,82 @@ mod tests {
             )
         );
         assert_eq!(asked(english, &host).0, Ok(false));
+    }
+
+    /// The host of the tests, which notes how often a service on it has
+    /// cut itself loose from whoever started it.
+    struct Noting {
+        host: Memory,
+        cut_loose: std::sync::atomic::AtomicUsize,
+    }
+
+    impl Host for Noting {
+        type Claim = <Memory as Host>::Claim;
+        type Listener = <Memory as Host>::Listener;
+        type Dialer = Memory;
+
+        fn claim(&self) -> Result<Self::Claim, Fault> {
+            self.host.claim()
+        }
+
+        fn listen(&self, claim: &Self::Claim) -> Result<Self::Listener, Fault> {
+            self.host.listen(claim)
+        }
+
+        fn dialer(&self) -> Result<Memory, Fault> {
+            self.host.dialer()
+        }
+
+        fn on_stop(&self, tell: Box<dyn Fn() + Send + Sync>) -> Result<(), Fault> {
+            self.host.on_stop(tell)
+        }
+
+        fn detach(&self) {
+            self.cut_loose
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    #[test]
+    fn only_the_service_of_a_window_cuts_itself_loose_from_whoever_started_it() {
+        // A window's service must not end with the terminal the window
+        // was started from; one that was started in a terminal is that
+        // terminal's to end, with Ctrl+C.
+        for (lifetime, times) in [(Lifetime::WithWindows, 1), (Lifetime::Stays, 0)] {
+            let host = Noting {
+                host: Memory::new(),
+                cut_loose: std::sync::atomic::AtomicUsize::new(0),
+            };
+            let start = ServiceStart {
+                microphone: MICROPHONE.into(),
+                config: Config::default(),
+                path: None,
+                lifetime,
+            };
+            // Asked to end before it starts: it listens, and ends in
+            // order at once.
+            let stopping = host.host.clone();
+            let audio = || {
+                stopping.stop();
+                unheard()
+            };
+            let mut log = Vec::new();
+            let texts = Texts::new(Language::En);
+            assert_eq!(service(texts, &host, audio, start, &mut log), Ok(()));
+            let cut_loose = host.cut_loose.load(std::sync::atomic::Ordering::SeqCst);
+            assert_eq!(cut_loose, times, "{lifetime:?}");
+            // One that finds another in its place cuts nothing loose.
+            let _other = host.claim().unwrap();
+            let start = ServiceStart {
+                microphone: MICROPHONE.into(),
+                config: Config::default(),
+                path: None,
+                lifetime,
+            };
+            let _ = service(texts, &host, unheard, start, &mut log);
+            let cut_loose = host.cut_loose.load(std::sync::atomic::Ordering::SeqCst);
+            assert_eq!(cut_loose, times, "{lifetime:?}");
+        }
     }
 
     #[test]

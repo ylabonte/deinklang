@@ -149,6 +149,28 @@ impl Config {
         settings.within_limits()
     }
 
+    /// This configuration with what was changed between `before` and
+    /// `after` changed in it the same way, and everything else as it is.
+    ///
+    /// For a window that could not hand over what was set in it, and
+    /// finds a service that has a configuration of its own: what the
+    /// user set is kept, and nothing else of what the window shows is
+    /// passed off as the user's wish. What was changed is found by
+    /// comparing the two as they are stored, key by key, so that a key
+    /// added to the configuration later needs no line here.
+    #[must_use]
+    pub fn with_changes(&self, before: &Self, after: &Self) -> Self {
+        let stored = |config: &Self| toml::Value::try_from(config).ok();
+        let changed = || {
+            let mut ours = stored(self)?;
+            carry(&mut ours, &stored(before)?, &stored(after)?);
+            ours.try_into().ok()
+        };
+        // Nothing here cannot be stored. If it could not, the side to
+        // err on would be to leave this configuration as it is.
+        changed().unwrap_or_else(|| self.clone())
+    }
+
     /// Switches one stage of the chain on or off in the current view.
     pub fn toggle_stage(&mut self, stage: Stage) {
         let before = self.effective_settings();
@@ -207,6 +229,30 @@ pub fn usable_input(input: &str) -> Result<(), Fault> {
 }
 
 /// What the TOML side said about a text or a value that it would not take.
+/// Makes of `target` what the change from `before` to `after` makes of
+/// `before`, key by key: what is the same in both is left as `target`
+/// has it.
+fn carry(target: &mut toml::Value, before: &toml::Value, after: &toml::Value) {
+    use toml::Value::Table;
+    let (Table(target), Table(before), Table(after)) = (&mut *target, before, after) else {
+        // A value, or a list, which is one as a whole.
+        *target = after.clone();
+        return;
+    };
+    for (key, new) in after {
+        match (target.get_mut(key), before.get(key)) {
+            (_, Some(old)) if old == new => {}
+            (Some(target), Some(old)) => carry(target, old, new),
+            _ => drop(target.insert(key.clone(), new.clone())),
+        }
+    }
+    // What was set and is not any more: a microphone that was given back
+    // to the system's choice is stored as no key at all.
+    for key in before.keys().filter(|key| !after.contains_key(*key)) {
+        target.remove(key);
+    }
+}
+
 fn not_toml(said: impl std::fmt::Display) -> Fault {
     Fault::Toml(said.to_string())
 }
@@ -340,6 +386,50 @@ mod tests {
         let config = Config::parse("[macros]\nwarmth = 1e30\n").unwrap();
         let settings = config.effective_settings();
         assert_eq!(settings, settings.within_limits());
+    }
+
+    #[test]
+    fn what_was_changed_in_one_configuration_is_carried_over_to_another() {
+        // What a window showed when it last agreed with its service.
+        let mut before = Config::default();
+        before.macros.warmth = 0.2;
+        before.input = Some("usb".into());
+        before.settings.compressor.ratio = 3.0;
+        // What its user has made of it since.
+        let mut after = before.clone();
+        after.macros.warmth = 0.8;
+        after.language = Preference::De;
+        // What a service has that the window finds then.
+        let mut theirs = Config::default();
+        theirs.macros.warmth = 0.5;
+        theirs.macros.air = 0.9;
+        theirs.settings.compressor.ratio = 6.0;
+        theirs.expert = true;
+
+        // What the user set is set; everything else is the service's.
+        let mut wanted = theirs.clone();
+        wanted.macros.warmth = 0.8;
+        wanted.language = after.language;
+        assert_eq!(theirs.with_changes(&before, &after), wanted);
+        // Nothing changed, nothing carried over.
+        assert_eq!(theirs.with_changes(&before, &before), theirs);
+        assert_eq!(theirs.with_changes(&after, &after), theirs);
+
+        // A microphone that was chosen, and one that was given back to
+        // the system's choice.
+        let mut chosen = before.clone();
+        chosen.input = Some("headset".into());
+        let carried = theirs.with_changes(&before, &chosen);
+        assert_eq!(carried.input.as_deref(), Some("headset"));
+        chosen.input = None;
+        theirs.input = Some("built-in".into());
+        assert_eq!(theirs.with_changes(&before, &chosen).input, None);
+        // One that was chosen where there was none before.
+        let carried = Config::default().with_changes(&chosen, &before);
+        assert_eq!(carried.input.as_deref(), Some("usb"));
+        // What the other side has set there meanwhile gives way too.
+        let carried = theirs.with_changes(&chosen, &before);
+        assert_eq!(carried.input.as_deref(), Some("usb"));
     }
 
     #[test]

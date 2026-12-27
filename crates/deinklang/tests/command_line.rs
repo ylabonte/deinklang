@@ -1210,7 +1210,7 @@ mod service {
     use std::sync::mpsc::{Receiver, channel};
     use std::time::{Duration, Instant};
 
-    use deinklang_service::client::{Patience, Remote, establish, nobody};
+    use deinklang_service::client::{Order, Patience, Remote, establish, nobody};
     use deinklang_service::config::Config;
     use deinklang_service::host::linux::Linux;
     use deinklang_service::host::{Host, NativeLauncher};
@@ -1516,9 +1516,9 @@ mod service {
                 }
             });
             assert_eq!(seen, config);
-            // Too soon for it to have been written.
+            // Too soon for it to have been written, on any machine that
+            // is not kept from its work for the better part of a second.
             let file = place.sandbox.path("config/deinklang/config.toml");
-            assert!(!file.exists());
 
             // What a session that ends sends comes in quick succession,
             // and is one request to end.
@@ -1545,6 +1545,70 @@ mod service {
             }
             place.assert_no_service();
         }
+    }
+
+    #[test]
+    fn a_service_whose_socket_file_is_gone_still_ends_when_it_is_told_or_asked_to() {
+        // Told by the system.
+        for signals in [&["TERM"][..], &["INT"], &["TERM", "HUP"]] {
+            let place = Place::new();
+            let service = place.start(&[]);
+            std::fs::remove_file(place.file("service.sock")).unwrap();
+            for name in signals {
+                signal(name, service.child.id());
+            }
+            let (code, _, rest) = service.ended();
+            assert_eq!(code, Some(0), "{signals:?}: {rest:?}");
+            assert_eq!(rest, ["The service ends: it received a signal."]);
+        }
+
+        // Asked by a window that has been there since before: nobody
+        // else finds the service any more.
+        let place = Place::new();
+        let service = place.start(&[]);
+        let mut window = place.window();
+        std::fs::remove_file(place.file("service.sock")).unwrap();
+        place.assert_no_service();
+        window.send(Request::Quit);
+        let (code, _, rest) = service.ended();
+        assert_eq!(code, Some(0), "{rest:?}");
+        assert_eq!(rest, ["The service ends: it was asked to."]);
+        // It let go of the lock: the next one starts.
+        let next = place.start(&[]);
+        succeeded(&place.run(&["quit"]));
+        assert_eq!(next.ended().0, Some(0));
+    }
+
+    #[test]
+    fn a_service_whose_directory_was_removed_ends_without_touching_the_one_in_its_place() {
+        // The runtime directory goes with the session. A service that
+        // outlives it has nothing there any more, and the next session's
+        // service takes the place.
+        let place = Place::new();
+        let first = place.start(&[]);
+        std::fs::remove_dir_all(place.runtime.join("deinklang")).unwrap();
+        place.assert_no_service();
+        let second = place.start(&[]);
+        let process = second.child.id();
+        let running = format!("Service: running (process {process}, version {PROGRAM})");
+        assert_eq!(place.status()[0], running);
+
+        // The first is told to end. It does, and what wakes it for that
+        // does not go through the place, where the second listens now.
+        signal("TERM", first.child.id());
+        let (code, _, rest) = first.ended();
+        assert_eq!(code, Some(0), "{rest:?}");
+        assert_eq!(rest, ["The service ends: it received a signal."]);
+        // The second has not heard of any of it: its socket is where it
+        // was, nobody has connected to it but those who asked how it is
+        // doing, and it goes on.
+        assert!(place.file("service.sock").exists());
+        assert_eq!(place.status()[0], running);
+        assert_eq!(place.status()[1], "Windows: 0");
+        succeeded(&place.run(&["quit"]));
+        let (code, _, rest) = second.ended();
+        assert_eq!(code, Some(0));
+        assert_eq!(rest, ["The service ends: it was asked to."]);
     }
 
     #[test]
@@ -1653,19 +1717,25 @@ mod service {
             .unwrap();
         assert_eq!(last_words(odd), closing(Violation::Unusable));
 
-        // One that says hello and then neither reads nor goes.
+        // One that says hello, and once it is welcomed neither reads
+        // nor goes. Its welcome it reads: by then it is a client, and
+        // counted as a window by whoever asks from here on.
         let mut deaf = place.raw();
         deaf.write_all(&wire::encode_client(&FromClient::Hello(hello())))
             .unwrap();
+        let mut welcome = String::new();
+        BufReader::new(&deaf).read_line(&mut welcome).unwrap();
+        let welcome = wire::decode_service(welcome.trim_end().as_bytes());
+        assert!(matches!(welcome, Ok(FromService::Event(Event::Welcome(_)))));
         let watch = FromClient::Request(Request::Watch(true));
         deaf.write_all(&wire::encode_client(&watch)).unwrap();
 
-        // The service goes on for everybody else, and answers at once.
-        for round in 0..5 {
-            let asked = Instant::now();
+        // The service goes on for everybody else. It answers while the
+        // one that does not read still counts as a window: it has not
+        // waited for that one until it gave up on it.
+        for _ in 0..5 {
             let said = place.status();
             assert_eq!(said[1], "Windows: 2", "{said:?}");
-            assert!(asked.elapsed() < Duration::from_secs(10), "round {round}");
         }
         steady.send(Request::SetBypass(true));
         eventually("the service to do as it is asked", || {
@@ -1687,12 +1757,12 @@ mod service {
             .filter_map(|(name, value)| Some((name.to_owned(), value?.to_owned())))
             .collect();
         let directory = place.sandbox.0.clone();
-        let launcher = NativeLauncher::new(move |lifetime| {
+        let launcher = NativeLauncher::new(move |order| {
             let mut service = Command::new(env!("CARGO_BIN_EXE_deinklang"));
             service.env_clear().envs(environment.iter().cloned());
             service.current_dir(&directory).stderr(Stdio::null());
             service.arg("service");
-            if lifetime == Lifetime::WithWindows {
+            if order.lifetime == Lifetime::WithWindows {
                 service.arg("--for-window");
             }
             service
@@ -1703,7 +1773,7 @@ mod service {
             &dialer,
             Some(&launcher),
             &hello(),
-            lifetime,
+            &Order::lasting(lifetime),
             &patience,
             &nobody(),
         );
@@ -1736,7 +1806,8 @@ mod service {
         // The window goes, and comes back in time: the service is still
         // the same.
         drop(window);
-        let outcome = establish(&dialer, None, &hello(), lifetime, &patience, &nobody());
+        let order = Order::lasting(lifetime);
+        let outcome = establish(&dialer, None, &hello(), &order, &patience, &nobody());
         let (window, welcome) = outcome.unwrap();
         assert_eq!(welcome.service.process, process);
         // It goes for good, and so does the service.

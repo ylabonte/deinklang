@@ -12,8 +12,9 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use super::{Closed, Dial, Dialer, Fault, Halves, Host, Launched, Launcher, Listener, Stream};
-use crate::proto::Lifetime;
+use super::{
+    Closed, Dial, Dialer, Fault, Halves, Host, Launched, Launcher, Listener, Order, Stream,
+};
 
 fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
@@ -32,6 +33,11 @@ struct Pipe {
 struct PipeState {
     bytes: VecDeque<u8>,
     closed: bool,
+    /// Whether a write is waiting for room right now, and whether one
+    /// was given up for want of it: what a test goes by where a clock
+    /// would not do.
+    waiting: bool,
+    given_up: bool,
 }
 
 impl Pipe {
@@ -74,6 +80,7 @@ impl Write for PipeWriter {
         let give_up = Instant::now() + self.0.stall;
         let mut state = locked(&self.0.state);
         loop {
+            state.waiting = false;
             if state.closed {
                 return Err(ErrorKind::BrokenPipe.into());
             }
@@ -87,8 +94,10 @@ impl Write for PipeWriter {
             }
             // Whoever is at the other end does not read.
             let Some(left) = give_up.checked_duration_since(Instant::now()) else {
+                state.given_up = true;
                 return Err(ErrorKind::WouldBlock.into());
             };
+            state.waiting = true;
             let waited = self.0.changed.wait_timeout(state, left);
             state = waited.unwrap_or_else(PoisonError::into_inner).0;
         }
@@ -144,14 +153,22 @@ enum Knock {
     Close,
 }
 
+/// What to call when a "process" is asked to end.
+type Tell = Arc<dyn Fn() + Send + Sync>;
+
 struct Shared {
-    /// The number of the claim that is held; zero if none is.
+    /// The number of the claim that is held; zero if none is. Whoever
+    /// changes the door or `tell` along with it holds this meanwhile, so
+    /// that a crash takes all three at once.
     holder: Mutex<u64>,
     claims: AtomicU64,
-    /// Where clients knock while a service listens.
-    door: Mutex<Option<Sender<Knock>>>,
-    /// What to call when the "process" is asked to end.
-    tell: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
+    /// Where clients knock while a service listens, and the number of the
+    /// claim it listens under.
+    door: Mutex<Option<(u64, Sender<Knock>)>>,
+    /// One for every "process" that wants to know: a service asks to be
+    /// told before it claims, so there can be more than the one that
+    /// holds the claim.
+    tell: Mutex<Vec<Tell>>,
     /// Every pipe that was made, for cutting them all.
     pipes: Mutex<Vec<Arc<Pipe>>>,
     capacity: usize,
@@ -184,7 +201,7 @@ impl Memory {
             holder: Mutex::new(0),
             claims: AtomicU64::new(0),
             door: Mutex::new(None),
-            tell: Mutex::new(None),
+            tell: Mutex::new(Vec::new()),
             pipes: Mutex::new(Vec::new()),
             capacity,
             stall,
@@ -192,9 +209,27 @@ impl Memory {
         }))
     }
 
-    /// Asks the service to end, the way the system would.
+    /// Whether a write on a connection here is waiting for room at this
+    /// moment: whoever it is for does not read.
+    pub fn held_up(&self) -> bool {
+        let pipes = locked(&self.0.pipes);
+        pipes.iter().any(|pipe| locked(&pipe.state).waiting)
+    }
+
+    /// On how many lines here a write was given up, because whoever it
+    /// was for did not read for as long as a write may stall.
+    pub fn given_up(&self) -> usize {
+        let pipes = locked(&self.0.pipes);
+        let given_up = |pipe: &&Arc<Pipe>| locked(&pipe.state).given_up;
+        pipes.iter().filter(given_up).count()
+    }
+
+    /// Asks every "process" here to end, the way the system would when
+    /// the session is over.
     pub fn stop(&self) {
-        if let Some(tell) = locked(&self.0.tell).as_ref() {
+        // Not called with the lock held: what it calls may come back here.
+        let tell = locked(&self.0.tell).clone();
+        for tell in tell {
             tell();
         }
     }
@@ -203,15 +238,27 @@ impl Memory {
     /// without a word, nobody listens any more, and the claim is free.
     /// The thread that stood in for the process is then told to end; it
     /// can tell nobody about it any more.
+    ///
+    /// The claim, the door and the way to tell the "process" are taken in
+    /// one step, before anybody can notice: the first thing a client does
+    /// when its line is cut may be to start the next service, and nothing
+    /// done here afterwards must hit that one.
     pub fn kill(&self) {
+        let (door, tell) = {
+            let mut holder = locked(&self.0.holder);
+            *holder = 0;
+            let tell = std::mem::take(&mut *locked(&self.0.tell));
+            (locked(&self.0.door).take(), tell)
+        };
         for pipe in locked(&self.0.pipes).drain(..) {
             pipe.close();
         }
-        if let Some(door) = locked(&self.0.door).take() {
+        if let Some((_, door)) = door {
             let _ = door.send(Knock::Close);
         }
-        *locked(&self.0.holder) = 0;
-        self.stop();
+        for tell in tell {
+            tell();
+        }
     }
 
     /// From now on, what clients find belongs to somebody else.
@@ -229,6 +276,8 @@ impl Memory {
             state: Mutex::new(PipeState {
                 bytes: VecDeque::new(),
                 closed: false,
+                waiting: false,
+                given_up: false,
             }),
             changed: Condvar::new(),
             capacity: self.0.capacity,
@@ -257,6 +306,8 @@ impl Drop for MemoryClaim {
 
 pub struct MemoryListener {
     shared: Arc<Shared>,
+    /// The number of the claim it listens under.
+    number: u64,
     knocks: Mutex<Receiver<Knock>>,
     door: Sender<Knock>,
 }
@@ -281,7 +332,14 @@ impl Listener for MemoryListener {
 
 impl Drop for MemoryListener {
     fn drop(&mut self) {
-        *locked(&self.shared.door) = None;
+        let mut door = locked(&self.shared.door);
+        // Not if a crash has taken it away and another listens by now.
+        if door
+            .as_ref()
+            .is_some_and(|(number, _)| *number == self.number)
+        {
+            *door = None;
+        }
     }
 }
 
@@ -303,11 +361,18 @@ impl Host for Memory {
         })
     }
 
-    fn listen(&self, _claim: &MemoryClaim) -> Result<MemoryListener, Fault> {
+    fn listen(&self, claim: &MemoryClaim) -> Result<MemoryListener, Fault> {
         let (door, knocks) = channel();
-        *locked(&self.0.door) = Some(door.clone());
+        let holder = locked(&self.0.holder);
+        // A "process" that was killed has no claim to listen under: what
+        // it opens now, nobody finds.
+        if *holder == claim.number {
+            *locked(&self.0.door) = Some((claim.number, door.clone()));
+        }
+        drop(holder);
         Ok(MemoryListener {
             shared: self.0.clone(),
+            number: claim.number,
             knocks: Mutex::new(knocks),
             door,
         })
@@ -318,7 +383,9 @@ impl Host for Memory {
     }
 
     fn on_stop(&self, tell: Box<dyn Fn() + Send + Sync>) -> Result<(), Fault> {
-        *locked(&self.0.tell) = Some(tell);
+        let holder = locked(&self.0.holder);
+        locked(&self.0.tell).push(Arc::from(tell));
+        drop(holder);
         Ok(())
     }
 }
@@ -327,7 +394,7 @@ impl Dialer for Memory {
     type Stream = MemoryStream;
 
     fn dial(&self) -> Result<MemoryStream, Dial> {
-        let door = locked(&self.0.door).clone().ok_or(Dial::Nobody)?;
+        let door = locked(&self.0.door).clone().ok_or(Dial::Nobody)?.1;
         if self.0.stranger.load(Ordering::Relaxed) {
             return Err(Dial::Stranger);
         }
@@ -350,20 +417,21 @@ impl Dialer for Memory {
 /// Starts "processes" that are whatever a test makes them.
 pub struct MemoryLauncher<Start>(Start);
 
-/// A launcher that calls `start` for every service that is wanted.
+/// A launcher that calls `start` with the order for every service that
+/// is wanted.
 pub fn launcher<Start>(start: Start) -> MemoryLauncher<Start>
 where
-    Start: Fn(Lifetime) -> Result<Box<dyn Launched>, String> + Send + 'static,
+    Start: Fn(&Order) -> Result<Box<dyn Launched>, String> + Send + 'static,
 {
     MemoryLauncher(start)
 }
 
 impl<Start> Launcher for MemoryLauncher<Start>
 where
-    Start: Fn(Lifetime) -> Result<Box<dyn Launched>, String> + Send + 'static,
+    Start: Fn(&Order) -> Result<Box<dyn Launched>, String> + Send + 'static,
 {
-    fn launch(&self, lifetime: Lifetime) -> Result<Box<dyn Launched>, String> {
-        (self.0)(lifetime)
+    fn launch(&self, order: &Order) -> Result<Box<dyn Launched>, String> {
+        (self.0)(order)
     }
 }
 
@@ -384,6 +452,8 @@ pub fn on_thread(process: impl FnOnce() + Send + 'static) -> Box<dyn Launched> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::proto::Lifetime;
+    use crate::server::testing::eventually;
 
     /// A service that listens, with its claim, and one connection to it:
     /// the client's end and the service's.
@@ -485,20 +555,37 @@ mod tests {
         let (_listening, mut client, mut service) = connected(&host);
         // As much as fits is taken, and no more.
         assert_eq!(client.writer.write(b"0123456789").unwrap(), 8);
+        assert_eq!(host.given_up(), 0);
         let started = Instant::now();
         let stalled = client.writer.write(b"89").unwrap_err();
         assert_eq!(stalled.kind(), ErrorKind::WouldBlock);
         assert!(started.elapsed() >= Duration::from_millis(30));
+        assert_eq!((host.given_up(), host.held_up()), (1, false));
 
-        // Once the other end reads, there is room again.
-        let reading = std::thread::spawn(move || {
-            let mut heard = [0; 4];
-            service.reader.read_exact(&mut heard).unwrap();
-            (heard, service)
-        });
+        // Once the other end has read, there is room again.
+        let mut heard = [0; 4];
+        service.reader.read_exact(&mut heard).unwrap();
         client.writer.write_all(b"89").unwrap();
-        let (heard, _service) = reading.join().unwrap();
         assert_eq!(&heard, b"0123");
+    }
+
+    #[test]
+    fn a_write_waits_for_somebody_who_reads_late() {
+        // For longer than a test runs: what ends the wait is the reading.
+        let host = Memory::with_pipes(8, Duration::from_secs(3600));
+        let (_listening, mut client, mut service) = connected(&host);
+        client.writer.write_all(b"01234567").unwrap();
+        assert!(!host.held_up());
+        let writing = std::thread::spawn(move || {
+            client.writer.write_all(b"89").unwrap();
+            client
+        });
+        eventually("the write to wait", || host.held_up().then_some(()));
+        let mut heard = [0; 10];
+        service.reader.read_exact(&mut heard).unwrap();
+        let _client = writing.join().unwrap();
+        assert_eq!(&heard, b"0123456789");
+        assert_eq!((host.given_up(), host.held_up()), (0, false));
     }
 
     #[test]
@@ -519,10 +606,94 @@ mod tests {
         // The next service can claim at once ...
         assert!(!host.claimed());
         let next = host.claim().unwrap();
-        // ... and keeps its claim when the one that crashed lets go of
-        // what it thinks it still holds.
+        let listening = host.listen(&next).unwrap();
+        // ... and keeps its claim and its place when the one that crashed
+        // lets go of what it thinks it still holds.
         drop((claim, listener));
         assert!(host.claimed());
+        assert!(host.dial().is_ok());
+        assert!(listening.accept().is_ok());
+        drop((listening, next));
+        assert!(!host.claimed());
+        assert_eq!(host.dial().err(), Some(Dial::Nobody));
+    }
+
+    #[test]
+    fn a_crash_hits_the_service_that_runs_and_not_the_one_started_in_its_place() {
+        let host = Memory::new();
+        let claim = host.claim().unwrap();
+        let listener = host.listen(&claim).unwrap();
+        // The first thing a client does when its line is cut: it starts
+        // the next service, from inside the crash as far as the one that
+        // crashes can tell.
+        let told = Arc::new(AtomicBool::new(false));
+        let next_told = Arc::new(AtomicBool::new(false));
+        let next = Arc::new(Mutex::new(None));
+        let restart = {
+            let (host, told, next) = (host.clone(), told.clone(), next.clone());
+            let next_told = next_told.clone();
+            move || {
+                told.store(true, Ordering::Relaxed);
+                let claim = host.claim().expect("the claim is free by now");
+                let listener = host.listen(&claim).unwrap();
+                let next_told = next_told.clone();
+                let tell = Box::new(move || next_told.store(true, Ordering::Relaxed));
+                host.on_stop(tell).unwrap();
+                *locked(&next) = Some((claim, listener));
+            }
+        };
+        host.on_stop(Box::new(restart)).unwrap();
+
+        host.kill();
+        assert!(told.load(Ordering::Relaxed));
+        // Nothing of the crash reached the next one: it holds the claim,
+        // listens, and was not told to end.
+        assert!(locked(&next).is_some() && host.claimed());
+        assert!(host.dial().is_ok());
+        assert!(!next_told.load(Ordering::Relaxed));
+        // Nor does what the first one still does on its way out. What it
+        // opens now, nobody finds.
+        let late = host.listen(&claim).unwrap();
+        drop((late, listener, claim));
+        assert!(host.claimed() && host.dial().is_ok());
+        // The next one is told when it is its turn.
+        host.stop();
+        assert!(next_told.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn a_client_that_starts_the_next_service_as_its_line_is_cut_does_not_get_it_killed() {
+        let host = Memory::new();
+        let ((claim, listener), mut client, _service) = connected(&host);
+        // The one that crashes is told only when the next one is there:
+        // whatever the crash still does then would hit that one, if it
+        // hit anything.
+        let (there, next_is_there) = channel::<()>();
+        let next_is_there = Mutex::new(next_is_there);
+        let wait = move || {
+            let _ = locked(&next_is_there).recv();
+        };
+        host.on_stop(Box::new(wait)).unwrap();
+        let next_told = Arc::new(AtomicBool::new(false));
+        let restarting = {
+            let (host, next_told) = (host.clone(), next_told.clone());
+            std::thread::spawn(move || {
+                // The end of the line is the first a client hears of it.
+                assert_eq!(client.reader.read(&mut [0; 8]).unwrap(), 0);
+                let claim = host.claim().expect("the claim is free by now");
+                let listener = host.listen(&claim).unwrap();
+                let tell = Box::new(move || next_told.store(true, Ordering::Relaxed));
+                host.on_stop(tell).unwrap();
+                drop(there);
+                (claim, listener)
+            })
+        };
+        host.kill();
+        let next = restarting.join().unwrap();
+        assert!(host.claimed() && host.dial().is_ok());
+        assert!(!next_told.load(Ordering::Relaxed));
+        drop((claim, listener));
+        assert!(host.claimed() && host.dial().is_ok());
         drop(next);
         assert!(!host.claimed());
     }
@@ -538,6 +709,15 @@ mod tests {
             .unwrap();
         host.stop();
         assert!(told.load(Ordering::Relaxed));
+        // Every "process" that wants to know is told, not only the last
+        // that said so.
+        let also_told = Arc::new(AtomicBool::new(false));
+        let tell = also_told.clone();
+        host.on_stop(Box::new(move || tell.store(true, Ordering::Relaxed)))
+            .unwrap();
+        told.store(false, Ordering::Relaxed);
+        host.stop();
+        assert!(told.load(Ordering::Relaxed) && also_told.load(Ordering::Relaxed));
         // Nothing to cut loose from in here.
         host.detach();
     }
@@ -546,20 +726,25 @@ mod tests {
     fn what_a_launcher_starts_is_a_thread_that_can_be_asked_whether_it_ended() {
         let (go, wait) = channel::<()>();
         let wait = Mutex::new(Some(wait));
-        let launcher = launcher(move |lifetime| {
-            if lifetime == Lifetime::Stays {
-                return Err("no room".into());
+        let launcher = launcher(move |order| {
+            if order.lifetime == Lifetime::Stays {
+                return Err(format!("no room for {:?}", order.config_file));
             }
             let wait = locked(&wait).take();
             Ok(on_thread(move || {
                 let _ = wait.map(|wait| wait.recv());
             }))
         });
+        let staying = Order {
+            lifetime: Lifetime::Stays,
+            config_file: Some("a.toml".into()),
+        };
         assert_eq!(
-            launcher.launch(Lifetime::Stays).err().as_deref(),
-            Some("no room")
+            launcher.launch(&staying).err(),
+            Some("no room for Some(\"a.toml\")".into())
         );
-        let mut launched = launcher.launch(Lifetime::WithWindows).unwrap();
+        let its_own = Order::lasting(Lifetime::WithWindows);
+        let mut launched = launcher.launch(&its_own).unwrap();
         assert!(!launched.ended());
         go.send(()).unwrap();
         while !launched.ended() {

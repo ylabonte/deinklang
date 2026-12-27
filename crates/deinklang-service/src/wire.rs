@@ -51,6 +51,15 @@ use crate::proto::{
 use crate::wizard::Phase;
 
 /// The version of what is said on the line.
+///
+/// Compared for equality, and nothing else is: two programs of different
+/// versions that share this number talk to each other. So it has to be
+/// raised with every change that the program on the other side would get
+/// wrong if it were the older one; "Growing" above says which those are.
+/// In particular whenever the configuration gains a key: settings travel
+/// as a whole, so a window that does not know the key would put it back
+/// to its default with its next change, and a service that does not know
+/// it would not keep it.
 pub const PROTOCOL: u32 = 1;
 /// The longest line, in bytes, the line feed included.
 pub const MAX_LINE: usize = 65_536;

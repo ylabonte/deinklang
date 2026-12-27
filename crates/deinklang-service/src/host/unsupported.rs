@@ -5,8 +5,9 @@
 use std::process::Command;
 
 use super::Stream;
-use super::{Closed, Dial, Dialer, Fault, Halves, Host, Launched, Launcher, Listener, NoPlace};
-use crate::proto::Lifetime;
+use super::{
+    Closed, Dial, Dialer, Fault, Halves, Host, Launched, Launcher, Listener, NoPlace, Order,
+};
 
 const UNSUPPORTED: Fault = Fault::NoPlace(NoPlace::Unsupported);
 
@@ -74,13 +75,13 @@ impl Host for Native {
 pub struct NativeLauncher(());
 
 impl NativeLauncher {
-    pub fn new(_command: impl Fn(Lifetime) -> Command + Send + 'static) -> Self {
+    pub fn new(_command: impl Fn(&Order) -> Command + Send + 'static) -> Self {
         Self(())
     }
 }
 
 impl Launcher for NativeLauncher {
-    fn launch(&self, _lifetime: Lifetime) -> Result<Box<dyn Launched>, String> {
+    fn launch(&self, _order: &Order) -> Result<Box<dyn Launched>, String> {
         Err(String::new())
     }
 }

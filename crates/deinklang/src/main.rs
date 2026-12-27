@@ -162,12 +162,14 @@ fn window(start: line::Start, input: Option<String>) -> Result<(), String> {
     let texts = start.texts;
     let (config, wanted) = (start.config.clone(), start.wanted.clone());
     let place = Native::for_this_user().and_then(|host| host.dialer());
-    let file = start.path.clone().filter(|_| start.told);
-    let launcher = NativeLauncher::new(line::starting(this_program, file));
+    // The file the window has read, by the name a service would give it.
+    let read = start.path.as_ref().map(|path| path.display().to_string());
+    let told = start.path.clone().filter(|_| start.told);
+    let launcher = NativeLauncher::new(line::starting(this_program, told));
     let launcher = Box::new(launcher);
     // What the line has to say goes where complaints go.
     let line = line::maker(place, launcher, System::new, start, std::io::stderr());
-    app::run(line, config, input, wanted)
+    app::run(line, config, read, input, wanted)
         .map_err(|detail| texts.say(Message::NoWindow { detail: &detail }))
 }
 

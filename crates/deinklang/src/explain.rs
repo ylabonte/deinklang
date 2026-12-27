@@ -53,6 +53,9 @@ pub fn place(texts: Texts, fault: &HostFault) -> String {
         HostFault::NoPlace(NoPlace::NotPrivate(directory)) => texts.say(Message::PlaceNotPrivate {
             directory: &directory.display().to_string(),
         }),
+        // What the system refused that is about no file: its words are
+        // all there is to say.
+        HostFault::System { path, words } if path.as_os_str().is_empty() => words.clone(),
         HostFault::System { path, words } => texts.say(Message::FileProblem {
             file: &path.display().to_string(),
             detail: words,
@@ -190,6 +193,11 @@ pub fn outages() -> Vec<Outage> {
             path: "/run/user/1000/deinklang/service.sock".into(),
             words: "Permission denied".into(),
         }),
+        // What the system refused that is about no file: a thread.
+        fault(HostFault::System {
+            path: std::path::PathBuf::new(),
+            words: "Resource temporarily unavailable".into(),
+        }),
     ]
 }
 
@@ -300,9 +308,10 @@ mod tests {
                 "the service could not be started",
                 "the service could not be started: No such file or directory",
                 "a service of an older version is running (version 0.0.9, process 4711)",
-                "a service of a newer version is running (version 0.0.9, process 4711)",
-                "the service that is running keeps another configuration file: \
-                 /elsewhere/config.toml",
+                "a service of a newer version is running; `deinklang quit` ends it \
+                 (version 0.0.9, process 4711)",
+                "the service that is running keeps another configuration file; \
+                 `deinklang quit` ends it (/elsewhere/config.toml)",
                 "the service has closed the connection",
                 "the service takes no more connections",
                 "what listens in the place of the service is not yours",
@@ -315,6 +324,7 @@ mod tests {
                 "/run/shared is not yours alone, so the service could not be kept to \
                  yourself there",
                 "/run/user/1000/deinklang/service.sock: Permission denied",
+                "Resource temporarily unavailable",
             ]
         );
         // What a terminal gets that says nothing about itself.
@@ -327,9 +337,10 @@ mod tests {
                 "der Dienst ließ sich nicht starten",
                 "der Dienst ließ sich nicht starten: No such file or directory",
                 "es läuft ein Dienst einer älteren Version (Version 0.0.9, Prozess 4711)",
-                "es läuft ein Dienst einer neueren Version (Version 0.0.9, Prozess 4711)",
-                "der laufende Dienst nutzt eine andere Konfigurationsdatei: \
-                 /elsewhere/config.toml",
+                "es läuft ein Dienst einer neueren Version; `deinklang quit` beendet ihn \
+                 (Version 0.0.9, Prozess 4711)",
+                "der laufende Dienst nutzt eine andere Konfigurationsdatei; \
+                 `deinklang quit` beendet ihn (/elsewhere/config.toml)",
                 "der Dienst hat die Verbindung geschlossen",
                 "der Dienst nimmt keine weitere Verbindung an",
                 "an der Stelle des Dienstes lauscht etwas, das nicht dir gehört",
@@ -342,6 +353,7 @@ mod tests {
                 "/run/shared gehört nicht dir allein, also ließe sich der Dienst dort nicht \
                  vor anderen schützen",
                 "/run/user/1000/deinklang/service.sock: Permission denied",
+                "Resource temporarily unavailable",
             ]
         );
         // Only a service that is older is one to end and replace.

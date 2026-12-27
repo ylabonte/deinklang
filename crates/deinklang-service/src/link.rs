@@ -10,9 +10,11 @@ use crate::hub::{ClientId, Hub};
 use crate::proto::{Event, Lifetime, Request, Role};
 
 pub trait Link {
-    /// Hands a request to the service. While the line is not up, nothing
-    /// is handed on.
-    fn send(&mut self, request: Request);
+    /// Hands a request to the service, and says whether it was handed
+    /// on: while the line is not up, nothing is. What was handed on is
+    /// on its way; a service that ends before it has read it never
+    /// hears of it.
+    fn send(&mut self, request: Request) -> bool;
     /// Tells the service what time it is: seconds on a steady clock. Call
     /// once per frame.
     fn advance(&mut self, now: f64);
@@ -126,8 +128,9 @@ impl<A: Audio> Local<A> {
 }
 
 impl<A: Audio> Link for Local<A> {
-    fn send(&mut self, request: Request) {
+    fn send(&mut self, request: Request) -> bool {
         self.shared.borrow_mut().hub.handle(self.client, request);
+        true
     }
 
     fn advance(&mut self, now: f64) {
@@ -186,7 +189,7 @@ mod tests {
         assert_eq!(welcome.service.windows, 1);
         assert_eq!(welcome.service.lifetime, Lifetime::Stays);
 
-        link.send(Request::SetBypass(true));
+        assert!(link.send(Request::SetBypass(true)));
         assert!(audio.script().bypass);
         let status = Status {
             audio: AudioState::Running,

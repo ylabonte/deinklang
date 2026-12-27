@@ -251,8 +251,8 @@ messages! {
     /// The window has no line to the service that does the processing.
     /// `reason` is one of the reasons below.
     NoConnection { reason: &'a str } => {
-        en: "No connection to the service: {reason}",
-        de: "Keine Verbindung zum Dienst: {reason}",
+        en: "No connection to the background service: {reason}",
+        de: "Keine Verbindung zum Hintergrunddienst: {reason}",
     }
     /// The button next to [`Self::NoConnection`] when the service that is
     /// running is of an older version: it ends that one and starts its own.
@@ -284,19 +284,23 @@ messages! {
         de: "es läuft ein Dienst einer älteren Version (Version {program}, \
              Prozess {process})",
     }
+    /// A newer service is left alone by an older window. What helps is
+    /// said, because the button next to this only asks again; and said
+    /// before the details, which are what a narrow window cuts off.
     NewerService { program: &'a str, process: u32 } => {
-        en: "a service of a newer version is running (version {program}, \
-             process {process})",
-        de: "es läuft ein Dienst einer neueren Version (Version {program}, \
-             Prozess {process})",
+        en: "a service of a newer version is running; `deinklang quit` \
+             ends it (version {program}, process {process})",
+        de: "es läuft ein Dienst einer neueren Version; `deinklang quit` \
+             beendet ihn (Version {program}, Prozess {process})",
     }
     /// The window was told which configuration file to use, and the
-    /// service that is running keeps `file`.
+    /// service that is running keeps `file`. What helps comes before the
+    /// name of the file, which can be long.
     OtherConfiguration { file: &'a str } => {
         en: "the service that is running keeps another configuration \
-             file: {file}",
-        de: "der laufende Dienst nutzt eine andere Konfigurationsdatei: \
-             {file}",
+             file; `deinklang quit` ends it ({file})",
+        de: "der laufende Dienst nutzt eine andere Konfigurationsdatei; \
+             `deinklang quit` beendet ihn ({file})",
     }
     ServiceDropped => {
         en: "the service has closed the connection",
@@ -352,6 +356,14 @@ messages! {
              kept to yourself there",
         de: "{directory} gehört nicht dir allein, also ließe sich der \
              Dienst dort nicht vor anderen schützen",
+    }
+    /// Said when a window is closed that could not tell the service what
+    /// was set in it last, because the service was gone at that moment.
+    NotHandedOver => {
+        en: "what was set last in the window did not reach the service \
+             and is not kept",
+        de: "was zuletzt im Fenster eingestellt wurde, hat den Dienst \
+             nicht erreicht und bleibt nicht erhalten",
     }
     /// Said when the window opens and cannot use a service. `reason` is
     /// one of the reasons above.
