@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use crate::util::{db_to_lin, lin_to_db, smoothing_coeff};
 
 /// Width of the soft knee around the threshold in dB.
-const KNEE_DB: f32 = 6.0;
+pub(crate) const KNEE_DB: f32 = 6.0;
 /// Release of the level detector; long enough to bridge single cycles of a
 /// low voice, short enough not to delay closing.
 const DETECTOR_RELEASE_S: f32 = 0.010;
@@ -100,11 +100,20 @@ impl Expander {
 
     #[inline]
     pub fn process(&mut self, x: f32) -> f32 {
+        self.process_keyed(x, x)
+    }
+
+    /// Turns `x` down by what the level of `key` asks for. The chain hands
+    /// in the signal as it was before the leveller turned the voice up, so
+    /// that the gate opens and closes exactly when it would without that
+    /// stage.
+    #[inline]
+    pub fn process_keyed(&mut self, key: f32, x: f32) -> f32 {
         if !self.settings.enabled {
             self.gain_db = 0.0;
             return x;
         }
-        let level = x.abs();
+        let level = key.abs();
         self.envelope = if level > self.envelope {
             level
         } else {
@@ -147,6 +156,39 @@ mod tests {
         let input = sine(500.0, db_to_lin(level_db), FS, 96_000);
         let output: Vec<f32> = input.iter().map(|&x| expander.process(x)).collect();
         lin_to_db(rms(&output[72_000..]) / rms(&input[72_000..]))
+    }
+
+    /// With a signal to judge by that is not the one to turn down, only
+    /// the first decides.
+    #[test]
+    fn the_key_decides_and_the_signal_is_turned_down() {
+        let (loud, quiet) = (
+            sine(500.0, db_to_lin(-20.0), FS, 96_000),
+            sine(500.0, db_to_lin(-48.0), FS, 96_000),
+        );
+        let gain_db = |key: &[f32], signal: &[f32]| {
+            let mut expander = Expander::new(FS, &settings());
+            let output: Vec<f32> = key
+                .iter()
+                .zip(signal)
+                .map(|(&key, &x)| expander.process_keyed(key, x))
+                .collect();
+            lin_to_db(rms(&output[72_000..]) / rms(&signal[72_000..]))
+        };
+        // A loud signal behind a quiet key is turned down as the key
+        // would be, a quiet one behind a loud key is left alone.
+        assert!((gain_db(&quiet, &loud) - gain_db_for(-48.0)).abs() < 1e-3);
+        assert!(gain_db(&loud, &quiet).abs() < 0.05);
+
+        // Switched off, neither matters.
+        let mut off = Expander::new(
+            FS,
+            &GateSettings {
+                enabled: false,
+                ..settings()
+            },
+        );
+        assert_eq!(off.process_keyed(0.0, 0.25), 0.25);
     }
 
     #[test]

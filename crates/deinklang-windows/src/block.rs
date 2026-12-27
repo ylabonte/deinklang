@@ -38,7 +38,11 @@ pub const MAGIC: u32 = u32::from_le_bytes(*b"DKLG");
 
 /// Version of the layout described in this module. A block with another
 /// version is not used at all.
-pub const VERSION: u32 = 1;
+///
+/// Version 2 added the leveller: three words at the end of the settings
+/// and one meter after those of version 1 (see [`crate::wire`] for what
+/// happens while the two versions meet).
+pub const VERSION: u32 = 2;
 
 /// Length of the block in words.
 pub const WORDS: usize = 128;
@@ -72,6 +76,7 @@ const AT_COMPRESSOR: usize = 99;
 const AT_DEESSER: usize = 100;
 const AT_LIMITER: usize = 101;
 const AT_VOICE: usize = 102;
+const AT_LEVELLER: usize = 103;
 
 const _: () = assert!(AT_SETTINGS + wire::WORDS <= AT_PROCESS);
 const _: () = assert!(AT_COUNTERS + Counter::ALL.len() <= AT_INPUT_PEAK);
@@ -280,6 +285,8 @@ pub struct Levels {
     pub limiter_db: f32,
     /// Probability (0..1) that speech is present.
     pub voice: f32,
+    /// Largest gain of the leveller in dB.
+    pub leveller_db: f32,
 }
 
 /// Why a piece of memory is not a block this version can use.
@@ -409,6 +416,7 @@ impl Block {
             deesser_db: take(AT_DEESSER),
             limiter_db: take(AT_LIMITER),
             voice: f32::from_bits(self.words[AT_VOICE].load(Ordering::Relaxed)),
+            leveller_db: take(AT_LEVELLER),
         }
     }
 
@@ -484,6 +492,7 @@ impl Block {
         raise(AT_COMPRESSOR, meters.compressor_db);
         raise(AT_DEESSER, meters.deesser_db);
         raise(AT_LIMITER, meters.limiter_db);
+        raise(AT_LEVELLER, meters.leveller_db);
         self.words[AT_VOICE].store(meters.voice.clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
     }
 }
@@ -524,7 +533,7 @@ mod tests {
         let block = Block::format(words, &control(Mode::Chain));
         let word = |at: usize| words[at].load(Ordering::Relaxed);
         assert_eq!(word(0).to_le_bytes(), *b"DKLG");
-        assert_eq!(word(1), 1);
+        assert_eq!(word(1), 2);
         assert_eq!(word(2), 128);
         assert_eq!(BYTES, 512);
         assert_eq!(word(9), 2, "the mode");
@@ -550,10 +559,20 @@ mod tests {
         block.publish(&Meters {
             input_peak: 0.5,
             voice: 0.25,
+            leveller_db: 9.5,
             ..Meters::default()
         });
         assert_eq!(word(96), 0.5_f32.to_bits());
         assert_eq!(word(102), 0.25_f32.to_bits());
+        assert_eq!(word(103), 9.5_f32.to_bits());
+        // The settings end where the object's words begin, with room to
+        // spare.
+        assert_eq!(10 + wire::WORDS, 54);
+        assert_eq!(word(51), 0, "the leveller is off as it comes");
+        assert_eq!(
+            word(52),
+            control(Mode::Chain).settings.leveller.max_gain_db.to_bits()
+        );
     }
 
     #[test]
@@ -636,15 +655,18 @@ mod tests {
         Block::format(words, &control(Mode::Probe));
         assert!(Block::attach(words).is_ok());
 
-        words[AT_VERSION].store(2, Ordering::Relaxed);
-        assert_eq!(Block::attach(words).err(), Some(Mismatch::Version(2)));
+        // A block of the version before the leveller, or of one to come.
+        for other in [1, 3] {
+            words[AT_VERSION].store(other, Ordering::Relaxed);
+            assert_eq!(Block::attach(words).err(), Some(Mismatch::Version(other)));
+        }
         words[AT_VERSION].store(VERSION, Ordering::Relaxed);
         words[AT_WORDS].store(64, Ordering::Relaxed);
         assert_eq!(Block::attach(words).err(), Some(Mismatch::Length(64)));
 
         for (mismatch, text) in [
             (Mismatch::NotABlock, "not a Deinklang shared block"),
-            (Mismatch::Version(2), "layout version 2"),
+            (Mismatch::Version(1), "layout version 1"),
             (Mismatch::Length(64), "64 words"),
         ] {
             assert!(mismatch.to_string().contains(text), "{mismatch}");
@@ -693,6 +715,7 @@ mod tests {
                 output_peak: peak / 2.0,
                 compressor_db: reduction,
                 limiter_db: reduction / 2.0,
+                leveller_db: 2.0 * reduction,
                 voice,
                 ..Meters::default()
             });
@@ -703,11 +726,13 @@ mod tests {
         assert_eq!(levels.compressor_db, 6.0);
         assert_eq!(levels.limiter_db, 3.0);
         assert_eq!(levels.gate_db, 0.0);
+        assert_eq!(levels.leveller_db, 12.0);
         assert_eq!(levels.voice, 0.7);
 
         let idle = block.take_levels();
         assert_eq!(idle.input_peak, 0.0);
         assert_eq!(idle.compressor_db, 0.0);
+        assert_eq!(idle.leveller_db, 0.0);
 
         // A broken value does not stick.
         block.publish(&Meters {

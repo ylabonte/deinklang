@@ -32,7 +32,7 @@ pub fn in_band(sample_rate: f32, freq_hz: f32) -> bool {
 
 /// The largest number a filter section remembers or puts out: far above
 /// what the largest gains the Windows effect accepts can make of the
-/// chain's loudest input (4 × 10^12), and small enough that the stages
+/// chain's loudest input (6 × 10^13), and small enough that the stages
 /// behind can still square it. What it puts out is bounded as well as
 /// what it remembers because sections stand in a row: a band at +24 dB
 /// passes on up to sixteen times what it gets, and so would the next.
@@ -472,8 +472,8 @@ mod tests {
     /// changes no digit of a number, so the two are equal to the bit.)
     #[test]
     fn the_loudest_signal_the_chain_can_make_passes_as_any_other() {
-        let loud = 2.0_f32.powi(42);
-        assert!(loud > 4.0e12);
+        let loud = 2.0_f32.powi(46);
+        assert!(loud > 6.4e13);
         for coeffs in [
             Coeffs::highpass(FS, 75.0, BUTTERWORTH_Q),
             Coeffs::peaking(FS, 3_600.0, -24.0, 0.8),

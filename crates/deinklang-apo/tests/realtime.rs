@@ -62,6 +62,14 @@ fn chain(denoise: bool) -> Control {
     }
 }
 
+/// The same with the leveller switched on. Without the noise suppression
+/// it keeps the network running to hear whether somebody speaks.
+fn levelled(denoise: bool) -> Control {
+    let mut control = chain(denoise);
+    control.settings.leveller.enabled = true;
+    control
+}
+
 /// How many allocations `blocks` blocks of noise through `core` cost this
 /// thread.
 fn allocations_while_processing(core: &mut Core, buffer: &mut [f32], blocks: usize) -> usize {
@@ -203,6 +211,85 @@ fn switching_the_noise_suppression_on_at_another_rate_does_not_allocate() {
                 0,
                 "{rate} Hz"
             );
+        })
+        .join()
+        .unwrap();
+    }
+}
+
+#[test]
+fn a_running_stream_with_the_leveller_does_not_allocate() {
+    for rate in [16_000.0_f32, 44_100.0, 48_000.0, 192_000.0] {
+        for denoise in [true, false] {
+            std::thread::spawn(move || {
+                let block = Block::in_memory(&levelled(denoise));
+                let mut core = Core::new(Some(block));
+                let frames = rate as u32 / 100;
+                core.lock(&Format { rate, ..STEREO_48K }, frames, 1)
+                    .unwrap();
+                let mut buffer = vec![0.0_f32; frames as usize * 2];
+
+                // The first block warms the thread up; that may allocate, once.
+                allocations_while_processing(&mut core, &mut buffer, 1);
+                assert_eq!(
+                    allocations_while_processing(&mut core, &mut buffer, 500),
+                    0,
+                    "{rate} Hz, noise suppression {denoise}"
+                );
+                assert_eq!(block.status().state, deinklang_windows::State::Chain);
+            })
+            .join()
+            .unwrap();
+        }
+    }
+}
+
+/// The leveller switched on in a stream that has run without it and
+/// without the noise suppression: the first time the network is asked,
+/// many blocks after the first.
+#[test]
+fn switching_the_leveller_on_in_a_running_stream_does_not_allocate() {
+    for rate in [8_000.0_f32, 44_100.0, 48_000.0, 96_000.0] {
+        std::thread::spawn(move || {
+            let mut control = chain(false);
+            control.mode = Mode::Probe;
+            let block = Block::in_memory(&control);
+            let mut core = Core::new(Some(block));
+            let frames = rate as u32 / 100;
+            core.lock(&Format { rate, ..STEREO_48K }, frames, 1)
+                .unwrap();
+            let mut buffer = vec![0.0_f32; frames as usize * 2];
+            allocations_while_processing(&mut core, &mut buffer, 1);
+            assert_eq!(
+                allocations_while_processing(&mut core, &mut buffer, 50),
+                0,
+                "{rate} Hz"
+            );
+
+            // Blocks that line up with nothing, and every way from one
+            // pair of switches to another.
+            let mut odd = vec![0.0_f32; 333 * 2];
+            for (step, control) in [
+                chain(false),
+                levelled(false),
+                levelled(true),
+                levelled(false),
+                chain(false),
+                levelled(true),
+                chain(true),
+                levelled(false),
+            ]
+            .iter()
+            .enumerate()
+            {
+                block.write_control(control);
+                assert_eq!(
+                    allocations_while_processing(&mut core, &mut odd, 200),
+                    0,
+                    "{rate} Hz, step {step}"
+                );
+                assert_eq!(block.status().state, deinklang_windows::State::Chain);
+            }
         })
         .join()
         .unwrap();

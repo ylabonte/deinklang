@@ -89,6 +89,7 @@ fn headless_on(
         value,
         width,
         decimals,
+        plus: false,
     };
     let started = Instant::now();
     let mut announced = false;
@@ -107,6 +108,11 @@ fn headless_on(
                     &texts.say(Message::Meters {
                         input: column(m.input_peak_db, 6, 1),
                         output: column(m.output_peak_db, 6, 1),
+                        // The one stage that adds.
+                        leveller: Column {
+                            plus: true,
+                            ..column(m.leveller_db, 5, 1)
+                        },
                         gate: column(m.gate_db, 4, 1),
                         compressor: column(m.compressor_db, 4, 1),
                         deesser: column(m.deesser_db, 4, 1),
@@ -246,23 +252,24 @@ mod tests {
         compressor_db: 3.3,
         deesser_db: 1.5,
         limiter_db: 0.5,
+        leveller_db: 4.56,
         voice: 0.96,
         active: true,
     };
 
     /// An output that keeps what is printed. Once the first line is out
-    /// (the program has announced itself and is listening), somebody
-    /// starts to speak, if anybody is to.
+    /// (the program has announced itself and is listening), the meters
+    /// show `moment`, if there is one.
     struct Listener {
         audio: Scripted,
-        speaks: bool,
+        moment: Option<MeterSnapshot>,
         printed: Vec<u8>,
     }
 
     impl Write for Listener {
         fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            if self.speaks {
-                self.audio.script().meters = Some(SPEAKING);
+            if self.moment.is_some() {
+                self.audio.script().meters = self.moment;
             }
             self.printed.extend_from_slice(bytes);
             Ok(bytes.len())
@@ -277,15 +284,25 @@ mod tests {
     const MICROPHONE: &str = "Microphone of a test";
 
     /// What `headless` prints when it is given no time, and how it ends.
+    /// Somebody speaks, if anybody is to.
     fn headless_with(
         texts: Texts,
         state: AudioState,
         speaks: bool,
     ) -> (String, Result<(), String>) {
+        headless_at(texts, state, speaks.then_some(SPEAKING))
+    }
+
+    /// The same, with the meters at `moment` if there is one.
+    fn headless_at(
+        texts: Texts,
+        state: AudioState,
+        moment: Option<MeterSnapshot>,
+    ) -> (String, Result<(), String>) {
         let audio = Scripted::new(state);
         let mut out = Listener {
             audio: audio.clone(),
-            speaks,
+            moment,
             printed: Vec::new(),
         };
         let config = Config::default();
@@ -319,15 +336,15 @@ mod tests {
             running(Language::En, true),
             "Running. Select \"Microphone of a test\" as the microphone in your voice chat. \
              Processing delay: 22.5 ms. Press Ctrl+C to stop.\n\
-             in  -20.0 dBFS | out   -6.5 dBFS | gate  0.0 | comp  3.3 | de-ess  1.5 | \
-             limit  0.5 | voice  96%\n"
+             in  -20.0 dBFS | out   -6.5 dBFS | level  +4.6 | gate  0.0 | comp  3.3 | \
+             de-ess  1.5 | limit  0.5 | voice  96%\n"
         );
         assert_eq!(
             running(Language::De, true),
             "Läuft. Wähle im Voice-Chat „Microphone of a test“ als Mikrofon. \
              Verzögerung durch die Bearbeitung: 22,5 ms. Beenden mit Strg+C.\n\
-             In  -20,0 dBFS | Out   -6,5 dBFS | Gate  0,0 | Komp.  3,3 | De-Esser  1,5 | \
-             Limiter  0,5 | Stimme  96 %\n"
+             In  -20,0 dBFS | Out   -6,5 dBFS | Leveller  +4,6 | Gate  0,0 | Komp.  3,3 | \
+             De-Esser  1,5 | Limiter  0,5 | Stimme  96 %\n"
         );
 
         // English is for terminals that say nothing about themselves, too.
@@ -344,6 +361,64 @@ mod tests {
             waiting.ends_with("Strg+C.\nwarte auf Ton ...\n"),
             "{waiting}"
         );
+    }
+
+    #[test]
+    fn the_leveller_s_column_shows_the_leveller_s_gain_and_no_other_meter() {
+        // Nobody speaks and no stage has anything to do.
+        let resting = MeterSnapshot {
+            input_peak_db: -60.0,
+            input_rms_db: -70.0,
+            output_peak_db: -60.0,
+            output_rms_db: -70.0,
+            gate_db: 0.0,
+            compressor_db: 0.0,
+            deesser_db: 0.0,
+            limiter_db: 0.0,
+            leveller_db: 0.0,
+            voice: 0.0,
+            active: true,
+        };
+        // The columns of the line of meters that `moment` makes.
+        let columns = |moment: MeterSnapshot| -> Vec<String> {
+            let texts = Texts::new(Language::En);
+            let (printed, ended) = headless_at(texts, AudioState::Running, Some(moment));
+            assert_eq!(ended, Ok(()));
+            let line = printed.lines().nth(1).expect("no line of meters");
+            line.split(" | ").map(str::to_owned).collect()
+        };
+        // Which columns differ from those of the moment of rest.
+        let at_rest = columns(resting);
+        let moved = |moment: MeterSnapshot| -> Vec<usize> {
+            let now = columns(moment);
+            assert_eq!(now.len(), at_rest.len());
+            (0..now.len())
+                .filter(|&index| now[index] != at_rest[index])
+                .collect()
+        };
+        assert_eq!(at_rest.len(), 8);
+        assert_eq!(at_rest[2], "level   0.0");
+
+        // The leveller at work moves its own column and no other ...
+        let lifting = MeterSnapshot {
+            leveller_db: 7.5,
+            ..resting
+        };
+        assert_eq!(columns(lifting)[2], "level  +7.5");
+        assert_eq!(moved(lifting), [2]);
+        // ... and no other stage at work moves the leveller's.
+        type Set = fn(&mut MeterSnapshot);
+        let others: [(usize, Set); 4] = [
+            (3, |m| m.gate_db = 7.5),
+            (4, |m| m.compressor_db = 7.5),
+            (5, |m| m.deesser_db = 7.5),
+            (6, |m| m.limiter_db = 7.5),
+        ];
+        for (column, set) in others {
+            let mut working = resting;
+            set(&mut working);
+            assert_eq!(moved(working), [column]);
+        }
     }
 
     #[test]

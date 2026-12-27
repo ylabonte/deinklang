@@ -12,6 +12,9 @@ pub mod deesser;
 pub mod denoise;
 pub mod eq;
 pub mod expander;
+pub mod leveller;
+#[cfg(test)]
+mod leveller_in_chain;
 pub mod limiter;
 pub mod resample;
 pub mod settings;

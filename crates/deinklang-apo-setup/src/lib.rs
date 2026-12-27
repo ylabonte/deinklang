@@ -150,6 +150,12 @@ mod tests {
         assert_eq!(settings.input_gain_db, 9.5);
         assert!(!settings.denoise.enabled);
         assert!(settings.limiter.enabled);
+        // The leveller is off unless the file turns its control up.
+        assert!(!settings.leveller.enabled);
+        std::fs::write(&file, "[macros]\nlevelling_db = 12.0\n").unwrap();
+        let leveller = chain_settings(Some(&file)).unwrap().leveller;
+        assert!(leveller.enabled);
+        assert_eq!(leveller.max_gain_db, 12.0);
 
         let missing = chain_settings(Some(&scratch.0.join("nothing.toml")));
         assert!(missing.unwrap_err().ends_with("nothing.toml: no such file"));

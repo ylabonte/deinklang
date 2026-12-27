@@ -35,6 +35,7 @@ pub(crate) struct Shared {
     compressor_db: Peak,
     deesser_db: Peak,
     limiter_db: Peak,
+    leveller_db: Peak,
     voice: AtomicU32,
     blocks: AtomicU64,
     pub(crate) bypass: AtomicBool,
@@ -53,6 +54,8 @@ pub struct MeterSnapshot {
     pub compressor_db: f32,
     pub deesser_db: f32,
     pub limiter_db: f32,
+    /// Largest gain of the leveller in dB (0 = none).
+    pub leveller_db: f32,
     /// Probability (0..1) that speech is present.
     pub voice: f32,
     /// Whether audio was processed since the previous snapshot.
@@ -70,6 +73,7 @@ impl Shared {
         self.compressor_db.raise(meters.compressor_db);
         self.deesser_db.raise(meters.deesser_db);
         self.limiter_db.raise(meters.limiter_db);
+        self.leveller_db.raise(meters.leveller_db);
         self.voice.store(meters.voice.to_bits(), Ordering::Relaxed);
         self.blocks.fetch_add(1, Ordering::Relaxed);
     }
@@ -84,6 +88,7 @@ impl Shared {
             compressor_db: self.compressor_db.take(),
             deesser_db: self.deesser_db.take(),
             limiter_db: self.limiter_db.take(),
+            leveller_db: self.leveller_db.take(),
             voice: f32::from_bits(self.voice.load(Ordering::Relaxed)),
             active: self.blocks.swap(0, Ordering::Relaxed) > 0,
         }
@@ -102,6 +107,7 @@ mod tests {
                 input_peak: peak,
                 input_power: peak * peak,
                 compressor_db: reduction,
+                leveller_db: 2.0 * reduction,
                 voice: 0.7,
                 ..Meters::default()
             });
@@ -110,12 +116,14 @@ mod tests {
         assert!((snapshot.input_peak_db - lin_to_db(0.5)).abs() < 1e-4);
         assert!((snapshot.input_rms_db - lin_to_db(0.5)).abs() < 1e-4);
         assert_eq!(snapshot.compressor_db, 6.0);
+        assert_eq!(snapshot.leveller_db, 12.0);
         assert_eq!(snapshot.voice, 0.7);
         assert!(snapshot.active);
 
         let idle = shared.snapshot();
         assert!(!idle.active);
         assert_eq!(idle.compressor_db, 0.0);
+        assert_eq!(idle.leveller_db, 0.0);
         assert_eq!(idle.input_peak_db, deinklang_dsp::util::SILENCE_DB);
     }
 
