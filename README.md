@@ -373,29 +373,44 @@ again. Where there is no place for a service (no `XDG_RUNTIME_DIR`, or an
 operating system other than Linux), the window does the processing
 itself and says so on its error output.
 
+A window that is minimised or covered goes on like any other: it follows
+what the service does, comes to the next one if that one ends, and hands
+on what was set. Only the displays rest until it can be seen again.
+
 A window that comes to another service than the one it was on shows what
-that service has: a service knows best what is in its file. The window
-hands over everything it shows only where nothing newer can be there.
-That is the service it has just started in place of one that ended
-unexpectedly, and one that follows a service which had said that it
-could not save, or which kept no file. After a service was ended in
-order (`deinklang quit`, a signal, its last window closed), the file
-holds everything it was told, and may have been changed since, by hand
-or from another window. The same goes whenever you press "Reconnect",
-however the service before had ended: any amount of time can have
-passed. In all these cases the window shows what the service has read
-from the file.
+that service has: a service knows best what is in its file. In two cases
+the window hands over everything it shows instead, provided that the
+service keeps the same file and nobody has told it anything yet:
+
+* The service before ended unexpectedly, and this one took its place by
+  itself. What the one before was told last may not be in the file.
+* The service before had said that it could not save, or neither of the
+  two keeps a file. What the window shows is then all there is of what
+  was set. This holds however much time has passed, and also when you
+  press "Reconnect". If the file was changed meanwhile, by hand or from
+  another window, that change is replaced by what the window shows.
+
+In every other case the file counts. After a service was ended in order
+(`deinklang quit`, a signal, its last window closed), the file holds
+everything it had taken in, and may have been changed since. The same
+goes when you press "Reconnect" after a service that ended unexpectedly:
+any amount of time can have passed.
 
 While a window has no connection to the service, because it is still
 looking for one or says why there is none, its controls cannot be used,
 and a list that was open is closed: nobody would take what is set with
-them, and nobody would keep it. So nothing that was set in a window is
-lost without a word. A window that is closed hands the service what was
-set last before it goes. Should the service have gone in that very
-moment, the window says on its error output that the last change was not
-kept. If the window stays open, that last change goes to the next
-service it connects to, provided that one keeps the same file. If it
-keeps another, the change is dropped, and the window says so.
+them, and nobody would keep it. A window that is closed hands the service
+what was set last before it goes. If the service is gone by then, or has
+said that it ends, the window says on its error output that the last
+change was not kept. If the window stays open, that last change goes to
+the next service it connects to, provided that one keeps the same file.
+If it keeps another, the change is dropped, and the window says so.
+
+One gap remains: a service that is ending takes nothing more in, and for
+a moment the window does not know that yet. What is set in just that
+moment can be missing afterwards without a word. The moment is short,
+unless the service is told to end while it is opening a microphone: then
+it lasts until the microphone is open.
 
 Settings are stored in `~/.config/deinklang/config.toml`, by whoever does
 the processing: the service, or a window that does it itself. A window
@@ -650,9 +665,9 @@ The service and its protocol are tested without a sound system: on
 connections in memory, with an audio side that plays a script. So is the
 window on a line to such a service: connecting, a service that dies and
 is replaced, a service of another version, a service that keeps another
-configuration file, and whose settings count after each way a service
-can end. What Linux adds is tested on
-sockets in a temporary directory, their permissions included, and
+configuration file, whose settings count after each way a service can
+end, and a window that cannot be seen meanwhile. What Linux adds is tested
+on sockets in a temporary directory, their permissions included, and
 `crates/deinklang/tests/command_line.rs` runs `service`, `status` and
 `quit` as the programs they are, with a runtime directory of their own
 and no sound.
@@ -773,9 +788,9 @@ weekly run, which is why they wait less.
 * If a service ends unexpectedly and the window gets no other by itself
   (the next one ended as well, or could not be started), the window
   waits to be asked. When you then press "Reconnect", it shows what the
-  next service has read from the file. What the service that ended had
-  been told in its last second or so may not have been written, and is
-  then not in it.
+  next service has read from the file, unless the one that ended had said
+  that it could not save. What the service that ended had been told in
+  its last second or so may not have been written, and is then not in it.
 * Told to end (`deinklang quit`, Ctrl+C, the signals TERM and HUP), the
   service tells its windows, writes the settings that are not on disk
   yet, lets go of the microphone, and only then ends. A second Ctrl+C,

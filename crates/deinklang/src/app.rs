@@ -3,7 +3,7 @@
 use std::io::Write;
 #[cfg(test)]
 use std::path::PathBuf;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use deinklang_dsp::util::SILENCE_DB;
 use deinklang_engine::identity::{ID, NAME};
@@ -36,7 +36,15 @@ pub const MIN_WINDOW_SIZE: [f32; 2] = [1060.0, 740.0];
 /// Space between the line next to the name and the controls to its right.
 const TAGLINE_CLEARANCE: f32 = 24.0;
 
+/// How long after one frame the next one comes: meters and spectrum move
+/// all the time.
 const FRAME_INTERVAL: Duration = Duration::from_millis(33);
+/// How soon a window that nobody can see looks after itself again, at the
+/// soonest. eframe lets a minimised one do so no more often than this.
+const UNSEEN_INTERVAL: Duration = Duration::from_millis(100);
+/// The longest step of time the displays move by at once. After a longer
+/// pause they go on from where they were, and do not jump.
+const LONGEST_STEP_S: f64 = 0.1;
 
 /// How long the window may be looking for the service before its controls
 /// are dimmed. Finding one that runs, or starting one, takes less on any
@@ -180,6 +188,10 @@ pub enum Status {
     Offline(Outage),
 }
 
+/// Tells the window the time: seconds on a steady clock. egui has one too,
+/// but it stands still while the window cannot be seen.
+type Clock = Box<dyn Fn() -> f64>;
+
 pub struct App {
     /// The configuration as the controls show it.
     pub config: Config,
@@ -194,6 +206,11 @@ pub struct App {
     /// How many times this line's service has been given a configuration.
     changes: u64,
     link: Box<dyn Link>,
+    pub clock: Clock,
+    /// When the window last looked after itself ([`Self::pass`]).
+    passed_at: Option<f64>,
+    /// Whether the service was told that somebody looks at the displays.
+    watching: bool,
     /// How the line was doing when this frame began. Everything a frame
     /// shows goes by this, so that it shows one state and not two: the
     /// line looks after itself on another thread.
@@ -266,6 +283,7 @@ impl App {
         // What a service on this system calls it. The service says so
         // itself as soon as there is one.
         let microphone = names::in_the_language_of_the_system(&wanted).microphone;
+        let opened = Instant::now();
         let mut app = Self {
             sent: config.clone(),
             origin: file,
@@ -273,6 +291,9 @@ impl App {
             config,
             line: link.line(),
             link,
+            clock: Box::new(move || opened.elapsed().as_secs_f64()),
+            passed_at: None,
+            watching: false,
             welcomed: false,
             offer: Offer::Held,
             without_line_since: None,
@@ -513,9 +534,15 @@ impl App {
     /// no setting of any file: it is asked of whatever service comes
     /// first.
     ///
+    /// Where everything is handed over, this returns what the window and
+    /// the service before had last agreed on. Whether anybody has told
+    /// the new service anything was true when it said so: a report of a
+    /// change that is waiting behind the welcome says otherwise, and then
+    /// only what nobody was told yet is set in it ([`Self::pass`]).
+    ///
     /// [`ServiceInfo::keeps`]: deinklang_service::proto::ServiceInfo::keeps
     /// [`ServiceInfo::untouched`]: deinklang_service::proto::ServiceInfo::untouched
-    fn arrive(&mut self, welcome: Welcome) {
+    fn arrive(&mut self, welcome: Welcome) -> Option<Config> {
         let first = !self.welcomed;
         self.welcomed = true;
         let service = &welcome.service;
@@ -524,9 +551,11 @@ impl App {
         // is not in its file.
         let ahead = self.link.follows_a_crash() || self.unsaved || self.origin.is_none();
         let theirs = *welcome.config;
+        let mut agreed = None;
         if !first && same_file && service.untouched && ahead {
             // Everything stays as the window shows it, and is handed
-            // over by the frame this is a part of.
+            // over by the pass this is a part of.
+            agreed = Some(self.sent.clone());
         } else if same_file {
             self.config = theirs.with_changes(&self.sent, &self.config);
             if self.bypass == self.bypass_sent {
@@ -553,8 +582,10 @@ impl App {
         // A measurement does not outlast the line it ran on, also if no
         // frame was drawn between that line and this one.
         self.wizard = None;
-        self.link.send(Request::Watch(true));
+        // It reports the displays to nobody who has not asked for them.
+        self.watching = false;
         self.link.send(Request::ListInputs);
+        agreed
     }
 
     /// Hands the service what the controls have changed since it was
@@ -609,21 +640,50 @@ impl App {
         self.link.close();
     }
 
-    /// Everything that happens once per frame besides drawing.
+    /// Everything that happens besides drawing: before each frame, and
+    /// from time to time while the window is minimised or covered and no
+    /// frame is drawn. In that case nothing of `ctx` is of now but what it
+    /// says about the window itself.
+    ///
+    /// A request to close the window needs nothing here. The window goes
+    /// after this pass, seen or not, unless it is told to stay, and
+    /// [`Self::leave`] hands over what is left.
     fn tick(&mut self, ctx: &egui::Context) {
-        let (dt, now) = ctx.input(|i| (i.stable_dt.min(0.1), i.time));
-        self.pass(dt, now);
+        // Some systems do not say. eframe draws the window then.
+        let seen = ctx.input(|i| i.viewport().visible()).unwrap_or(true);
+        self.pass(seen, (self.clock)());
         // A list that was open when the controls stopped being offered
         // goes with them: an entry in it is a control like any other,
         // and would set what nobody takes.
         if self.offer != Offer::Usable {
             egui::Popup::close_all(ctx);
         }
+        ctx.request_repaint_after(self.due_in(seen));
     }
 
-    /// What a frame does that comes `dt` seconds after the one before,
-    /// at `now` seconds on the window's clock.
-    fn pass(&mut self, dt: f32, now: f64) {
+    /// How long the window can wait until it looks after itself again, if
+    /// nothing arrives. What arrives wakes it.
+    fn due_in(&self, seen: bool) -> Duration {
+        if seen {
+            FRAME_INTERVAL
+        } else {
+            self.link.due_in().max(UNSEEN_INTERVAL)
+        }
+    }
+
+    /// Tells the service whether to measure for the displays: only while
+    /// somebody can see them.
+    fn watch(&mut self, seen: bool) {
+        if self.welcomed && self.watching != seen && self.link.send(Request::Watch(seen)) {
+            self.watching = seen;
+        }
+    }
+
+    /// Looks after the window at `now` seconds on its clock, whether or
+    /// not it can be `seen`.
+    fn pass(&mut self, seen: bool, now: f64) {
+        let since = self.passed_at.replace(now).map_or(0.0, |then| now - then);
+        let dt = since.clamp(0.0, LONGEST_STEP_S) as f32;
         // Looked at before what has arrived is taken in: a line that is
         // up has said its welcome, so a frame that shows the line as up
         // shows what that service has.
@@ -631,10 +691,13 @@ impl App {
         self.link.advance(now);
 
         let mut metered = false;
+        // What this window and the service before had agreed on, while
+        // everything is about to be handed over to the next.
+        let mut agreed = None;
         while let Some(event) = self.link.next_event() {
             match event {
                 Event::Welcome(welcome) => {
-                    self.arrive(*welcome);
+                    agreed = self.arrive(*welcome);
                     // A welcome is of a line that is up, also if that
                     // line came up after this frame had looked.
                     self.line = Line::Up;
@@ -642,14 +705,23 @@ impl App {
                 Event::Config { config, answered } => {
                     // Not if it is older than a change made here, whether
                     // that change is still to be sent or on its way.
-                    if answered == self.changes && self.config == self.sent {
+                    if let Some(agreed) = agreed.take() {
+                        // Somebody else has told the new service something
+                        // before this window came to it: that is newer.
+                        self.config = config.with_changes(&agreed, &self.config);
+                        self.sent = *config;
+                    } else if answered == self.changes && self.config == self.sent {
                         self.config = (*config).clone();
                         self.sent = *config;
                     }
                 }
                 Event::Status(status) => {
                     self.audio = status.audio;
-                    self.bypass = status.bypass;
+                    // Not if it is still to be told otherwise: a status
+                    // is also reported when something else has changed.
+                    if self.bypass == self.bypass_sent {
+                        self.bypass = status.bypass;
+                    }
                     self.bypass_sent = status.bypass;
                 }
                 Event::Notice(notice) => {
@@ -682,6 +754,7 @@ impl App {
         // After what has arrived, so that a line that has just come up is
         // not told anything before its welcome was taken in.
         self.send_changes();
+        self.watch(seen);
         if self.line == Line::Up {
             self.without_line_since = None;
         } else {
@@ -710,9 +783,7 @@ impl App {
     }
 
     /// Draws one frame into `ui`, which is expected to span the window.
-    pub fn draw(&mut self, ui: &mut Ui) {
-        self.tick(ui.ctx());
-
+    fn draw(&mut self, ui: &mut Ui) {
         let window = ui.max_rect();
         ui.painter().rect_filled(window, 0.0, theme::BACKGROUND);
         let content = window.shrink(MARGIN);
@@ -772,9 +843,6 @@ impl App {
         if self.wizard.is_some() {
             panels::calibration(self, ui.ctx());
         }
-
-        // Meters and spectrum move all the time.
-        ui.ctx().request_repaint_after(FRAME_INTERVAL);
     }
 
     fn top_bar(&mut self, ui: &mut Ui) {
@@ -1029,6 +1097,12 @@ impl App {
 }
 
 impl eframe::App for App {
+    // eframe calls this before every frame, and also while the window
+    // cannot be seen. Then it does not call `ui`.
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.tick(ctx);
+    }
+
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         self.draw(ui);
     }
@@ -1107,10 +1181,13 @@ mod tests {
     use std::collections::VecDeque;
     use std::rc::Rc;
 
+    use deinklang_service::audio::Scripted;
     use deinklang_service::proto::{Lifetime, ServiceInfo};
     use deinklang_text::proof;
+    use eframe::App as _;
 
     use super::*;
+    use crate::preview::{covered, unseen};
 
     /// A line that is what a test says it is, to a service that says
     /// what the test has it say.
@@ -1123,6 +1200,8 @@ mod tests {
         events: VecDeque<Event>,
         /// What it was asked, but for what every window asks on arrival.
         asked: Vec<Request>,
+        /// Each time it was told whether anybody looks at the displays.
+        watched: Vec<bool>,
         /// Whether the line that is up took the place of one whose
         /// service went without a word, by itself.
         follows_a_crash: bool,
@@ -1135,6 +1214,7 @@ mod tests {
                 line,
                 events,
                 asked,
+                watched: Vec::new(),
                 follows_a_crash: false,
             })))
         }
@@ -1151,6 +1231,11 @@ mod tests {
             self.0.borrow_mut().line = line;
         }
 
+        /// What it was told about the displays since this was asked last.
+        fn watched(&self) -> Vec<bool> {
+            std::mem::take(&mut self.0.borrow_mut().watched)
+        }
+
         /// What it was asked since this was asked last.
         fn asked(&self) -> Vec<Request> {
             std::mem::take(&mut self.0.borrow_mut().asked)
@@ -1162,6 +1247,9 @@ mod tests {
             let mut play = self.0.borrow_mut();
             let up = play.line == Line::Up;
             let on_arrival = matches!(request, Request::Watch(_) | Request::ListInputs);
+            if let (true, Request::Watch(watch)) = (up, &request) {
+                play.watched.push(*watch);
+            }
             if up && !on_arrival {
                 play.asked.push(request);
             }
@@ -1512,6 +1600,18 @@ mod tests {
                 assert_eq!(closed(&mut app), "");
             }
         }
+        // The word about it is not lost with the next change of service,
+        // on which nothing was dropped.
+        let (mut app, line) = window_on(&warmer(0.9), Some(PODCAST));
+        line.set_line(Line::Connecting);
+        app.config.macros.air = 0.7;
+        app.tick(&frame);
+        for file in [USUAL, PODCAST] {
+            arrive(&mut app, &line, welcome(&warmer(0.3), Some(file), true));
+            assert!(app.left_behind, "{file}");
+            line.set_line(Line::Connecting);
+            app.tick(&frame);
+        }
         // With nothing set that nobody was told, nothing was dropped.
         let (mut app, line) = window_on(&warmer(0.9), Some(PODCAST));
         line.set_line(Line::Connecting);
@@ -1530,6 +1630,205 @@ mod tests {
         assert_eq!(app.config, warmer(0.9));
         assert_eq!(line.asked(), []);
         assert!(app.left_behind);
+    }
+
+    #[test]
+    fn what_somebody_else_told_the_service_after_a_crash_wins_over_what_the_window_shows() {
+        // When the service said its welcome nobody had told it anything.
+        // By the time the window comes to it, somebody has.
+        let (mut app, line) = window_on(&warmer(0.9), Some(PODCAST));
+        line.set_line(Line::Connecting);
+        app.config.macros.air = 0.7;
+        app.tick(&egui::Context::default());
+        line.follow_a_crash(true);
+        line.set_line(Line::Up);
+        line.say(welcome(&warmer(0.3), Some(PODCAST), true));
+        for warmth in [0.4, 0.5] {
+            let config = Box::new(warmer(warmth));
+            line.say(Event::Config {
+                config,
+                answered: 0,
+            });
+        }
+        app.tick(&egui::Context::default());
+        // Only what nobody was told yet is added to it.
+        let mut wanted = warmer(0.4);
+        wanted.macros.air = 0.7;
+        assert_eq!(app.config, wanted);
+        assert_eq!(line.asked(), [set(&wanted)]);
+    }
+
+    #[test]
+    fn the_original_is_passed_on_after_a_crash_whatever_else_the_new_service_reports() {
+        let (mut app, line) = window_on(&warmer(0.9), Some(PODCAST));
+        app.set_bypass(true);
+        line.asked();
+        line.follow_a_crash(true);
+        // The microphone is open a moment after the welcome.
+        let mut theirs = welcome_of(&warmer(0.9), Some(PODCAST), true);
+        theirs.status.audio = AudioState::Connecting;
+        line.say(Event::Welcome(Box::new(theirs)));
+        let status = |bypass| {
+            let audio = AudioState::Running;
+            Event::Status(deinklang_service::proto::Status { audio, bypass })
+        };
+        line.say(status(false));
+        app.tick(&egui::Context::default());
+        assert!(app.bypass);
+        assert_eq!(app.status(), Status::Running);
+        assert_eq!(line.asked(), [Request::SetBypass(true)]);
+        // With nothing left to be told, the service knows best.
+        line.say(status(false));
+        app.tick(&egui::Context::default());
+        assert!(!app.bypass);
+        assert_eq!(line.asked(), []);
+    }
+
+    fn minimised() -> egui::ViewportInfo {
+        egui::ViewportInfo {
+            minimized: Some(true),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn the_displays_are_measured_only_while_the_window_can_be_seen() {
+        let (mut app, line) = window(&Config::default());
+        let ctx = egui::Context::default();
+        // A context that nothing was said to is that of a window that can
+        // be seen.
+        let seen = egui::Context::default();
+        // Nobody is told before there is somebody to tell.
+        unseen(&mut app, &ctx, covered());
+        assert!(line.watched().is_empty());
+        arrive(&mut app, &line, welcome(&warmer(0.3), Some(USUAL), true));
+        assert_eq!(line.watched(), [true]);
+        app.tick(&seen);
+        assert!(line.watched().is_empty());
+        for info in [covered(), minimised()] {
+            unseen(&mut app, &ctx, info.clone());
+            assert_eq!(line.watched(), [false]);
+            // Once is enough.
+            unseen(&mut app, &ctx, info);
+            assert!(line.watched().is_empty());
+            app.tick(&seen);
+            assert_eq!(line.watched(), [true]);
+        }
+        // The next service is told anew, and one that a hidden window
+        // comes to has nothing to measure until the window is seen.
+        arrive(&mut app, &line, welcome(&warmer(0.3), Some(USUAL), true));
+        assert_eq!(line.watched(), [true]);
+        line.say(welcome(&warmer(0.3), Some(USUAL), true));
+        unseen(&mut app, &ctx, covered());
+        assert!(line.watched().is_empty());
+        // What the line does not take is said again.
+        line.set_line(Line::Connecting);
+        app.tick(&seen);
+        line.set_line(Line::Up);
+        app.tick(&seen);
+        assert_eq!(line.watched(), [true]);
+    }
+
+    /// A window that does the processing itself and keeps its settings in
+    /// `file`, on a clock that the test sets.
+    fn alone(file: PathBuf) -> (App, Rc<std::cell::Cell<f64>>) {
+        let mut app = App::preview_with_file(Config::default(), file);
+        let time = Rc::new(std::cell::Cell::new(0.0));
+        let clock = time.clone();
+        app.clock = Box::new(move || clock.get());
+        (app, time)
+    }
+
+    fn temporary_file(name: &str) -> PathBuf {
+        let name = format!("{ID}-unseen-{}-{name}.toml", std::process::id());
+        let path = std::env::temp_dir().join(name);
+        let _ = std::fs::remove_file(&path);
+        path
+    }
+
+    #[test]
+    fn a_window_that_cannot_be_seen_goes_on_saving_and_minding_the_microphone() {
+        let file = temporary_file("goes-on");
+        let (mut app, time) = alone(file.clone());
+        let ctx = egui::Context::default();
+        app.tick(&ctx);
+        let readings = |app: &App| app.script().meter_readings;
+        time.set(0.03);
+        app.tick(&ctx);
+        assert!(readings(&app) > 0);
+
+        // It is minimised with a change that was not even handed on yet.
+        app.config.macros.warmth = 0.8;
+        time.set(0.1);
+        unseen(&mut app, &ctx, minimised());
+        assert_eq!(app.script().settings, warmer(0.8).effective_settings());
+        // Something is still to be written, so it looks again soon.
+        assert_eq!(app.due_in(false), UNSEEN_INTERVAL);
+        assert!(!file.exists());
+        let before = readings(&app);
+        for step in 1..=20 {
+            time.set(0.1 + 0.1 * f64::from(step));
+            unseen(&mut app, &ctx, minimised());
+        }
+        assert_eq!(Config::load(&file).unwrap(), warmer(0.8));
+        // Nothing was measured for displays that nobody sees, and with
+        // nothing to do it takes its time.
+        assert_eq!(readings(&app), before);
+        assert_eq!(app.due_in(false), Duration::from_secs(1));
+        assert_eq!(app.due_in(true), FRAME_INTERVAL);
+
+        // What becomes of the microphone is noticed all the same.
+        let gone = deinklang_engine::Error::Backend("gone".into());
+        app.script().state = AudioState::Failed(gone.clone());
+        time.set(3.0);
+        unseen(&mut app, &ctx, minimised());
+        assert_eq!(app.status(), Status::Failed(gone));
+
+        // Back on the screen, the displays are measured again.
+        time.set(3.1);
+        app.tick(&egui::Context::default());
+        time.set(3.2);
+        app.tick(&egui::Context::default());
+        assert!(readings(&app) > before);
+        std::fs::remove_file(file).unwrap();
+    }
+
+    #[test]
+    fn a_window_that_is_closed_while_it_is_minimised_goes_and_leaves_nothing_behind() {
+        let file = temporary_file("closed");
+        let (mut app, time) = alone(file.clone());
+        let ctx = egui::Context::default();
+        app.tick(&ctx);
+        app.config.macros.warmth = 0.8;
+        time.set(0.1);
+        let mut closing = minimised();
+        closing.events.push(egui::ViewportEvent::Close);
+        // Not told to stay, it is closed by eframe after this.
+        let commands = unseen(&mut app, &ctx, closing);
+        assert_eq!(commands, []);
+        assert!(!file.exists());
+        app.on_exit();
+        assert_eq!(Config::load(&file).unwrap(), warmer(0.8));
+        std::fs::remove_file(file).unwrap();
+    }
+
+    #[test]
+    fn the_clock_of_a_window_goes_on_by_itself() {
+        // egui's stands still while the window cannot be seen.
+        let (app, _line) = window(&Config::default());
+        let before = (app.clock)();
+        crate::cli::testing::eventually("time to pass", || ((app.clock)() > before).then_some(()));
+    }
+
+    #[test]
+    fn the_displays_do_not_jump_after_a_pause() {
+        let (mut app, _line) = window_on(&Config::default(), None);
+        app.clock = Box::new(|| 0.0);
+        app.passed_at = Some(0.0);
+        app.meters.input.peak = -10.0;
+        app.pass(true, 60.0);
+        let fallen = Level::FALL_DB_PER_S * LONGEST_STEP_S as f32;
+        assert!((app.meters.input.peak - (-10.0 - fallen)).abs() < 1e-3);
     }
 
     #[test]
@@ -1672,7 +1971,7 @@ mod tests {
         // between a frame's look at it and its look for what has arrived.
         let (mut app, line) = window(&Config::default());
         line.say(welcome(&warmer(0.3), None, true));
-        app.pass(0.03, 1.0);
+        app.pass(true, 1.0);
         assert_eq!(app.config, warmer(0.3));
         assert_eq!(app.status(), Status::Running);
         assert_eq!(app.offer, Offer::Usable);
@@ -1698,25 +1997,25 @@ mod tests {
         // A window goes by it frame by frame.
         let (mut app, line) = window(&Config::default());
         assert_eq!(app.offer, Offer::Held);
-        app.pass(0.03, 10.0);
+        app.pass(true, 10.0);
         assert_eq!(app.offer, Offer::Held);
-        app.pass(0.03, 10.0 + DIM_AFTER_S);
+        app.pass(true, 10.0 + DIM_AFTER_S);
         assert_eq!(app.offer, Offer::Dimmed);
         line.set_line(Line::Up);
         line.say(welcome(&Config::default(), None, true));
-        app.pass(0.03, 11.0);
+        app.pass(true, 11.0);
         assert_eq!(app.offer, Offer::Usable);
         // The next time it starts counting anew.
         line.set_line(Line::Connecting);
-        app.pass(0.03, 20.0);
+        app.pass(true, 20.0);
         assert_eq!(app.offer, Offer::Held);
         line.set_line(down);
-        app.pass(0.03, 20.1);
+        app.pass(true, 20.1);
         assert_eq!(app.offer, Offer::Dimmed);
         // Told to try again, it is looking for a service once more, and
         // nothing lights up for the attempt.
         app.link.retry();
-        app.pass(0.03, 20.2);
+        app.pass(true, 20.2);
         assert_eq!(app.offer, Offer::Dimmed);
     }
 
@@ -1785,7 +2084,6 @@ mod tests {
 
     #[test]
     fn a_change_made_here_is_not_undone_by_what_another_window_set_meanwhile() {
-        use deinklang_service::audio::Scripted;
         use deinklang_service::core::Core;
         use deinklang_service::hub::Hub;
         use deinklang_service::link::Local;
