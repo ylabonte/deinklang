@@ -9,8 +9,8 @@
 # the weekly run, which is why the actions wait two days only.
 #
 # Out of its reach, and moved by hand: the version of cargo-llvm-cov named
-# in .github/workflows/ci.yml, the runner images named there, and
-# llvm-mingw for ci/build-windows.sh.
+# in .github/workflows/ci.yml, the runner images named there, and the
+# llvm-mingw the Windows package is built with, with its checksum there.
 version: 2
 
 updates:

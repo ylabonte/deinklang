@@ -83,6 +83,78 @@ jobs:
           { echo "## Tests on Windows with the optimised library"; python ci/report.py tests "$RUNNER_TEMP/host.log"; } >> "$GITHUB_STEP_SUMMARY"
           exit "$status"
 
+  # The files somebody can try on a PC, built the way a release would be.
+  # The jobs above and below do not wait for this one: the branch
+  # protection asks for four checks by name, and GitHub takes a required
+  # job that was skipped, because one before it failed, for a passed one.
+  package:
+    name: Windows package
+    runs-on: ubuntu-24.04
+    env:
+      # Moved by hand (Dependabot does not know it), both lines together.
+      # The sum is that of the file as downloaded from the release, and
+      # the one GitHub shows for it on the release's page.
+      LLVM_MINGW_VERSION: "20261215"
+      LLVM_MINGW_SHA256: 7f4e94c4c3a22644d55d161c15c3c0cb4aae2373a83af87e460bb8c0af7058be
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Fetch llvm-mingw
+        run: |
+          archive="$RUNNER_TEMP/llvm-mingw.tar.xz"
+          curl --fail --location --silent --show-error --retry 3 --output "$archive" \
+            "https://github.com/mstorsjo/llvm-mingw/releases/download/$LLVM_MINGW_VERSION/llvm-mingw-$LLVM_MINGW_VERSION-ucrt-ubuntu-22.04-x86_64.tar.xz"
+          echo "$LLVM_MINGW_SHA256  $archive" | sha256sum --check --strict
+          mkdir "$RUNNER_TEMP/llvm-mingw"
+          tar --extract --file "$archive" --directory "$RUNNER_TEMP/llvm-mingw" --strip-components 1
+      - name: Build
+        run: LLVM_MINGW="$RUNNER_TEMP/llvm-mingw" ci/build-windows.sh
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: deinklang-windows
+          path: dist/windows
+          if-no-files-found: error
+          # docs/windows-trial.md names this time.
+          retention-days: 30
+
+  # The job "Windows audio effect" tests what Microsoft's linker makes of
+  # the source. What is passed on is linked by another one, so that very
+  # library is loaded on Windows as well.
+  package-test:
+    name: Windows package on Windows
+    needs: package
+    runs-on: windows-2025
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      # Fails if what arrives is not what was uploaded.
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: deinklang-windows
+          path: dist/windows
+      # Only its help: anything else would look at the runner's own sound.
+      - name: The setup starts
+        run: dist/windows/deinklang-apo-setup.exe help
+      - name: Tests with the library of the package
+        env:
+          DEINKLANG_APO_DLL: ${{ github.workspace }}\dist\windows\deinklang_apo.dll
+        run: |
+          cargo test --locked --package deinklang-apo --test host 2>&1 | tee "$RUNNER_TEMP/package.log" && status=0 || status=$?
+          {
+            echo "## Tests on Windows with the library of the package"
+            python ci/report.py tests "$RUNNER_TEMP/package.log"
+            echo
+            echo "SHA-256 of the files tested:"
+            echo '```'
+            (cd dist/windows && sha256sum deinklang_apo.dll deinklang-apo-setup.exe)
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          exit "$status"
+
   dependencies:
     name: Licences and advisories
     runs-on: ubuntu-24.04

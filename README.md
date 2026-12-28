@@ -423,19 +423,33 @@ voice chat. It is what Equalizer APO does for loudspeakers: a library (an
 own process, and registry entries that attach it to one microphone. No
 driver is involved.
 
-**This has never run on a real Windows.** It was written on Linux. Its
-tests pass there under Wine, and the CI runs them on Windows; they cover
-the effect itself and the decisions of the setup. The setup's work on a
-real machine (finding the microphones, the registry keys of a real driver,
-restarting the audio services, the self-test, the owner and access list of
-its directory) has only been compiled. Try it on a machine where a silent
+**This has not run with real hardware yet.** It has run in a virtual
+machine with Windows 11 26H2 and a microphone at 44.1 kHz: without a
+signature, in all four kinds of stream the setup tests, in probe and in
+chain mode, and it was removed cleanly. What a real sound card and its
+driver, a voice chat or a game make of it is not known. Its tests pass
+under Wine, and the CI runs them on Windows; they cover the effect itself
+and the decisions of the setup. Try it on a machine where a silent
 microphone for a few minutes is no disaster, and read what the setup
 prints.
+
+[docs/windows-trial.md](docs/windows-trial.md) leads through a first trial
+on a PC: what to look up before, what happens to the sound, what is
+changed and how it is taken back, and what to report.
+
+### The package
+
+Every run of the CI builds the files on Linux, loads the library on
+Windows and keeps the result for 30 days: on the page of a
+[run](https://github.com/ylabonte/deinklang/actions/workflows/ci.yml) on
+`main`, under "Artifacts", as `deinklang-windows` (GitHub asks for a
+login). The job "Windows package on Windows" has to be green. Nothing in
+the package is signed.
 
 ### Building
 
 On Linux, with [llvm-mingw](https://github.com/mstorsjo/llvm-mingw)
-unpacked somewhere:
+unpacked somewhere, the whole package:
 
 ```sh
 LLVM_MINGW=/path/to/llvm-mingw ci/build-windows.sh    # result in dist/windows
@@ -447,8 +461,9 @@ On Windows, with the Rust toolchain for MSVC:
 cargo build --release --package deinklang-apo --package deinklang-apo-setup
 ```
 
-Either way the result is two files that belong into one folder:
-`deinklang_apo.dll` (the effect) and `deinklang-apo-setup.exe`. Install
+Either way there are two files that belong into one folder:
+`deinklang_apo.dll` (the effect) and `deinklang-apo-setup.exe`. The script
+adds the licence texts and the sheet for a trial. Install
 the release build only: the audio engine calls the effect a few hundred
 times a second, and an unoptimised build does not keep up.
 
@@ -701,8 +716,12 @@ another object, once through the `windows` crate and once through slot
 numbers taken from Microsoft's headers; two processes exchange settings
 and meters through the shared block; and the setup's directory is checked
 for what it accepts (these tests need administrator rights and are
-skipped without `-- --include-ignored`). Attaching to a real microphone
-is not tested automatically.
+skipped without `-- --include-ignored`). The library of the package, which
+is built on Linux, is loaded and driven the same way. Of
+`docs/windows-trial.md`, the commands, the self-test's output and the names
+of slots, registry values and directories are held against the setup's own;
+most of the other messages it quotes are not.
+Attaching to a real microphone is not tested automatically.
 
 Dependencies are kept up to date by Dependabot (`.github/dependabot.yml`):
 once a week it proposes newer crates (also the ones that only come in
