@@ -450,12 +450,13 @@ impl<A: Audio> Hub<A> {
 mod tests {
     use std::path::PathBuf;
 
+    use deinklang_dsp::calibration::Error as CalibrationError;
     use deinklang_engine::{InputDevice, MeterSnapshot, SAMPLE_RATE};
 
     use super::*;
     use crate::audio::Scripted;
     use crate::config::Config;
-    use crate::core::SAVE_DELAY_S;
+    use crate::core::{SAVE_DELAY_S, SIGNAL_PATIENCE_S};
     use crate::proto::{AudioState, Live, Status};
     use crate::server::testing::{only, welcome_in};
 
@@ -502,6 +503,7 @@ mod tests {
         Status {
             audio: AudioState::Running,
             bypass,
+            rate: SAMPLE_RATE,
         }
     }
 
@@ -738,6 +740,7 @@ mod tests {
         let failed = Event::Status(Status {
             audio: AudioState::Failed(gone),
             bypass: true,
+            rate: 48_000,
         });
         assert_eq!(events(&mut hub), [(window, failed.clone()), (tool, failed)]);
 
@@ -1164,6 +1167,33 @@ mod tests {
             // With the microphone back the displays move again.
             audio.script().state = AudioState::Running;
             assert_eq!(hub.due_in(), DISPLAY_INTERVAL);
+        }
+    }
+
+    #[test]
+    fn a_calibration_on_a_microphone_that_failed_gets_its_ticks_until_it_has_ended() {
+        for error in [AudioError::Backend("gone".into()), AudioError::Unsupported] {
+            let audio = Scripted::new(AudioState::Failed(error));
+            let core = Core::new(audio, Config::default(), None);
+            let mut hub = Hub::new(core, "Microphone".into(), None, Lifetime::Stays);
+            let window = arrived(&mut hub, Role::Window);
+            hub.tick(0.0);
+            let resting = hub.due_in();
+            assert!(resting >= SIGN_OF_LIFE);
+
+            hub.handle(window, Request::StartCalibration { id: 1 });
+            let _ = events(&mut hub);
+            assert_eq!(hub.due_in(), DISPLAY_INTERVAL);
+            hub.tick(1.0);
+            assert_eq!(hub.due_in(), DISPLAY_INTERVAL);
+            hub.tick(1.0 + SIGNAL_PATIENCE_S);
+            let ended = Event::Calibration {
+                id: 1,
+                phase: Phase::Finished(Err(CalibrationError::NoSignal)),
+                progress: 1.0,
+            };
+            assert_eq!(events(&mut hub), [(window, ended)]);
+            assert_eq!(hub.due_in(), resting);
         }
     }
 

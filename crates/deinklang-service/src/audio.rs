@@ -5,7 +5,10 @@ use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use deinklang_dsp::Settings;
-use deinklang_engine::{Engine, EngineConfig, InputDevice, MeterSnapshot, Names, StreamState};
+use deinklang_dsp::calibration::{Frame, FrameMeter};
+use deinklang_engine::{
+    Engine, EngineConfig, InputDevice, MeterSnapshot, Names, SAMPLE_RATE, StreamState,
+};
 
 use crate::proto::AudioState;
 
@@ -14,6 +17,13 @@ pub trait Audio {
     /// open. A failure shows in [`Self::state`].
     fn start(&mut self, input: Option<&str>, settings: &Settings);
     fn state(&self) -> AudioState;
+    /// The rate the voice is processed at, which is also that of what
+    /// [`Self::read_output`] hands out. It can change while audio runs.
+    fn rate(&self) -> u32;
+    /// Says whether anybody wants what the readings below hand out: the
+    /// displays are watched, or a calibration records. Called when that
+    /// changes, for an audio side that has to do something for it.
+    fn listen(&mut self, wanted: bool);
     /// Applies new parameters at the start of the next audio block.
     fn set_settings(&mut self, settings: &Settings);
     /// Switches between the processed signal and the untouched original.
@@ -22,13 +32,49 @@ pub trait Audio {
     fn poll(&mut self);
     /// The extremes of all meters since the previous call.
     fn meters(&mut self) -> Option<MeterSnapshot>;
-    /// Moves the raw microphone signal captured since the last call to the
-    /// end of `into`.
-    fn read_input(&mut self, into: &mut Vec<f32>);
-    /// Like [`Self::read_input`], for the processed signal.
+    /// Adds the frames measured of the untouched microphone since the last
+    /// call to the end of `into`.
+    fn read_frames(&mut self, into: &mut Vec<Frame>);
+    /// Moves the processed signal captured since the last call to the end
+    /// of `into`.
     fn read_output(&mut self, into: &mut Vec<f32>);
     /// The microphones that can be used, if they can be listed right now.
     fn inputs(&self) -> Option<Vec<InputDevice>>;
+}
+
+/// Signal in, frames out, for one opening of the microphone. Whoever opens
+/// it anew makes a new one of these: nothing of one microphone goes into a
+/// frame of the next.
+#[derive(Debug)]
+struct Framer {
+    meter: FrameMeter,
+    /// Holds a block while it is measured; kept for its memory.
+    signal: Vec<f32>,
+}
+
+impl Framer {
+    fn new(rate: u32) -> Self {
+        Self {
+            meter: FrameMeter::new(rate as f32),
+            signal: Vec::new(),
+        }
+    }
+
+    /// Has `take` add what has arrived since the last call to the end of
+    /// an empty block, and adds the frames that end in it to the end of
+    /// `into`.
+    fn read(&mut self, take: impl FnOnce(&mut Vec<f32>), into: &mut Vec<Frame>) {
+        self.signal.clear();
+        take(&mut self.signal);
+        into.extend(self.meter.frames(&self.signal));
+    }
+}
+
+/// An engine that was started, and what measures its microphone: they come
+/// and go together.
+struct Open {
+    engine: Engine,
+    framer: Framer,
 }
 
 /// The real thing: the engine on the platform's audio system.
@@ -36,17 +82,25 @@ pub struct System {
     /// What other programs are to call the virtual microphone and the
     /// stream behind it.
     names: Names,
-    engine: Option<Engine>,
+    open: Option<Open>,
     /// Why the engine could not be started.
     error: Option<deinklang_engine::Error>,
 }
 
 impl System {
-    pub const fn new(names: Names) -> Self {
+    pub fn new(names: Names) -> Self {
         Self {
             names,
-            engine: None,
+            open: None,
             error: None,
+        }
+    }
+
+    /// Moves the raw microphone signal captured since the last call to the
+    /// end of `into`. What is taken here is missing from the frames.
+    pub fn read_input(&mut self, into: &mut Vec<f32>) {
+        if let Some(open) = &mut self.open {
+            open.engine.read_input(into);
         }
     }
 }
@@ -55,14 +109,17 @@ impl Audio for System {
     fn start(&mut self, input: Option<&str>, settings: &Settings) {
         // The old stream has to be gone before the new one claims the name
         // of the virtual microphone.
-        self.engine = None;
+        self.open = None;
         self.error = None;
         match Engine::start(EngineConfig {
             input: input.map(str::to_owned),
             names: self.names.clone(),
             settings: *settings,
         }) {
-            Ok(engine) => self.engine = Some(engine),
+            Ok(engine) => {
+                let framer = Framer::new(SAMPLE_RATE);
+                self.open = Some(Open { engine, framer });
+            }
             Err(error) => self.error = Some(error),
         }
     }
@@ -71,44 +128,53 @@ impl Audio for System {
         if let Some(error) = &self.error {
             return AudioState::Failed(error.clone());
         }
-        match self.engine.as_ref().map(Engine::state) {
+        match self.open.as_ref().map(|open| open.engine.state()) {
             Some(StreamState::Running) => AudioState::Running,
             Some(StreamState::Failed(error)) => AudioState::Failed(error),
             Some(StreamState::Connecting) | None => AudioState::Connecting,
         }
     }
 
+    fn rate(&self) -> u32 {
+        SAMPLE_RATE
+    }
+
+    fn listen(&mut self, _wanted: bool) {
+        // The engine hears everything as it is, and drops what nobody
+        // reads.
+    }
+
     fn set_settings(&mut self, settings: &Settings) {
-        if let Some(engine) = &mut self.engine {
-            engine.set_settings(settings);
+        if let Some(open) = &mut self.open {
+            open.engine.set_settings(settings);
         }
     }
 
     fn set_bypass(&mut self, bypass: bool) {
-        if let Some(engine) = &self.engine {
-            engine.set_bypass(bypass);
+        if let Some(open) = &self.open {
+            open.engine.set_bypass(bypass);
         }
     }
 
     fn poll(&mut self) {
-        if let Some(engine) = &mut self.engine {
-            engine.poll();
+        if let Some(open) = &mut self.open {
+            open.engine.poll();
         }
     }
 
     fn meters(&mut self) -> Option<MeterSnapshot> {
-        self.engine.as_ref().map(Engine::meters)
+        self.open.as_ref().map(|open| open.engine.meters())
     }
 
-    fn read_input(&mut self, into: &mut Vec<f32>) {
-        if let Some(engine) = &mut self.engine {
-            engine.read_input(into);
+    fn read_frames(&mut self, into: &mut Vec<Frame>) {
+        if let Some(Open { engine, framer }) = &mut self.open {
+            framer.read(|signal| engine.read_input(signal), into);
         }
     }
 
     fn read_output(&mut self, into: &mut Vec<f32>) {
-        if let Some(engine) = &mut self.engine {
-            engine.read_output(into);
+        if let Some(open) = &mut self.open {
+            open.engine.read_output(into);
         }
     }
 
@@ -121,9 +187,11 @@ impl Audio for System {
 #[derive(Debug)]
 pub struct Script {
     pub state: AudioState,
+    pub rate: u32,
     /// Handed out at the next reading of the meters.
     pub meters: Option<MeterSnapshot>,
-    /// Signal waiting to be read: the raw microphone and the processed one.
+    /// Signal waiting to be read: the raw microphone, which is read in
+    /// frames, and the processed one.
     pub input: Vec<f32>,
     pub output: Vec<f32>,
     pub inputs: Option<Vec<InputDevice>>,
@@ -136,6 +204,11 @@ pub struct Script {
     pub bypass: bool,
     pub meter_readings: usize,
     pub signal_readings: usize,
+    /// Everything that was said about whether anybody listens.
+    pub listens: Vec<bool>,
+    /// Measures `input`, and the rate it does that at.
+    framer: Framer,
+    framed_rate: u32,
     /// Taken by the next opening of the microphone, which then waits
     /// until the other end says something or is let go of: a sound
     /// system that is slow to answer, for exactly as long as a test
@@ -160,6 +233,7 @@ impl Scripted {
     pub fn new(state: AudioState) -> Self {
         Self(Arc::new(Mutex::new(Script {
             state,
+            rate: SAMPLE_RATE,
             meters: None,
             input: Vec::new(),
             output: Vec::new(),
@@ -170,6 +244,9 @@ impl Scripted {
             bypass: false,
             meter_readings: 0,
             signal_readings: 0,
+            listens: Vec::new(),
+            framer: Framer::new(SAMPLE_RATE),
+            framed_rate: SAMPLE_RATE,
             start_waits_for: None,
         })))
     }
@@ -191,12 +268,21 @@ impl Audio for Scripted {
             let _ = held.recv();
         }
         let mut script = self.script();
+        script.framer = Framer::new(script.framed_rate);
         script.starts.push(input.map(str::to_owned));
         script.settings = *settings;
     }
 
     fn state(&self) -> AudioState {
         self.script().state.clone()
+    }
+
+    fn rate(&self) -> u32 {
+        self.script().rate
+    }
+
+    fn listen(&mut self, wanted: bool) {
+        self.script().listens.push(wanted);
     }
 
     fn set_settings(&mut self, settings: &Settings) {
@@ -217,10 +303,15 @@ impl Audio for Scripted {
         script.meters.take()
     }
 
-    fn read_input(&mut self, into: &mut Vec<f32>) {
-        let mut script = self.script();
+    fn read_frames(&mut self, into: &mut Vec<Frame>) {
+        let script = &mut *self.script();
         script.signal_readings += 1;
-        into.append(&mut script.input);
+        if script.framed_rate != script.rate {
+            script.framed_rate = script.rate;
+            script.framer = Framer::new(script.rate);
+        }
+        let input = &mut script.input;
+        script.framer.read(|signal| signal.append(input), into);
     }
 
     fn read_output(&mut self, into: &mut Vec<f32>) {
@@ -231,5 +322,67 @@ impl Audio for Scripted {
 
     fn inputs(&self) -> Option<Vec<InputDevice>> {
         self.script().inputs.clone()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A tone that grows louder, so that no two of its frames are alike.
+    fn swell(len: usize) -> Vec<f32> {
+        (0..len)
+            .map(|n| {
+                let t = n as f32 / SAMPLE_RATE as f32;
+                t * (std::f32::consts::TAU * 440.0 * t).sin()
+            })
+            .collect()
+    }
+
+    /// What one meter makes of the whole signal.
+    fn frames_of(signal: &[f32]) -> Vec<Frame> {
+        FrameMeter::new(SAMPLE_RATE as f32).frames(signal).collect()
+    }
+
+    #[test]
+    fn every_sample_goes_into_the_frames_once_however_the_signal_arrives() {
+        // Within a frame, across several, nothing at all, and to the end
+        // of one.
+        let blocks = [1, 700, 0, 5_000, 256, 959, 960, 2_000, 0, 1_644];
+        let signal = swell(blocks.iter().sum());
+        assert_eq!(signal.len(), 12 * 960);
+
+        let mut framer = Framer::new(SAMPLE_RATE);
+        let mut rest = &signal[..];
+        // What is there already stays.
+        let mut frames = vec![Frame::default()];
+        for len in blocks {
+            let (block, later) = rest.split_at(len);
+            framer.read(|into| into.extend_from_slice(block), &mut frames);
+            rest = later;
+            // A frame is handed out as soon as its last sample is there.
+            let arrived = signal.len() - rest.len();
+            assert_eq!(frames.len(), 1 + arrived / 960);
+        }
+        assert_eq!(frames[0], Frame::default());
+        assert_eq!(frames[1..], frames_of(&signal));
+    }
+
+    #[test]
+    fn nothing_of_one_opening_goes_into_the_frames_of_the_next() {
+        let mut audio = Scripted::new(AudioState::Running);
+        audio.start(None, &Settings::default());
+        let mut frames = Vec::new();
+        // More than half a frame is left over.
+        audio.script().input = vec![0.9; 960 + 600];
+        audio.read_frames(&mut frames);
+        assert_eq!(frames.len(), 1);
+
+        frames.clear();
+        audio.start(None, &Settings::default());
+        let signal = swell(3 * 960);
+        audio.script().input = signal.clone();
+        audio.read_frames(&mut frames);
+        assert_eq!(frames, frames_of(&signal));
     }
 }

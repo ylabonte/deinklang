@@ -880,6 +880,7 @@ mod tests {
         FromService::Event(Event::Status(Status {
             audio: AudioState::Running,
             bypass,
+            rate: 48_000,
         }))
     }
 

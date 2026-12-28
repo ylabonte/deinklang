@@ -869,6 +869,12 @@ messages! {
              richtige Mikrofon gewählt, und ist der Gain-Regler am \
              Interface aufgedreht?",
     }
+    NoSignal => {
+        en: "Nothing at all arrived from the microphone, not even silence. \
+             Is it plugged in, and is the right one selected at the top?",
+        de: "Vom Mikrofon kam überhaupt nichts an, nicht einmal Stille. Ist \
+             es eingesteckt, und ist oben das richtige gewählt?",
+    }
     TooShort => {
         en: "The recording was too short. Please try again.",
         de: "Die Aufnahme war zu kurz. Bitte noch einmal versuchen.",

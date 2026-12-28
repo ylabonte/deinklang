@@ -7,7 +7,6 @@ use deinklang_dsp::eq::response_db;
 use deinklang_dsp::leveller::{MAX_BASS_DB, MAX_GAIN_DB};
 use deinklang_dsp::settings::levelling_limit_db;
 use deinklang_dsp::{Macros, Settings, Stage};
-use deinklang_engine::SAMPLE_RATE;
 use deinklang_engine::identity::NAME;
 use deinklang_text::{Amount, Message, Texts, Unit};
 use eframe::egui::{
@@ -261,7 +260,7 @@ pub fn tone(app: &App, ui: &mut Ui, settings: &Settings) {
 
     // What low cut and equaliser do to the tone.
     let response = |hz: f32| {
-        response_db(&settings.highpass, &settings.eq, SAMPLE_RATE as f32, hz)
+        response_db(&settings.highpass, &settings.eq, app.rate as f32, hz)
             .clamp(-2.0 * CURVE_RANGE_DB, 2.0 * CURVE_RANGE_DB)
     };
     const STEPS: usize = 200;
@@ -391,8 +390,9 @@ const CHIP_VALUE_ROOM: f32 = 2.0 * CHIP_PADDING + 6.0;
 const CHIP_ARROW: f32 = 10.0;
 
 /// Delay a stage adds while it runs, in milliseconds.
-fn stage_delay_ms(stage: Stage) -> f32 {
-    stage.latency_samples(SAMPLE_RATE as f32) as f32 * 1000.0 / SAMPLE_RATE as f32
+fn stage_delay_ms(stage: Stage, rate: u32) -> f32 {
+    let rate = rate as f32;
+    stage.latency_samples(rate) as f32 * 1000.0 / rate
 }
 
 /// The stages in signal order. Each one shows what it does and what it
@@ -514,7 +514,7 @@ pub fn chain(app: &mut App, ui: &mut Ui, s: &Settings) {
             .map(|text| room(text))
             .fold(0.0, f32::max);
         // A stage's delay is always the same.
-        let delay = texts.amount(Amount::delay(stage_delay_ms(chip.stage)));
+        let delay = texts.amount(Amount::delay(stage_delay_ms(chip.stage, app.rate)));
         let delay = text_width(&delay, &value_font);
         let name = text_width(&texts.say(chip.name), &name_font) + CHIP_NAME_ROOM;
         name.max(value + delay + CHIP_VALUE_ROOM)
@@ -528,8 +528,8 @@ pub fn chain(app: &mut App, ui: &mut Ui, s: &Settings) {
         let cell = Rect::from_min_size(pos2(left, inner.top()), vec2(width, inner.height()));
         left += width + CHIP_ARROW;
         let on = s.stage_enabled(chip.stage);
-        let delay = Amount::delay(stage_delay_ms(chip.stage));
-        let delays = stage_delay_ms(chip.stage) > 0.0;
+        let delay = Amount::delay(stage_delay_ms(chip.stage, app.rate));
+        let delays = stage_delay_ms(chip.stage, app.rate) > 0.0;
         let name = texts.say(chip.name);
 
         let response = ui
@@ -1430,8 +1430,8 @@ pub fn calibration(app: &mut App, ctx: &egui::Context) {
                         ui,
                         &say(Message::CalibrationIntro {
                             name: NAME,
-                            silence: SILENCE_S as u32,
-                            speech: SPEECH_S as u32,
+                            silence: SILENCE_S,
+                            speech: SPEECH_S,
                         }),
                     );
                     body(ui, &say(Message::CalibrationTip));
@@ -1493,6 +1493,7 @@ pub fn calibration(app: &mut App, ctx: &egui::Context) {
                         ui,
                         &say(match error {
                             CalibrationError::NoSpeech => Message::NoSpeech,
+                            CalibrationError::NoSignal => Message::NoSignal,
                             CalibrationError::TooShort => Message::TooShort,
                         }),
                     );

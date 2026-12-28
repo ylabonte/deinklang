@@ -238,6 +238,7 @@ mod tests {
         let status = Status {
             audio: AudioState::Running,
             bypass: true,
+            rate: 48_000,
         };
         assert_eq!(events(&mut link), [Event::Status(status)]);
 

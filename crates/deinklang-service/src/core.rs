@@ -6,7 +6,8 @@ use std::collections::VecDeque;
 use std::path::PathBuf;
 
 use deinklang_dsp::Settings;
-use deinklang_engine::{Error as AudioError, InputDevice, SAMPLE_RATE};
+use deinklang_dsp::calibration::{Error as CalibrationError, Frame};
+use deinklang_engine::{Error as AudioError, InputDevice};
 
 use crate::analysis::Analyzer;
 use crate::audio::Audio;
@@ -16,6 +17,10 @@ use crate::wizard::{Phase, Wizard};
 
 /// A change is on disk no later than this long after it was made.
 pub const SAVE_DELAY_S: f64 = 0.8;
+
+/// How long a calibration waits for a microphone that delivers nothing,
+/// before or in the middle of it.
+pub const SIGNAL_PATIENCE_S: f64 = 3.0;
 
 /// How long a core that expects a predecessor goes on trying when the
 /// virtual microphone seems to belong to another instance, and how long
@@ -55,6 +60,11 @@ pub struct Core<A: Audio> {
     watched: bool,
     analyzer: Analyzer,
     wizard: Option<Wizard>,
+    /// Since when a calibration has been recording without getting
+    /// anything: counted from the first tick that brought it nothing.
+    without_signal_since: Option<f64>,
+    /// Whether the audio side was told that somebody listens.
+    listening: bool,
     /// Whether another instance in the way of the virtual microphone is
     /// taken for one that is on its way out, and until when: set at the
     /// first tick after the microphone was opened.
@@ -67,6 +77,7 @@ pub struct Core<A: Audio> {
     reported_status: Option<Status>,
     reported_calibration: Option<(Phase, f32)>,
     scratch: Vec<f32>,
+    frames: Vec<Frame>,
     reports: VecDeque<Report>,
 }
 
@@ -74,6 +85,7 @@ impl<A: Audio> Core<A> {
     /// Opens the microphone with `config`.
     pub fn new(audio: A, config: Config, path: Option<PathBuf>) -> Self {
         let mut core = Self {
+            analyzer: Analyzer::new(audio.rate() as f32),
             audio,
             saved: config.clone(),
             applied: config.effective_settings(),
@@ -83,8 +95,9 @@ impl<A: Audio> Core<A> {
             notice: None,
             bypass: false,
             watched: false,
-            analyzer: Analyzer::new(SAMPLE_RATE as f32),
             wizard: None,
+            without_signal_since: None,
+            listening: false,
             patient: false,
             patient_until: None,
             tried_at: 0.0,
@@ -92,6 +105,7 @@ impl<A: Audio> Core<A> {
             reported_status: None,
             reported_calibration: None,
             scratch: Vec::new(),
+            frames: Vec::new(),
             reports: VecDeque::new(),
         };
         core.start_audio();
@@ -128,6 +142,7 @@ impl<A: Audio> Core<A> {
         Status {
             audio,
             bypass: self.bypass,
+            rate: self.audio.rate(),
         }
     }
 
@@ -153,9 +168,7 @@ impl<A: Audio> Core<A> {
 
     /// Whether a calibration is recording.
     pub fn measuring(&self) -> bool {
-        self.wizard
-            .as_ref()
-            .is_some_and(|wizard| matches!(wizard.phase(), Phase::Silence | Phase::Speech))
+        self.wizard.as_ref().is_some_and(Wizard::measuring)
     }
 
     /// Whether the microphone is being tried again and again, which wants
@@ -185,14 +198,15 @@ impl<A: Audio> Core<A> {
 
     /// Starts or stops reporting what the displays show.
     pub fn watch(&mut self, watch: bool) {
-        if watch && !self.watched {
+        let begins = watch && !self.watched;
+        self.watched = watch;
+        self.listen_if_anybody_does();
+        if begins {
             // A measurement that runs meanwhile has kept reading
             // the microphone and must not lose a piece of it.
-            let measuring = self.wizard.is_some();
-            self.forget_what_piled_up(!measuring);
-            self.analyzer = Analyzer::new(SAMPLE_RATE as f32);
+            self.forget_what_piled_up(!self.measuring());
+            self.analyzer = Analyzer::new(self.audio.rate() as f32);
         }
-        self.watched = watch;
     }
 
     /// Opens the microphone again.
@@ -209,12 +223,14 @@ impl<A: Audio> Core<A> {
 
     /// Records the room and then the voice, and works out the calibration.
     pub fn start_calibration(&mut self) {
+        let mut wizard = Wizard::new();
+        wizard.start();
+        self.wizard = Some(wizard);
+        self.without_signal_since = None;
+        self.listen_if_anybody_does();
         if !self.watched {
             self.forget_what_piled_up(true);
         }
-        let mut wizard = Wizard::new(SAMPLE_RATE as f32);
-        wizard.start();
-        self.wizard = Some(wizard);
         // Also if the one before stood exactly where this one starts:
         // whoever started it is told that it runs.
         self.reported_calibration = None;
@@ -224,6 +240,7 @@ impl<A: Audio> Core<A> {
     /// Drops the calibration, running or finished.
     pub fn end_calibration(&mut self) {
         self.wizard = None;
+        self.listen_if_anybody_does();
         self.report();
     }
 
@@ -242,16 +259,18 @@ impl<A: Audio> Core<A> {
             let meters = self.audio.meters().filter(|meters| meters.active);
             self.scratch.clear();
             self.audio.read_output(&mut self.scratch);
+            let rate = self.audio.rate() as f32;
+            if self.analyzer.sample_rate() != rate {
+                self.analyzer = Analyzer::new(rate);
+            }
             self.analyzer.push(&self.scratch);
             let bands = self.analyzer.bands().map(Box::new);
             self.reports.push_back(Report::Live(Live { meters, bands }));
         }
-        if self.watched || self.wizard.is_some() {
-            self.scratch.clear();
-            self.audio.read_input(&mut self.scratch);
-            if let Some(wizard) = &mut self.wizard {
-                wizard.feed(&self.scratch);
-            }
+        if self.watched || self.measuring() {
+            self.frames.clear();
+            self.audio.read_frames(&mut self.frames);
+            self.measure();
         }
 
         if self.config != self.saved {
@@ -261,6 +280,35 @@ impl<A: Audio> Core<A> {
             }
         }
         self.report();
+    }
+
+    /// Gives the calibration that is recording what has been read, and
+    /// ends it if there has been nothing for too long: whoever started it
+    /// waits for a bar that would never move.
+    fn measure(&mut self) {
+        let Some(wizard) = self.wizard.as_mut().filter(|wizard| wizard.measuring()) else {
+            return;
+        };
+        if self.frames.is_empty() {
+            let since = *self.without_signal_since.get_or_insert(self.now);
+            if self.now - since >= SIGNAL_PATIENCE_S {
+                wizard.fail(CalibrationError::NoSignal);
+            }
+        } else {
+            self.without_signal_since = None;
+            wizard.feed(&self.frames);
+        }
+        self.listen_if_anybody_does();
+    }
+
+    /// Tells the audio side when somebody begins to need what it hears,
+    /// and when nobody does any more.
+    fn listen_if_anybody_does(&mut self) {
+        let wanted = self.watched || self.measuring();
+        if wanted != self.listening {
+            self.listening = wanted;
+            self.audio.listen(wanted);
+        }
     }
 
     /// The next report, oldest first.
@@ -297,9 +345,10 @@ impl<A: Audio> Core<A> {
         self.tried_at = self.now;
         // A measurement must not mix what two streams delivered.
         if let Some(wizard) = &mut self.wizard
-            && matches!(wizard.phase(), Phase::Silence | Phase::Speech)
+            && wizard.measuring()
         {
             wizard.start();
+            self.without_signal_since = None;
         }
     }
 
@@ -339,12 +388,12 @@ impl<A: Audio> Core<A> {
     /// somebody who starts looking now should see.
     fn forget_what_piled_up(&mut self, input_too: bool) {
         let _ = self.audio.meters();
-        self.scratch.clear();
         if input_too {
-            self.audio.read_input(&mut self.scratch);
+            self.frames.clear();
+            self.audio.read_frames(&mut self.frames);
         }
-        self.audio.read_output(&mut self.scratch);
         self.scratch.clear();
+        self.audio.read_output(&mut self.scratch);
     }
 
     /// Reports what has changed since the last report.
@@ -379,7 +428,7 @@ impl<A: Audio> Drop for Core<A> {
 #[cfg(test)]
 mod tests {
     use deinklang_dsp::calibration;
-    use deinklang_engine::{InputDevice, MeterSnapshot};
+    use deinklang_engine::{InputDevice, MeterSnapshot, SAMPLE_RATE};
 
     use super::*;
     use crate::analysis::{POINTS, frequency};
@@ -417,6 +466,35 @@ mod tests {
                 amplitude * ((state as f32 / u32::MAX as f32) * 2.0 - 1.0)
             })
             .collect()
+    }
+
+    /// Checks a result against what evaluating the two recordings one by
+    /// one gives. The low cut runs on from the room into the voice here,
+    /// so the first frame of the voice is not to the last bit the same.
+    #[track_caller]
+    fn assert_same(phase: &Phase, expected: &calibration::Report) {
+        let Phase::Finished(Ok(report)) = phase else {
+            panic!("{phase:?}");
+        };
+        for (measured, expected) in [
+            (report.noise_floor_db, expected.noise_floor_db),
+            (report.speech_level_db, expected.speech_level_db),
+            (report.speech_peak_db, expected.speech_peak_db),
+            (
+                report.calibration.input_gain_db,
+                expected.calibration.input_gain_db,
+            ),
+            (
+                report.calibration.noise_floor_db,
+                expected.calibration.noise_floor_db,
+            ),
+        ] {
+            assert!(
+                (measured - expected).abs() < 0.001,
+                "{measured} instead of {expected}"
+            );
+        }
+        assert_eq!(report.hints, expected.hints);
     }
 
     fn speaking() -> MeterSnapshot {
@@ -469,6 +547,7 @@ mod tests {
         let status = Status {
             audio: AudioState::Running,
             bypass: true,
+            rate: SAMPLE_RATE,
         };
         assert_eq!(events(&mut core), [Event::Status(status.clone())]);
         assert_eq!(*core.config(), config);
@@ -532,7 +611,8 @@ mod tests {
             events(&mut core),
             [Event::Status(Status {
                 audio: AudioState::Failed(gone()),
-                bypass: false
+                bypass: false,
+                rate: SAMPLE_RATE,
             })]
         );
         core.tick(2.0);
@@ -545,7 +625,8 @@ mod tests {
             events(&mut core),
             [Event::Status(Status {
                 audio: AudioState::Running,
-                bypass: false
+                bypass: false,
+                rate: SAMPLE_RATE,
             })]
         );
     }
@@ -667,7 +748,9 @@ mod tests {
             .find(|(phase, progress)| *phase == Phase::Speech && *progress >= 0.5)
             .unwrap();
         assert!(halfway.1 < 0.51);
-        assert_eq!(seen.last(), Some(&(Phase::Finished(Ok(expected)), 1.0)));
+        let (result, progress) = seen.last().unwrap();
+        assert_same(result, &expected);
+        assert_eq!(*progress, 1.0);
         // Progress never goes back within a phase, and every step is new.
         assert!(seen.windows(2).all(|pair| pair[0] != pair[1]));
 
@@ -804,10 +887,11 @@ mod tests {
         events(&mut core);
         core.tick(2.0);
         let reported = events(&mut core);
-        assert!(reported.contains(&Event::Calibration {
-            phase: Phase::Finished(Ok(expected)),
-            progress: 1.0
-        }));
+        let result = reported.iter().find_map(|event| match event {
+            Event::Calibration { phase, .. } => Some(phase),
+            _ => None,
+        });
+        assert_same(result.unwrap(), &expected);
         // The spectrum starts afresh: nothing of the high tone is left.
         let bands = reported
             .iter()
@@ -882,6 +966,154 @@ mod tests {
         );
     }
 
+    /// What was reported of a calibration.
+    fn calibrations(core: &mut Core<Scripted>) -> Vec<Phase> {
+        let reported = events(core).into_iter();
+        let phases = reported.filter_map(|event| match event {
+            Event::Calibration { phase, .. } => Some(phase),
+            _ => None,
+        });
+        phases.collect()
+    }
+
+    #[test]
+    fn a_calibration_that_hears_nothing_ends_and_says_so() {
+        let failed = [Phase::Finished(Err(calibration::Error::NoSignal))];
+        for watched in [true, false] {
+            let (mut core, audio) = core(Config::default(), None);
+            // The last tick was long ago: the wait is counted from the
+            // first one after the start.
+            core.tick(10.0);
+            core.watch(watched);
+            core.start_calibration();
+            core.tick(100.0);
+            core.tick(100.0 + SIGNAL_PATIENCE_S - 0.1);
+            assert_eq!(calibrations(&mut core), [Phase::Silence]);
+            assert!(core.measuring());
+            // Something at last: the patience starts over. Less than a
+            // frame is not something, however often it comes.
+            audio.script().input = noise(0.001, 48_000);
+            core.tick(103.0);
+            assert_eq!(calibrations(&mut core), [Phase::Silence]);
+            core.tick(103.1);
+            audio.script().input = noise(0.001, 100);
+            core.tick(103.1 + SIGNAL_PATIENCE_S - 0.1);
+            assert!(core.measuring());
+            core.tick(103.1 + SIGNAL_PATIENCE_S);
+            assert_eq!(calibrations(&mut core), failed);
+            assert!(!core.measuring());
+
+            // It has ended: nothing that comes now changes that, until
+            // it is started again.
+            audio.script().input = noise(0.001, 48_000);
+            core.tick(120.0);
+            assert_eq!(calibrations(&mut core), []);
+            core.start_calibration();
+            core.tick(130.0);
+            assert_eq!(calibrations(&mut core), [Phase::Silence]);
+        }
+    }
+
+    #[test]
+    fn a_microphone_that_goes_silent_while_the_voice_is_recorded_ends_the_calibration() {
+        let (mut core, audio) = core(Config::default(), None);
+        core.start_calibration();
+        audio.script().input = noise(0.001, 4 * 48_000);
+        core.tick(1.0);
+        core.tick(2.0);
+        assert_eq!(calibrations(&mut core), [Phase::Silence, Phase::Speech]);
+        core.tick(2.0 + SIGNAL_PATIENCE_S);
+        let failed = Phase::Finished(Err(calibration::Error::NoSignal));
+        assert_eq!(calibrations(&mut core), [failed]);
+    }
+
+    #[test]
+    fn another_microphone_gets_the_whole_patience() {
+        let (mut core, _audio) = core(Config::default(), None);
+        core.start_calibration();
+        core.tick(1.0);
+        core.tick(3.0);
+        core.restart_audio();
+        core.tick(1.0 + SIGNAL_PATIENCE_S);
+        assert!(core.measuring());
+        core.tick(1.0 + 2.0 * SIGNAL_PATIENCE_S);
+        assert!(!core.measuring());
+    }
+
+    #[test]
+    fn the_audio_side_is_told_when_somebody_listens_and_when_nobody_does() {
+        let (mut core, audio) = core(Config::default(), None);
+        let told = || std::mem::take(&mut audio.script().listens);
+        core.tick(0.0);
+        assert!(told().is_empty());
+        core.watch(true);
+        core.watch(true);
+        assert_eq!(told(), [true]);
+        // The displays go, the calibration still records.
+        core.start_calibration();
+        core.watch(false);
+        assert!(told().is_empty());
+        core.end_calibration();
+        assert_eq!(told(), [false]);
+        // It also ends by itself, with a result or without.
+        core.start_calibration();
+        assert_eq!(told(), [true]);
+        audio.script().input = noise(0.001, 11 * 48_000);
+        core.tick(1.0);
+        assert_eq!(told(), [false]);
+        core.start_calibration();
+        core.tick(2.0);
+        core.tick(2.0 + SIGNAL_PATIENCE_S);
+        assert_eq!(told(), [true, false]);
+        // With the result on display, nothing is read for nobody.
+        let readings = audio.script().signal_readings;
+        core.tick(9.0);
+        assert_eq!(audio.script().signal_readings, readings);
+    }
+
+    #[test]
+    fn everything_goes_by_the_rate_the_audio_side_runs_at() {
+        let at = |rate: f32, hz: f32, len: usize| -> Vec<f32> {
+            (0..len)
+                .map(|n| 0.5 * (std::f32::consts::TAU * hz * n as f32 / rate).sin())
+                .collect()
+        };
+        let (mut core, audio) = core(Config::default(), None);
+        assert_eq!(core.status().rate, SAMPLE_RATE);
+        core.watch(true);
+        core.start_calibration();
+        events(&mut core);
+
+        // It changes while the displays are watched.
+        audio.script().rate = 44_100;
+        audio.script().output = at(44_100.0, 1_000.0, 8_192);
+        audio.script().input = noise(0.001, 44_100);
+        core.tick(1.0);
+        let reported = events(&mut core);
+        let status = Status {
+            audio: AudioState::Running,
+            bypass: false,
+            rate: 44_100,
+        };
+        assert_eq!(reported.first(), Some(&Event::Status(status)));
+        let bands = reported.iter().find_map(|event| match event {
+            Event::Live(live) => live.bands.as_deref(),
+            _ => None,
+        });
+        let expected = {
+            let mut analyzer = Analyzer::new(44_100.0);
+            analyzer.push(&at(44_100.0, 1_000.0, 8_192));
+            analyzer.bands().unwrap()
+        };
+        assert_eq!(bands, Some(&expected));
+        // One second of three is one second at this rate too.
+        let second = Event::Calibration {
+            phase: Phase::Silence,
+            progress: 1.0 / 3.0,
+        };
+        assert_eq!(reported.last(), Some(&second));
+    }
+
     #[test]
     fn a_calibration_that_starts_where_the_last_one_stood_is_reported_too() {
         let (mut core, _audio) = core(Config::default(), None);
@@ -910,10 +1142,12 @@ mod tests {
         let failed = |bypass| Status {
             audio: another.clone(),
             bypass,
+            rate: SAMPLE_RATE,
         };
         let connecting = Status {
             audio: AudioState::Connecting,
             bypass: false,
+            rate: SAMPLE_RATE,
         };
         assert_ne!(connecting, failed(false));
 
@@ -951,6 +1185,7 @@ mod tests {
         let running = Status {
             audio: AudioState::Running,
             bypass: false,
+            rate: SAMPLE_RATE,
         };
         assert_eq!(events(&mut core), [Event::Status(running)]);
         assert_eq!(audio.script().starts.len(), 3);

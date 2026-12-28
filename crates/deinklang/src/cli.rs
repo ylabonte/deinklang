@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use deinklang_dsp::{SAMPLE_RATES, VoiceChain};
-use deinklang_engine::{InputDevice, Names, SAMPLE_RATE};
+use deinklang_engine::{InputDevice, Names};
 use deinklang_service::audio::Audio;
 use deinklang_service::client::{self, Order, Patience, Quit, establish, nobody};
 use deinklang_service::config::Config;
@@ -87,8 +87,6 @@ fn headless_on(
     let mut core = Core::new(audio, config.clone(), None);
     core.watch(true);
 
-    let rate = SAMPLE_RATE as f32;
-    let delay_ms = config.effective_settings().latency_samples(rate) as f32 * 1000.0 / rate;
     let column = |value, width, decimals| Column {
         value,
         width,
@@ -134,6 +132,8 @@ fn headless_on(
         }
         if !announced {
             announced = true;
+            let rate = core.status().rate as f32;
+            let delay_ms = config.effective_settings().latency_samples(rate) as f32 * 1000.0 / rate;
             let announcement = texts.say(Message::Announcement {
                 microphone,
                 delay: column(delay_ms, 0, 1),

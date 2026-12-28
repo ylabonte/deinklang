@@ -790,7 +790,7 @@ impl Leveller {
 pub(crate) mod test_util {
     use std::f32::consts::TAU;
 
-    use crate::calibration;
+    use crate::calibration::{self, FrameMeter};
     use crate::settings::NOMINAL_SPEECH_DB;
     use crate::util::db_to_lin;
 
@@ -911,7 +911,8 @@ pub(crate) mod test_util {
         let end = syllables.last().map_or(0, |&(_, end)| end);
         samples[end..].fill(0.0);
         samples.truncate(len);
-        let level = calibration::speech_level_db(rate, &samples, -70.0).unwrap();
+        let frames: Vec<_> = FrameMeter::new(rate).frames(&samples).collect();
+        let level = calibration::speech_level_db(&frames, -70.0).unwrap();
         let scale = db_to_lin(NOMINAL_SPEECH_DB - level);
         for sample in &mut samples {
             *sample *= scale;
@@ -1167,7 +1168,7 @@ mod tests {
     use super::test_util::{Sound, Talk, lively, mixed, room, talk};
     use super::*;
     use crate::biquad::test_util::{noise, peak, rms, sine};
-    use crate::calibration;
+    use crate::calibration::{self, FrameMeter};
     use crate::denoise::{DenoiseSettings, Denoiser};
 
     const FS: f32 = 48_000.0;
@@ -1404,7 +1405,8 @@ mod tests {
         }
         let figures = |talk: &Talk| {
             // Calibration measures it at the level it aims for.
-            let level = calibration::speech_level_db(FS, &talk.samples, -70.0).unwrap();
+            let frames: Vec<_> = FrameMeter::new(FS).frames(&talk.samples).collect();
+            let level = calibration::speech_level_db(&frames, -70.0).unwrap();
             assert!((level - NOMINAL_SPEECH_DB).abs() < 0.05, "{level}");
             let levels = |kind: Sound| -> Vec<f32> {
                 talk.syllables
