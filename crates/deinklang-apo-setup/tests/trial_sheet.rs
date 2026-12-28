@@ -8,7 +8,7 @@ use deinklang_apo_setup::plan::Slot;
 use deinklang_apo_setup::selftest::{ModeResult, StreamMode, Verdict, table};
 use deinklang_apo_setup::{names, text};
 use deinklang_windows::Mode;
-use deinklang_windows::identity::{BLOCK_FILE, DIRECTORY, DLL_NAME};
+use deinklang_windows::identity::{BLOCK_FILE, DIRECTORY, library_name};
 
 const SHEET: &str = include_str!("../../../docs/windows-trial.md");
 
@@ -39,6 +39,7 @@ fn the_setup_understands_every_command_of_the_sheet() {
         Command::Status,
         Command::SelfTest,
         Command::Uninstall,
+        Command::StartAudio,
     ] {
         assert!(commands.contains(&wanted), "{wanted:?}");
     }
@@ -98,17 +99,21 @@ fn the_sheet_quotes_the_self_test_as_it_is_printed() {
 #[test]
 fn the_sheet_names_what_the_setup_names() {
     let sheet = flat(SHEET);
+    // The sheet cannot know the build, which is a number in the name.
+    let library = library_name(0).replace(&"0".repeat(16), "…");
     for named in [
         names::SWITCH.to_owned(),
         names::class_key(),
         names::apo_key(),
-        format!(r"%ProgramFiles%\{DIRECTORY}\{DLL_NAME}"),
+        format!(r"%ProgramFiles%\{DIRECTORY}\{library}"),
         format!(r"%ProgramData%\{DIRECTORY}\{BLOCK_FILE}"),
     ] {
         assert!(sheet.contains(&named), "{named}");
     }
     let quoted = "Not everything could be put back";
     assert!(sheet.contains(quoted) && text::UNDO_INCOMPLETE.starts_with(quoted));
+    let quoted = "Another setup of Deinklang is at work";
+    assert!(sheet.contains(quoted) && text::ALREADY_WORKING.starts_with(quoted));
     let way_out = "net start audiosrv";
     assert!(sheet.contains(way_out) && text::AUDIO_NOT_STARTED.contains(way_out));
 }

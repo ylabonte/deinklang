@@ -461,9 +461,12 @@ On Windows, with the Rust toolchain for MSVC:
 cargo build --release --package deinklang-apo --package deinklang-apo-setup
 ```
 
-Either way there are two files that belong into one folder:
-`deinklang_apo.dll` (the effect) and `deinklang-apo-setup.exe`. The script
-adds the licence texts and the sheet for a trial. Install
+The script builds the effect first and the setup around it: one program,
+`deinklang-apo-setup.exe`, with the effect inside, and next to it the
+licence texts and the sheet for a trial. A plain `cargo build` gives the
+library `deinklang_apo.dll` and a setup without it; set
+`DEINKLANG_APO_DLL` to the library's path while the setup is built, or
+pass the library to `install` with `--library`. Install
 the release build only: the audio engine calls the effect a few hundred
 times a second, and an unoptimised build does not keep up.
 
@@ -475,12 +478,18 @@ deinklang-apo-setup install --endpoint 1    attach to microphone 1 and test
 deinklang-apo-setup mode chain              run the voice chain
 deinklang-apo-setup status                  what is installed, is it running
 deinklang-apo-setup uninstall               put everything back
+deinklang-apo-setup start-audio             start Windows' sound again
 ```
 
-`install` and `uninstall` ask for administrator rights. `install`
+`install`, `uninstall` and `start-audio` ask for administrator rights, and
+only one of them works at a time. `install` first checks what it can
+without a change: that nothing is installed yet, that the microphone is
+connected, and that it can be recorded from. If not, it says so and the
+sound does not stop. Then it
 
 1. stops the Windows audio services (all sound pauses for a few seconds),
-2. copies the library to `%ProgramFiles%\Deinklang` and registers it,
+2. stores the library in `%ProgramFiles%\Deinklang`, under a name that
+   tells its build, and registers it,
 3. writes the effect into one slot of the chosen microphone, after
    recording every registry value it is about to change in
    `%ProgramData%\Deinklang\backup.toml`,
@@ -488,7 +497,7 @@ deinklang-apo-setup uninstall               put everything back
    voice chat does, "raw", and both) to see whether the audio engine
    really runs the effect,
 5. tries the next slot if not, and takes everything back if no slot
-   works.
+   works, or if the microphone does not open any more.
 
 A microphone has four slots for effects, and none works with every driver.
 The setup starts with the one Windows applies to every stream and says
@@ -502,10 +511,16 @@ If something goes wrong on the way:
 * **The window was closed, or the machine went down, in the middle.** The
   audio services are stopped and started several times while `install`
   runs. Closing the window starts them before the program goes; logging
-  off does not. `uninstall` puts back whatever was changed up to then, and
-  a restart of the computer brings the sound back in any case (so does
-  `net start audiosrv` at an administrator's command prompt). Ctrl-C is
-  ignored while the machine is being changed.
+  off does not. `uninstall` puts back whatever was changed up to then,
+  `start-audio` starts the sound (as does `net start audiosrv` at an
+  administrator's command prompt), and a restart of the computer brings
+  the sound back in any case. Ctrl-C is ignored while the machine is being
+  changed.
+* **The backup is damaged.** Every version of it is on the disk before the
+  registry is changed, and the version before the last stays next to it
+  as `backup.toml.old`. If the file is empty or was cut off, the setup
+  follows that one and says so. If both are damaged, or a newer Deinklang
+  wrote the file, nothing is changed.
 * **A value cannot be put back.** Then nothing else is removed either:
   the effect stays registered and its library stays in place, because a
   microphone that names an effect Windows cannot find loses all its
@@ -575,16 +590,16 @@ was; `uninstall` puts that back.
 * A driver update or a larger Windows update can rewrite the microphone's
   effects; then run `uninstall` and `install` again.
 * There are no meters and no calibration on Windows; `status` shows the
-  levels of the last moment.
-* Effect and setup have to come from the same build. The memory they
-  share has a version, which the leveller raised to 2, and a block of
-  another version is not used: `mode` and `status` of the new setup say
-  which version they found and change nothing, and `install` does not
-  replace an effect that is installed. For now, updating is `uninstall`
-  and then the new `install` (that `install` replaces an older
-  installation by itself is issue 34). Until then the installed effect
-  goes on as it was, also after a restart, in the mode and with the
-  settings it has; it knows nothing of the leveller.
+  highest levels since the recording began.
+* Effect and setup have to come from the same build; `status` says whether
+  they do. The memory they share has a version, which the leveller raised to
+  2, and a block of another version is not used: `mode` and `status` of the
+  new setup say which version they found and change nothing, and `install`
+  does not replace an effect that is installed. For now, updating is
+  `uninstall` and then the new `install` (that `install` replaces an older
+  installation by itself is issue 34). Until then the installed effect goes
+  on as it was, also after a restart, in the mode and with the settings it
+  has; it knows nothing of the leveller.
 * Only 64-bit Intel/AMD is built and tested.
 
 ## How the code is organised
@@ -711,13 +726,16 @@ ci/coverage.sh /tmp/coverage && ci/report.py coverage /tmp/coverage
 
 The Windows crates are also built, linted and tested on Windows. There a
 test loads the built library, the debug build and the release build, and
-drives it the way the audio engine does, on its own and as a part of
-another object, once through the `windows` crate and once through slot
-numbers taken from Microsoft's headers; two processes exchange settings
-and meters through the shared block; and the setup's directory is checked
-for what it accepts (these tests need administrator rights and are
-skipped without `-- --include-ignored`). The library of the package, which
-is built on Linux, is loaded and driven the same way. Of
+drives it the way the audio engine does, on its own and as a part of another
+object, once through the `windows` crate and once through slot numbers taken
+from Microsoft's headers; two processes exchange settings and meters through
+the shared block; and the setup's directory is checked for what it accepts
+and its lock for who can take it (these tests need administrator rights and
+are skipped without `-- --include-ignored`). The library of the package,
+which is built on Linux, is loaded and driven the same way, and the setup of
+the package is checked for carrying that very file. The setup's decisions
+are tested everywhere against a machine in memory: every single change it
+makes is let fail once, and the program ended before every one. Of
 `docs/windows-trial.md`, the commands, the self-test's output and the names
 of slots, registry values and directories are held against the setup's own;
 most of the other messages it quotes are not.

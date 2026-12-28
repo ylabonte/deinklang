@@ -8,6 +8,9 @@
 //! applies, and watches that counter. This module holds the judgement;
 //! opening the streams is `crate::win::streams`.
 
+use deinklang_service::attach::Reach;
+use serde::{Deserialize, Serialize};
+
 /// How a program can ask for a microphone in shared mode.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StreamMode {
@@ -49,6 +52,16 @@ impl StreamMode {
     }
 }
 
+/// Why the microphone could not be recorded from at all; the reasons are
+/// for the user.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum StreamFault {
+    /// Windows does not let this program use the microphone.
+    Denied(String),
+    /// It is not there, in use by somebody alone, or delivers nothing.
+    Unavailable(String),
+}
+
 /// What the test found for one kind of stream.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Verdict {
@@ -88,12 +101,95 @@ pub fn verdict(calls_before: u32, calls_during: u32) -> Verdict {
     }
 }
 
+/// What the results say about the audio engine and the object.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Judgement {
+    /// The engine loaded it. A busy object counts: something is calling it.
+    Loaded,
+    /// At least one stream delivered audio past it, and none through it.
+    NotLoaded,
+    /// No stream could be opened, which says nothing about the object:
+    /// another slot would be no better.
+    Untestable,
+}
+
+pub fn judge(results: &[ModeResult]) -> Judgement {
+    if loaded(results) {
+        Judgement::Loaded
+    } else if results
+        .iter()
+        .any(|result| result.verdict == Verdict::DidNotRun)
+    {
+        Judgement::NotLoaded
+    } else {
+        Judgement::Untestable
+    }
+}
+
 /// Whether the results prove that the audio engine loaded the object at
-/// all. A busy object counts: something is calling it.
+/// all.
 pub fn loaded(results: &[ModeResult]) -> bool {
     results
         .iter()
         .any(|result| matches!(result.verdict, Verdict::Ran | Verdict::Busy))
+}
+
+/// Whether the object ran for one kind of stream, as the backup keeps it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Reached {
+    Ran,
+    DidNotRun,
+    /// The kind of stream could not be tested, or another program kept the
+    /// object busy. Also what anything a later version writes is read as.
+    #[default]
+    #[serde(other)]
+    Unknown,
+}
+
+/// The same for all four kinds.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "kebab-case")]
+pub struct Reaches {
+    pub default: Reached,
+    pub communications: Reached,
+    pub raw: Reached,
+    pub communications_raw: Reached,
+}
+
+impl Reaches {
+    pub fn of(results: &[ModeResult]) -> Self {
+        let reached = |mode: StreamMode| {
+            let result = results.iter().find(|result| result.mode == mode);
+            match result.map(|result| &result.verdict) {
+                Some(Verdict::Ran) => Reached::Ran,
+                Some(Verdict::DidNotRun) => Reached::DidNotRun,
+                Some(Verdict::Busy | Verdict::Unavailable(_)) | None => Reached::Unknown,
+            }
+        };
+        Self {
+            default: reached(StreamMode::Default),
+            communications: reached(StreamMode::Communications),
+            raw: reached(StreamMode::Raw),
+            communications_raw: reached(StreamMode::CommunicationsRaw),
+        }
+    }
+
+    /// Only what was seen counts: a kind that could not be tested may leave
+    /// a program out.
+    pub fn reach(&self) -> Reach {
+        let all = [
+            self.default,
+            self.communications,
+            self.raw,
+            self.communications_raw,
+        ];
+        if all == [Reached::Ran; 4] {
+            Reach::Every
+        } else {
+            Reach::NotEvery
+        }
+    }
 }
 
 /// The results as lines for the user.
@@ -160,6 +256,47 @@ pub(crate) mod tests {
         let mut broken = results(&[]);
         broken[1].verdict = Verdict::Unavailable("no access".to_owned());
         assert!(!loaded(&broken));
+    }
+
+    #[test]
+    fn a_microphone_that_does_not_open_says_nothing_about_the_object() {
+        let mut all = results(&[]);
+        assert_eq!(judge(&all), Judgement::NotLoaded);
+        // One stream that got past the object is enough to know.
+        for result in &mut all[1..] {
+            result.verdict = Verdict::Unavailable("in use".to_owned());
+        }
+        assert_eq!(judge(&all), Judgement::NotLoaded);
+        all[0].verdict = Verdict::Unavailable("in use".to_owned());
+        assert_eq!(judge(&all), Judgement::Untestable);
+        all[2].verdict = Verdict::Busy;
+        assert_eq!(judge(&all), Judgement::Loaded);
+    }
+
+    #[test]
+    fn every_program_is_reached_only_if_every_kind_of_stream_was_seen_to_be() {
+        let all = Reaches::of(&results(&StreamMode::ALL));
+        assert_eq!(all.reach(), Reach::Every);
+        assert_eq!(Reaches::default().reach(), Reach::NotEvery);
+        for (at, mode) in StreamMode::ALL.into_iter().enumerate() {
+            let mut results = results(&StreamMode::ALL);
+            for (verdict, reached) in [
+                (Verdict::DidNotRun, Reached::DidNotRun),
+                (Verdict::Busy, Reached::Unknown),
+                (Verdict::Unavailable(String::new()), Reached::Unknown),
+            ] {
+                results[at].verdict = verdict;
+                let reaches = Reaches::of(&results);
+                assert_eq!(reaches.reach(), Reach::NotEvery);
+                let kept = match mode {
+                    StreamMode::Default => reaches.default,
+                    StreamMode::Communications => reaches.communications,
+                    StreamMode::Raw => reaches.raw,
+                    StreamMode::CommunicationsRaw => reaches.communications_raw,
+                };
+                assert_eq!(kept, reached);
+            }
+        }
     }
 
     #[test]

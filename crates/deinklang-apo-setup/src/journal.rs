@@ -9,9 +9,15 @@
 //!
 //! ```toml
 //! version = 1
+//! closed = true       # the last line says that this is all of it
 //! endpoint = "{0.0.1.00000000}.{6b4e9d1c-...}"
 //! endpoint_name = "Microphone (Scarlett 2i2 USB)"
 //! slot = "efx"
+//! build = "85944171f73967e8"
+//!
+//! [reaches]           # what the self-test saw
+//! default = "ran"
+//! raw = "unknown"     # ... and the other two
 //!
 //! [[keys]]            # keys that did not exist before
 //! key = 'SOFTWARE\Classes\CLSID\{00FC2DDE-...}'
@@ -23,7 +29,11 @@
 //! [changes.after]     # no "before": the value did not exist
 //! kind = 1
 //! data = "7b0030003000..."
+//! # end of the backup
 //! ```
+//!
+//! The version before the latest change stays next to it as
+//! `backup.toml.old`, and is followed if the file itself is damaged.
 //!
 //! `uninstall` follows the file with administrator rights, and can get
 //! past access lists with them. So a file is only followed if all it names
@@ -31,17 +41,30 @@
 //! values of the one microphone, the switch for unsigned effects, and the
 //! processing object's own two keys.
 
-use std::io;
+use std::fs::File;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
 use crate::endpoint::is_guid;
 use crate::names;
 use crate::registry::{Registry, Value, same_name};
+use crate::retry::patiently;
+use crate::selftest::Reaches;
 
 /// Version of the file format.
 const VERSION: u32 = 1;
+
+/// The last line. A file that was cut off can still be good TOML, only with
+/// a change missing or, worse, without the value a change replaced.
+const END: &str = "# end of the backup";
+
+/// How often and how long to wait for whoever is reading the file while it
+/// is to be replaced: one second.
+const TRIES: u32 = 20;
+const PAUSE: Duration = Duration::from_millis(50);
 
 /// A registry value in the file.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -105,6 +128,9 @@ pub struct CreatedKey {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Backup {
     version: u32,
+    /// Whether the file ends with [`END`]. The first ones did not.
+    #[serde(default)]
+    closed: bool,
     /// The microphone the object is attached to, as the audio API names it.
     pub endpoint: String,
     pub endpoint_name: String,
@@ -114,6 +140,13 @@ pub struct Backup {
     /// Where the library was copied to.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub library: Option<String>,
+    /// Which build of the library that is, as in the file's name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build: Option<String>,
+    /// For which kinds of stream the self-test saw the object run. Missing
+    /// if it was not run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reaches: Option<Reaches>,
     /// What the value that switches the microphone's effects off
     /// ([`names::DISABLE_EFFECTS`]) held before the installation, if it
     /// was there. Windows sets that value by itself when an effect fails
@@ -197,6 +230,85 @@ pub struct Undone {
 pub struct Journal {
     path: PathBuf,
     pub backup: Backup,
+    /// What the file holds, to be kept as the version before when it is
+    /// replaced. None if there is nothing in it worth keeping.
+    current: Option<String>,
+    /// Whether the file is damaged and this is the version before it: the
+    /// latest change may be missing.
+    pub recovered: bool,
+}
+
+/// Where the version before is kept.
+fn older(path: &Path) -> PathBuf {
+    path.with_extension("toml.old")
+}
+
+/// Where the next version is written before it takes the file's place.
+fn newer(path: &Path) -> PathBuf {
+    path.with_extension("toml.new")
+}
+
+/// All files the backup at `path` consists of, now or for a moment.
+pub fn files(path: &Path) -> [PathBuf; 3] {
+    [path.to_owned(), older(path), newer(path)]
+}
+
+/// Removes the version before. It must not outlive its installation: a
+/// later one would fall back to it.
+pub fn remove_older(path: &Path) -> io::Result<()> {
+    match std::fs::remove_file(older(path)) {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
+        _ => Ok(()),
+    }
+}
+
+/// Writes a file and waits until it is on the disk: it has to survive the
+/// power failing in the very moment the registry is changed.
+fn write_through(path: &Path, text: &str) -> io::Result<()> {
+    let mut file = File::create(path)?;
+    file.write_all(text.as_bytes())?;
+    file.sync_all()
+}
+
+fn parse(text: &str) -> io::Result<Backup> {
+    /// All that is certain about the format of another version.
+    #[derive(Deserialize)]
+    struct Head {
+        version: u32,
+    }
+
+    let damaged = |reason: String| io::Error::new(io::ErrorKind::InvalidData, reason);
+    let head: Head = toml::from_str(text).map_err(|error| damaged(error.to_string()))?;
+    if head.version > VERSION {
+        // Not damaged, so no reason to follow an older version of it.
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            format!(
+                "it was written by a newer version of this program (format version {}, this \
+                 one reads {VERSION}); use that one",
+                head.version
+            ),
+        ));
+    }
+    if head.version < VERSION {
+        return Err(damaged(format!(
+            "there is no format version {}",
+            head.version
+        )));
+    }
+    let backup: Backup = toml::from_str(text).map_err(|error| damaged(error.to_string()))?;
+    if backup.closed && !text.trim_end().ends_with(END) {
+        return Err(damaged("it was cut off".to_owned()));
+    }
+    // Better to find a broken value now than half-way through undoing.
+    let changed = backup
+        .changes
+        .iter()
+        .flat_map(|change| [&change.before, &change.after]);
+    for stored in changed.chain([&backup.enhancements]).flatten() {
+        stored.value()?;
+    }
+    Ok(backup)
 }
 
 impl Journal {
@@ -209,10 +321,14 @@ impl Journal {
                 format!("{} exists", path.display()),
             ));
         }
-        let journal = Self {
+        remove_older(path)?;
+        let mut journal = Self {
             path: path.to_owned(),
+            current: None,
+            recovered: false,
             backup: Backup {
                 version: VERSION,
+                closed: true,
                 endpoint: endpoint.to_owned(),
                 endpoint_name: endpoint_name.to_owned(),
                 ..Backup::default()
@@ -222,20 +338,43 @@ impl Journal {
         Ok(journal)
     }
 
-    /// Reads the backup of the current installation, if there is one. A
-    /// file that names anything an installation does not change is
-    /// refused ([`Backup::in_scope`]).
+    /// Reads the backup of the current installation, if there is one. In
+    /// place of a damaged file the version before it is read, if that is
+    /// whole. A file that names anything an installation does not change
+    /// is refused ([`Backup::in_scope`]), and one of a newer version too
+    /// ([`io::ErrorKind::Unsupported`]).
     pub fn load(path: &Path) -> io::Result<Option<Self>> {
-        let Some(journal) = Self::read(path)? else {
-            return Ok(None);
-        };
-        journal.backup.in_scope().map_err(|reason| {
+        match Self::read(path) {
+            Ok(None) => Ok(None),
+            Ok(Some(journal)) => journal.checked(path).map(Some),
+            Err(damage) if damage.kind() == io::ErrorKind::InvalidData => {
+                let before = older(path);
+                let Ok(Some(journal)) = Self::read(&before) else {
+                    return Err(damage);
+                };
+                let journal = journal.checked(&before)?;
+                Ok(Some(Self {
+                    path: path.to_owned(),
+                    // Saving must not touch the one good version there is
+                    // before there is another.
+                    current: None,
+                    recovered: true,
+                    ..journal
+                }))
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Refuses a backup, read from `path`, that names what it should not.
+    fn checked(self, path: &Path) -> io::Result<Self> {
+        self.backup.in_scope().map_err(|reason| {
             io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!("{}: {reason}", path.display()),
             )
         })?;
-        Ok(Some(journal))
+        Ok(self)
     }
 
     /// Reads a backup file as far as its format goes.
@@ -245,44 +384,39 @@ impl Journal {
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(error),
         };
-        let invalid = |reason: String| {
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("{}: {reason}", path.display()),
-            )
-        };
-        let backup: Backup = toml::from_str(&text).map_err(|error| invalid(error.to_string()))?;
-        if backup.version != VERSION {
-            return Err(invalid(format!(
-                "format version {}, this program reads {VERSION}",
-                backup.version
-            )));
-        }
-        // Better to find a broken value now than half-way through undoing.
-        let changed = backup
-            .changes
-            .iter()
-            .flat_map(|change| [&change.before, &change.after]);
-        for stored in changed.chain([&backup.enhancements]).flatten() {
-            stored.value().map_err(|error| invalid(error.to_string()))?;
-        }
+        let backup = parse(&text).map_err(|error| {
+            io::Error::new(error.kind(), format!("{}: {error}", path.display()))
+        })?;
         Ok(Some(Self {
             path: path.to_owned(),
             backup,
+            current: Some(text),
+            recovered: false,
         }))
     }
 
-    pub fn save(&self) -> io::Result<()> {
-        let text = toml::to_string_pretty(&self.backup).map_err(io::Error::other)?;
+    pub fn save(&mut self) -> io::Result<()> {
+        self.backup.closed = true;
+        let backup = toml::to_string_pretty(&self.backup).map_err(io::Error::other)?;
+        let text = format!("{backup}{END}\n");
+        if let Some(current) = &self.current {
+            // Not waited for: until the file itself is replaced below, it
+            // holds the same and is on the disk.
+            std::fs::write(older(&self.path), current)?;
+        }
         // Written next to the target and renamed, so that a crash cannot
         // leave half a backup behind.
-        let temporary = self.path.with_extension("toml.new");
-        std::fs::write(&temporary, text)?;
-        std::fs::rename(&temporary, &self.path)
+        let next = newer(&self.path);
+        write_through(&next, &text)?;
+        patiently(TRIES, PAUSE, || std::fs::rename(&next, &self.path))?;
+        self.current = Some(text);
+        Ok(())
     }
 
-    /// Removes the file: nothing is installed any more.
+    /// Removes the files: nothing is installed any more. The version before
+    /// goes first, so that it is never left alone.
     pub fn discard(self) -> io::Result<()> {
+        remove_older(&self.path)?;
         std::fs::remove_file(&self.path)
     }
 
@@ -596,7 +730,7 @@ pub(crate) mod tests {
         // The file is the documented one.
         let text = std::fs::read_to_string(scratch.file()).unwrap();
         for expected in [
-            "version = 1",
+            "version = 1\nclosed = true\n",
             "slot = \"efx\"",
             "[[keys]]",
             "ours = true",
@@ -609,7 +743,119 @@ pub(crate) mod tests {
         ] {
             assert!(text.contains(expected), "{expected} is missing in:\n{text}");
         }
+        assert!(text.ends_with(&format!("{END}\n")));
         assert!(!scratch.0.join("backup.toml.new").exists());
+    }
+
+    /// An installation's backup as it is in the end.
+    fn finished(scratch: &Scratch) -> Backup {
+        let mut registry = MemoryRegistry::default().with(
+            &names::fx_key(GUID),
+            &[(&names::fx(7), Value::string("{vendor}"))],
+        );
+        let mut journal = Journal::create(&scratch.file(), ENDPOINT, "Mic").unwrap();
+        journal
+            .set(
+                &mut registry,
+                &names::fx_key(GUID),
+                &names::fx(7),
+                Some(&Value::string("{ours}")),
+            )
+            .unwrap();
+        journal.backup.slot = Some("efx".to_owned());
+        journal.backup.build = Some("00000000000000ab".to_owned());
+        journal.backup.reaches = Some(Reaches::default());
+        journal.save().unwrap();
+        journal.backup
+    }
+
+    #[test]
+    fn a_damaged_backup_is_answered_with_the_version_before() {
+        let scratch = Scratch::new();
+        let whole = finished(&scratch);
+        assert!(!Journal::load(&scratch.file()).unwrap().unwrap().recovered);
+        let text = std::fs::read_to_string(scratch.file()).unwrap();
+        let before = std::fs::read(older(&scratch.file())).unwrap();
+
+        // Empty, as zeros after a power failure, and cut off anywhere: also
+        // where what is left is good TOML.
+        let mut damaged = vec![Vec::new(), vec![0; text.len()]];
+        damaged.extend((1..text.trim_end().len()).map(|end| text.as_bytes()[..end].to_vec()));
+        for damage in damaged {
+            std::fs::write(scratch.file(), &damage).unwrap();
+            let shown = String::from_utf8_lossy(&damage);
+            let journal = Journal::load(&scratch.file()).unwrap().unwrap();
+            assert!(journal.recovered, "{shown}");
+            assert_eq!(journal.backup.changes, whole.changes, "{shown}");
+            // One change behind: the slot was the last thing to be noted.
+            assert_eq!(journal.backup.slot, None);
+        }
+
+        // What is saved next replaces the damaged file and leaves the good
+        // one alone until then.
+        let mut journal = Journal::load(&scratch.file()).unwrap().unwrap();
+        journal.save().unwrap();
+        assert_eq!(std::fs::read(older(&scratch.file())).unwrap(), before);
+        let journal = Journal::load(&scratch.file()).unwrap().unwrap();
+        assert!(!journal.recovered);
+        journal.discard().unwrap();
+        for file in files(&scratch.file()) {
+            assert!(!file.exists(), "{}", file.display());
+        }
+    }
+
+    #[test]
+    fn a_damaged_backup_without_a_good_one_before_it_is_not_followed() {
+        let scratch = Scratch::new();
+        finished(&scratch);
+        std::fs::write(scratch.file(), "").unwrap();
+        for before in [
+            "",
+            // Whole, but not a backup of an installation.
+            "version = 1\nendpoint = 'something'\nendpoint_name = 'Mic'\n",
+        ] {
+            std::fs::write(older(&scratch.file()), before).unwrap();
+            let error = Journal::load(&scratch.file()).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidData, "{before}");
+        }
+        std::fs::remove_file(older(&scratch.file())).unwrap();
+        assert!(Journal::load(&scratch.file()).is_err());
+    }
+
+    #[test]
+    fn a_backup_of_a_newer_version_is_neither_followed_nor_replaced_by_the_one_before() {
+        let scratch = Scratch::new();
+        finished(&scratch);
+        std::fs::write(scratch.file(), "version = 2\nsomething = 'new'\n").unwrap();
+        let error = Journal::load(&scratch.file()).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::Unsupported);
+        assert!(error.to_string().contains("newer version"), "{error}");
+    }
+
+    #[test]
+    fn a_backup_without_the_last_line_is_followed_if_it_does_not_promise_one() {
+        // What the first setups wrote.
+        let scratch = Scratch::new();
+        let old = format!("version = 1\nendpoint = '{ENDPOINT}'\nendpoint_name = \"Mic\"\n");
+        std::fs::write(scratch.file(), old).unwrap();
+        let journal = Journal::load(&scratch.file()).unwrap().unwrap();
+        assert!(!journal.recovered);
+        assert_eq!(journal.backup.reaches, None);
+    }
+
+    #[test]
+    fn the_version_before_does_not_outlive_its_installation() {
+        let scratch = Scratch::new();
+        std::fs::write(older(&scratch.file()), "of an earlier installation").unwrap();
+        // Without the file itself nothing is installed.
+        assert!(Journal::load(&scratch.file()).unwrap().is_none());
+        Journal::create(&scratch.file(), ENDPOINT, "Mic").unwrap();
+        assert!(!older(&scratch.file()).exists());
+        // And if it cannot be removed, there is no new one.
+        std::fs::remove_file(scratch.file()).unwrap();
+        std::fs::create_dir(older(&scratch.file())).unwrap();
+        assert!(Journal::create(&scratch.file(), ENDPOINT, "Mic").is_err());
+        assert!(!scratch.file().exists());
     }
 
     #[test]
@@ -856,8 +1102,8 @@ pub(crate) mod tests {
         for (text, reason) in [
             ("not toml at all [", "backup.toml: "),
             (
-                "version = 2\nendpoint = \"\"\nendpoint_name = \"\"\n",
-                "format version 2",
+                "version = 0\nendpoint = \"\"\nendpoint_name = \"\"\n",
+                "format version 0",
             ),
             ("endpoint = \"x\"\n", "version"),
             (

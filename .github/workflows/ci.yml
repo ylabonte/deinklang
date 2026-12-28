@@ -65,21 +65,25 @@ jobs:
       # Builds the library and loads it the way the audio engine does
       # (crates/deinklang-apo/tests/host.rs). Nothing is installed. The
       # ignored tests are the ones that need administrator rights, which
-      # the runner has: owners and links in the setup's directory
-      # (crates/deinklang-windows/tests/directory.rs).
+      # the runner has: owners and links in the setup's directory, and who
+      # can take its lock (crates/deinklang-windows/tests/directory.rs).
       - name: Tests
         run: |
           cargo test $CRATES --locked -- --include-ignored 2>&1 | tee "$RUNNER_TEMP/tests.log" && status=0 || status=$?
           { echo "## Tests on Windows"; python ci/report.py tests "$RUNNER_TEMP/tests.log"; } >> "$GITHUB_STEP_SUMMARY"
           exit "$status"
       # The same once more with the library as it is passed on: the
-      # optimised build is the one that runs in the audio engine.
+      # optimised build is the one that runs in the audio engine. The
+      # setup's tests run once more too, with that library inside.
       - run: cargo build --release --locked --package deinklang-apo
       - name: Tests with the optimised library
         env:
           DEINKLANG_APO_DLL: ${{ github.workspace }}\target\release\deinklang_apo.dll
         run: |
-          cargo test --locked --package deinklang-apo --test host 2>&1 | tee "$RUNNER_TEMP/host.log" && status=0 || status=$?
+          {
+            cargo test --locked --package deinklang-apo --test host &&
+              cargo test --locked --package deinklang-apo-setup --lib
+          } 2>&1 | tee "$RUNNER_TEMP/host.log" && status=0 || status=$?
           { echo "## Tests on Windows with the optimised library"; python ci/report.py tests "$RUNNER_TEMP/host.log"; } >> "$GITHUB_STEP_SUMMARY"
           exit "$status"
 
@@ -118,6 +122,13 @@ jobs:
           if-no-files-found: error
           # docs/windows-trial.md names this time.
           retention-days: 30
+      # Not for passing on: what the next job loads.
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: deinklang-windows-library
+          path: dist/windows-library
+          if-no-files-found: error
+          retention-days: 1
 
   # The job "Windows audio effect" tests what Microsoft's linker makes of
   # the source. What is passed on is linked by another one, so that very
@@ -136,12 +147,18 @@ jobs:
         with:
           name: deinklang-windows
           path: dist/windows
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: deinklang-windows-library
+          path: dist/windows-library
+      - name: The setup carries the library that is tested here
+        run: python ci/carries.py dist/windows/deinklang-apo-setup.exe dist/windows-library/deinklang_apo.dll
       # Only its help: anything else would look at the runner's own sound.
       - name: The setup starts
         run: dist/windows/deinklang-apo-setup.exe help
       - name: Tests with the library of the package
         env:
-          DEINKLANG_APO_DLL: ${{ github.workspace }}\dist\windows\deinklang_apo.dll
+          DEINKLANG_APO_DLL: ${{ github.workspace }}\dist\windows-library\deinklang_apo.dll
         run: |
           cargo test --locked --package deinklang-apo --test host 2>&1 | tee "$RUNNER_TEMP/package.log" && status=0 || status=$?
           {
@@ -150,7 +167,7 @@ jobs:
             echo
             echo "SHA-256 of the files tested:"
             echo '```'
-            (cd dist/windows && sha256sum deinklang_apo.dll deinklang-apo-setup.exe)
+            (cd dist && sha256sum windows-library/deinklang_apo.dll windows/deinklang-apo-setup.exe)
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
           exit "$status"

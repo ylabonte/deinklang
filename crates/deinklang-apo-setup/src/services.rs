@@ -56,18 +56,26 @@ pub struct AudioServices {
     /// The services this stopped and has not started again, in the order
     /// they stopped.
     stopped: Vec<String>,
+    down: bool,
 }
 
 impl AudioServices {
     /// Stops both services and what depends on them. Returns the names of
     /// the services that were running and are stopped now.
     pub fn stop(&mut self, manager: &mut dyn Manager) -> io::Result<Vec<String>> {
+        self.down = true;
         let before = self.stopped.len();
         stop(manager, BUILDER, &mut self.stopped)?;
         // Stops with the builder as one of its dependents, unless the
         // dependency is not there for some reason.
         stop(manager, AUDIO, &mut self.stopped)?;
         Ok(self.stopped[before..].to_vec())
+    }
+
+    /// Whether the audio services were to be stopped and have not been
+    /// started since, so that the machine may be without sound.
+    pub fn down(&self) -> bool {
+        self.down
     }
 
     /// Starts both services, and then whatever `stop` stopped with them.
@@ -79,6 +87,7 @@ impl AudioServices {
     pub fn start(&mut self, manager: &mut dyn Manager) -> io::Result<Vec<String>> {
         manager.start(BUILDER)?;
         manager.start(AUDIO)?;
+        self.down = false;
         let mut failures = Vec::new();
         let mut waiting = Vec::new();
         // The other way round: what stopped last was depended on.
@@ -347,12 +356,15 @@ mod tests {
             let mut manager = Fake::typical();
             let mut services = AudioServices::default();
             services.stop(&mut manager).unwrap();
+            assert!(services.down());
             manager.stubborn = vec![stubborn];
             assert!(services.start(&mut manager).is_err());
+            assert!(services.down());
             assert!(!manager.running.contains(&"VendorAudio"));
 
             manager.stubborn.clear();
             assert!(services.start(&mut manager).unwrap().is_empty());
+            assert!(!services.down());
             assert!(manager.running.contains(&"VendorAudio"));
             assert!(manager.running.contains(&"VendorPanel"));
         }

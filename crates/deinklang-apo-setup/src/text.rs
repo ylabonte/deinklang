@@ -10,7 +10,7 @@ Attaches Deinklang's voice processing to a microphone as a Windows audio effect.
   deinklang-apo-setup status
       What is installed, and whether the effect is running.
   deinklang-apo-setup install --endpoint WHICH [--allow-unsigned] [--mode MODE]
-                              [--slot SLOT] [--no-verify]
+                              [--slot SLOT] [--no-verify] [--library FILE]
       Attaches the effect to one microphone and tests it. WHICH is the
       number, the GUID or a part of the name from `list`.
       --allow-unsigned  set the switch that lets Windows load effects that
@@ -19,8 +19,13 @@ Attaches Deinklang's voice processing to a microphone as a Windows audio effect.
       --slot SLOT       efx, lfx, sfx or mfx: use this effect slot only
                         instead of trying them in turn
       --no-verify       keep the registration without testing it
+      --library FILE    install this library instead of the one inside this
+                        program, for trying one out
   deinklang-apo-setup uninstall
       Removes the effect and restores what the installation changed.
+  deinklang-apo-setup start-audio
+      Starts the Windows audio services, if an interrupted installation
+      left the computer without sound.
   deinklang-apo-setup selftest
       Opens the microphone in four ways and reports whether the effect ran.
   deinklang-apo-setup mode MODE [--config FILE]
@@ -30,7 +35,8 @@ Attaches Deinklang's voice processing to a microphone as a Windows audio effect.
       of the chain from.
 
 `install` and `uninstall` change the registry of the machine and restart the
-Windows audio services; they ask for administrator rights. Every change is
+Windows audio services; they and `start-audio` ask for administrator rights.
+`install` checks the microphone before it changes anything. Every change is
 recorded in %ProgramData%\\Deinklang\\backup.toml before it is made, and
 everything that is done is written to %ProgramData%\\Deinklang\\setup.log.
 ";
@@ -75,10 +81,45 @@ pauses for a moment, more than once. Keep this window open until it says \
 what came of it. If it is closed before that, `uninstall` puts everything \
 back, and a restart of the computer brings the sound back in any case.";
 
+/// Said where the setup ends without having touched the audio services,
+/// which an earlier run may have left stopped.
+pub const WITHOUT_SOUND: &str = "\
+If this computer has no sound, `start-audio` starts the audio services.";
+
+/// Said when the microphone opened before the installation and does not
+/// open any more.
+pub const UNTESTABLE: &str = "\
+The microphone could not be opened in any of the four ways, so nothing can \
+be said about the effect: it may have been unplugged, or another program \
+keeps it to itself. The installation does not stay without a test.";
+
+/// Said when the version before the last of the backup is followed.
+pub const BACKUP_RECOVERED: &str = "\
+The backup file is damaged. The version before it (backup.toml.old) is used \
+instead; it may lack the last change that was made. Have a look at the \
+microphone's settings in Windows afterwards.";
+
+/// Said by the program the user started when the one with administrator
+/// rights is gone without a word.
+pub const STOPPED: &str = "\
+The setup ended before it was done. `uninstall` puts back what was changed. \
+If there is no sound: `start-audio`, or a restart of the computer.";
+
+pub const ALREADY_WORKING: &str = "\
+Another setup of Deinklang is at work on this computer. Wait until it is \
+done. Nothing was changed.";
+
+/// Said when the program was built without the effect inside.
+pub const NO_LIBRARY: &str = "\
+This setup was built without the effect inside, so there is nothing to \
+install (ci/build-windows.sh builds one with it; --library names a library \
+to install instead).";
+
 pub const AUDIO_NOT_STARTED: &str = "\
 The Windows audio services did not start again: there is no sound until \
-they run. `net start audiosrv` at an administrator's command prompt starts \
-them, and so does a restart of the computer.";
+they run. `deinklang-apo-setup start-audio` tries it again, \
+`net start audiosrv` at an administrator's command prompt does the same, and \
+a restart of the computer starts them in any case.";
 
 /// Said when the value that switches a microphone's effects off was put
 /// back to what it held before the installation.
@@ -175,6 +216,12 @@ mod tests {
             assert!(KEEP_OPEN.contains(way_out), "{way_out}");
         }
         assert!(AUDIO_NOT_STARTED.contains("net start audiosrv"));
+        for without_sound in [AUDIO_NOT_STARTED, WITHOUT_SOUND, STOPPED] {
+            assert!(without_sound.contains("start-audio"), "{without_sound}");
+        }
+        assert!(STOPPED.contains("`uninstall`"));
+        assert!(BACKUP_RECOVERED.contains("backup.toml.old"));
+        assert!(NO_LIBRARY.contains("--library"));
         assert!(ENHANCEMENTS_OFF.contains("Disable_SysFx"));
         assert!(ENHANCEMENTS_OFF.contains("`uninstall`"));
         assert!(ENHANCEMENTS_RESTORED.contains("on again"));
@@ -189,7 +236,15 @@ mod tests {
 
     #[test]
     fn the_usage_names_every_command() {
-        for command in ["list", "status", "install", "uninstall", "selftest", "mode"] {
+        for command in [
+            "list",
+            "status",
+            "install",
+            "uninstall",
+            "start-audio",
+            "selftest",
+            "mode",
+        ] {
             assert!(
                 USAGE.contains(&format!("deinklang-apo-setup {command}")),
                 "{command}"
