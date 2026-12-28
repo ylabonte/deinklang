@@ -103,9 +103,9 @@ What happens:
   Nothing it hears is kept.
 * If the effect runs, it stays. If not, everything is taken back by itself.
 
-This is what success looks like. The last line names the place the effect
-got; there are also `legacy pre-mix effect (LFX)`, `stream effect (SFX)` and
-`mode effect (MFX)`:
+This is what success looks like. The line `Installed as ...` names the place
+the effect got; there are also `legacy pre-mix effect (LFX)`, `stream effect
+(SFX)` and `mode effect (MFX)`:
 
 ```text
   default             the effect ran
@@ -235,10 +235,10 @@ Close what uses the microphone. All sound stops once more for a few seconds.
 ```
 
 Windows asks for administrator rights again, and the work goes on in a
-second window. There it should end with `Deinklang's effect is removed.`
-Then run `list` and `status` again and compare them with section 3. If it
-says `Not everything could be put back`, run `uninstall` again; the record
-of what is left is kept.
+second window. There the line `Deinklang's effect is removed.` should
+appear. Then run `list` and `status` again and compare them with section 3.
+If it says `Not everything could be put back`, run `uninstall` again; the
+record of what is left is kept.
 
 What the installation changes, and what `uninstall` does with it:
 
