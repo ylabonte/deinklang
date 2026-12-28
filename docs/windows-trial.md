@@ -34,8 +34,10 @@ a recording or a game**: setting up and removing interrupt all sound.
 
 The package is the artifact `deinklang-windows` of a run of the workflow
 "CI" on GitHub (it needs a login there and is deleted after 30 days). Take
-it from a run on `main` in which the job "Windows package on Windows" is
-green: there this very library was loaded and tested on a Windows server.
+it from a [run on `main`](https://github.com/ylabonte/deinklang/actions/workflows/ci.yml?query=branch%3Amain+event%3Apush)
+(the event has to be "push", not a pull request) in which the job "Windows
+package on Windows" is green: there this very library was loaded and tested
+on a Windows server.
 
 1. Windows marks what comes from the internet. Right-click the zip file >
    Properties > Unblock, if that is offered.
@@ -99,7 +101,7 @@ What happens:
   Nothing it hears is kept.
 * If the effect runs, it stays. If not, everything is taken back by itself.
 
-This is what success looks like. The first line names the place the effect
+This is what success looks like. The last line names the place the effect
 got; there are also `legacy pre-mix effect (LFX)`, `stream effect (SFX)` and
 `mode effect (MFX)`:
 
@@ -230,10 +232,11 @@ Close what uses the microphone. All sound stops once more for a few seconds.
 .\deinklang-apo-setup uninstall
 ```
 
-It should end with `Deinklang's effect is removed.` Then run `list` and
-`status` again and compare them with section 3. If it says `Not everything
-could be put back`, run `uninstall` again; the record of what is left is
-kept.
+Windows asks for administrator rights again, and the work goes on in a
+second window. There it should end with `Deinklang's effect is removed.`
+Then run `list` and `status` again and compare them with section 3. If it
+says `Not everything could be put back`, run `uninstall` again; the record
+of what is left is kept.
 
 What the installation changes, and what `uninstall` does with it:
 

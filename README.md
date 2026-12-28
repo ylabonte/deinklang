@@ -443,7 +443,8 @@ Every run of the CI builds the files on Linux, loads the library on
 Windows and keeps the result for 30 days: on the page of a
 [run](https://github.com/ylabonte/deinklang/actions/workflows/ci.yml) on
 `main`, under "Artifacts", as `deinklang-windows` (GitHub asks for a
-login). The job "Windows package on Windows" has to be green. Nothing in it is signed.
+login). The job "Windows package on Windows" has to be green. Nothing in
+the package is signed.
 
 ### Building
 
@@ -716,8 +717,10 @@ numbers taken from Microsoft's headers; two processes exchange settings
 and meters through the shared block; and the setup's directory is checked
 for what it accepts (these tests need administrator rights and are
 skipped without `-- --include-ignored`). The library of the package, which
-is built on Linux, is loaded and driven the same way. The commands and the
-messages in `docs/windows-trial.md` are held against the setup's own.
+is built on Linux, is loaded and driven the same way. Of
+`docs/windows-trial.md`, the commands, the self-test's output and the names
+of slots, registry values and directories are held against the setup's own;
+most of the other messages it quotes are not.
 Attaching to a real microphone is not tested automatically.
 
 Dependencies are kept up to date by Dependabot (`.github/dependabot.yml`):
