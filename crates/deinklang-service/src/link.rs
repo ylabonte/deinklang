@@ -3,6 +3,7 @@
 use std::cell::RefCell;
 use std::collections::{BTreeMap, VecDeque};
 use std::rc::Rc;
+use std::time::Duration;
 
 use crate::audio::Audio;
 use crate::host;
@@ -16,8 +17,14 @@ pub trait Link {
     /// hears of it.
     fn send(&mut self, request: Request) -> bool;
     /// Tells the service what time it is: seconds on a steady clock. Call
-    /// once per frame.
+    /// once per frame, and while no frame is drawn again after
+    /// [`Self::due_in`].
     fn advance(&mut self, now: f64);
+    /// How long the next call of [`Self::advance`] can wait. A service
+    /// with a clock of its own does not depend on it.
+    fn due_in(&self) -> Duration {
+        Duration::from_secs(1)
+    }
     /// What the service has reported, oldest first. Of a line that has
     /// come up, the first is always [`Event::Welcome`]; what the line
     /// before it had still reported comes before that.
@@ -150,6 +157,10 @@ impl<A: Audio> Link for Local<A> {
         }
     }
 
+    fn due_in(&self) -> Duration {
+        self.shared.borrow().hub.due_in()
+    }
+
     fn next_event(&mut self) -> Option<Event> {
         let mut shared = self.shared.borrow_mut();
         shared.sort();
@@ -212,6 +223,10 @@ mod tests {
         audio.script().state = AudioState::Connecting;
         link.advance(1.0);
         assert_eq!(events(&mut link).len(), 1);
+        // Nothing is due for a while, until somebody looks.
+        assert_eq!(link.due_in(), Duration::from_secs(1));
+        link.send(Request::Watch(true));
+        assert!(link.due_in() < Duration::from_millis(100));
         // There is nothing to try again, and nothing it could follow.
         link.retry();
         assert_eq!(link.line(), Line::Up);

@@ -801,12 +801,23 @@ impl Link for Remote {
         let Some(connection) = &state.connection else {
             return false;
         };
+        // A service that has said that it ends reads nothing more, also
+        // while its line is still there. What it is not told is still to
+        // be told to the next one.
+        if connection.closing().is_some() || connection.ended() {
+            return false;
+        }
         let watching = match request {
             Request::Watch(watching) => watching,
             _ => state.watching,
         };
         let said = connection.say(FromClient::Request(request));
         if said {
+            if watching && !state.watching {
+                // Nobody has listened for anything until now: how long
+                // it has said nothing counts from here.
+                locked(&connection.heard.said).heard = Instant::now();
+            }
             state.watching = watching;
         } else {
             // The service does not read. Hanging up is what makes the
@@ -1311,6 +1322,8 @@ mod tests {
             link.next_event().filter(of_the_next)
         });
         assert_eq!(link.line(), Line::Up);
+        // The one before ended in order: it has written what it knew.
+        assert!(!link.follows_a_crash());
     }
 
     #[test]
@@ -1791,6 +1804,63 @@ mod tests {
         assert_eq!(down(&link), Outage::Silent);
         drop(release);
         stuck.join().unwrap();
+    }
+
+    #[test]
+    fn a_service_that_is_watched_again_is_not_blamed_for_its_silence_before() {
+        let host = Memory::new();
+        let (release, held) = channel::<()>();
+        let quiet = impostor(&host, move |client| {
+            let _ = client.heard();
+            let welcome = Service::welcome_of_a_test();
+            client.answer(&FromService::Event(Event::Welcome(Box::new(welcome))));
+            let _ = held.recv();
+        });
+        let mut link = remote(&host, None);
+        welcomed(&mut link);
+        let counts_from = |link: &Remote| {
+            let state = locked(&link.shared.state);
+            let connection = state.connection.as_ref().expect("a line that is up");
+            locked(&connection.heard.said).heard
+        };
+        // A window that was not seen for a while had no reports to
+        // expect. The time it waits for one starts when it asks.
+        let heard = counts_from(&link);
+        assert!(link.send(Request::Watch(true)));
+        let asked = counts_from(&link);
+        assert!(asked > heard);
+        // Asking again does not excuse the service any longer.
+        assert!(link.send(Request::Watch(true)));
+        assert_eq!(counts_from(&link), asked);
+        assert!(link.send(Request::Watch(false)));
+        assert!(link.send(Request::Watch(true)));
+        assert!(counts_from(&link) > asked);
+        drop(release);
+        quiet.join().unwrap();
+    }
+
+    #[test]
+    fn a_service_that_has_said_that_it_ends_is_told_nothing_more() {
+        let host = Memory::new();
+        let (release, held) = channel::<()>();
+        let leaving = impostor(&host, move |client| {
+            let _ = client.heard();
+            let welcome = Service::welcome_of_a_test();
+            client.answer(&FromService::Event(Event::Welcome(Box::new(welcome))));
+            client.answer(&FromService::Closing(Closing::Asked));
+            let _ = held.recv();
+        });
+        let mut link = remote(&host, None);
+        welcomed(&mut link);
+        // Whoever has something to tell keeps it for the next one, also
+        // while the line is still there.
+        eventually("the service's word to arrive", || {
+            (!link.send(Request::SetBypass(true))).then_some(())
+        });
+        assert_eq!(link.line(), Line::Up);
+        drop(release);
+        assert_eq!(down(&link), Outage::Ended);
+        leaving.join().unwrap();
     }
 
     #[test]
