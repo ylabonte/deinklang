@@ -17,9 +17,13 @@
 //!   suppression converts to 48 kHz and back for itself. At any other rate
 //!   the audio passes untouched and the shared block says so.
 //! * Without a shared block (not installed properly, or the audio engine
-//!   may not open it) the object runs in probe mode: the microphone gets
-//!   12 dB quieter, which shows that the object runs although it cannot
-//!   report it.
+//!   may not open it), or without settings in it that belong together, the
+//!   audio passes untouched: whatever went wrong, nobody's voice gets
+//!   quieter over it. The probe only runs when the block asks for it.
+//! * What the calibration needs to know is measured here, on the first
+//!   channel in front of the chain and in every mode, because no program
+//!   gets to hear the microphone as it is while the object runs. No sound
+//!   leaves through the block, only 50 pairs of numbers a second.
 //! * What the chain puts out goes to every program that records, and the
 //!   settings it runs with come from a file every user of the machine may
 //!   write. So the result is checked before it leaves: a block with
@@ -30,10 +34,11 @@
 use std::cell::Cell;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
+use deinklang_dsp::calibration::FrameMeter;
 use deinklang_dsp::denoise::{self, DenoiseSettings, Denoiser};
 use deinklang_dsp::{Meters, Settings, VoiceChain};
 use deinklang_windows::block::{Counter, PROBE_GAIN};
-use deinklang_windows::{Block, Control, Mode, State};
+use deinklang_windows::{Block, Control, Instance, Mode, State, instance};
 
 /// More channels than any microphone has; a bound for what gets allocated.
 pub const MAX_CHANNELS: u32 = 64;
@@ -225,7 +230,11 @@ impl Drop for NoDenormals {
 }
 
 /// What exists between lock and unlock.
-struct Stream {
+struct Stream<'m> {
+    /// This stream in the shared block, if there is one.
+    instance: Option<Instance<'m>>,
+    /// Measures the first channel as it comes in.
+    meter: FrameMeter,
     channels: usize,
     max_frames: usize,
     /// The chain, where the rate allows it.
@@ -250,15 +259,16 @@ struct Stream {
     spoil_next: bool,
 }
 
-/// The settings before the tools have said anything.
-fn initial_control() -> Control {
+/// What the object does without any settings: nothing.
+fn without_settings() -> Control {
     Control {
-        mode: Mode::Probe,
+        mode: Mode::Bypass,
+        original: false,
         settings: Settings::default(),
     }
 }
 
-impl Stream {
+impl Stream<'_> {
     fn apply(&mut self, control: Control) {
         self.control = control;
         if let Some(chain) = &mut self.chain {
@@ -267,8 +277,40 @@ impl Stream {
         }
     }
 
+    /// Measures what comes in, for the calibration.
+    fn measure(&mut self, buffer: &[f32]) {
+        let Some(instance) = &self.instance else {
+            return;
+        };
+        for sample in buffer.iter().step_by(self.channels) {
+            if let Some(frame) = self.meter.push(*sample) {
+                instance.measured(&frame);
+            }
+        }
+    }
+
+    /// Says how loud a block is that leaves `gain` times as loud as it came.
+    fn publish(&self, buffer: &[f32], gain: f32) {
+        let Some(instance) = &self.instance else {
+            return;
+        };
+        let first_channel = buffer.iter().step_by(self.channels);
+        let frames = first_channel.len().max(1) as f32;
+        let (peak, energy) = first_channel.fold((0.0_f32, 0.0_f32), |(peak, energy), x| {
+            (peak.max(x.abs()), energy + x * x)
+        });
+        let power = energy / frames;
+        instance.publish(&Meters {
+            input_peak: peak,
+            input_power: power,
+            output_peak: peak * gain,
+            output_power: power * gain * gain,
+            ..Meters::default()
+        });
+    }
+
     /// Processes one block in place and says what it did.
-    fn run(&mut self, buffer: &mut [f32], block: Option<Block>) -> State {
+    fn run(&mut self, buffer: &mut [f32]) -> State {
         if let Some(warmup) = &mut self.warmup
             && !WARM.get()
         {
@@ -283,23 +325,21 @@ impl Stream {
             panic!("a failure for the test");
         }
 
-        let first_channel = || buffer.iter().step_by(self.channels);
         match self.control.mode {
             Mode::Bypass => {
-                let peak = first_channel().fold(0.0_f32, |peak, x| peak.max(x.abs()));
-                publish(block, peak, peak);
+                self.publish(buffer, 1.0);
                 State::Bypassed
             }
             Mode::Probe => {
-                let peak = first_channel().fold(0.0_f32, |peak, x| peak.max(x.abs()));
+                self.publish(buffer, PROBE_GAIN);
                 for sample in buffer.iter_mut() {
                     *sample *= PROBE_GAIN;
                 }
-                publish(block, peak, peak * PROBE_GAIN);
                 State::Probe
             }
             Mode::Chain => {
                 let Some(chain) = &mut self.chain else {
+                    self.publish(buffer, 1.0);
                     return State::WrongRate;
                 };
                 // A block is never longer than announced at lock; if one
@@ -325,9 +365,10 @@ impl Stream {
                     for (mono, frame) in output.iter().zip(frames.chunks_mut(self.channels)) {
                         frame.fill(mono.clamp(-OUTPUT_LIMIT, OUTPUT_LIMIT));
                     }
-                    if let Some(block) = block {
+                    if let Some(instance) = &self.instance {
                         meters.output_peak = meters.output_peak.min(OUTPUT_LIMIT);
-                        block.publish(&meters);
+                        meters.output_power = meters.output_power.min(OUTPUT_LIMIT * OUTPUT_LIMIT);
+                        instance.publish(&meters);
                     }
                 }
                 State::Chain
@@ -336,26 +377,16 @@ impl Stream {
     }
 }
 
-fn publish(block: Option<Block>, input_peak: f32, output_peak: f32) {
-    if let Some(block) = block {
-        block.publish(&Meters {
-            input_peak,
-            output_peak,
-            ..Meters::default()
-        });
-    }
-}
-
 /// The state of one processing object.
-pub struct Core {
-    block: Option<Block>,
-    stream: Option<Stream>,
+pub struct Core<'m> {
+    block: Option<Block<'m>>,
+    stream: Option<Stream<'m>>,
 }
 
-impl Core {
+impl<'m> Core<'m> {
     /// `block` is the shared block, if there is one to report to and take
     /// settings from.
-    pub fn new(block: Option<Block>) -> Self {
+    pub fn new(block: Option<Block<'m>>) -> Self {
         Self {
             block,
             stream: None,
@@ -364,6 +395,12 @@ impl Core {
 
     pub fn is_locked(&self) -> bool {
         self.stream.is_some()
+    }
+
+    /// Hands in the shared block that was missing before, for the streams
+    /// that begin from now on.
+    pub fn connect(&mut self, block: Block<'m>) {
+        self.block = Some(block);
     }
 
     /// A stream begins. Everything it will need is allocated here.
@@ -383,7 +420,6 @@ impl Core {
         if max_frames == 0 || max_frames > MAX_FRAMES {
             return Err(LockError::FrameCount);
         }
-        let rate = format.rate as u32;
         let frames = max_frames as usize;
         let scratch = || -> Result<Vec<f32>, LockError> {
             let mut samples = Vec::new();
@@ -395,9 +431,11 @@ impl Core {
         };
 
         let read = self.block.and_then(|block| block.read_control());
-        let control = read.map_or_else(initial_control, |(_, control)| control);
+        let control = read.map_or_else(without_settings, |(_, control)| control);
         let runs_chain = deinklang_dsp::supports(format.rate);
-        self.stream = Some(Stream {
+        let mut stream = Stream {
+            instance: None,
+            meter: FrameMeter::new(format.rate),
             channels: format.channels as usize,
             max_frames: frames,
             chain: runs_chain.then(|| VoiceChain::new(format.rate, &control.settings)),
@@ -413,20 +451,24 @@ impl Core {
             fail_next: false,
             #[cfg(test)]
             spoil_next: false,
+        };
+        // Last, when nothing can go wrong any more.
+        stream.instance = self.block.map(|block| {
+            let told = instance::Stream {
+                process,
+                rate: format.rate as u32,
+                channels: format.channels,
+                max_frames,
+            };
+            Instance::join(block, told)
         });
-        if let Some(block) = self.block {
-            block.stream_started(process, rate, format.channels, max_frames);
-        }
+        self.stream = Some(stream);
         Ok(())
     }
 
     /// The stream ends. Returns whether there was one.
     pub fn unlock(&mut self) -> bool {
-        let was_locked = self.stream.take().is_some();
-        if was_locked && let Some(block) = self.block {
-            block.count(Counter::Unlocked);
-        }
-        was_locked
+        self.stream.take().is_some()
     }
 
     /// Processes one block of interleaved samples in place. Realtime: does
@@ -454,14 +496,18 @@ impl Core {
             stream.sequence = Some(sequence);
         }
 
+        let _no_denormals = NoDenormals::new();
+        if let Some(instance) = &mut stream.instance {
+            instance.begin(frames);
+        }
+        stream.measure(buffer);
         let state = if stream.faulted {
             State::Faulted
         } else {
-            let _no_denormals = NoDenormals::new();
             // A panic must not leave this function: it would cross into
             // the audio engine and end it, and all sound with it.
-            let state = catch_unwind(AssertUnwindSafe(|| stream.run(buffer, block)))
-                .unwrap_or(State::Faulted);
+            let state =
+                catch_unwind(AssertUnwindSafe(|| stream.run(buffer))).unwrap_or(State::Faulted);
             if state == State::Faulted {
                 stream.faulted = true;
                 if let Some(block) = block {
@@ -470,8 +516,8 @@ impl Core {
             }
             state
         };
-        if let Some(block) = block {
-            block.beat(frames, state);
+        if let Some(instance) = &mut stream.instance {
+            instance.finish(frames, state);
         }
         Some(state)
     }
@@ -499,6 +545,7 @@ pub fn latency(block: Option<Block>, rate: u32) -> i64 {
 mod tests {
     use super::*;
     use deinklang_dsp::{Calibration, Macros};
+    use deinklang_windows::block::{FrameReader, zeroed};
 
     const STEREO_48K: Format = Format {
         float: true,
@@ -508,14 +555,15 @@ mod tests {
         rate: 48_000.0,
     };
 
-    fn block(mode: Mode) -> Block {
+    fn block(mode: Mode) -> Block<'static> {
         Block::in_memory(&Control {
             mode,
+            original: false,
             settings: Macros::default().to_settings(&Calibration::default()),
         })
     }
 
-    fn locked(block: Option<Block>, format: &Format, max_frames: u32) -> Core {
+    fn locked<'m>(block: Option<Block<'m>>, format: &Format, max_frames: u32) -> Core<'m> {
         let mut core = Core::new(block);
         core.lock(format, max_frames, 77).unwrap();
         core
@@ -559,15 +607,112 @@ mod tests {
         let levels = block.take_levels();
         assert!((levels.input_peak - 0.5).abs() < 1e-3);
         assert!((levels.output_peak - 0.5 * PROBE_GAIN).abs() < 1e-3);
+        // Of a sine: half the square of its peak.
+        assert!((levels.input_power - 0.125).abs() < 0.01);
+        assert!((levels.output_power - 0.125 * PROBE_GAIN * PROBE_GAIN).abs() < 1e-3);
     }
 
     #[test]
-    fn without_a_shared_block_the_object_probes() {
+    fn without_a_shared_block_the_audio_passes_untouched() {
         let mut core = locked(None, &STEREO_48K, 480);
-        let mut buffer = vec![0.8; 960];
-        assert_eq!(core.process(&mut buffer), Some(State::Probe));
-        assert!(buffer.iter().all(|&sample| sample == 0.8 * PROBE_GAIN));
+        let input = stereo_tone(480, 0.8);
+        let mut buffer = input.clone();
+        assert_eq!(core.process(&mut buffer), Some(State::Bypassed));
+        assert_eq!(buffer, input);
         assert!(core.unlock());
+
+        // It is there when the next stream begins.
+        let block = block(Mode::Probe);
+        core.connect(block);
+        core.lock(&STEREO_48K, 480, 77).unwrap();
+        assert_eq!(core.process(&mut buffer), Some(State::Probe));
+        assert_eq!(buffer[2], input[2] * PROBE_GAIN);
+        assert_eq!(block.status().counter(Counter::Locked), 1);
+    }
+
+    #[test]
+    fn a_block_whose_settings_make_no_sense_leaves_the_audio_alone() {
+        // Every word says something else, and none of it anything: the mode
+        // is one nobody defined.
+        for rubbish in [u32::MAX, 0x7FC0_0000, 0xDEAD_BEEF, 0] {
+            let words = zeroed();
+            let block = Block::format(
+                &words,
+                &Control {
+                    mode: Mode::Chain,
+                    original: false,
+                    settings: Settings::default(),
+                },
+            );
+            let mut core = locked(Some(block), &STEREO_48K, 480);
+            for word in words.iter() {
+                word.store(rubbish, std::sync::atomic::Ordering::Relaxed);
+            }
+            let input = stereo_tone(480, 0.8);
+            for _ in 0..100 {
+                let mut buffer = input.clone();
+                assert_eq!(core.process(&mut buffer), Some(State::Bypassed));
+                assert_eq!(buffer, input, "{rubbish:x}");
+            }
+            assert!(core.unlock());
+            // A stream that begins with it.
+            let mut core = locked(Some(block), &STEREO_48K, 480);
+            let mut buffer = input.clone();
+            assert_eq!(core.process(&mut buffer), Some(State::Bypassed));
+            assert_eq!(buffer, input, "{rubbish:x}");
+        }
+    }
+
+    #[test]
+    fn the_calibration_gets_the_first_channel_as_it_came_in_every_mode() {
+        let tone = stereo_tone(48_000, 0.5);
+        let expected: Vec<_> = {
+            let mono: Vec<f32> = tone.iter().copied().step_by(2).collect();
+            FrameMeter::new(48_000.0).frames(&mono).collect()
+        };
+        for mode in Mode::ALL {
+            let block = block(mode);
+            let mut core = locked(Some(block), &STEREO_48K, 480);
+            let mut reader = FrameReader::new(block);
+            let mut frames = Vec::new();
+            // Blocks that line up with nothing.
+            for (at, chunk) in tone.clone().chunks_mut(2 * 441).enumerate() {
+                if at == 60 {
+                    // The processing fails, and measuring goes on.
+                    core.stream.as_mut().unwrap().fail_next = true;
+                }
+                core.process(chunk);
+                reader.read(block, &mut frames);
+            }
+            assert_eq!(block.status().counter(Counter::Faults), 1);
+            assert_eq!(frames, expected, "{mode:?}");
+        }
+    }
+
+    #[test]
+    fn a_failure_behind_one_program_is_seen_while_the_other_goes_on() {
+        let block = block(Mode::Chain);
+        let mut window = locked(Some(block), &STEREO_48K, 480);
+        let mut voice_chat = locked(Some(block), &STEREO_48K, 480);
+        let before = block.status();
+        for round in 0..100 {
+            if round == 50 {
+                voice_chat.stream.as_mut().unwrap().fail_next = true;
+            }
+            window.process(&mut stereo_tone(480, 0.5));
+            voice_chat.process(&mut stereo_tone(480, 0.25));
+        }
+        let status = block.status();
+        assert_eq!(status.state, State::Chain, "that of the one that reports");
+        let states: Vec<State> = status
+            .running_since(&before)
+            .map(|entry| entry.state)
+            .collect();
+        assert_eq!(states, [State::Chain, State::Faulted]);
+        // The object goes without an end of the stream: that is one too.
+        drop(voice_chat);
+        assert_eq!(block.status().counter(Counter::Unlocked), 1);
+        assert_eq!(block.status().entries.iter().flatten().count(), 1);
     }
 
     #[test]
@@ -620,6 +765,7 @@ mod tests {
         let ceiling = deinklang_dsp::util::db_to_lin(settings.limiter.ceiling_db);
         let block = Block::in_memory(&Control {
             mode: Mode::Chain,
+            original: false,
             settings,
         });
         let mut core = locked(Some(block), &STEREO_48K, 480);
@@ -676,6 +822,7 @@ mod tests {
             settings.highpass.freq_hz = 440.0;
             block.write_control(&Control {
                 mode: Mode::Chain,
+                original: false,
                 settings,
             });
             let mut buffer = [second.clone(), second.clone()].concat();
@@ -702,12 +849,14 @@ mod tests {
         let mut buffer = input.clone();
         core.process(&mut buffer);
         assert_eq!(buffer, input);
+        assert!((block.take_levels().output_peak - 0.5).abs() < 1e-3);
         assert_eq!(block.status().state, State::WrongRate);
         assert_eq!(block.status().rate, 50_000);
 
         // The probe needs no particular rate.
         block.write_control(&Control {
             mode: Mode::Probe,
+            original: false,
             settings: Settings::default(),
         });
         core.process(&mut buffer);
@@ -738,6 +887,7 @@ mod tests {
         plain.output_gain_db = -6.0;
         block.write_control(&Control {
             mode: Mode::Chain,
+            original: false,
             settings: plain,
         });
         let mut buffer = vec![0.5; 96_000];
@@ -750,25 +900,24 @@ mod tests {
     }
 
     #[test]
-    fn settings_that_are_being_written_wait_for_the_next_block() {
-        let words = Block::zeroed();
-        let block = Block::format(
-            words,
-            &Control {
-                mode: Mode::Bypass,
-                settings: Settings::default(),
-            },
-        );
+    fn settings_that_are_being_written_do_not_count_until_they_are_whole() {
+        let words = zeroed();
+        let bypass = Control {
+            mode: Mode::Bypass,
+            original: false,
+            settings: Settings::default(),
+        };
+        let block = Block::format(&words, &bypass);
         let mut core = locked(Some(block), &STEREO_48K, 480);
-        // A writer at work: the counter is odd.
-        words[8].fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        // A writer at work: the mode is in the set that is not in force.
+        words[16].store(1, std::sync::atomic::Ordering::SeqCst);
         let mut buffer = vec![0.5; 960];
         core.process(&mut buffer);
         assert_eq!(buffer[0], 0.5, "still the settings from before");
 
         block.write_control(&Control {
             mode: Mode::Probe,
-            settings: Settings::default(),
+            ..bypass
         });
         core.process(&mut buffer);
         assert_eq!(buffer[0], 0.5 * PROBE_GAIN);
@@ -788,6 +937,7 @@ mod tests {
         }
         block.write_control(&Control {
             mode: Mode::Chain,
+            original: false,
             settings: plain,
         });
         let mut buffer = vec![0.25; 48_000];
@@ -914,6 +1064,7 @@ mod tests {
         settings.output_gain_db = 40.0;
         let block = Block::in_memory(&Control {
             mode: Mode::Chain,
+            original: false,
             settings,
         });
         let mut core = locked(Some(block), &STEREO_48K, 480);
@@ -947,14 +1098,17 @@ mod tests {
         // Every user of the machine can write the block. Whatever is in
         // it, and whatever came before, the chain keeps running and what
         // leaves it is a number within bounds.
-        let words = Block::zeroed();
+        let words = zeroed();
         let block = Block::format(
-            words,
+            &words,
             &Control {
                 mode: Mode::Chain,
+                original: false,
                 settings: Settings::default(),
             },
         );
+        // The mode is in the second set so far.
+        words[16].store(2, std::sync::atomic::Ordering::Relaxed);
         let format = Format { rate, ..STEREO_48K };
         let mut core = locked(Some(block), &format, 480);
         let mut seed = 0x00C0_FFEE_u32;
@@ -966,8 +1120,9 @@ mod tests {
         };
         let mut noise_seed = 11;
         for round in 0..6_000 {
-            // The settings are words 10 to 53 (see `deinklang_windows::block`).
-            for word in &words[10..10 + deinklang_windows::wire::WORDS] {
+            // The settings end the two sets, which begin at 16 and at 64
+            // (see `deinklang_windows::block`).
+            for word in words[20..64].iter().chain(&words[68..112]) {
                 let unit = (next() >> 8) as f32 / (1 << 24) as f32;
                 // For the first half nothing but arbitrary bits, which as
                 // numbers are mostly far out of any range: block after
@@ -983,8 +1138,8 @@ mod tests {
                 };
                 word.store(value, std::sync::atomic::Ordering::Relaxed);
             }
-            // The mode stays, and the counter moves on as a writer's does.
-            words[8].fetch_add(2, std::sync::atomic::Ordering::SeqCst);
+            // The mode stays, and the number goes on as a writer's does.
+            words[8].fetch_add(1, std::sync::atomic::Ordering::SeqCst);
 
             // Mostly a loud signal, now and then what a broken driver
             // delivers.

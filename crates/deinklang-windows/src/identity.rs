@@ -66,7 +66,7 @@ pub const DIRECTORY: &str = "Deinklang";
 /// its layout ([`crate::block::VERSION`]) is in the name, so that a new
 /// effect never writes over the block of an older one, which is needed
 /// again if the new one does not run.
-pub const BLOCK_FILE: &str = "shared-2.bin";
+pub const BLOCK_FILE: &str = "shared-3.bin";
 
 /// What it was called before its version was in the name.
 pub const UNNUMBERED_BLOCK_FILE: &str = "shared.bin";

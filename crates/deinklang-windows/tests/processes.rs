@@ -10,10 +10,12 @@ use std::path::PathBuf;
 use std::process::Command;
 use std::sync::atomic::Ordering;
 
+use deinklang_dsp::calibration::Frame;
 use deinklang_dsp::leveller::LevellerSettings;
 use deinklang_dsp::{Meters, Settings};
-use deinklang_windows::block::{BYTES, Counter, Trouble, VERSION};
-use deinklang_windows::{Block, Control, Mode, State, mapping};
+use deinklang_windows::block::{BYTES, Counter, FrameReader, Trouble, VERSION, zeroed};
+use deinklang_windows::instance::Stream;
+use deinklang_windows::{Block, Control, Instance, Mode, State, mapping};
 
 /// Names the block file for the process that plays the audio engine.
 const FILE_VARIABLE: &str = "DEINKLANG_TEST_OTHER_SIDE";
@@ -37,17 +39,21 @@ fn settings_cross_to_another_process_and_its_report_comes_back() {
         std::process::id()
     ));
     let _ = std::fs::remove_file(&file);
-    let block = mapping::open_or_create(
+    let mapped = mapping::open_or_create(
         &file,
         &Control {
             mode: Mode::Bypass,
+            original: false,
             settings: Settings::default(),
         },
     )
     .unwrap();
+    let block = mapped.block();
+    let mut reader = FrameReader::new(block);
     assert_eq!(block.status().counter(Counter::Calls), 0);
     block.write_control(&Control {
         mode: Mode::Chain,
+        original: false,
         settings: settings(),
     });
 
@@ -75,13 +81,23 @@ fn settings_cross_to_another_process_and_its_report_comes_back() {
     assert_eq!(levels.output_peak, 0.5);
     assert_eq!(levels.leveller_db, 9.25);
 
+    let mut frames = Vec::new();
+    reader.read(block, &mut frames);
+    let measured = Frame {
+        power: 0.125,
+        peak: 0.75,
+    };
+    assert_eq!(frames, [measured; 3]);
+
     // The file is the block: opening it again finds what both wrote.
     let again = mapping::open(&file).unwrap();
-    assert_eq!(again.status().counter(Counter::Calls), 3);
-    assert_eq!(again.read_control().unwrap().1.mode, Mode::Chain);
-    // Windows keeps the file for as long as it is mapped; the temporary
-    // directory is cleared by the system.
-    let _ = std::fs::remove_file(&file);
+    assert_eq!(again.block().status().counter(Counter::Calls), 3);
+    assert_eq!(again.block().read_control().unwrap().1.mode, Mode::Chain);
+    assert_eq!(mapping::watch(&file).unwrap().calls(), 3);
+    // Windows keeps a file for as long as it is mapped, and no longer.
+    drop((mapped, again));
+    std::fs::write(&file, "").unwrap();
+    std::fs::remove_file(&file).unwrap();
 }
 
 /// Does nothing as a test of its own; started by the test above, it is
@@ -92,22 +108,33 @@ fn the_other_side_of_the_block() {
         return;
     };
     // Like the processing object: opens what exists, never creates.
-    let block = mapping::open(&PathBuf::from(file)).unwrap();
+    let block = mapping::open(&PathBuf::from(file)).unwrap().keep();
     let (_, control) = block.read_control().unwrap();
     assert_eq!(control.mode, Mode::Chain);
     assert_eq!(control.settings, settings());
 
-    block.stream_started(std::process::id(), 48_000, 2, 480);
+    let stream = Stream {
+        process: std::process::id(),
+        rate: 48_000,
+        channels: 2,
+        max_frames: 480,
+    };
+    let mut instance = Instance::join(block, stream);
     for _ in 0..3 {
-        block.beat(480, State::Chain);
+        instance.begin(480);
+        instance.measured(&Frame {
+            power: 0.125,
+            peak: 0.75,
+        });
+        instance.publish(&Meters {
+            input_peak: 0.75,
+            output_peak: 0.5,
+            leveller_db: 9.25,
+            ..Meters::default()
+        });
+        instance.finish(480, State::Chain);
     }
     block.set_error(0x8000_4005);
-    block.publish(&Meters {
-        input_peak: 0.75,
-        output_peak: 0.5,
-        leveller_db: 9.25,
-        ..Meters::default()
-    });
 }
 
 #[test]
@@ -125,22 +152,28 @@ fn a_file_that_is_not_a_block_is_not_opened_but_replaced_when_asked_to() {
         assert_eq!(Trouble::of(&refused), Trouble::Damaged, "{refused}");
         assert_eq!(std::fs::metadata(&file).unwrap().len(), length as u64);
     }
-    std::fs::write(&file, vec![0xAB_u8; 600]).unwrap();
+    std::fs::write(&file, vec![0xAB_u8; BYTES + 100]).unwrap();
     // Refused as often as asked; nothing stays behind that a later try
     // would run into.
     for _ in 0..1_000 {
         assert!(mapping::open(&file).is_err());
     }
-    assert_eq!(std::fs::read(&file).unwrap(), vec![0xAB_u8; 600]);
+    assert_eq!(std::fs::read(&file).unwrap(), vec![0xAB_u8; BYTES + 100]);
 
     let control = Control {
         mode: Mode::Probe,
+        original: false,
         settings: settings(),
     };
-    let block = mapping::open_or_create(&file, &control).unwrap();
-    assert_eq!(block.read_control().unwrap().1, control);
+    let mapped = mapping::open_or_create(&file, &control).unwrap();
+    assert_eq!(mapped.block().read_control().unwrap().1, control);
     assert_eq!(
-        mapping::open(&file).unwrap().read_control().unwrap().1,
+        mapping::open(&file)
+            .unwrap()
+            .block()
+            .read_control()
+            .unwrap()
+            .1,
         control
     );
     let _ = std::fs::remove_file(&file);
@@ -148,8 +181,6 @@ fn a_file_that_is_not_a_block_is_not_opened_but_replaced_when_asked_to() {
 
 #[test]
 fn a_damaged_block_is_made_anew_where_it_is_and_no_other_is_touched() {
-    // One file for each case: Windows does not let anybody cut a file that
-    // is mapped.
     let file = |case: &str| {
         let file = std::env::temp_dir().join(format!(
             "deinklang-processes-test-{}-{case}.bin",
@@ -160,6 +191,7 @@ fn a_damaged_block_is_made_anew_where_it_is_and_no_other_is_touched() {
     };
     let control = Control {
         mode: Mode::Chain,
+        original: false,
         settings: settings(),
     };
     let none = file("none");
@@ -172,10 +204,15 @@ fn a_damaged_block_is_made_anew_where_it_is_and_no_other_is_touched() {
     for (case, left) in [("zeros", vec![0_u8; BYTES]), ("empty", Vec::new())] {
         let file = file(case);
         std::fs::write(&file, left).unwrap();
-        let block = mapping::mend(&file, &control).unwrap();
-        mapping::save(&file, &block).unwrap();
+        let mapped = mapping::mend(&file, &control).unwrap();
+        mapped.save(&file).unwrap();
         assert_eq!(
-            mapping::open(&file).unwrap().read_control().unwrap().1,
+            mapping::open(&file)
+                .unwrap()
+                .block()
+                .read_control()
+                .unwrap()
+                .1,
             control
         );
         // As the bytes of the file and not only in the memory they share.
@@ -188,7 +225,7 @@ fn a_damaged_block_is_made_anew_where_it_is_and_no_other_is_touched() {
             ..control
         };
         let same = mapping::mend(&file, &other).unwrap();
-        assert_eq!(same.read_control().unwrap().1, control);
+        assert_eq!(same.block().read_control().unwrap().1, control);
         let _ = std::fs::remove_file(&file);
     }
 }
@@ -199,28 +236,45 @@ fn the_block_of_another_version_is_left_to_that_version() {
         "deinklang-processes-test-{}-version.bin",
         std::process::id()
     ));
-    let words = Block::zeroed();
-    let _ = Block::format(
-        words,
+    let words = zeroed();
+    Block::format(
+        &words,
         &Control {
             mode: Mode::Probe,
+            original: false,
             settings: settings(),
         },
     );
-    let mut bytes: Vec<u8> = words
+    let mut later: Vec<u8> = words
         .iter()
         .flat_map(|word| word.load(Ordering::Relaxed).to_le_bytes())
         .collect();
     // The version is the second word.
-    bytes[4..8].copy_from_slice(&(VERSION + 1).to_le_bytes());
-    std::fs::write(&file, &bytes).unwrap();
+    later[4..8].copy_from_slice(&(VERSION + 1).to_le_bytes());
+    // Version 2 is shorter, and is whole all the same. Its proof of life is
+    // in word 77.
+    let mut older = later[..512].to_vec();
+    older[4..8].copy_from_slice(&2_u32.to_le_bytes());
+    older[4 * 77..][..4].copy_from_slice(&4711_u32.to_le_bytes());
     let control = Control {
         mode: Mode::Chain,
+        original: false,
         settings: settings(),
     };
-    for refused in [mapping::open(&file), mapping::mend(&file, &control)] {
-        assert_eq!(Trouble::of(&refused.err().unwrap()), Trouble::OtherVersion);
+    for (bytes, calls) in [(later, None), (older, Some(4711))] {
+        std::fs::write(&file, &bytes).unwrap();
+        for refused in [mapping::open(&file), mapping::mend(&file, &control)] {
+            assert_eq!(Trouble::of(&refused.err().unwrap()), Trouble::OtherVersion);
+        }
+        // Whether its effect runs can be seen where that word is known.
+        match mapping::watch(&file) {
+            Ok(pulse) => assert_eq!(Some(pulse.calls()), calls),
+            Err(error) => {
+                assert_eq!(calls, None);
+                assert_eq!(Trouble::of(&error), Trouble::OtherVersion);
+            }
+        }
+        assert_eq!(std::fs::read(&file).unwrap(), bytes);
     }
-    assert_eq!(std::fs::read(&file).unwrap(), bytes);
     let _ = std::fs::remove_file(&file);
 }

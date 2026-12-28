@@ -1,9 +1,12 @@
-//! What is wrong with the shared block, and what helps. Without a block it
-//! can use the effect knows no mode, and does the 12 dB probe.
+//! What is wrong with the shared block, and what helps; and writing the
+//! settings into it. Without a block it can use the effect passes the audio
+//! on as it came.
 
 use std::io;
+use std::time::Duration;
 
 use deinklang_windows::block::Trouble;
+use deinklang_windows::{Block, Control};
 
 use crate::journal::Journal;
 use crate::retry::in_use;
@@ -106,12 +109,10 @@ pub fn explained(error: &io::Error, installation: Installation) -> String {
 }
 
 const UNTIL_THEN: &str = "\
-Until it is there again, the effect turns the microphone down by 12 dB and \
-does nothing else.";
+Until it is there again, the effect passes the microphone on unprocessed.";
 
 const IF_ATTACHED: &str = "\
-If the effect is attached to a microphone, it turns it down by 12 dB and does \
-nothing else.";
+If the effect is attached to a microphone, it passes it on unprocessed.";
 
 /// Said by `mode` when it made the block anew.
 pub const MADE_ANEW: &str = "\
@@ -124,6 +125,29 @@ the recording in programs that are using it now, and start it again.";
 pub const WITH_DEFAULTS: &str = "\
 The voice chain has its default settings again (`mode chain --config FILE` \
 takes others).";
+
+/// How long to wait before looking whether the settings stayed. A Deinklang
+/// that runs looks after its own once a second.
+pub const OVERRULED_WITHIN: Duration = Duration::from_millis(1_500);
+
+/// Said by `mode` when they did not.
+pub const OVERRULED: &str = "\
+The mode did not stay: somebody else has written other settings since. A \
+Deinklang that is running does that, because the effect goes by what is set in \
+it. Change the settings there, or quit it and run this again.";
+
+/// Writes `control` into the block and returns whether it still holds after
+/// `wait`.
+pub fn set(block: Block, control: &Control, wait: impl FnOnce()) -> bool {
+    block.write_control(control);
+    // As the effect reads it, which brings numbers into their range.
+    let written = block.read_control();
+    wait();
+    let holds = |read: Option<(u32, Control)>| read.map(|(_, control)| control);
+    holds(written).is_some_and(|written| {
+        written.mode == control.mode && holds(block.read_control()) == Some(written)
+    })
+}
 
 /// Said when the mode was set and may not outlive a power failure.
 pub fn not_on_the_disk(error: &io::Error) -> String {
@@ -138,10 +162,38 @@ mod tests {
     use super::*;
     use crate::install::tests::{bare_machine, microphone};
     use crate::journal::{self, tests::Scratch};
+    use deinklang_dsp::Settings;
+    use deinklang_windows::Mode;
     use deinklang_windows::block::Mismatch;
 
     fn error(mismatch: Mismatch) -> io::Error {
         io::Error::new(io::ErrorKind::InvalidData, mismatch)
+    }
+
+    #[test]
+    fn a_mode_that_somebody_else_overrules_is_not_called_set() {
+        let probe = Control {
+            mode: Mode::Probe,
+            original: false,
+            settings: Settings::default(),
+        };
+        let block = Block::in_memory(&probe);
+        // One number is out of its range, and is brought back into it: that
+        // is nobody's doing.
+        let mut chain = Control {
+            mode: Mode::Chain,
+            ..probe
+        };
+        chain.settings.input_gain_db = 1_000.0;
+        assert!(set(block, &chain, || {}));
+        // Written once more, and the same.
+        assert!(set(block, &chain, || block.write_control(&chain)));
+        let mut others = chain;
+        others.settings.output_gain_db = 3.0;
+        for theirs in [probe, others] {
+            assert!(!set(block, &chain, || block.write_control(&theirs)));
+        }
+        assert!(OVERRULED.contains("Deinklang that is running"));
     }
 
     const DOUBTFUL: [Installation; 3] = [
@@ -180,7 +232,7 @@ mod tests {
             ] {
                 let said = explained(&error, installation);
                 assert!(!said.contains("nothing is installed"), "{said}");
-                assert!(said.contains("by 12 dB"), "{said}");
+                assert!(said.contains("passes it on unprocessed"), "{said}");
                 // Which `mode` would refuse.
                 assert!(!said.contains("mode chain"), "{said}");
                 let busy = installation == Installation::InUse;
@@ -234,8 +286,8 @@ mod tests {
             let said = explained(&error, installation);
             assert!(said.contains(helps), "{said}");
             // What the user hears meanwhile, where there is an effect.
-            let quiet = matches!(Trouble::of(&error), Trouble::Missing | Trouble::Damaged);
-            assert_eq!(said.contains("12 dB"), installed && quiet, "{said}");
+            let unheard = matches!(Trouble::of(&error), Trouble::Missing | Trouble::Damaged);
+            assert_eq!(said.contains("unprocessed"), installed && unheard, "{said}");
         }
         assert_eq!(
             explained(&missing(), Installation::Nothing),

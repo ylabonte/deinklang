@@ -18,7 +18,7 @@ use std::time::Duration;
 use deinklang_service::attach::{Outcome, Reach, Stage};
 use deinklang_windows::block::Trouble;
 use deinklang_windows::identity::{BLOCK_FILE, DIRECTORY, is_block_name, is_library_name};
-use deinklang_windows::{Block, Control, Mode, mapping};
+use deinklang_windows::{Control, Mode, mapping, older};
 use windows::Win32::Foundation::ERROR_CANCELLED;
 use windows::Win32::Security::{SE_BACKUP_NAME, SE_RESTORE_NAME};
 use windows::Win32::Storage::FileSystem::{
@@ -370,23 +370,23 @@ impl System for Machine<'_> {
 
     fn read_block(&self, file: &str) -> Option<Control> {
         let bytes = std::fs::read(self.paths.block(file)).ok()?;
-        Block::stored_control(&bytes).ok()
+        older::stored_control(&bytes).ok()
     }
 
     fn read_mode(&self, file: &str) -> Option<Mode> {
         let bytes = std::fs::read(self.paths.block(file)).ok()?;
-        Block::stored_mode(&bytes)
+        older::stored_mode(&bytes)
     }
 
     fn prepare_block(&mut self, control: &Control) -> io::Result<()> {
         let path = self.paths.block(BLOCK_FILE);
         let prepared = (|| {
-            let block = mapping::open_or_create(&path, control)?;
-            block.write_control(control);
+            let mapped = mapping::open_or_create(&path, control)?;
+            mapped.block().write_control(control);
             // Before the installation counts as done: Windows would leave
             // it in memory for minutes, and a power failure in them would
             // leave a file of zeros.
-            mapping::save(&path, &block)
+            mapped.save(&path)
         })();
         let what = format!(
             "files: shared block {} in {} mode",
@@ -442,9 +442,9 @@ fn self_test(
     block: &Path,
     why: impl Fn(&io::Error) -> String,
 ) -> io::Result<Vec<ModeResult>> {
-    let block = mapping::open(block)
+    let pulse = mapping::watch(block)
         .map_err(|error| io::Error::other(format!("the shared block: {}", why(&error))))?;
-    Ok(streams::test(endpoint, block))
+    Ok(streams::test(endpoint, &pulse))
 }
 
 impl Drop for Machine<'_> {
@@ -491,7 +491,8 @@ fn status(out: &mut dyn Write) -> Looked {
     let journal = Journal::load(&paths.backup);
     let installation = Installation::of(&journal);
     let block = mapping::open(&paths.installed_block(&journal))
-        .map(|block| {
+        .map(|mapped| {
+            let block = mapped.block();
             let earlier = block.status();
             std::thread::sleep(Duration::from_millis(300));
             BlockReport {
@@ -526,8 +527,8 @@ fn set_mode(out: &mut dyn Write, mode: Mode, config: Option<&Path>) -> Looked {
     let paths = explained("Paths", Paths::new())?;
     let backup = Journal::load(&paths.backup);
     let path = paths.installed_block(&backup);
-    let (block, made_anew) = match mapping::open(&path) {
-        Ok(block) => (block, false),
+    let (mapped, made_anew) = match mapping::open(&path) {
+        Ok(mapped) => (mapped, false),
         Err(error) => {
             let installation = Installation::of(&backup);
             let why = |error: &io::Error| {
@@ -541,19 +542,34 @@ fn set_mode(out: &mut dyn Write, mode: Mode, config: Option<&Path>) -> Looked {
             }
             let control = Control {
                 mode,
+                original: false,
                 settings: chain_settings(config)?,
             };
-            let block = mapping::mend(&path, &control).map_err(|error| why(&error))?;
-            (block, true)
+            let mapped = mapping::mend(&path, &control).map_err(|error| why(&error))?;
+            (mapped, true)
         }
     };
+    let block = mapped.block();
     let settings = match (config, block.read_control()) {
         // Without a file the chain keeps the settings it has.
         (None, Some((_, control))) => control.settings,
         _ => chain_settings(config)?,
     };
-    block.write_control(&Control { mode, settings });
-    if let Err(error) = mapping::save(&path, &block) {
+    let control = Control {
+        mode,
+        original: false,
+        settings,
+    };
+    let mut saved = Ok(());
+    let stayed = shared_block::set(block, &control, || {
+        saved = mapped.save(&path);
+        std::thread::sleep(shared_block::OVERRULED_WITHIN);
+    });
+    if !stayed {
+        print(out, [shared_block::OVERRULED.to_owned()]);
+        return Ok(false);
+    }
+    if let Err(error) = saved {
         print(out, [shared_block::not_on_the_disk(&error)]);
     }
     if made_anew {

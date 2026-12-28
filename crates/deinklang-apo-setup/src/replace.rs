@@ -183,6 +183,7 @@ mod tests {
             );
             let used = Control {
                 mode: Mode::Chain,
+                original: false,
                 settings: settings(),
             };
             let (file, holds) = match block {
@@ -361,6 +362,7 @@ mod tests {
             let (mut system, scratch) = older.another();
             let stale = Control {
                 mode: Mode::Bypass,
+                original: false,
                 settings: Settings::default(),
             };
             system.blocks.insert(BLOCK_FILE.to_owned(), Some(stale));

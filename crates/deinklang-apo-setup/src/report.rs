@@ -195,6 +195,18 @@ fn block(report: &BlockReport, lines: &mut Vec<String>) {
         lines.push(format!(
             "  The effect is processing audio right now: {doing}"
         ));
+        let running: Vec<_> = now.running_since(earlier).collect();
+        if running.len() > 1 {
+            // The line above is about one of them.
+            let failed = |state| running.iter().filter(|entry| entry.state == state).count();
+            lines.push(format!(
+                "  Streams at this moment: {}, of which {} after a failure and {} at a rate the \
+                 chain does not work at",
+                running.len(),
+                failed(State::Faulted),
+                failed(State::WrongRate),
+            ));
+        }
         lines.push(format!(
             "  Highest levels since the recording began: input peak {:.1} dBFS, output peak {:.1} dBFS; reduction by gate {:.1}, \
              compressor {:.1}, de-esser {:.1}, limiter {:.1} dB; gain by leveller {:.1} dB",
@@ -253,7 +265,8 @@ mod tests {
     use crate::registry::memory::MemoryRegistry;
     use crate::selftest::StreamMode;
     use deinklang_dsp::{Meters, Settings};
-    use deinklang_windows::{Block, Mode};
+    use deinklang_windows::instance::Stream;
+    use deinklang_windows::{Block, Instance, Mode};
 
     #[test]
     fn microphones_are_listed_with_their_effects() {
@@ -285,6 +298,7 @@ mod tests {
     fn idle_block() -> BlockReport {
         let block = Block::in_memory(&Control {
             mode: Mode::Probe,
+            original: false,
             settings: Settings::default(),
         });
         BlockReport {
@@ -406,15 +420,22 @@ mod tests {
         let registry = bare_machine();
         let block = Block::in_memory(&Control {
             mode: Mode::Chain,
+            original: false,
             settings: Settings::default(),
         });
         let earlier = block.status();
         for counter in [Counter::Created, Counter::Aggregated, Counter::Initialized] {
             block.count(counter);
         }
-        block.stream_started(4242, 48_000, 2, 480);
-        block.beat(480, State::Chain);
-        block.publish(&Meters {
+        let stream = Stream {
+            process: 4242,
+            rate: 48_000,
+            channels: 2,
+            max_frames: 480,
+        };
+        let mut instance = Instance::join(block, stream);
+        instance.begin(480);
+        instance.publish(&Meters {
             input_peak: 0.5,
             output_peak: 0.25,
             compressor_db: 3.0,
@@ -422,6 +443,7 @@ mod tests {
             voice: 0.9,
             ..Meters::default()
         });
+        instance.finish(480, State::Chain);
         let mut report = BlockReport {
             control: block.read_control().map(|(_, control)| control),
             earlier,
@@ -458,15 +480,46 @@ mod tests {
             (State::Probe, "12 dB quieter"),
             (State::Faulted, "after a failure"),
         ] {
-            block.beat(480, state);
+            instance.finish(480, state);
             report.now = block.status();
             assert!(lines(&report)[1].contains(says), "{state:?}");
         }
 
+        // The stream of another program, of which the lines say nothing else.
+        let mut second = Instance::join(block, stream);
+        for (state, says) in [
+            (
+                State::Chain,
+                "2, of which 0 after a failure and 0 at a rate",
+            ),
+            (
+                State::Faulted,
+                "2, of which 1 after a failure and 0 at a rate",
+            ),
+            (
+                State::WrongRate,
+                "2, of which 0 after a failure and 1 at a rate",
+            ),
+        ] {
+            instance.finish(480, State::Chain);
+            second.finish(480, state);
+            report.now = block.status();
+            let lines = lines(&report);
+            assert!(lines[1].ends_with("the voice chain"));
+            assert!(lines[2].contains(says), "{}", lines[2]);
+        }
+        drop((instance, second));
+
         // A microphone at a rate the chain does not work at: the line
         // says which it is and which would do.
-        block.stream_started(4242, 50_000, 2, 500);
-        block.beat(500, State::WrongRate);
+        let odd = Stream {
+            rate: 50_000,
+            max_frames: 500,
+            ..stream
+        };
+        let mut instance = Instance::join(block, odd);
+        instance.begin(500);
+        instance.finish(500, State::WrongRate);
         report.now = block.status();
         assert_eq!(
             lines(&report)[1],

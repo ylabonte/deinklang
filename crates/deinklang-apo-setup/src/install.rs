@@ -466,6 +466,7 @@ fn prepare(
             .mode
             .or(known)
             .unwrap_or(if first { Mode::Probe } else { Mode::Chain }),
+        original: false,
         settings: match before {
             Some(before) => before.settings,
             None => chain_settings(None).map_err(failed)?,
@@ -960,7 +961,8 @@ fn test(system: &mut dyn System, journal: &mut Journal, job: &Job) -> io::Result
     };
     match judgement {
         Ok(Judgement::Untestable) => {}
-        // The block of another version, for one, cannot be watched.
+        // The block of a version this program does not know, for one,
+        // cannot be watched.
         Err(error) => system.say(&format!("It cannot be tested: {error}")),
         judged => return judged,
     }

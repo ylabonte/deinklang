@@ -58,6 +58,7 @@ fn chain(denoise: bool) -> Control {
     settings.denoise.enabled = denoise;
     Control {
         mode: Mode::Chain,
+        original: false,
         settings,
     }
 }
@@ -348,6 +349,42 @@ fn without_the_warm_up_the_first_frame_would_allocate() {
         assert_eq!(ALLOCATIONS.get() - before, 0);
         denoiser.process(0.1);
         assert!(ALLOCATIONS.get() - before > 0);
+    })
+    .join()
+    .unwrap();
+}
+
+/// What the instances settle among themselves in the block: who reports, that
+/// one follows when the reporter stops, and what happens when somebody has
+/// filled the whole block with something else.
+#[test]
+fn whatever_becomes_of_the_block_and_the_other_streams_nothing_is_allocated() {
+    std::thread::spawn(|| {
+        let words = deinklang_windows::block::zeroed();
+        let block = Block::format(&words, &chain(false));
+        let mut buffer = vec![0.0_f32; BLOCK];
+        let mut cores = [(); 18].map(|()| Core::new(Some(block)));
+        for core in &mut cores {
+            // Two more than there are entries for.
+            core.lock(&STEREO_48K, 480, 1).unwrap();
+        }
+        allocations_while_processing(&mut cores[0], &mut buffer, 1);
+        for core in &mut cores {
+            // Each stops in its turn, the first one as the reporter.
+            assert_eq!(allocations_while_processing(core, &mut buffer, 30), 0);
+        }
+        assert!(block.status().entries.iter().all(Option::is_some));
+
+        let mut seed = 7_u32;
+        for round in 0..200 {
+            for word in words.iter() {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                word.store(seed, std::sync::atomic::Ordering::Relaxed);
+            }
+            let core = &mut cores[round % 18];
+            assert_eq!(allocations_while_processing(core, &mut buffer, 3), 0);
+            assert!(buffer.iter().all(|sample| sample.is_finite()));
+        }
     })
     .join()
     .unwrap();
