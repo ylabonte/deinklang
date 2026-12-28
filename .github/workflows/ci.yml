@@ -62,10 +62,18 @@ jobs:
       # second command runs the tests that need administrator rights, which
       # the runner has: owners and links in the setup's directory, and who
       # can take its lock (crates/deinklang-windows/tests/directory.rs).
+      #
+      # Left out are the three sweeps of the voice chain that take longest,
+      # more minutes here than all the other tests together. They only
+      # calculate, with the same code as on Linux, and there each of them
+      # runs on every pull request.
       - name: Tests
         run: |
           {
-            cargo test --workspace --locked &&
+            cargo test --workspace --locked -- \
+              --skip leveller_in_chain::a_steady_sound_alone_is_never_turned_up \
+              --skip leveller_in_chain::a_noise_the_suppression_lets_through_by_turns_is_not_turned_up \
+              --skip leveller_in_chain::a_voice_is_followed_while_it_stands_10_db_above_the_noise_of_the_room &&
               cargo test --locked --package deinklang-windows --test directory -- --ignored
           } 2>&1 | tee "$RUNNER_TEMP/tests.log" && status=0 || status=$?
           { echo "## Tests on Windows"; python ci/report.py tests "$RUNNER_TEMP/tests.log"; } >> "$GITHUB_STEP_SUMMARY"
