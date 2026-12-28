@@ -969,6 +969,14 @@ Optionen:
         de: "Windows bietet keinen Grafikadapter an, der es zeichnen kann. \
              Ein aktueller Treiber für die Grafikkarte hilft vielleicht.",
     }
+    /// The window is gone, or stands still, because the program made a
+    /// mistake. Said in a dialog where nobody reads the error output.
+    Crashed => {
+        en: "The window has crashed. The fault is in the program, not in \
+             anything you did.",
+        de: "Das Fenster ist abgestürzt. Der Fehler liegt im Programm und \
+             nicht an dir.",
+    }
     /// Where to read more about a failure: the name of the log.
     Details { log: &'a str } => {
         en: "Details: {log}",

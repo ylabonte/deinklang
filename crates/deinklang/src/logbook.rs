@@ -197,9 +197,17 @@ fn warning(record: &log::Record<'_>) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
     use deinklang_engine::identity::ID;
+    use deinklang_service::audio::Scripted;
+    use deinklang_service::config::Config;
+    use deinklang_service::proto::AudioState;
+    use deinklang_text::{Language, Message, Texts};
 
     use super::*;
+    use crate::app::{App, furnished};
+    use crate::line::local;
 
     /// A directory of its own for one test, removed at the end.
     struct Sandbox(PathBuf);
@@ -309,6 +317,11 @@ mod tests {
         assert!(!Warnings.enabled(&level(log::Level::Info)));
     }
 
+    /// Whether the crash this test is about reached the hook that was
+    /// there before the logbook's.
+    static USUAL: AtomicBool = AtomicBool::new(false);
+    const CRASH: &str = "this crash is part of a test";
+
     /// The one test that touches what the process keeps: before it, there
     /// is none, and a complaint goes to the error output.
     #[test]
@@ -319,6 +332,13 @@ mod tests {
         assert_eq!(file(), None);
         assert!(pen().flush().is_ok());
 
+        let before = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |crash| {
+            if crash.payload_as_str() == Some(CRASH) {
+                USUAL.store(true, Ordering::SeqCst);
+            }
+            before(crash);
+        }));
         let sandbox = Sandbox::new("kept");
         keep(
             Some(sandbox.0.clone()),
@@ -335,8 +355,20 @@ mod tests {
             .args(format_args!("nothing of note"))
             .build();
         log::logger().log(&unasked);
-        let crash = std::thread::spawn(|| panic!("this crash is part of a test"));
+        let crash = std::thread::spawn(|| panic!("{CRASH}"));
         assert!(crash.join().is_err());
+        // Whoever reads the error output still finds it there.
+        assert!(USUAL.load(Ordering::SeqCst));
+
+        // The window says there what draws it, and what is lost as it goes.
+        let context = eframe::egui::Context::default();
+        let context = eframe::CreationContext::_new_kittest(context);
+        let audio = Scripted::new(AudioState::Running);
+        let config = Config::default();
+        let link = furnished(&context, |_| local(|_| audio, &config, None, &[]));
+        let mut window = App::new(link, config, None, None, Vec::new());
+        window.left_behind = true;
+        eframe::App::on_exit(&mut window);
         log::logger().flush();
         // There is one for each process.
         keep(Some(sandbox.0.clone()), "service", "another");
@@ -353,10 +385,10 @@ mod tests {
             lines[..4],
             expected.map(|line| line.replace("warning", "warn"))
         );
-        assert!(
-            lines.contains(&"this crash is part of a test".to_owned()),
-            "{lines:?}"
-        );
+        assert!(lines.contains(&CRASH.to_owned()), "{lines:?}");
+        assert!(lines.contains(&"Graphics: unknown".to_owned()), "{lines:?}");
+        let lost = Texts::new(Language::En).say(Message::NotHandedOver);
+        assert!(lines.contains(&format!("{ID}: {lost}")), "{lines:?}");
         let place = |line: &String| line.contains("panicked at") && line.contains("logbook.rs");
         assert!(lines.iter().any(place), "{lines:?}");
         assert!(!lines.iter().any(|line| line.contains("nothing of note")));

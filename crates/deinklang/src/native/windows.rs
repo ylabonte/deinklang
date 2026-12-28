@@ -3,6 +3,7 @@
 //! started at redirects that.
 
 use std::ffi::c_void;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use deinklang_engine::identity::NAME;
@@ -27,7 +28,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{HSTRING, PCWSTR};
 
-use super::{Dialog, graphics};
+use super::{Dialog, graphics, paths};
 
 /// The number of the icon among the resources of the program file, as the
 /// build script puts it there.
@@ -62,23 +63,34 @@ pub fn console() {
     }
 }
 
-/// Without a prompt, and without anything that takes the error output,
-/// only a dialog can say that something went wrong.
+/// Without anything that takes the error output only a dialog can say that
+/// something went wrong. A prompt takes it once [`console`] was called.
 pub fn dialog() -> Option<Dialog> {
-    console();
     usable(STD_ERROR_HANDLE).is_none().then_some(message_box)
 }
 
+/// On a thread of its own, for which this one waits. The dialog hands out
+/// the messages of its thread, and after a crash the window's may still be
+/// waiting for a window that is half gone: that could crash once more.
 fn message_box(text: &str) {
+    std::thread::scope(|scope| {
+        // If there is no thread to be had, the log has to do.
+        let _ = std::thread::Builder::new().spawn_scoped(scope, || put_up(text));
+    });
+}
+
+/// Shows `text` until the user has put it away.
+fn put_up(text: &str) {
     let (text, title) = (HSTRING::from(text), HSTRING::from(NAME));
     let style = MB_OK | MB_ICONERROR | MB_SETFOREGROUND;
     // SAFETY: Both texts end in a zero and outlive the call.
     unsafe { MessageBoxW(None, &text, &title, style) };
 }
 
-pub fn prepare(options: &mut eframe::NativeOptions, texts: Texts) {
+pub fn prepare(options: &mut eframe::NativeOptions, texts: Texts, _icon: fn() -> IconData) {
     // The toolkit would scale one picture to the sizes Windows asks for.
-    // The program file has one drawn for each: see `opened`.
+    // The program file has one drawn for each: see `opened`. An empty one
+    // keeps the toolkit from putting its own in the place.
     options.viewport.icon = Some(Arc::new(IconData::default()));
     let mut setup = WgpuSetupCreateNew::without_display_handle();
     if Backends::from_env().is_none() {
@@ -134,6 +146,10 @@ fn icon(size: i32) -> Option<HANDLE> {
         )
         .ok()
     }
+}
+
+pub fn plain(path: PathBuf) -> PathBuf {
+    paths::plain(path)
 }
 
 /// Windows and its build. The first number is 10 on Windows 11 as well:

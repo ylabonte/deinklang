@@ -13,6 +13,7 @@ use deinklang_service::link::{Line, Link, Outage};
 use deinklang_service::proto::{AudioState, Event, Everything, HandOver, Notice, Request, Welcome};
 use deinklang_text::{Amount, Language, Message, Preference, Texts};
 use eframe::egui::{self, Align, Align2, Layout, Rect, Sense, Ui, UiBuilder, pos2, vec2};
+use eframe::egui_wgpu::WgpuError;
 
 use crate::config::Config;
 use crate::spectrum::Spectrum;
@@ -1259,9 +1260,29 @@ fn viewport() -> egui::ViewportBuilder {
     egui::ViewportBuilder::default()
         .with_title(NAME)
         .with_app_id(ID)
-        .with_icon(icon::of_the_window())
         .with_inner_size(WINDOW_SIZE)
         .with_min_inner_size(MIN_WINDOW_SIZE)
+}
+
+/// What the window is opened with. `texts` says why it cannot be, if the
+/// system finds that out.
+fn options(texts: Texts) -> eframe::NativeOptions {
+    let mut options = eframe::NativeOptions {
+        viewport: viewport(),
+        ..Default::default()
+    };
+    native::prepare(&mut options, texts, icon::of_the_window);
+    options
+}
+
+/// Why the window could not be opened. What this program found out itself
+/// comes back from the window toolkit behind two remarks of the toolkit's,
+/// in English; it is a whole sentence without them.
+fn refusal(error: &eframe::Error) -> String {
+    match error {
+        eframe::Error::Wgpu(WgpuError::CustomNativeAdapterSelectionError(ours)) => ours.clone(),
+        other => other.to_string(),
+    }
 }
 
 /// Opens the window and returns when it has been closed, or with what the
@@ -1278,25 +1299,21 @@ pub fn run(
     input: Option<String>,
     wanted: Vec<String>,
 ) -> Result<(), String> {
-    let mut options = eframe::NativeOptions {
-        viewport: viewport(),
-        ..Default::default()
-    };
-    native::prepare(&mut options, Texts::new(config.language.resolve(&wanted)));
+    let texts = Texts::new(config.language.resolve(&wanted));
     eframe::run_native(
         NAME,
-        options,
+        options(texts),
         Box::new(move |context| {
             let link = furnished(context, line);
             Ok(Box::new(App::new(link, config, file, input, wanted)))
         }),
     )
-    .map_err(|e| e.to_string())
+    .map_err(|error| refusal(&error))
 }
 
 /// Makes the window that was opened look the way it is to look, and the
 /// line that tells it when there is something new to show.
-fn furnished(
+pub fn furnished(
     context: &eframe::CreationContext<'_>,
     line: impl FnOnce(Notify) -> Box<dyn Link>,
 ) -> Box<dyn Link> {
@@ -2462,6 +2479,19 @@ mod tests {
         assert_eq!(viewport.app_id.as_deref(), Some(ID));
         assert_eq!(viewport.inner_size, Some(WINDOW_SIZE.into()));
         assert_eq!(viewport.min_inner_size, Some(MIN_WINDOW_SIZE.into()));
+    }
+
+    #[test]
+    fn a_window_that_no_adapter_can_draw_says_so_in_whole_sentences_of_its_language() {
+        for language in Language::ALL {
+            let texts = Texts::proof(language);
+            let ours = texts.say(Message::NoGraphics);
+            let refused = WgpuError::CustomNativeAdapterSelectionError(ours.clone());
+            assert_eq!(refusal(&eframe::Error::Wgpu(refused)), ours);
+        }
+        // What only the toolkit knows is left in its words.
+        let other = eframe::Error::AppCreation("no reason".into());
+        assert!(refusal(&other).contains("no reason"));
     }
 
     #[test]

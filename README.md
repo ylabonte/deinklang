@@ -490,7 +490,8 @@ kept in `%APPDATA%\deinklang\config\config.toml`.
   `%LOCALAPPDATA%\deinklang\window.log`: the version, Windows' build, the
   graphics adapter, warnings, and where the program crashed if it did. The
   log of the run before is next to it as `window.old.log`. A window that
-  cannot open says why in a dialog.
+  cannot open says why in a dialog, and one that crashes says so in a
+  dialog that names the log.
 * It is drawn through Direct3D 12, or OpenGL where there is no adapter for
   that, and on the processor if there is no graphics card. The environment
   variable `WGPU_BACKEND` (`dx12`, `gl`, `vulkan`) picks one.
@@ -698,11 +699,11 @@ itself if it had sound.
 
 What a program with a window needs from the system besides sound is in
 `crates/deinklang/src/native`: the console of the prompt, a dialog where
-nobody reads the error output, the graphics adapter, the icon. Only Windows
-has something to do there. The icon is drawn by the program itself
-(`icon.rs`), in the window as in the file Windows needs,
-`crates/deinklang/assets/deinklang.ico`, which a test holds against the
-drawing. That test leaves the file as it should be in `target/icon`, with a
+nobody reads the error output, the graphics adapter, the icon, how a path
+is written. Hardly anything of it is to be done anywhere but on Windows.
+The icon is drawn by the program itself (`icon.rs`), in the window as in
+the file Windows needs, `crates/deinklang/assets/deinklang.ico`, which a
+test holds against the drawing. That test leaves the file as it should be in `target/icon`, with a
 picture of every size: after a change to the drawing, look at them and copy
 the file from there.
 
@@ -726,6 +727,11 @@ cargo test                                         # everything
 # pictures of every view in both languages, in target/preview
 cargo test -p deinklang render_views -- --ignored
 ```
+
+Windows has no variables for the language as Linux has. So that a test, or
+you, can run the program in another one than the system's, it takes
+`DEINKLANG_SYSTEM_LANGUAGES` (language tags such as `de-AT,en`, the most
+wanted first) for what the system would answer, on every system.
 
 The interface tests run without a display. Rendering the pictures needs a
 graphics adapter. Two of the interface tests look at every view in both

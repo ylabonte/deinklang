@@ -25,6 +25,7 @@ mod wizard;
 
 use std::ffi::OsString;
 use std::io::Write;
+use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -149,7 +150,13 @@ fn parse(args: impl Iterator<Item = OsString>) -> Result<Option<Arguments>, Mist
 /// there is none to read: the one set in the configuration at its usual
 /// place if that can be read, else what the system says.
 fn language_so_far(wanted: &[String]) -> Texts {
-    let setting = Config::path()
+    language_in(Config::path(), wanted)
+}
+
+/// The language set in the configuration `file` if that can be read, else
+/// what the system says.
+fn language_in(file: Option<PathBuf>, wanted: &[String]) -> Texts {
+    let setting = file
         .and_then(|path| Config::load(&path).ok())
         .map_or(Preference::System, |config| config.language);
     Texts::new(setting.resolve(wanted))
@@ -170,19 +177,6 @@ fn wanted_languages(in_place: Option<OsString>) -> Vec<String> {
     }
 }
 
-/// `path` without the mark that Windows puts in front of a path it has
-/// looked up (`\\?\C:\...`), which no user has ever typed. Where the path
-/// is too long to go without, or no drive is named, the mark stays.
-fn plain(path: PathBuf) -> PathBuf {
-    const LONGEST: usize = 259;
-    let unmarked = path
-        .to_str()
-        .and_then(|text| text.strip_prefix(r"\\?\"))
-        .filter(|rest| rest.as_bytes().get(1) == Some(&b':') && rest.len() <= LONGEST)
-        .map(PathBuf::from);
-    unmarked.unwrap_or(path)
-}
-
 /// The same file under one name, however it was named: the service says
 /// which file it keeps, and a window that was told which one to use
 /// compares.
@@ -190,7 +184,7 @@ fn settled(path: PathBuf) -> PathBuf {
     let full = std::path::absolute(&path).unwrap_or(path);
     let directory = full.parent().and_then(|parent| parent.canonicalize().ok());
     match (directory, full.file_name()) {
-        (Some(directory), Some(name)) => plain(directory.join(name)),
+        (Some(directory), Some(name)) => native::plain(directory.join(name)),
         _ => full,
     }
 }
@@ -376,6 +370,28 @@ impl Complaint {
     }
 }
 
+/// Runs the window. If that crashes, `tell` has the word, once: not where
+/// the crash is, amid whatever broke, but when everything the window had
+/// is let go of. Then the crash goes on, and ends the program the way it
+/// would have. So does one in `tell`.
+fn minding_crashes<T>(window: impl FnOnce() -> T, tell: impl FnOnce()) -> T {
+    // Nothing that a crash can have left half done is looked at again.
+    panic::catch_unwind(AssertUnwindSafe(window)).unwrap_or_else(|crash| {
+        tell();
+        panic::resume_unwind(crash)
+    })
+}
+
+/// Tells the user that the window has crashed, through `dialog` if nobody
+/// can read the error output. There, or in the logbook, it says already
+/// what happened and where.
+fn tell_of_a_crash(texts: Texts, dialog: Option<native::Dialog>) {
+    if let Some(show) = dialog {
+        let crash = Failure::Failed(texts.say(Message::Crashed));
+        show(&Complaint::new(texts, crash).shown(logbook::file()));
+    }
+}
+
 /// The name of the logbook a run with these arguments keeps where the
 /// error output of such a program is not read. A command has a prompt.
 fn logbook_of(arguments: &Arguments) -> Option<&'static str> {
@@ -411,7 +427,18 @@ fn main() -> ExitCode {
             if let Some(name) = logbook_of(&arguments) {
                 logbook::keep(paths::state_dir(), name, &facts());
             }
-            run(arguments, wanted)
+            if opens_a_window {
+                // The language is looked up again: it may have been set in
+                // the window.
+                let file = arguments.config.clone().or_else(Config::path);
+                let system = wanted.clone();
+                minding_crashes(
+                    || run(arguments, wanted),
+                    || tell_of_a_crash(language_in(file, &system), native::dialog()),
+                )
+            } else {
+                run(arguments, wanted)
+            }
         }
         Ok(None) => {
             let help = usage(language_so_far(&wanted));
@@ -425,6 +452,8 @@ fn main() -> ExitCode {
         }
     };
     outcome.unwrap_or_else(|complaint| {
+        // Whoever tried to open a window at a prompt is looking at it.
+        native::console();
         complaint.tell(native::dialog(), &mut std::io::stderr());
         ExitCode::FAILURE
     })
@@ -432,6 +461,8 @@ fn main() -> ExitCode {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::{Cell, RefCell};
+
     use deinklang_text::{Language, proof};
 
     use super::*;
@@ -510,7 +541,7 @@ mod tests {
         assert!(direct.is_absolute() && direct.ends_with("config.toml"));
         // A name without a directory is one in the directory at hand.
         let here = std::env::current_dir().unwrap().canonicalize().unwrap();
-        let there = plain(here.join("config.toml"));
+        let there = native::plain(here.join("config.toml"));
         assert_eq!(settled("config.toml".into()), there);
         // Where there is nothing to look up, the name stays as it is.
         let nowhere = directory.join("missing").join("config.toml");
@@ -518,22 +549,6 @@ mod tests {
         let root = std::path::absolute("/").unwrap();
         assert_eq!(settled("/".into()), root);
         std::fs::remove_dir_all(&directory).unwrap();
-    }
-
-    #[test]
-    fn a_path_is_shown_the_way_users_write_it() {
-        let shown = |path: &str| plain(path.into()).display().to_string();
-        assert_eq!(shown(r"\\?\C:\Users\Anna\a.toml"), r"C:\Users\Anna\a.toml");
-        let long = format!(r"\\?\C:\{}", "x".repeat(300));
-        for path in [
-            r"C:\a.toml",
-            r"\\?\UNC\server\share\a.toml",
-            r"\\server\share\a.toml",
-            "/home/anna/a.toml",
-            &long,
-        ] {
-            assert_eq!(shown(path), path);
-        }
     }
 
     #[test]
@@ -620,7 +635,7 @@ mod tests {
         complaint.tell(None, &mut errors);
         assert_eq!(errors, b"deinklang: this will not do\n");
 
-        thread_local!(static SHOWN: std::cell::Cell<usize> = const { std::cell::Cell::new(0) });
+        thread_local!(static SHOWN: Cell<usize> = const { Cell::new(0) });
         fn show(text: &str) {
             assert!(text.starts_with("this will not do"), "{text}");
             SHOWN.set(SHOWN.get() + 1);
@@ -628,6 +643,94 @@ mod tests {
         errors.clear();
         complaint.tell(Some(show), &mut errors);
         assert_eq!((SHOWN.get(), errors.len()), (1, 0));
+    }
+
+    #[test]
+    fn a_crash_of_the_window_is_told_once_and_ends_the_program_all_the_same() {
+        let told = Cell::new(0);
+        let tell = || told.set(told.get() + 1);
+        assert_eq!(minding_crashes(|| "closed", tell), "closed");
+        assert_eq!(told.get(), 0);
+
+        // On the way to the word about it everything of the window has gone.
+        struct Held<'a>(&'a Cell<bool>);
+        impl Drop for Held<'_> {
+            fn drop(&mut self) {
+                self.0.set(true);
+            }
+        }
+        let gone = Cell::new(false);
+        let held = Held(&gone);
+        let window = || {
+            let _held = held;
+            panic!("this crash is part of a test");
+        };
+        let tell = || {
+            assert!(gone.get());
+            told.set(told.get() + 1);
+        };
+        let ending = panic::catch_unwind(AssertUnwindSafe(|| minding_crashes(window, tell)));
+        let crash = ending.unwrap_err();
+        assert_eq!(
+            crash.downcast_ref(),
+            Some(&"this crash is part of a test"),
+            "it goes on as it was"
+        );
+        assert_eq!(told.get(), 1);
+
+        // A crash in the telling is the end too, and is not told in turn.
+        let window = || panic!("this crash is part of a test");
+        let tell = || {
+            told.set(told.get() + 1);
+            panic!("and so is this one");
+        };
+        let ending = panic::catch_unwind(AssertUnwindSafe(|| minding_crashes(window, tell)));
+        let crash = ending.unwrap_err();
+        assert_eq!(crash.downcast_ref(), Some(&"and so is this one"));
+        assert_eq!(told.get(), 2);
+    }
+
+    #[test]
+    fn a_crash_is_shown_in_a_dialog_only_where_nobody_reads_the_error_output() {
+        thread_local!(static SHOWN: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) });
+        fn show(text: &str) {
+            SHOWN.with_borrow_mut(|shown| shown.push(text.to_owned()));
+        }
+        for language in Language::ALL {
+            let texts = Texts::proof(language);
+            tell_of_a_crash(texts, None);
+            assert_eq!(SHOWN.take(), <[String; 0]>::default());
+            tell_of_a_crash(texts, Some(show));
+            let shown = SHOWN.take();
+            assert_eq!(shown.len(), 1);
+            assert!(shown[0].starts_with(&texts.say(Message::Crashed)));
+            // Another test may have begun a logbook meanwhile: its name
+            // comes from outside, and stands in a line of its own.
+            let first = shown[0].lines().next().unwrap();
+            assert_eq!(proof::stray(first), None, "{first}");
+        }
+        // With a logbook it names that, like every other failure.
+        let crash = Failure::Failed(Texts::new(Language::En).say(Message::Crashed));
+        let crash = Complaint::new(Texts::new(Language::En), crash);
+        let shown = crash.shown(Some(Path::new("window.log")));
+        assert!(shown.ends_with("\n\nDetails: window.log"), "{shown}");
+    }
+
+    #[test]
+    fn a_crash_is_told_in_the_language_that_was_set_in_the_window() {
+        let directory = std::env::temp_dir().join(format!("{ID}-crash-{}", std::process::id()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let file = directory.join("config.toml");
+        let english = ["en-GB".to_owned()];
+        let in_file = || language_in(Some(file.clone()), &english).language();
+        // Without a file, or with one that is broken, the system decides.
+        assert_eq!(in_file(), Language::En);
+        std::fs::write(&file, "language = \"de\"").unwrap();
+        assert_eq!(in_file(), Language::De);
+        std::fs::write(&file, "language = 3").unwrap();
+        assert_eq!(in_file(), Language::En);
+        assert_eq!(language_in(None, &english).language(), Language::En);
+        std::fs::remove_dir_all(&directory).unwrap();
     }
 
     #[test]

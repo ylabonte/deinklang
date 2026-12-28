@@ -2,6 +2,7 @@
 //! every view, and to render pictures of them for looking at.
 
 use deinklang_dsp::calibration::{self, Hints, Report};
+use deinklang_dsp::util::SILENCE_DB;
 use deinklang_dsp::{Calibration, Macros, Settings, Stage};
 use deinklang_engine::identity::NAME;
 use deinklang_engine::{InputDevice, MeterSnapshot, SAMPLE_RATE};
@@ -10,7 +11,7 @@ use deinklang_service::link::Outage;
 use deinklang_service::proto::{Lifetime, Notice};
 use deinklang_service::wire::PROTOCOL;
 use deinklang_text::{Amount, Language, Message, Preference, Texts, proof};
-use eframe::egui::{self, Event, Key, Modifiers, Pos2, Rect, Shape, Vec2, vec2};
+use eframe::egui::{self, Color32, Event, Key, Modifiers, Pos2, Rect, Shape, Vec2, vec2};
 use egui_kittest::Harness;
 use egui_kittest::kittest::{NodeT, Queryable};
 
@@ -18,7 +19,7 @@ use crate::app::{App, MIN_WINDOW_SIZE, Status, WINDOW_SIZE};
 use crate::config::Config;
 use crate::widgets::{self, ButtonKind};
 use crate::wizard::{Phase, Wizard};
-use crate::{explain, theme};
+use crate::{explain, icon, theme};
 
 /// Something with the spectrum of a voice: harmonics of a low fundamental
 /// with two formants, falling off towards the top, over a little noise.
@@ -103,11 +104,12 @@ const CLIPPING: MeterSnapshot = MeterSnapshot {
     active: true,
 };
 
-/// Lets the displays settle on `moment`.
+/// Lets the displays settle on `moment`, or on nothing while there is no
+/// sound: then there is nothing to measure either.
 fn animate(harness: &mut Harness<'_, App>, steps: usize, moment: &MeterSnapshot) {
     let signal = voice(8_192);
     for _ in 0..steps {
-        {
+        if harness.state().status() == Status::Running {
             let mut script = harness.state().script();
             script.output = signal.clone();
             script.meters = Some(*moment);
@@ -446,6 +448,48 @@ fn scenes(language: Language, render: bool, mut show: impl FnMut(&str, &mut Harn
     }
 }
 
+#[test]
+fn a_view_without_sound_shows_none() {
+    let (mut with, mut without) = (0, 0);
+    for (name, app) in views(Language::En) {
+        let mut harness = harness(app, false);
+        animate(&mut harness, 4, &SPEECH);
+        let app = harness.state();
+        let sounds = app.status() == Status::Running;
+        *if sounds { &mut with } else { &mut without } += 1;
+        assert_eq!(app.meters.input.peak > SILENCE_DB, sounds, "{name}");
+        assert_eq!(app.meters.output.peak > SILENCE_DB, sounds, "{name}");
+    }
+    // There are views of either kind.
+    assert!(with > 0 && without > 0);
+}
+
+#[test]
+fn the_mark_of_the_program_stands_at_the_left_of_the_top_bar() {
+    let harness = started();
+    let name = find_painted(&harness, NAME).unwrap().left_center();
+    let painted = shapes(&harness);
+    let filled = |shape: &Shape| match shape {
+        Shape::Rect(rect) => Some((rect.rect, rect.fill)),
+        _ => None,
+    };
+    let square = |(rect, fill): (Rect, Color32)| {
+        let side = icon::SIDE;
+        (rect.size() - vec2(side, side)).length() < 0.01 && fill == theme::ACCENT
+    };
+    let at = painted
+        .iter()
+        .position(|shape| filled(shape).is_some_and(square));
+    let at = at.expect("the mark is not there");
+    let (mark, ground) = filled(painted[at]).unwrap();
+    assert!(mark.right() < name.x && mark.y_range().contains(name.y));
+    // With its waveform on it.
+    for bar in &painted[at + 1..at + 5] {
+        let (bar, ink) = filled(bar).unwrap();
+        assert!(within(bar, mark) && ink != ground, "{bar:?}");
+    }
+}
+
 /// Draws every view a few frames long; a panic anywhere in the interface
 /// code fails this.
 #[test]
@@ -567,6 +611,62 @@ fn find_painted(harness: &Harness<'_, App>, part: &str) -> Option<Rect> {
     painted(harness)
         .into_iter()
         .find_map(|(text, rect)| text.contains(part).then_some(rect))
+}
+
+/// Every shape painted in the last frame, those in groups one by one.
+fn shapes<'a>(harness: &'a Harness<'_, App>) -> Vec<&'a Shape> {
+    fn collect<'a>(shape: &'a Shape, into: &mut Vec<&'a Shape>) {
+        match shape {
+            Shape::Vec(shapes) => shapes.iter().for_each(|shape| collect(shape, into)),
+            shape => into.push(shape),
+        }
+    }
+    let mut all = Vec::new();
+    for clipped in &harness.output().shapes {
+        collect(&clipped.shape, &mut all);
+    }
+    all
+}
+
+/// The colour of the dot in front of the status that reads `status`.
+#[track_caller]
+fn dot_beside(harness: &Harness<'_, App>, status: &str) -> Color32 {
+    let text = find_painted(harness, status).unwrap();
+    let dots: Vec<Color32> = shapes(harness)
+        .into_iter()
+        .filter_map(|shape| match shape {
+            Shape::Circle(dot) => {
+                let gap = text.left() - dot.center.x;
+                let beside = (0.0..20.0).contains(&gap) && text.y_range().contains(dot.center.y);
+                beside.then_some(dot.fill)
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(dots.len(), 1, "{status}: {dots:?}");
+    dots[0]
+}
+
+/// The colours of the banner that reads `message`: its ground and its edge.
+#[track_caller]
+fn banner_around(harness: &Harness<'_, App>, message: &str) -> (Color32, Color32) {
+    let text = find_painted(harness, message).unwrap();
+    let banners: Vec<_> = shapes(harness)
+        .into_iter()
+        .filter_map(|shape| match shape {
+            Shape::Rect(banner) if within(text, banner.rect) && !banner.stroke.is_empty() => {
+                Some((banner.fill, banner.stroke.color))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(banners.len(), 1, "{message}: {banners:?}");
+    banners[0]
+}
+
+/// Those of a banner in `color`.
+fn banner_in(color: Color32) -> (Color32, Color32) {
+    (theme::fade(color, 0.12), theme::fade(color, 0.5))
 }
 
 fn started() -> Harness<'static, App> {
@@ -1363,6 +1463,10 @@ fn a_failure_shows_and_the_microphone_can_be_opened_again() {
     // What is wrong is on display, in the words of the audio system.
     let problem = said(&harness, Message::NoSound { reason: "gone" });
     assert!(find_painted(&harness, &problem).is_some());
+    // It looks like the fault it is.
+    assert_eq!(banner_around(&harness, &problem), banner_in(theme::BAD));
+    let status = said(&harness, Message::StatusFailed);
+    assert_eq!(dot_beside(&harness, &status), theme::BAD);
     let starts = harness.state().script().starts.len();
 
     harness
@@ -2688,6 +2792,11 @@ fn a_window_without_a_way_to_the_sound_says_so_and_does_not_look_broken() {
         };
         assert!(shows(&harness, Message::NoSoundYet));
         assert!(shows(&harness, Message::StatusNoSoundYet));
+        // It does not look like a fault: nothing about it is red.
+        let note = said(&harness, Message::NoSoundYet);
+        assert_eq!(banner_around(&harness, &note), banner_in(theme::TEXT_DIM));
+        let status = said(&harness, Message::StatusNoSoundYet);
+        assert_eq!(dot_beside(&harness, &status), theme::TEXT_MUTED);
         // Nothing that speaks of a fault, and nothing to try in vain.
         assert!(!shows(&harness, Message::StatusFailed));
         assert!(!shows(&harness, Message::Reconnect));
@@ -2717,6 +2826,10 @@ fn a_window_without_a_way_to_the_sound_says_so_and_does_not_look_broken() {
         settle(&mut harness);
         assert!(shows(&harness, Message::NotSaved { reason: &reason }));
         assert!(!shows(&harness, Message::NoSoundYet));
+        // And it looks like one, while the missing sound still does not.
+        let fault = said(&harness, Message::NotSaved { reason: &reason });
+        assert_eq!(banner_around(&harness, &fault), banner_in(theme::BAD));
+        assert_eq!(dot_beside(&harness, &status), theme::TEXT_MUTED);
     }
 }
 
