@@ -68,11 +68,13 @@ pub fn console_width() -> Option<usize> {
         .filter(|width| *width > 0)
 }
 
-/// See `crate::journal::rename_through`.
+/// Puts a file in the place of another. The caller flushes it afterwards
+/// (see `settle` in `crate::journal`).
 pub fn rename_through(from: &Path, to: &Path) -> io::Result<()> {
     // SAFETY: both paths are valid for the duration of the call. Within
-    // one directory this is a rename, and with the second flag it returns
-    // when that is on the disk (Learn, "MoveFileExW").
+    // one directory this is a rename. With the second flag it is to return
+    // when that is on the disk (Learn, "MoveFileExW"), but the last one
+    // before a power failure was seen to be lost all the same.
     unsafe {
         MoveFileExW(
             &HSTRING::from(from),
@@ -411,9 +413,17 @@ impl Drop for Machine<'_> {
     /// Nothing the setup does is meant to panic. If something does all the
     /// same while the audio services are stopped, they come back before the
     /// program goes; the backup has the rest.
+    ///
+    /// Then the log is put on the disk: whoever tries the setup is asked to
+    /// send it, and after a power failure right behind the last line it was
+    /// empty.
     fn drop(&mut self) {
         if std::thread::panicking() && self.services.down() {
             let _ = self.start_audio();
+        }
+        if let Some(log) = &self.log {
+            // As for writing it: nothing depends on it.
+            let _ = log.sync_all();
         }
     }
 }

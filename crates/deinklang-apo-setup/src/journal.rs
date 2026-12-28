@@ -51,6 +51,8 @@
 //! processing object's own two keys.
 
 use std::fs::File;
+#[cfg(not(windows))]
+use std::fs::rename;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -62,6 +64,8 @@ use crate::names;
 use crate::registry::{Registry, Value, same_name};
 use crate::retry::{patiently, pause};
 use crate::selftest::Reaches;
+#[cfg(windows)]
+use crate::win::rename_through as rename;
 
 /// Version of the file format.
 const VERSION: u32 = 1;
@@ -289,29 +293,37 @@ fn write_through(path: &Path, text: &str) -> io::Result<()> {
 /// Puts `text` in the place of a file: written next to it and renamed, so
 /// that a crash cannot leave half of it behind. Somebody who has either
 /// file open is waited for.
+///
+/// It returns when the new name is on the disk too: until then a power
+/// failure brings back the version before, which knows nothing of the
+/// change that comes next. That is a step of its own, because it can be
+/// tried again, and the renaming cannot once it is done.
 fn replace(file: &Path, next: &Path, text: &str, mut wait: impl FnMut()) -> io::Result<()> {
     patiently(TRIES, &mut wait, || write_through(next, text))?;
-    patiently(TRIES, &mut wait, || rename_through(next, file))
+    patiently(TRIES, &mut wait, || rename(next, file))?;
+    if cfg!(test) {
+        // As in `write_through`.
+        return Ok(());
+    }
+    patiently(TRIES, &mut wait, || settle(file))
 }
 
-/// Renames a file and waits until that is on the disk too: until then a
-/// power failure brings back the version before, which knows nothing of
-/// the change that comes next.
+/// Waits until a file that was renamed is on the disk under its new name.
+/// Windows can come back from renaming before that, also when it is asked
+/// to wait (`crate::win::rename_through`): when the power was cut in that
+/// moment, the version before was there again. Flushing the file itself
+/// takes its name along.
 #[cfg(windows)]
-fn rename_through(from: &Path, to: &Path) -> io::Result<()> {
-    crate::win::rename_through(from, to)
+fn settle(file: &Path) -> io::Result<()> {
+    // Only who may write to a file can have it flushed.
+    File::options().write(true).open(file)?.sync_all()
 }
 
 /// The same where the setup is only tested: what a directory holds is
 /// written when the directory is.
 #[cfg(not(windows))]
-fn rename_through(from: &Path, to: &Path) -> io::Result<()> {
-    std::fs::rename(from, to)?;
-    if cfg!(test) {
-        // As in `write_through`.
-        return Ok(());
-    }
-    File::open(to.parent().unwrap_or(to))?.sync_all()
+fn settle(file: &Path) -> io::Result<()> {
+    File::open(file.parent().unwrap_or(file))?.sync_all()
 }
 
 fn parse(text: &str) -> io::Result<Backup> {
@@ -867,6 +879,34 @@ pub(crate) mod tests {
         for file in files(&scratch.file()) {
             assert!(!file.exists(), "{}", file.display());
         }
+    }
+
+    #[test]
+    fn an_empty_new_version_beside_a_whole_backup_confuses_nobody() {
+        let scratch = Scratch::new();
+        let whole = finished(&scratch);
+        let [_, _, next] = files(&scratch.file());
+        let leave_empty = || std::fs::write(&next, "").unwrap();
+        leave_empty();
+        let mut journal = Journal::load(&scratch.file()).unwrap().unwrap();
+        assert!(!journal.recovered);
+        assert_eq!(journal.backup, whole);
+        // It is written over by the next version, and gone with that.
+        journal.reopen().unwrap();
+        assert!(!next.exists());
+        let journal = Journal::load(&scratch.file()).unwrap().unwrap();
+        assert_eq!(journal.backup.slot, None);
+        // And it goes with the backup.
+        leave_empty();
+        journal.discard(&mut MemoryRegistry::default()).unwrap();
+        for file in files(&scratch.file()) {
+            assert!(!file.exists(), "{}", file.display());
+        }
+        // Alone it is no backup, and in nobody's way.
+        leave_empty();
+        assert!(Journal::load(&scratch.file()).unwrap().is_none());
+        Journal::create(&scratch.file(), ENDPOINT, "Mic", None).unwrap();
+        assert!(!next.exists());
     }
 
     #[test]

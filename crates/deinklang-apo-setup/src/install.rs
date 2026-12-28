@@ -2150,6 +2150,33 @@ pub(crate) mod tests {
         assert!(system.said(text::UNFINISHED));
     }
 
+    /// What a power failure in the moment the installation was done has left
+    /// behind: the file as it was before the last change, its copy with the
+    /// change, and an empty next version.
+    #[test]
+    fn an_installation_whose_last_word_was_lost_is_called_unfinished_and_can_be_removed() {
+        let scratch = Scratch::new();
+        let mut system = FakeSystem::new(vendor_machine(), &[(Slot::Endpoint, EVERY_STREAM)]);
+        let microphone = microphone();
+        let request = request(&microphone);
+        assert!(installed(&mut system, &scratch.file(), &request));
+        let [file, copy, next] = journal::files(&scratch.file());
+        let finished = std::fs::read(&copy).unwrap();
+        let mut journal = Journal::load(&file).unwrap().unwrap();
+        journal.reopen().unwrap();
+        std::fs::write(&copy, finished).unwrap();
+        std::fs::write(&next, "").unwrap();
+
+        system.fresh();
+        assert_eq!(install(&mut system, &file, &request), Outcome::Failed);
+        assert!(system.said(text::UNFINISHED));
+        assert!(system.steps.is_empty());
+        assert!(removed(&mut system, &file));
+        assert_eq!(system.registry.contents(), vendor_machine().contents());
+        assert!([file, copy, next].iter().all(|file| !file.exists()));
+        assert!(installed(&mut system, &scratch.file(), &request));
+    }
+
     #[test]
     fn a_removal_that_cannot_be_recorded_does_not_begin() {
         let scratch = Scratch::new();
