@@ -296,6 +296,7 @@ fn refused<A: Audio>(hub: &Hub<A>, reason: Refusal) -> FromService {
         program: PROGRAM.to_owned(),
         process: std::process::id(),
         lifetime: hub.lifetime(),
+        config_file: hub.config_file().map(str::to_owned),
     })
 }
 
@@ -889,6 +890,7 @@ mod tests {
             program: PROGRAM.into(),
             process: std::process::id(),
             lifetime,
+            config_file: None,
         })
     }
 

@@ -13,8 +13,11 @@ use std::collections::{BTreeMap, VecDeque};
 use std::time::Duration;
 
 use crate::audio::Audio;
+use crate::config::Config;
 use crate::core::{Core, Report};
-use crate::proto::{Event, Lifetime, Notice, Request, Role, ServiceInfo, Welcome};
+use crate::proto::{
+    Event, Everything, HandOver, Lifetime, Notice, Request, Role, ServiceInfo, Welcome,
+};
 use crate::wizard::Phase;
 
 /// How long a service that a window started stays after its last window
@@ -147,21 +150,22 @@ impl<A: Audio> Hub<A> {
         match request {
             Request::SetConfig(config) => {
                 entry.changes += 1;
-                if *config != *self.core.config() {
-                    self.touched = true;
-                    self.core.set_config(*config);
-                    // Everybody else learns of it, each with the count of
-                    // its own changes: what is older than a change of its
-                    // own it ignores.
-                    for (&other, entry) in &self.clients {
-                        if other != client {
-                            let config = Box::new(self.core.config().clone());
-                            let answered = entry.changes;
-                            self.events
-                                .push_back((other, Event::Config { config, answered }));
-                        }
-                    }
-                }
+                self.set_config(client, *config);
+            }
+            Request::HandOver(offer) => {
+                entry.changes += 1;
+                let answered = entry.changes;
+                self.take_over(client, *offer);
+                // What came of it is said in any case. The status goes
+                // first: a client that has the configuration has heard
+                // the status that belongs to it, or is about to hear a
+                // newer one.
+                self.pass_on();
+                let config = Box::new(self.core.config().clone());
+                let status = Event::Status(self.core.status());
+                self.events.push_back((client, status));
+                self.events
+                    .push_back((client, Event::Config { config, answered }));
             }
             Request::SetBypass(bypass) => {
                 self.touched = true;
@@ -213,6 +217,50 @@ impl<A: Audio> Hub<A> {
             Request::Quit => self.quit(),
         }
         self.pass_on();
+    }
+
+    /// Puts `config` in force on behalf of `client`.
+    fn set_config(&mut self, client: ClientId, config: Config) {
+        if config == *self.core.config() {
+            return;
+        }
+        self.touched = true;
+        self.core.set_config(config);
+        // Everybody else learns of it, each with the count of its own
+        // changes: what is older than a change of its own it ignores.
+        for (&other, entry) in &self.clients {
+            if other != client {
+                let config = Box::new(self.core.config().clone());
+                let answered = entry.changes;
+                self.events
+                    .push_back((other, Event::Config { config, answered }));
+            }
+        }
+    }
+
+    /// Takes everything `client` shows, if it is the first to say
+    /// anything. If somebody was before it, what the service has is newer
+    /// than what `client` had agreed on with another one: then only what
+    /// was set in it since is taken.
+    fn take_over(&mut self, client: ClientId, offer: HandOver) {
+        let HandOver { shown, agreed } = offer;
+        let wanted = if self.touched {
+            let bypass = if shown.bypass == agreed.bypass {
+                self.core.status().bypass
+            } else {
+                shown.bypass
+            };
+            let own = self.core.config();
+            let config = own.with_changes(&agreed.config, &shown.config);
+            Everything { config, bypass }
+        } else {
+            shown
+        };
+        // Also if it had all of it already: whoever offers something
+        // else after this comes second.
+        self.touched = true;
+        self.set_config(client, wanted.config);
+        self.core.set_bypass(wanted.bypass);
     }
 
     /// Lets go of a client that has gone, and of what was kept for it.
@@ -292,6 +340,11 @@ impl<A: Audio> Hub<A> {
     /// How long this service goes on.
     pub fn lifetime(&self) -> Lifetime {
         self.lifetime
+    }
+
+    /// Where the configuration is kept, for telling clients.
+    pub fn config_file(&self) -> Option<&str> {
+        self.config_file.as_deref()
     }
 
     /// The problem with saving that is still there, if there is one.
@@ -554,6 +607,88 @@ mod tests {
             told.as_slice(),
             [Event::Config { answered: 3, .. }]
         ));
+    }
+
+    fn offer(shown: (&Config, bool), agreed: (&Config, bool)) -> Request {
+        let everything = |(config, bypass): (&Config, bool)| Everything {
+            config: config.clone(),
+            bypass,
+        };
+        Request::HandOver(Box::new(HandOver {
+            shown: everything(shown),
+            agreed: everything(agreed),
+        }))
+    }
+
+    /// The configuration in force, as it is told to somebody who has made
+    /// `answered` changes.
+    fn in_force(config: &Config, answered: u64) -> Event {
+        Event::Config {
+            config: Box::new(config.clone()),
+            answered,
+        }
+    }
+
+    #[test]
+    fn the_first_of_two_windows_that_offer_everything_is_heard_and_the_second_told_what_there_is() {
+        let (mut hub, audio) = hub();
+        let first = arrived(&mut hub, Role::Window);
+        let second = arrived(&mut hub, Role::Window);
+        let shown = (&warmer(0.5), true);
+        hub.handle(first, offer(shown, shown));
+        assert_eq!(audio.script().settings, warmer(0.5).effective_settings());
+        assert!(audio.script().bypass);
+        let all = events(&mut hub);
+        let to = |client| {
+            let own = all.iter().filter(|(to, _)| *to == client);
+            own.map(|(_, event)| event.clone()).collect::<Vec<_>>()
+        };
+        // Whoever offers is answered: the status before the settings.
+        let status = Event::Status(running(true));
+        assert_eq!(to(first).last(), Some(&in_force(&warmer(0.5), 1)));
+        assert_eq!(to(first).iter().rev().nth(1), Some(&status));
+        assert_eq!(to(second), [in_force(&warmer(0.5), 0), status.clone()]);
+
+        // The second has shown something older all the while.
+        let older = (&warmer(0.2), false);
+        hub.handle(second, offer(older, older));
+        assert_eq!(
+            events(&mut hub),
+            [(second, status), (second, in_force(&warmer(0.5), 1))]
+        );
+        assert_eq!(audio.script().settings_changes, 1);
+        assert!(audio.script().bypass);
+    }
+
+    #[test]
+    fn an_offer_that_comes_second_changes_only_what_nobody_was_told_yet() {
+        // Whatever it was that somebody was told first: a setting, the
+        // original, or an offer of what was there already.
+        let there = (&Config::default(), false);
+        for first in [
+            set(&warmer(0.9)),
+            Request::SetBypass(true),
+            offer(there, there),
+        ] {
+            let (mut hub, _audio) = hub();
+            let one = arrived(&mut hub, Role::Window);
+            let other = arrived(&mut hub, Role::Window);
+            hub.handle(one, first.clone());
+            events(&mut hub);
+            let (mut wanted, bypass) = (hub.core.config().clone(), hub.core.status().bypass);
+
+            let agreed = warmer(0.5);
+            let mut shown = agreed.clone();
+            shown.macros.air = 0.7;
+            hub.handle(other, offer((&shown, !bypass), (&agreed, !bypass)));
+            wanted.macros.air = 0.7;
+            assert_eq!(told(&mut hub, other).last(), Some(&in_force(&wanted, 1)));
+            assert_eq!(hub.core.status(), running(bypass), "{first:?}");
+            // The original is switched if that is what is new.
+            hub.handle(other, offer((&shown, !bypass), (&shown, bypass)));
+            assert_eq!(told(&mut hub, other).last(), Some(&in_force(&wanted, 2)));
+            assert_eq!(hub.core.status(), running(!bypass), "{first:?}");
+        }
     }
 
     #[test]

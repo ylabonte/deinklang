@@ -1850,6 +1850,7 @@ mod service {
         // a word is what a service leaves that has gone, and this one
         // has not. It gives up on those that say nothing after a while,
         // so they are made anew until all were there for the next one.
+        let file = place.sandbox.path("config/deinklang/config.toml");
         let silent = eventually("every place to be taken", || {
             let silent: Vec<UnixStream> = (0..8).map(|_| place.raw()).collect();
             let mut said = String::new();
@@ -1861,6 +1862,7 @@ mod service {
                 program: PROGRAM.into(),
                 process: service.child.id(),
                 lifetime: Lifetime::Stays,
+                config_file: Some(file.display().to_string()),
             }));
             (said == no_room).then_some(silent)
         });
@@ -1918,6 +1920,7 @@ mod service {
                 program: PROGRAM.into(),
                 process: std::process::id(),
                 lifetime: Lifetime::Stays,
+                config_file: None,
             }));
             let turned_away = Arc::new(AtomicUsize::new(0));
             let over = Arc::new(AtomicBool::new(false));

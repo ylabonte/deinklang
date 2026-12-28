@@ -50,7 +50,8 @@ use serde::{Deserialize, Serialize};
 use crate::analysis::{FLOOR_DB, POINTS};
 use crate::config::{self, Config, Fault};
 use crate::proto::{
-    AudioState, Event, Lifetime, Live, Notice, Request, Role, ServiceInfo, Status, Welcome,
+    AudioState, Event, Everything, HandOver, Lifetime, Live, Notice, Request, Role, ServiceInfo,
+    Status, Welcome,
 };
 use crate::wizard::Phase;
 
@@ -65,15 +66,13 @@ use crate::wizard::Phase;
 /// to its default with its next change, and a service that does not know
 /// it would not keep it.
 ///
-/// Left for the first time this number is raised: `refused` does not
-/// say which configuration file the service keeps. So a window that
-/// replaces a service of an older protocol starts its own to go on as
-/// long as that one did ([`Refused::lifetime`]), but on the usual file,
-/// whatever file the old one kept. No settings are mixed by that, and
-/// while this is the first number there is no older service to replace.
-/// The field is to be added together with the next change that needs a
-/// new number, as one that may be missing.
-pub const PROTOCOL: u32 = 1;
+/// What the numbers stand for:
+///
+/// 1. The first.
+/// 2. `hand_over`, and `config_file` in `refused`. A service of protocol 1
+///    does not name its file when it refuses somebody, so the one that
+///    replaces it keeps the usual file, or the one the window was told.
+pub const PROTOCOL: u32 = 2;
 /// The longest line, in bytes, the line feed included.
 pub const MAX_LINE: usize = 65_536;
 /// The version of the program, as it is told to the other side.
@@ -113,6 +112,10 @@ pub struct Refused {
     pub program: String,
     pub process: u32,
     pub lifetime: Lifetime,
+    /// Where the service keeps the configuration, for starting its
+    /// replacement on the same file. Nothing if it keeps it nowhere, or
+    /// is of a version that does not say.
+    pub config_file: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -184,6 +187,10 @@ enum ClientLine {
     SetConfig {
         config: Box<Config>,
     },
+    HandOver {
+        shown: EverythingShape,
+        agreed: EverythingShape,
+    },
     SetBypass {
         on: bool,
     },
@@ -226,6 +233,8 @@ enum ServiceLine {
         process: u32,
         #[serde(default)]
         lifetime: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        config_file: Option<String>,
     },
     Config {
         answered: u64,
@@ -254,6 +263,12 @@ enum ServiceLine {
     },
     #[serde(other)]
     Unknown,
+}
+
+#[derive(Serialize, Deserialize)]
+struct EverythingShape {
+    config: Box<Config>,
+    bypass: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -378,6 +393,13 @@ const fn lifetime_word(lifetime: Lifetime) -> &'static str {
     }
 }
 
+fn everything_shape(all: &Everything) -> EverythingShape {
+    EverythingShape {
+        config: Box::new(all.config.clone()),
+        bypass: all.bypass,
+    }
+}
+
 /// The line that says `said`. Nothing is checked here: the service is the
 /// judge of what it is sent.
 pub fn encode_client(said: &FromClient) -> Vec<u8> {
@@ -390,6 +412,10 @@ pub fn encode_client(said: &FromClient) -> Vec<u8> {
         FromClient::Request(request) => match request {
             Request::SetConfig(config) => ClientLine::SetConfig {
                 config: config.clone(),
+            },
+            Request::HandOver(offer) => ClientLine::HandOver {
+                shown: everything_shape(&offer.shown),
+                agreed: everything_shape(&offer.agreed),
             },
             Request::SetBypass(on) => ClientLine::SetBypass { on: *on },
             Request::Watch(on) => ClientLine::Watch { on: *on },
@@ -521,6 +547,7 @@ fn service_shape(said: &FromService, limit: usize, devices: usize) -> ServiceLin
                 program: cut(&refused.program, MAX_PROGRAM),
                 process: refused.process,
                 lifetime: lifetime_word(refused.lifetime).to_owned(),
+                config_file: refused.config_file.as_deref().map(|f| cut(f, limit)),
             };
         }
         FromService::Closing(closing) => {
@@ -645,6 +672,13 @@ fn config_of(config: Box<Config>) -> Result<Box<Config>, Violation> {
     usable(config.check().is_ok()).map(|()| config)
 }
 
+fn everything_of(shape: EverythingShape) -> Result<Everything, Violation> {
+    Ok(Everything {
+        config: *config_of(shape.config)?,
+        bypass: shape.bypass,
+    })
+}
+
 /// What a client said with this line.
 pub fn decode_client(line: &[u8]) -> Result<FromClient, Violation> {
     let request = match shape_of(line)? {
@@ -666,6 +700,10 @@ pub fn decode_client(line: &[u8]) -> Result<FromClient, Violation> {
         }
         ClientLine::Unknown => return Ok(FromClient::Unknown),
         ClientLine::SetConfig { config } => Request::SetConfig(config_of(config)?),
+        ClientLine::HandOver { shown, agreed } => Request::HandOver(Box::new(HandOver {
+            shown: everything_of(shown)?,
+            agreed: everything_of(agreed)?,
+        })),
         ClientLine::SetBypass { on } => Request::SetBypass(on),
         ClientLine::Watch { on } => Request::Watch(on),
         ClientLine::RestartAudio => Request::RestartAudio,
@@ -803,6 +841,7 @@ pub fn decode_service(line: &[u8]) -> Result<FromService, Violation> {
             program,
             process,
             lifetime,
+            config_file,
         } => {
             return Ok(FromService::Refused(Refused {
                 reason: match reason.as_str() {
@@ -822,6 +861,7 @@ pub fn decode_service(line: &[u8]) -> Result<FromService, Violation> {
                 } else {
                     Lifetime::WithWindows
                 },
+                config_file: config_file.map(|file| cut(&file, MAX_TEXT)),
             }));
         }
         ServiceLine::Closing { reason, what } => {
@@ -1033,6 +1073,7 @@ mod tests {
         // has to be added to the list below, and [`PROTOCOL`] raised.
         let listed = |request: &Request| match request {
             Request::SetConfig(_)
+            | Request::HandOver(_)
             | Request::SetBypass(_)
             | Request::Watch(_)
             | Request::RestartAudio
@@ -1047,8 +1088,17 @@ mod tests {
         };
         config.macros.warmth = -0.25;
         config.set_expert(true);
+        let shown = Everything {
+            config: config.clone(),
+            bypass: true,
+        };
+        let agreed = Everything {
+            config: Config::default(),
+            bypass: false,
+        };
         let requests = vec![
             Request::SetConfig(Box::new(config)),
+            Request::HandOver(Box::new(HandOver { shown, agreed })),
             Request::SetBypass(true),
             Request::Watch(false),
             Request::RestartAudio,
@@ -1202,13 +1252,17 @@ mod tests {
             Refusal::Late,
             Refusal::Unknown,
         ] {
-            for lifetime in [Lifetime::Stays, Lifetime::WithWindows] {
+            for (lifetime, file) in [
+                (Lifetime::Stays, None),
+                (Lifetime::WithWindows, Some("/home/u/podcast.toml")),
+            ] {
                 said.push(FromService::Refused(Refused {
                     reason,
                     protocol: 7,
                     program: "0.9.0".into(),
                     process: 4242,
                     lifetime,
+                    config_file: file.map(str::to_owned),
                 }));
             }
         }
@@ -1265,6 +1319,7 @@ mod tests {
             program: "0.1.0".into(),
             process: 4242,
             lifetime: Lifetime::Stays,
+            config_file: None,
         };
         assert_eq!(
             text(&encode_service(&FromService::Refused(refused.clone()))),
@@ -1283,11 +1338,12 @@ mod tests {
                 program: "2.0".into(),
                 process: 7,
                 lifetime: Lifetime::WithWindows,
+                config_file: None,
             }))
         );
 
         let line = encode_service(&FromService::Event(Event::Welcome(Box::new(welcome()))));
-        let start = "{\"type\":\"welcome\",\"protocol\":1,\"program\":\"0.1.0\",\"process\":4242,";
+        let start = "{\"type\":\"welcome\",\"protocol\":2,\"program\":\"0.1.0\",\"process\":4242,";
         assert!(text(&line).starts_with(start), "{}", text(&line));
 
         for (closing, line) in [
@@ -1347,6 +1403,22 @@ mod tests {
         let set = said(Request::SetConfig(Box::default()));
         let start = r#"{"type":"set_config","config":{"input":null,"expert":false,"language":"system","calibration":{"input_gain_db":0.0,"noise_floor_db":-70.0},"macros":{"#;
         assert!(set.starts_with(start), "{set}");
+        let everything = |bypass| Everything {
+            config: Config::default(),
+            bypass,
+        };
+        let offer = said(Request::HandOver(Box::new(HandOver {
+            shown: everything(true),
+            agreed: everything(false),
+        })));
+        let config = serde_json::to_string(&Config::default()).unwrap();
+        assert_eq!(
+            offer,
+            format!(
+                "{{\"type\":\"hand_over\",\"shown\":{{\"config\":{config},\"bypass\":true}},\
+                 \"agreed\":{{\"config\":{config},\"bypass\":false}}}}"
+            )
+        );
 
         let reported = |event: Event| {
             let line = encode_service(&FromService::Event(event));
@@ -1434,7 +1506,7 @@ mod tests {
             r#"{"type":"calibration","id":1,"phase":{"at":"intro"},"progress":0.0}"#
         );
         let welcome = reported(Event::Welcome(Box::new(welcome())));
-        let start = r#"{"type":"welcome","protocol":1,"program":"0.1.0","process":4242,"lifetime":"windows","windows":1,"untouched":true,"microphone":"Deinklang Mikrofon","config_file":"/home/u/.config/deinklang/config.toml","config":{"#;
+        let start = r#"{"type":"welcome","protocol":2,"program":"0.1.0","process":4242,"lifetime":"windows","windows":1,"untouched":true,"microphone":"Deinklang Mikrofon","config_file":"/home/u/.config/deinklang/config.toml","config":{"#;
         assert!(welcome.starts_with(start), "{welcome}");
         let end = r#"},"status":{"audio":{"state":"running"},"bypass":false},"notice":null}"#;
         assert!(welcome.ends_with(end), "{welcome}");
@@ -1498,7 +1570,7 @@ stages.highpass stages.leveller stages.limiter";
                 PROTOCOL,
                 found.iter().map(String::as_str).collect::<Vec<_>>()
             ),
-            (1, known),
+            (2, known),
             "the keys of the configuration have changed: raise PROTOCOL in \
              wire.rs and bring this list and the number next to it up to date"
         );
@@ -1588,6 +1660,7 @@ stages.highpass stages.leveller stages.limiter";
             b"{\"type\":\"start_calibration\",\"id\":1.5}".to_vec(),
             b"{\"type\":\"start_calibration\",\"id\":\"1\"}".to_vec(),
             b"{\"type\":\"set_config\"}".to_vec(),
+            b"{\"type\":\"hand_over\",\"shown\":{\"config\":{},\"bypass\":true}}".to_vec(),
             b"{\"type\":\"set_config\",\"config\":null}".to_vec(),
             b"{\"type\":\"set_config\",\"config\":{\"language\":\"fr\"}}".to_vec(),
             b"{\"type\":\"set_config\",\"config\":{\"expert\":\"yes\"}}".to_vec(),
@@ -1612,6 +1685,9 @@ stages.highpass stages.leveller stages.limiter";
             b"{\"type\":\"end_calibration\",\"id\":18446744073709551615}".to_vec(),
             long_input.into_bytes(),
             b"{\"type\":\"set_config\",\"config\":{\"input\":\"a\\u0000b\"}}".to_vec(),
+            // In either half of an offer.
+            b"{\"type\":\"hand_over\",\"shown\":{\"config\":{\"macros\":{\"air\":1e60}},\"bypass\":true},\"agreed\":{\"config\":{},\"bypass\":true}}".to_vec(),
+            b"{\"type\":\"hand_over\",\"shown\":{\"config\":{},\"bypass\":true},\"agreed\":{\"config\":{\"macros\":{\"air\":1e60}},\"bypass\":true}}".to_vec(),
         ];
         for line in unusable {
             let decoded = decode_client(&line);
@@ -1727,7 +1803,7 @@ stages.highpass stages.leveller stages.limiter";
             b"{\"type\":\"closing\"}".to_vec(),
             b"[\"closing\",\"asked\"]".to_vec(),
             welcome_with("\"lifetime\":\"windows\"", "\"lifetime\":\"forever\""),
-            welcome_with("\"protocol\":1,", ""),
+            welcome_with("\"protocol\":2,", ""),
             welcome_with("\"windows\":1,", "\"windows\":-1,"),
         ];
         for line in malformed {

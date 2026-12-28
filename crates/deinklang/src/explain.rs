@@ -167,6 +167,7 @@ pub fn outages() -> Vec<Outage> {
         program: "0.0.9".into(),
         process: 4711,
         lifetime: Lifetime::Stays,
+        config_file: None,
     };
     let fault = Outage::Fault;
     vec![
