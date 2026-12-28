@@ -8,11 +8,12 @@
 
 use std::path::PathBuf;
 use std::process::Command;
+use std::sync::atomic::Ordering;
 
 use deinklang_dsp::leveller::LevellerSettings;
 use deinklang_dsp::{Meters, Settings};
-use deinklang_windows::block::Counter;
-use deinklang_windows::{Control, Mode, State, mapping};
+use deinklang_windows::block::{BYTES, Counter, Trouble, VERSION};
+use deinklang_windows::{Block, Control, Mode, State, mapping};
 
 /// Names the block file for the process that plays the audio engine.
 const FILE_VARIABLE: &str = "DEINKLANG_TEST_OTHER_SIDE";
@@ -115,11 +116,13 @@ fn a_file_that_is_not_a_block_is_not_opened_but_replaced_when_asked_to() {
         "deinklang-processes-test-{}-other.bin",
         std::process::id()
     ));
-    assert!(mapping::open(&file).is_err(), "there is no such file yet");
+    let none = mapping::open(&file).err().unwrap();
+    assert_eq!(Trouble::of(&none), Trouble::Missing, "{none}");
     // Too short for a block: refused, and not made longer by looking.
     for length in [0, 100] {
         std::fs::write(&file, vec![0xAB_u8; length]).unwrap();
-        assert!(mapping::open(&file).is_err());
+        let refused = mapping::open(&file).err().unwrap();
+        assert_eq!(Trouble::of(&refused), Trouble::Damaged, "{refused}");
         assert_eq!(std::fs::metadata(&file).unwrap().len(), length as u64);
     }
     std::fs::write(&file, vec![0xAB_u8; 600]).unwrap();
@@ -140,5 +143,84 @@ fn a_file_that_is_not_a_block_is_not_opened_but_replaced_when_asked_to() {
         mapping::open(&file).unwrap().read_control().unwrap().1,
         control
     );
+    let _ = std::fs::remove_file(&file);
+}
+
+#[test]
+fn a_damaged_block_is_made_anew_where_it_is_and_no_other_is_touched() {
+    // One file for each case: Windows does not let anybody cut a file that
+    // is mapped.
+    let file = |case: &str| {
+        let file = std::env::temp_dir().join(format!(
+            "deinklang-processes-test-{}-{case}.bin",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&file);
+        file
+    };
+    let control = Control {
+        mode: Mode::Chain,
+        settings: settings(),
+    };
+    let none = file("none");
+    let missing = mapping::mend(&none, &control).err().unwrap();
+    assert_eq!(Trouble::of(&missing), Trouble::Missing, "{missing}");
+    assert!(!none.exists(), "a file is not for this function to create");
+
+    // What a power failure leaves: the file with its length, and zeros.
+    // And one that never got its length.
+    for (case, left) in [("zeros", vec![0_u8; BYTES]), ("empty", Vec::new())] {
+        let file = file(case);
+        std::fs::write(&file, left).unwrap();
+        let block = mapping::mend(&file, &control).unwrap();
+        mapping::save(&file, &block).unwrap();
+        assert_eq!(
+            mapping::open(&file).unwrap().read_control().unwrap().1,
+            control
+        );
+        // As the bytes of the file and not only in the memory they share.
+        let written = std::fs::read(&file).unwrap();
+        assert_eq!(written.len(), BYTES);
+        assert_ne!(written, vec![0; BYTES]);
+        // Whole again: what it holds stays.
+        let other = Control {
+            mode: Mode::Bypass,
+            ..control
+        };
+        let same = mapping::mend(&file, &other).unwrap();
+        assert_eq!(same.read_control().unwrap().1, control);
+        let _ = std::fs::remove_file(&file);
+    }
+}
+
+#[test]
+fn the_block_of_another_version_is_left_to_that_version() {
+    let file = std::env::temp_dir().join(format!(
+        "deinklang-processes-test-{}-version.bin",
+        std::process::id()
+    ));
+    let words = Block::zeroed();
+    let _ = Block::format(
+        words,
+        &Control {
+            mode: Mode::Probe,
+            settings: settings(),
+        },
+    );
+    let mut bytes: Vec<u8> = words
+        .iter()
+        .flat_map(|word| word.load(Ordering::Relaxed).to_le_bytes())
+        .collect();
+    // The version is the second word.
+    bytes[4..8].copy_from_slice(&(VERSION + 1).to_le_bytes());
+    std::fs::write(&file, &bytes).unwrap();
+    let control = Control {
+        mode: Mode::Chain,
+        settings: settings(),
+    };
+    for refused in [mapping::open(&file), mapping::mend(&file, &control)] {
+        assert_eq!(Trouble::of(&refused.err().unwrap()), Trouble::OtherVersion);
+    }
+    assert_eq!(std::fs::read(&file).unwrap(), bytes);
     let _ = std::fs::remove_file(&file);
 }

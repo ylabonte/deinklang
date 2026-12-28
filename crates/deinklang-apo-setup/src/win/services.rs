@@ -21,6 +21,8 @@ use windows::Win32::System::Services::{
 use windows::core::{BOOL, HSTRING, PCWSTR};
 
 use crate::services::{AUDIO, Answer, BUILDER, Manager, Work, console_event};
+use crate::text;
+use crate::wrap::Wrapped;
 
 /// How long a service gets to stop or start.
 const PATIENCE: Duration = Duration::from_secs(30);
@@ -231,10 +233,11 @@ unsafe extern "system" fn on_console_event(code: u32) -> BOOL {
     match answer {
         Answer::GoOn => {
             // A console that is gone cannot be told.
+            let mut errors = io::stderr();
             let _ = writeln!(
-                io::stderr(),
-                "Not stopping half-way: the audio services may be down and the registry \
-                 half-changed. This ends by itself within a minute or two."
+                Wrapped::new(&mut errors, super::console_width()),
+                "{}",
+                text::NOT_STOPPING
             );
             // Handled: the program goes on.
             true.into()

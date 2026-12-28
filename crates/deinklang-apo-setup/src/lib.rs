@@ -33,9 +33,11 @@ pub mod report;
 pub mod retry;
 pub mod selftest;
 pub mod services;
+pub mod shared_block;
 pub mod text;
 #[cfg(windows)]
 mod win;
+pub mod wrap;
 
 use std::io::Write;
 use std::path::Path;
@@ -82,6 +84,15 @@ pub fn load_from_windows_only() -> std::io::Result<()> {
     #[cfg(windows)]
     win::load_from_windows_only()?;
     Ok(())
+}
+
+/// How many characters fit on a line of the console this program writes to;
+/// none if the output goes anywhere else, where lines stay whole.
+pub fn console_width() -> Option<usize> {
+    #[cfg(windows)]
+    return win::console_width();
+    #[cfg(not(windows))]
+    None
 }
 
 /// Runs the program with the arguments after its name and returns the exit
@@ -143,6 +154,12 @@ mod tests {
     #[test]
     fn elsewhere_there_is_nothing_to_say_about_loading_libraries() {
         assert!(load_from_windows_only().is_ok());
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn elsewhere_no_line_is_broken() {
+        assert_eq!(console_width(), None);
     }
 
     #[cfg(not(windows))]

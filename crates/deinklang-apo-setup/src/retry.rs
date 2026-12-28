@@ -4,6 +4,15 @@
 use std::io;
 use std::time::Duration;
 
+/// Whether a file operation failed because another program has the file
+/// open or locked: `ERROR_SHARING_VIOLATION` and `ERROR_LOCK_VIOLATION`,
+/// which Rust has no kind of error for on every version. The numbers mean
+/// something else elsewhere.
+pub fn in_use(error: &io::Error) -> bool {
+    error.kind() == io::ErrorKind::ResourceBusy
+        || cfg!(windows) && matches!(error.raw_os_error(), Some(32 | 33))
+}
+
 /// Waiting for `time`, to be done between two tries.
 pub fn pause(time: Duration) -> impl FnMut() {
     move || std::thread::sleep(time)
@@ -56,6 +65,16 @@ mod tests {
         assert_eq!(tried(3, busy), (false, 3, 2));
         let in_use = || Err::<(), _>(io::Error::from(busy));
         assert!(patiently(2, pause(Duration::ZERO), in_use).is_err());
+    }
+
+    #[test]
+    fn a_file_somebody_has_open_is_told_from_one_that_is_refused() {
+        assert!(in_use(&io::ErrorKind::ResourceBusy.into()));
+        assert!(!in_use(&io::ErrorKind::PermissionDenied.into()));
+        for violation in [32, 33] {
+            let error = io::Error::from_raw_os_error(violation);
+            assert_eq!(in_use(&error), cfg!(windows), "{error}");
+        }
     }
 
     #[test]

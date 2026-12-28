@@ -64,7 +64,8 @@ pub struct Snapshot<'a> {
     pub carried: Option<u64>,
     /// Whether the library is where its registration says.
     pub library_present: bool,
-    /// The shared block; an error is the reason it cannot be read.
+    /// The shared block; an error says why it cannot be used and what helps
+    /// ([`crate::shared_block::explained`]).
     pub block: Result<BlockReport, String>,
 }
 
@@ -196,8 +197,7 @@ fn block(report: &BlockReport, lines: &mut Vec<String>) {
         ));
         lines.push(format!(
             "  Highest levels since the recording began: input peak {:.1} dBFS, output peak {:.1} dBFS; reduction by gate {:.1}, \
-             compressor {:.1}, de-esser {:.1}, limiter {:.1} dB; gain by leveller {:.1} dB; \
-             voice {:.2}",
+             compressor {:.1}, de-esser {:.1}, limiter {:.1} dB; gain by leveller {:.1} dB",
             lin_to_db(levels.input_peak),
             lin_to_db(levels.output_peak),
             levels.gate_db,
@@ -205,7 +205,11 @@ fn block(report: &BlockReport, lines: &mut Vec<String>) {
             levels.deesser_db,
             levels.limiter_db,
             levels.leveller_db,
-            levels.voice
+        ));
+        // Not a highest level: the chain only keeps the latest.
+        lines.push(format!(
+            "  Probability that somebody is speaking at this moment: {:.0} %",
+            100.0 * levels.voice
         ));
     }
 
@@ -439,8 +443,8 @@ mod tests {
                 "Shared block: mode chain",
                 "  The effect is processing audio right now: the voice chain",
                 "  Highest levels since the recording began: input peak -6.0 dBFS, output peak -12.0 dBFS; reduction by gate 0.0, \
-                 compressor 3.0, de-esser 0.0, limiter 0.0 dB; gain by leveller 9.5 dB; voice \
-                 0.90",
+                 compressor 3.0, de-esser 0.0, limiter 0.0 dB; gain by leveller 9.5 dB",
+                "  Probability that somebody is speaking at this moment: 90 %",
                 "  Last stream: 48000 Hz, 2 channel(s), up to 480 frames a block, in process 4242",
                 "  Counted: 1 object(s) created (1 of them as part of the audio engine's own), 1 \
                  initialised, 1 stream(s) started and 0 ended, 1 blocks and 480 frames processed, \

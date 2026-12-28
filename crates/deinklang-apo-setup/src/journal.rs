@@ -291,7 +291,27 @@ fn write_through(path: &Path, text: &str) -> io::Result<()> {
 /// file open is waited for.
 fn replace(file: &Path, next: &Path, text: &str, mut wait: impl FnMut()) -> io::Result<()> {
     patiently(TRIES, &mut wait, || write_through(next, text))?;
-    patiently(TRIES, &mut wait, || std::fs::rename(next, file))
+    patiently(TRIES, &mut wait, || rename_through(next, file))
+}
+
+/// Renames a file and waits until that is on the disk too: until then a
+/// power failure brings back the version before, which knows nothing of
+/// the change that comes next.
+#[cfg(windows)]
+fn rename_through(from: &Path, to: &Path) -> io::Result<()> {
+    crate::win::rename_through(from, to)
+}
+
+/// The same where the setup is only tested: what a directory holds is
+/// written when the directory is.
+#[cfg(not(windows))]
+fn rename_through(from: &Path, to: &Path) -> io::Result<()> {
+    std::fs::rename(from, to)?;
+    if cfg!(test) {
+        // As in `write_through`.
+        return Ok(());
+    }
+    File::open(to.parent().unwrap_or(to))?.sync_all()
 }
 
 fn parse(text: &str) -> io::Result<Backup> {

@@ -172,9 +172,8 @@ commands switch it at once, also while a program is recording:
 .\deinklang-apo-setup mode probe
 ```
 
-`bypass` leaves the signal alone. If either says that the shared block
-cannot be opened, note the message and try again in a terminal that was
-started as administrator.
+`bypass` leaves the signal alone. If either says that something is wrong
+with the shared block, note the message: it also says what helps.
 
 Try a recorder first, then your voice chat, then the voice chat of one game,
 **one at a time with the others closed**:

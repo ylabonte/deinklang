@@ -5,8 +5,10 @@ use std::io;
 use deinklang_service::attach::Outcome;
 use deinklang_windows::Mode;
 
+use crate::retry::in_use;
+
 pub const USAGE: &str = "\
-Attaches Deinklang's voice processing to a microphone as a Windows audio effect.
+Attaches Deinklang's voice processing to a microphone as an effect of Windows.
 
   deinklang-apo-setup list
       The microphones Windows knows, with their effects.
@@ -110,6 +112,11 @@ or something could not be put back, or another window of the setup is still \
 at work. Run `uninstall`: it puts back what was changed. If this computer has \
 no sound, `start-audio` starts the audio services.";
 
+/// Said when Ctrl-C is pressed in the middle of the work.
+pub const NOT_STOPPING: &str = "\
+Not stopping half-way: the audio services may be down and the registry \
+half-changed. This ends by itself within a minute or two.";
+
 /// Said by the program the user started when the one with administrator
 /// rights is gone without a word.
 pub const STOPPED: &str = "\
@@ -118,6 +125,26 @@ If there is no sound: `start-audio`, or a restart of the computer.";
 
 /// Said in a window that closes with the program.
 pub const PRESS_ENTER: &str = "Press Enter to close this window.";
+
+/// Added to why a file cannot be read or written, when another program has
+/// it open: nothing is wrong with it then.
+pub const IN_USE: &str = " \
+Another program has the file open, an editor for instance: close it and try \
+again.";
+
+/// What to do about a backup that `error` keeps from being read.
+pub fn way_out(error: &io::Error) -> &'static str {
+    if in_use(error) {
+        IN_USE
+    } else if error.kind() == io::ErrorKind::Unsupported {
+        // Of a newer version, which the error says.
+        ""
+    } else {
+        " \
+The file lists the original registry values; restore them by hand, delete the \
+file and run `uninstall` again to remove the rest."
+    }
+}
 
 /// Said when everything is done but the backup file cannot be removed.
 pub fn backup_stays(error: &io::Error) -> String {
@@ -301,6 +328,15 @@ mod tests {
         assert!(ENHANCEMENTS_OFF.contains("Disable_SysFx"));
         assert!(ENHANCEMENTS_OFF.contains("`uninstall`"));
         assert!(ENHANCEMENTS_RESTORED.contains("on again"));
+    }
+
+    #[test]
+    fn a_backup_somebody_has_open_is_not_for_restoring_by_hand() {
+        let says = |kind: io::ErrorKind| way_out(&kind.into());
+        assert_eq!(says(io::ErrorKind::ResourceBusy), IN_USE);
+        assert!(IN_USE.contains("close it and try again"));
+        assert!(says(io::ErrorKind::InvalidData).contains("by hand"));
+        assert_eq!(says(io::ErrorKind::Unsupported), "");
     }
 
     #[test]

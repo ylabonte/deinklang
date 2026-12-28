@@ -16,11 +16,18 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use deinklang_service::attach::{Outcome, Reach, Stage};
+use deinklang_windows::block::Trouble;
 use deinklang_windows::identity::{BLOCK_FILE, DIRECTORY};
 use deinklang_windows::{Control, Mode, mapping};
 use windows::Win32::Foundation::ERROR_CANCELLED;
 use windows::Win32::Security::{SE_BACKUP_NAME, SE_RESTORE_NAME};
+use windows::Win32::Storage::FileSystem::{
+    MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
+};
 use windows::Win32::System::Com::CoTaskMemFree;
+use windows::Win32::System::Console::{
+    CONSOLE_SCREEN_BUFFER_INFO, GetConsoleScreenBufferInfo, GetStdHandle, STD_OUTPUT_HANDLE,
+};
 use windows::Win32::System::LibraryLoader::{
     LOAD_LIBRARY_SEARCH_SYSTEM32, SetDefaultDllDirectories,
 };
@@ -28,7 +35,7 @@ use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::UI::Shell::{
     FOLDERID_ProgramData, FOLDERID_ProgramFiles, KF_FLAG_DEFAULT, SHGetKnownFolderPath,
 };
-use windows::core::GUID;
+use windows::core::{GUID, HSTRING};
 
 use self::registry::WindowsRegistry;
 use self::services::ServiceManager;
@@ -41,7 +48,39 @@ use crate::registry::{Registry, Value};
 use crate::report::{self, BlockReport, Snapshot};
 use crate::selftest::{self, ModeResult, StreamFault};
 use crate::services::AudioServices;
-use crate::{chain_settings, exit_code, lock, names, retry, text};
+use crate::{chain_settings, exit_code, lock, names, retry, shared_block, text};
+
+/// See `crate::console_width`. One less than there is room for: after a
+/// line that is full Windows' older console begins the next one by itself,
+/// and the end of the line would leave an empty one.
+pub fn console_width() -> Option<usize> {
+    let mut information = CONSOLE_SCREEN_BUFFER_INFO::default();
+    // SAFETY: takes a number and a place for the answer. An output that is
+    // no console is refused, which leaves lines as they are.
+    unsafe {
+        let console = GetStdHandle(STD_OUTPUT_HANDLE).ok()?;
+        GetConsoleScreenBufferInfo(console, &mut information).ok()?;
+    }
+    let window = information.srWindow;
+    usize::try_from(i32::from(window.Right) - i32::from(window.Left))
+        .ok()
+        .filter(|width| *width > 0)
+}
+
+/// See `crate::journal::rename_through`.
+pub fn rename_through(from: &Path, to: &Path) -> io::Result<()> {
+    // SAFETY: both paths are valid for the duration of the call. Within
+    // one directory this is a rename, and with the second flag it returns
+    // when that is on the disk (Learn, "MoveFileExW").
+    unsafe {
+        MoveFileExW(
+            &HSTRING::from(from),
+            &HSTRING::from(to),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        )
+    }?;
+    Ok(())
+}
 
 /// See `crate::load_from_windows_only`.
 pub fn load_from_windows_only() -> io::Result<()> {
@@ -311,7 +350,10 @@ impl System for Machine<'_> {
                 .read_control()
                 .map_or(settings, |(_, control)| control.settings);
             block.write_control(&Control { mode, settings });
-            Ok(())
+            // Before the installation counts as done: Windows would leave
+            // it in memory for minutes, and a power failure in them would
+            // leave a file of zeros.
+            mapping::save(&self.paths.block, &block)
         })();
         let what = format!(
             "files: shared block {} in {} mode",
@@ -352,11 +394,12 @@ fn clone_error(error: &io::Error) -> io::Error {
 }
 
 fn self_test(endpoint: &str, block: &Path) -> io::Result<Vec<ModeResult>> {
+    // Only for an installation, or in the middle of one.
     let block = mapping::open(block).map_err(|error| {
-        io::Error::new(
-            error.kind(),
-            format!("the shared block cannot be opened: {error}"),
-        )
+        io::Error::other(format!(
+            "the shared block: {}",
+            shared_block::explained(&error, true)
+        ))
     })?;
     Ok(streams::test(endpoint, block))
 }
@@ -398,6 +441,7 @@ fn list(out: &mut dyn Write) -> Looked {
 fn status(out: &mut dyn Write) -> Looked {
     let paths = explained("Paths", Paths::new())?;
     let journal = Journal::load(&paths.backup);
+    let installed = installed(&journal);
     let block = mapping::open(&paths.block)
         .map(|block| {
             let earlier = block.status();
@@ -409,7 +453,7 @@ fn status(out: &mut dyn Write) -> Looked {
                 levels: block.peek_levels(),
             }
         })
-        .map_err(|error| format!("cannot be opened: {error}"));
+        .map_err(|error| shared_block::explained(&error, installed));
     let registry = WindowsRegistry::machine();
     let registered = explained(
         "Reading the registry",
@@ -419,6 +463,7 @@ fn status(out: &mut dyn Write) -> Looked {
     let snapshot = Snapshot {
         backup: match &journal {
             Ok(journal) => Ok(journal.as_ref()),
+            Err(error) if retry::in_use(error) => Err(format!("{error}.{}", text::IN_USE)),
             Err(error) => Err(error.to_string()),
         },
         carried: library::BUILD,
@@ -430,17 +475,49 @@ fn status(out: &mut dyn Write) -> Looked {
     Ok(true)
 }
 
+/// Whether the backup tells of an installation that is whole.
+fn installed(journal: &io::Result<Option<Journal>>) -> bool {
+    matches!(journal, Ok(Some(journal)) if journal.backup.slot.is_some())
+}
+
 fn set_mode(out: &mut dyn Write, mode: Mode, config: Option<&Path>) -> Looked {
     let paths = explained("Paths", Paths::new())?;
-    let block = mapping::open(&paths.block).map_err(|error| {
-        format!("The shared block cannot be opened ({error}). Is the effect installed?")
-    })?;
+    let (block, made_anew) = match mapping::open(&paths.block) {
+        Ok(block) => (block, false),
+        Err(error) => {
+            let installed = installed(&Journal::load(&paths.backup));
+            let why = |error: &io::Error| {
+                format!(
+                    "Shared block: {}",
+                    shared_block::explained(error, installed)
+                )
+            };
+            if !shared_block::can_be_made_anew(Trouble::of(&error), installed) {
+                return Err(why(&error));
+            }
+            let control = Control {
+                mode,
+                settings: chain_settings(config)?,
+            };
+            let block = mapping::mend(&paths.block, &control).map_err(|error| why(&error))?;
+            (block, true)
+        }
+    };
     let settings = match (config, block.read_control()) {
         // Without a file the chain keeps the settings it has.
         (None, Some((_, control))) => control.settings,
         _ => chain_settings(config)?,
     };
     block.write_control(&Control { mode, settings });
+    if let Err(error) = mapping::save(&paths.block, &block) {
+        print(out, [shared_block::not_on_the_disk(&error)]);
+    }
+    if made_anew {
+        print(out, [shared_block::MADE_ANEW.to_owned()]);
+        if config.is_none() {
+            print(out, [shared_block::WITH_DEFAULTS.to_owned()]);
+        }
+    }
     print(out, [text::after_install(mode).to_owned()]);
     Ok(true)
 }

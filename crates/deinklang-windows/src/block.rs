@@ -26,8 +26,8 @@
 //! Every local user can write the file. Nothing read from it is trusted:
 //! see [`crate::wire`] and `Mode::from_word`.
 
-use std::fmt;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::{fmt, io};
 
 use deinklang_dsp::{Meters, Settings};
 
@@ -298,6 +298,8 @@ pub enum Mismatch {
     Version(u32),
     /// The right version with the wrong length: damaged.
     Length(u32),
+    /// A file that is shorter than a block: so many bytes.
+    Short(u64),
 }
 
 impl fmt::Display for Mismatch {
@@ -312,11 +314,45 @@ impl fmt::Display for Mismatch {
                 f,
                 "shared block says it is {found} words long instead of {WORDS}"
             ),
+            Self::Short(found) => {
+                write!(f, "shared block is {found} bytes long instead of {BYTES}")
+            }
         }
     }
 }
 
 impl std::error::Error for Mismatch {}
+
+/// What keeps a block's file from being used, by what can be done about
+/// it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Trouble {
+    /// There is no file.
+    Missing,
+    /// There is one, and what it holds is no block: a power failure may
+    /// leave zeros in place of what was written last. Nobody can be using
+    /// it, so it can be made anew where it is.
+    Damaged,
+    /// It is the block of another version, whose effect may be using it.
+    OtherVersion,
+    /// The file could not be looked into.
+    Unreachable,
+}
+
+impl Trouble {
+    /// What an error of `mapping::open` stands for.
+    pub fn of(error: &io::Error) -> Self {
+        let mismatch = error
+            .get_ref()
+            .and_then(|inner| inner.downcast_ref::<Mismatch>());
+        match mismatch {
+            Some(Mismatch::Version(_)) => Self::OtherVersion,
+            Some(Mismatch::NotABlock | Mismatch::Length(_) | Mismatch::Short(_)) => Self::Damaged,
+            None if error.kind() == io::ErrorKind::NotFound => Self::Missing,
+            None => Self::Unreachable,
+        }
+    }
+}
 
 /// A view of a shared block. Copies refer to the same memory.
 ///
@@ -372,6 +408,12 @@ impl Block {
     /// Memory for a block, never given back.
     pub fn zeroed() -> &'static Words {
         Box::leak(Box::new(std::array::from_fn(|_| AtomicU32::new(0))))
+    }
+
+    /// Where the block is in this process's memory.
+    #[cfg(windows)]
+    pub(crate) fn address(&self) -> *const std::ffi::c_void {
+        self.words.as_ptr().cast()
     }
 
     // The tools' side.
@@ -527,6 +569,27 @@ mod tests {
             mode,
             settings: Macros::default().to_settings(&Calibration::default()),
         }
+    }
+
+    #[test]
+    fn what_is_wrong_with_a_file_is_told_by_what_can_be_done_about_it() {
+        let holds = |mismatch: Mismatch| io::Error::new(io::ErrorKind::InvalidData, mismatch);
+        let after_a_power_failure = Block::check(Block::zeroed()).unwrap_err();
+        for (error, trouble) in [
+            (holds(after_a_power_failure), Trouble::Damaged),
+            (holds(Mismatch::Length(3)), Trouble::Damaged),
+            (holds(Mismatch::Short(0)), Trouble::Damaged),
+            (holds(Mismatch::Version(1)), Trouble::OtherVersion),
+            (io::ErrorKind::NotFound.into(), Trouble::Missing),
+            (io::ErrorKind::PermissionDenied.into(), Trouble::Unreachable),
+            (io::Error::other("something else"), Trouble::Unreachable),
+        ] {
+            assert_eq!(Trouble::of(&error), trouble, "{error}");
+        }
+        assert_eq!(
+            Mismatch::Short(100).to_string(),
+            "shared block is 100 bytes long instead of 512"
+        );
     }
 
     #[test]

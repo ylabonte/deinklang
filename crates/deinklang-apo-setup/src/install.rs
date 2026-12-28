@@ -52,6 +52,7 @@ use crate::journal::{self, Journal, Undo, Undone};
 use crate::names;
 use crate::plan::{self, Slot};
 use crate::registry::{Registry, Value};
+use crate::retry::in_use;
 use crate::selftest::{self, Judgement, ModeResult, Reaches, StreamFault};
 use crate::text;
 
@@ -212,7 +213,8 @@ fn prepare(system: &mut dyn System, backup: &Path, request: &Request) -> Result<
             return Err((
                 Outcome::Unreadable,
                 format!(
-                    "There is a backup of an earlier installation that cannot be read: {error}."
+                    "There is a backup of an earlier installation that cannot be read: {error}.{}",
+                    if in_use(&error) { text::IN_USE } else { "" }
                 ),
             ));
         }
@@ -595,14 +597,9 @@ pub fn uninstall(system: &mut dyn System, backup: &Path) -> Outcome {
     let mut journal = match Journal::load(backup) {
         Ok(journal) => journal,
         Err(error) => {
-            let way_out = if error.kind() == io::ErrorKind::Unsupported {
-                ""
-            } else {
-                " The file lists the original registry values; restore them by hand, delete the \
-                 file and run `uninstall` again to remove the rest."
-            };
             system.say(&format!(
-                "The backup cannot be read: {error}. Nothing was changed.{way_out} {}",
+                "The backup cannot be read: {error}. Nothing was changed.{} {}",
+                text::way_out(&error),
                 text::WITHOUT_SOUND
             ));
             return Outcome::Unreadable;
@@ -612,8 +609,9 @@ pub fn uninstall(system: &mut dyn System, backup: &Path) -> Outcome {
         && let Err(error) = journal.reopen()
     {
         system.say(&format!(
-            "The backup cannot be updated: {error}. Nothing was changed. Run `uninstall` to try \
-             again."
+            "The backup cannot be updated: {error}. Nothing was changed.{} Run `uninstall` to try \
+             again.",
+            if in_use(&error) { text::IN_USE } else { "" }
         ));
         return Outcome::Failed;
     }
