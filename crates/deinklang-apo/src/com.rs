@@ -881,8 +881,8 @@ impl IClassFactory_Impl for Factory_Impl {
 /// # Safety
 ///
 /// The pointers must be null or valid, as COM guarantees.
-#[unsafe(no_mangle)]
-pub unsafe extern "system" fn DllGetClassObject(
+#[cfg_attr(not(target_env = "msvc"), unsafe(export_name = "DllGetClassObject"))]
+pub unsafe extern "system" fn get_class_object(
     class: *const GUID,
     iid: *const GUID,
     out: *mut *mut c_void,
@@ -910,7 +910,30 @@ pub unsafe extern "system" fn DllGetClassObject(
 
 /// Whether COM may unload the library: never. The audio engine keeps
 /// threads that have run code in here, and the shared block stays mapped.
-#[unsafe(no_mangle)]
-pub extern "system" fn DllCanUnloadNow() -> HRESULT {
+#[cfg_attr(not(target_env = "msvc"), unsafe(export_name = "DllCanUnloadNow"))]
+pub extern "system" fn can_unload_now() -> HRESULT {
     S_FALSE
 }
+
+// The names COM looks for, where Microsoft's linker is used. That one wants
+// them marked PRIVATE (left out of the import library, so that no program
+// links to them by mistake) and warns otherwise (LNK4104). rustc exports
+// every function that carries such a name and cannot mark it
+// (https://github.com/rust-lang/rust/issues/164755), and a second, marked
+// export of the same name would be the next warning (LNK4197). So here the
+// functions keep names of their own, rustc does not know of these two, and
+// build.rs exports them. Can go once rustc marks them itself. The first
+// line of each says that the name is a public one (2) of a function (32).
+#[cfg(target_env = "msvc")]
+std::arch::global_asm!(
+    ".def DllGetClassObject; .scl 2; .type 32; .endef",
+    ".globl DllGetClassObject",
+    "DllGetClassObject:",
+    "jmp {get_class_object}",
+    ".def DllCanUnloadNow; .scl 2; .type 32; .endef",
+    ".globl DllCanUnloadNow",
+    "DllCanUnloadNow:",
+    "jmp {can_unload_now}",
+    get_class_object = sym get_class_object,
+    can_unload_now = sym can_unload_now,
+);
