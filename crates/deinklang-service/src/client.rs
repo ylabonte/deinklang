@@ -1035,6 +1035,7 @@ mod tests {
         Event::Status(Status {
             audio: AudioState::Running,
             bypass,
+            rate: 48_000,
         })
     }
 
@@ -1802,7 +1803,7 @@ mod tests {
         window.say("{\"type\":\"hello\",\"protocol\":1,\"program\":\"0.1.0\",\"role\":\"window\"}");
         let refused = FromService::Refused(Refused {
             reason: Refusal::Protocol,
-            protocol: 2,
+            protocol: PROTOCOL,
             program: PROGRAM.into(),
             process: std::process::id(),
             lifetime: Lifetime::Stays,

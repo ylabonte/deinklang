@@ -471,6 +471,7 @@ mod tests {
         Status {
             audio: AudioState::Running,
             bypass,
+            rate: SAMPLE_RATE,
         }
     }
 
@@ -707,6 +708,7 @@ mod tests {
         let failed = Event::Status(Status {
             audio: AudioState::Failed(gone),
             bypass: true,
+            rate: 48_000,
         });
         assert_eq!(events(&mut hub), [(window, failed.clone()), (tool, failed)]);
 

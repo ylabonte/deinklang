@@ -45,6 +45,8 @@ fn nothing_is_open_before_the_microphone_is_opened() {
         let mut audio = audio();
         assert_eq!(audio.state(), AudioState::Connecting);
         assert_eq!(audio.meters(), None);
+        // The rate is known all the same.
+        assert_eq!(audio.rate(), 48_000);
 
         // Whatever is asked of it meanwhile has nothing to act on.
         audio.set_settings(&turned_by(-6.0));
@@ -53,6 +55,10 @@ fn nothing_is_open_before_the_microphone_is_opened() {
         let mut heard = Heard::default();
         heard.listen(&mut audio);
         assert!(heard.input.is_empty() && heard.output.is_empty());
+        let mut frames = Vec::new();
+        audio.listen(true);
+        audio.read_frames(&mut frames);
+        assert!(frames.is_empty());
         assert!(session.node(VIRTUAL_MIC_ID).is_none());
 
         // The microphones can be listed all the same.
@@ -103,6 +109,25 @@ fn the_microphone_that_was_asked_for_is_opened_and_heard() {
         });
         let hum = pitch(latest(&heard.input, 12_000));
         assert!((hum - SPARE_HUM_HZ).abs() < 20.0, "{hum}");
+    });
+}
+
+#[test]
+fn the_calibration_gets_frames_of_the_microphone_and_not_of_the_result() {
+    with_sound_server(|session| {
+        // What the chain makes of it is much quieter.
+        let mut audio = running(session, &turned_by(-12.0));
+        audio.listen(true);
+        let mut frames = Vec::new();
+        eventually("a second of the hum in frames", || {
+            audio.read_frames(&mut frames);
+            (frames.len() >= 50).then_some(())
+        });
+        // The hum has its peak at -20 dBFS, so its power is at -23.
+        let last = frames.last().unwrap();
+        assert!((last.peak - 0.1).abs() < 0.002, "{last:?}");
+        let power_db = 10.0 * last.power.log10();
+        assert!((power_db + 23.0).abs() < 0.2, "{power_db}");
     });
 }
 

@@ -297,6 +297,22 @@ fn switching_the_leveller_on_in_a_running_stream_does_not_allocate() {
 }
 
 #[test]
+fn measuring_frames_for_the_calibration_never_allocates() {
+    use deinklang_dsp::calibration::FrameMeter;
+    for rate in deinklang_dsp::SAMPLE_RATES {
+        let mut meter = FrameMeter::new(rate as f32);
+        let before = ALLOCATIONS.get();
+        let mut frames = 0;
+        for sample in 0..rate {
+            let sample = if sample % 1_000 == 0 { f32::NAN } else { 0.1 };
+            frames += usize::from(meter.push(sample).is_some());
+        }
+        assert_eq!(ALLOCATIONS.get() - before, 0, "{rate} Hz");
+        assert!(frames >= 49, "{frames} frames at {rate} Hz");
+    }
+}
+
+#[test]
 fn a_second_stream_on_a_thread_that_is_warm_never_allocates() {
     std::thread::spawn(|| {
         let block = Block::in_memory(&chain(true));

@@ -195,12 +195,24 @@ pub enum Status {
 
 /// What the window is waiting for while its service has not said yet
 /// whether it takes what the window offers it ([`Request::HandOver`]).
-#[derive(Default)]
 struct Offering {
+    /// Whether everything the window shows may be newer than what any
+    /// service has written, and not only what differs from what the
+    /// window last agreed on with one.
+    everything: bool,
     /// What the service has reported meanwhile of passing on the
     /// original. It may be from before the offer, so it is not shown
     /// until the answer is there.
     bypass: Option<bool>,
+}
+
+impl Offering {
+    const fn of(everything: bool) -> Self {
+        Self {
+            everything,
+            bypass: None,
+        }
+    }
 }
 
 /// Tells the window the time: seconds on a steady clock. egui has one too,
@@ -220,8 +232,8 @@ pub struct App {
     origin: Option<String>,
     /// How many times this line's service has been given a configuration.
     changes: u64,
-    /// Whether this line's service is to be offered everything the window
-    /// shows, or was and has not answered yet.
+    /// Whether this line's service is to be offered what the window shows
+    /// or what was set in it, or was and has not answered yet.
     offering: Option<Offering>,
     link: Box<dyn Link>,
     pub clock: Clock,
@@ -249,6 +261,8 @@ pub struct App {
     /// earlier one are not for it.
     measurement: u64,
     audio: AudioState,
+    /// The rate the voice is processed at, in Hz.
+    pub rate: u32,
     pub devices: Vec<InputDevice>,
     pub meters: MeterView,
     pub spectrum: Spectrum,
@@ -323,6 +337,8 @@ impl App {
             input,
             measurement: 0,
             audio: AudioState::Connecting,
+            // Until the service says otherwise.
+            rate: SAMPLE_RATE,
             devices: Vec::new(),
             meters: MeterView::default(),
             spectrum: Spectrum::new(),
@@ -467,7 +483,7 @@ impl App {
     /// Delay the processing adds with the stages that are switched on, in
     /// milliseconds.
     pub fn latency_ms(&self) -> f32 {
-        let rate = SAMPLE_RATE as f32;
+        let rate = self.rate as f32;
         self.config.effective_settings().latency_samples(rate) as f32 * 1000.0 / rate
     }
 
@@ -539,7 +555,8 @@ impl App {
     ///   the file. It went without a word, and this line took its place
     ///   by itself and at once ([`Link::follows_a_crash`]); or it said
     ///   that it could not write the file, and never that it could; or
-    ///   it kept no file.
+    ///   it kept no file; or it was to be offered everything for one of
+    ///   these reasons and went before it took the offer.
     ///
     /// **What nobody was told yet**, set in what the service has, in
     /// every other case on the same file. That is what was set here in
@@ -549,7 +566,10 @@ impl App {
     /// and the file may have changed since: somebody edited it, or
     /// another window set something on another service. The same goes
     /// for a line that the user asked for with the button, however the
-    /// service before had ended: that can be any time later.
+    /// service before had ended: that can be any time later. This is an
+    /// offer as well. Another window may have set something since the
+    /// welcome, and the report of it is still on its way: the service
+    /// sets in what it has only what is new here.
     ///
     /// **Nothing**, if the service keeps another file. What was set
     /// here and nobody was told was set in the settings of the file
@@ -570,14 +590,17 @@ impl App {
         let same_file = service.keeps(self.origin.as_deref());
         // Whether the service before can have been told something that
         // is not in its file.
-        let ahead = self.link.follows_a_crash() || self.unsaved || self.origin.is_none();
+        let ahead = self.link.follows_a_crash()
+            || self.unsaved
+            || self.origin.is_none()
+            || self.everything_to_be_offered();
         let theirs = *welcome.config;
         self.offering = None;
         if !first && same_file && service.untouched && ahead {
             // Everything stays as the window shows it, and is offered by
             // the pass this is a part of. What the window knows of the
             // service before stays true until then.
-            self.offering = Some(Offering::default());
+            self.offering = Some(Offering::of(true));
         } else {
             if same_file {
                 self.take_config(theirs);
@@ -596,7 +619,11 @@ impl App {
         if let Some(input) = self.input.take() {
             self.config.input = Some(input);
         }
+        if self.offering.is_none() && self.unsent() {
+            self.offering = Some(Offering::of(false));
+        }
         self.audio = welcome.status.audio;
+        self.rate = welcome.status.rate;
         self.notice = welcome.notice;
         self.microphone = welcome.microphone;
         // A measurement does not outlast the line it ran on, also if no
@@ -628,9 +655,16 @@ impl App {
         self.bypass_sent = theirs;
     }
 
-    /// Whether the service is still to be offered everything.
+    /// Whether the service is still to be made an offer.
     fn to_be_offered(&self) -> bool {
         self.offering.is_some() && self.changes == 0
+    }
+
+    /// Whether that is an offer of everything the window shows. One of
+    /// what was set here alone says nothing about the rest: that is what
+    /// some service had, and its file may be newer by now.
+    fn everything_to_be_offered(&self) -> bool {
+        self.to_be_offered() && self.offering.as_ref().is_some_and(|o| o.everything)
     }
 
     /// Hands the service what the controls have changed since it was
@@ -677,8 +711,10 @@ impl App {
             .link
             .send(Request::HandOver(Box::new(HandOver { shown, agreed })))
         {
-            // From here on it is this service that knows it.
-            self.unsaved = false;
+            if self.offering.as_ref().is_some_and(|o| o.everything) {
+                // From here on it is this service that knows it.
+                self.unsaved = false;
+            }
             self.sent = self.config.clone();
             self.bypass_sent = self.bypass;
             self.changes += 1;
@@ -820,6 +856,7 @@ impl App {
                 }
                 Event::Status(status) => {
                     self.audio = status.audio;
+                    self.rate = status.rate;
                     // A status is also reported when something else than
                     // the original has changed.
                     if let Some(offering) = &mut self.offering {
@@ -1404,6 +1441,7 @@ mod tests {
             status: deinklang_service::proto::Status {
                 audio: AudioState::Running,
                 bypass: false,
+                rate: SAMPLE_RATE,
             },
             notice: None,
             microphone: "Microphone".into(),
@@ -1471,8 +1509,11 @@ mod tests {
     }
 
     fn status(bypass: bool) -> Event {
-        let audio = AudioState::Running;
-        Event::Status(deinklang_service::proto::Status { audio, bypass })
+        Event::Status(deinklang_service::proto::Status {
+            audio: AudioState::Running,
+            bypass,
+            rate: SAMPLE_RATE,
+        })
     }
 
     /// What happens to a window on display: a pass, and the frame.
@@ -1506,7 +1547,8 @@ mod tests {
         let mut wanted = warmer(0.9);
         wanted.macros.air = 0.7;
         assert_eq!(app.config, wanted);
-        assert_eq!(line.asked(), [set(&wanted), Request::SetBypass(true)]);
+        let offered = offer((&wanted, true), (&warmer(0.9), false));
+        assert_eq!(line.asked(), [offered]);
         assert!(app.bypass && !app.left_behind);
     }
 
@@ -1690,7 +1732,8 @@ mod tests {
             let mut wanted = theirs.clone();
             wanted.macros.air = 0.7;
             assert_eq!(app.config, wanted, "{untouched} {by_itself}");
-            assert_eq!(line.asked(), [set(&wanted), Request::SetBypass(true)]);
+            let offered = offer((&wanted, true), (&theirs, false));
+            assert_eq!(line.asked(), [offered]);
             assert!(!app.left_behind);
         }
     }
@@ -1914,6 +1957,144 @@ mod tests {
         arrive(&mut app, &line, welcome(&warmer(0.3), Some(PODCAST), true));
         assert_eq!(app.config, warmer(0.3));
         assert_eq!(line.asked(), []);
+    }
+
+    #[test]
+    fn an_offer_that_an_ending_service_refused_is_made_to_the_one_the_user_asks_for() {
+        let frame = egui::Context::default();
+        // The next service had only just started after a crash, and is
+        // gone again before it hears a word.
+        let (mut app, line) = window_on(&warmer(0.9), Some(PODCAST));
+        line.follow_a_crash(true);
+        line.set_line(Line::Down(Outage::Ended));
+        line.say(welcome(&warmer(0.3), Some(PODCAST), true));
+        app.tick(&frame);
+        assert_eq!(app.config, warmer(0.9));
+        assert_eq!(line.asked(), []);
+        // The user presses "Reconnect". The line that comes of it does
+        // not follow a crash, but nobody has written yet what the window
+        // shows.
+        line.follow_a_crash(false);
+        app.link.retry();
+        app.tick(&frame);
+        arrive(&mut app, &line, welcome(&warmer(0.3), Some(PODCAST), true));
+        assert_eq!(app.config, warmer(0.9));
+        let agreed = (&warmer(0.9), false);
+        assert_eq!(line.asked(), [offer(agreed, agreed)]);
+        line.say(report(&warmer(0.9), 1));
+        app.tick(&frame);
+        // This one took it. Whatever comes after it knows best again.
+        line.set_line(Line::Down(Outage::Ended));
+        app.tick(&frame);
+        arrive(&mut app, &line, welcome(&warmer(0.3), Some(PODCAST), true));
+        assert_eq!(app.config, warmer(0.3));
+        assert_eq!(line.asked(), []);
+    }
+
+    #[test]
+    fn a_change_that_an_ending_service_refused_takes_nothing_else_to_the_next() {
+        let frame = egui::Context::default();
+        let (mut app, line) = window_on(&warmer(0.9), Some(PODCAST));
+        line.set_line(Line::Connecting);
+        app.config.macros.air = 0.7;
+        app.tick(&frame);
+        // The next service has what was in the file, and is gone before
+        // it is told of the change.
+        line.set_line(Line::Down(Outage::Ended));
+        line.say(welcome(&warmer(0.3), Some(PODCAST), true));
+        app.tick(&frame);
+        assert_eq!(line.asked(), []);
+        // Then somebody edits the file. The one after has read that, and
+        // is told of the change and not of what the file was before.
+        let mut wanted = warmer(0.5);
+        arrive(&mut app, &line, welcome(&wanted, Some(PODCAST), true));
+        wanted.macros.air = 0.7;
+        assert_eq!(app.config, wanted);
+        let offered = offer((&wanted, false), (&warmer(0.5), false));
+        assert_eq!(line.asked(), [offered]);
+    }
+
+    #[test]
+    fn a_change_that_arrives_with_a_window_does_not_make_it_forget_that_the_file_is_behind() {
+        let frame = egui::Context::default();
+        let (mut app, line) = window_on(&warmer(0.9), Some(PODCAST));
+        line.set_line(Line::Connecting);
+        app.config.macros.air = 0.7;
+        app.tick(&frame);
+        // The next service cannot write its file, and says so at once.
+        let mut unsaved = welcome_of(&warmer(0.3), Some(PODCAST), false);
+        unsaved.notice = Some(could_not_save());
+        arrive(&mut app, &line, Event::Welcome(Box::new(unsaved)));
+        let shown = app.config.clone();
+        line.say(report(&shown, 1));
+        app.tick(&frame);
+        line.asked();
+        // So what it was told is not in the file that the one after reads.
+        line.set_line(Line::Down(Outage::Ended));
+        app.tick(&frame);
+        arrive(&mut app, &line, welcome(&warmer(0.3), Some(PODCAST), true));
+        let agreed = (&shown, false);
+        assert_eq!(line.asked(), [offer(agreed, agreed)]);
+    }
+
+    /// A window that has something to say when it arrives, at a service
+    /// where another window sets something in the same moment.
+    #[test]
+    fn a_change_that_arrives_with_a_window_leaves_alone_what_another_one_has_just_set() {
+        use deinklang_service::core::Core;
+        use deinklang_service::hub::Hub;
+        use deinklang_service::link::Local;
+
+        let frame = egui::Context::default();
+        let audio = Scripted::new(AudioState::Running);
+        let core = Core::new(audio.clone(), warmer(0.3), None);
+        let hub = Hub::new(core, "Microphone".into(), None, Lifetime::Stays);
+        let mut other = Local::new(hub);
+        // The welcome is on its way to this window ...
+        let here = other.guest();
+        // ... when the other one sets something: the report of that waits
+        // right behind it.
+        let mut theirs = warmer(0.8);
+        theirs.macros.presence = 0.6;
+        other.send(Request::SetConfig(Box::new(theirs.clone())));
+        other.send(Request::SetBypass(true));
+        let input = Some("usb".to_owned());
+        let mut app = App::new(Box::new(here), Config::default(), None, input, Vec::new());
+        assert_eq!(app.config.macros, warmer(0.3).macros);
+        app.tick(&frame);
+        app.tick(&frame);
+        // Both are in force, here and at the service.
+        theirs.input = Some("usb".into());
+        assert_eq!((&app.config, app.bypass), (&theirs, true));
+        assert_eq!(audio.script().settings, theirs.effective_settings());
+        assert_eq!(audio.script().starts.last(), Some(&Some("usb".to_owned())),);
+        assert!(audio.script().bypass);
+        let last = std::iter::from_fn(|| other.next_event())
+            .filter_map(|event| match event {
+                Event::Config { config, .. } => Some(*config),
+                _ => None,
+            })
+            .last();
+        assert_eq!(last, Some(theirs));
+    }
+
+    #[test]
+    fn the_delay_on_display_goes_by_the_rate_the_service_reports() {
+        let frame = egui::Context::default();
+        let (mut app, line) = window(&Config::default());
+        let at = |app: &App, rate: f32| {
+            let samples = app.config.effective_settings().latency_samples(rate);
+            samples as f32 * 1000.0 / rate
+        };
+        assert_eq!(app.latency_ms(), at(&app, 48_000.0));
+        let mut theirs = welcome_of(&Config::default(), Some(USUAL), true);
+        theirs.status.rate = 44_100;
+        arrive(&mut app, &line, Event::Welcome(Box::new(theirs)));
+        assert_eq!(app.latency_ms(), at(&app, 44_100.0));
+        assert_ne!(at(&app, 44_100.0), at(&app, 48_000.0));
+        line.say(status(false));
+        app.tick(&frame);
+        assert_eq!(app.latency_ms(), at(&app, 48_000.0));
     }
 
     fn minimised() -> egui::ViewportInfo {

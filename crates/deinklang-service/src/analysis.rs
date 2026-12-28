@@ -53,6 +53,11 @@ impl Analyzer {
         }
     }
 
+    /// The rate of the signal it was made for.
+    pub fn sample_rate(&self) -> f32 {
+        self.sample_rate
+    }
+
     /// Adds newly arrived samples.
     pub fn push(&mut self, samples: &[f32]) {
         if samples.is_empty() {
@@ -87,6 +92,10 @@ impl Analyzer {
         let mut bands = [FLOOR_DB; POINTS];
         for (index, band) in bands.iter_mut().enumerate() {
             let center = frequency(index);
+            if center >= self.sample_rate / 2.0 {
+                // A signal at this rate has nothing up there.
+                break;
+            }
             let first = (center / step / bin_hz).ceil() as usize;
             let last = ((center * step / bin_hz).floor() as usize).min(FFT_SIZE / 2 - 1);
             let band_power = if first <= last {
@@ -111,8 +120,12 @@ mod tests {
     use super::*;
 
     fn sine(freq: f32, amplitude: f32, len: usize) -> Vec<f32> {
+        sine_at(48_000.0, freq, amplitude, len)
+    }
+
+    fn sine_at(rate: f32, freq: f32, amplitude: f32, len: usize) -> Vec<f32> {
         (0..len)
-            .map(|n| amplitude * (std::f32::consts::TAU * freq * n as f32 / 48_000.0).sin())
+            .map(|n| amplitude * (std::f32::consts::TAU * freq * n as f32 / rate).sin())
             .collect()
     }
 
@@ -146,6 +159,22 @@ mod tests {
         // Two octaves away there is nothing.
         let far = (0..POINTS).find(|&i| frequency(i) > 4_000.0).unwrap();
         assert!(bands[far] < -80.0);
+    }
+
+    #[test]
+    fn a_tone_shows_where_it_belongs_at_any_rate() {
+        for rate in [16_000.0, 44_100.0, 96_000.0] {
+            let mut analyzer = Analyzer::new(rate);
+            assert_eq!(analyzer.sample_rate(), rate);
+            analyzer.push(&sine_at(rate, 1_000.0, 0.5, 8_192));
+            let bands = analyzer.bands().unwrap();
+            let peak = loudest_point(&bands);
+            assert!((frequency(peak) / 1_000.0).log2().abs() < 0.08, "{rate}");
+            assert!((bands[peak] - (-6.0)).abs() < 1.5, "{rate}");
+            // Above half the rate there is no signal, and none is shown.
+            let above = (0..POINTS).filter(|&point| frequency(point) >= rate / 2.0);
+            assert!(above.map(|point| bands[point]).all(|db| db == FLOOR_DB));
+        }
     }
 
     #[test]

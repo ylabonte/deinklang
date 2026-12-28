@@ -376,6 +376,10 @@ fn views(language: Language) -> Vec<(&'static str, App)> {
             "wizard-too-short",
             wizard(|w| w.finish_with(Err(calibration::Error::TooShort))),
         ),
+        (
+            "wizard-no-signal",
+            wizard(|w| w.finish_with(Err(calibration::Error::NoSignal))),
+        ),
     ]
 }
 
@@ -1801,6 +1805,47 @@ fn a_recording_that_was_too_short_says_so_and_can_be_repeated() {
 }
 
 #[test]
+fn a_calibration_with_a_dead_microphone_ends_with_a_sentence_in_both_languages() {
+    for language in Language::ALL {
+        let mut harness = harness(speaking(speaks(language)), false);
+        settle(&mut harness);
+        harness
+            .get_by_label(&said(&harness, Message::Calibrate))
+            .click();
+        settle(&mut harness);
+        harness
+            .get_by_label(&said(&harness, Message::StartMeasuring))
+            .click();
+        settle(&mut harness);
+        let ended = |harness: &Harness<'_, App>| {
+            harness
+                .query_by_label(&said(harness, Message::NoSignal))
+                .is_some()
+        };
+        // Thirty frames of the window are a second of its time.
+        for _ in 0..80 {
+            harness.step();
+            assert!(!ended(&harness));
+        }
+        for _ in 0..15 {
+            harness.step();
+        }
+        assert!(ended(&harness));
+
+        // Plugged in, it can be tried again.
+        harness
+            .get_by_label(&said(&harness, Message::Repeat))
+            .click();
+        settle(&mut harness);
+        harness.state().script().input = vec![0.001; SAMPLE_RATE as usize];
+        settle(&mut harness);
+        let wizard = harness.state().wizard.as_ref().unwrap();
+        assert_eq!(*wizard.phase(), Phase::Silence);
+        assert!(wizard.progress() > 0.3);
+    }
+}
+
+#[test]
 fn a_late_report_does_not_open_a_closed_calibration() {
     let mut harness = started();
     let app = harness.state_mut();
@@ -2318,6 +2363,7 @@ fn every_text_on_display_comes_from_the_message_tables() {
             Message::German,
             Message::HintNoisy,
             Message::TooShort,
+            Message::NoSignal,
             Message::NotSaved {
                 reason: &proof.say(Message::FileProblem {
                     file: "/home/anna/.config/deinklang/config.toml",
