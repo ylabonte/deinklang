@@ -8,10 +8,9 @@ all-features = true
 unmaintained = "all"
 # Each of these comes through the window toolkit, not by our own choice,
 # and the crate between us and it accepts no version that would settle it.
-# All but one are crates that are no longer looked after and have no known
-# vulnerability; the one about a vulnerability is corrected in the version
-# we use, and says so. An entry goes when the crate between us and it has
-# moved on.
+# All of them are crates that are no longer looked after and have no known
+# vulnerability. An entry goes when the crate between us and it has moved
+# on.
 ignore = [
     # eframe -> accesskit_unix -> atspi -> zbus 5. The successors exist in
     # zbus 6; waiting for https://github.com/AccessKit/accesskit/issues/881
@@ -19,12 +18,6 @@ ignore = [
     { id = "RUSTSEC-2026-0370", reason = "zvariant 5, through accesskit_unix; see above" },
     { id = "RUSTSEC-2026-0371", reason = "zbus_names 4, through accesskit_unix; see above" },
     { id = "RUSTSEC-2026-0372", reason = "zvariant_derive 5, through accesskit_unix; see above" },
-    # A vulnerability that zbus 5.19.1, the version in Cargo.lock, has
-    # corrected. The advisory still names 6.9.0 as the first good version,
-    # so the check would refuse 5.19.1 too. The entry goes as soon as
-    # https://github.com/rustsec/advisory-db/pull/3841 is in. Until then
-    # zbus must not go back below 5.19.1: this check would not notice.
-    { id = "RUSTSEC-2026-0724", reason = "corrected in zbus 5.19.1, which we use; the advisory does not know it yet; see above" },
     # winit -> sctk-adwaita -> ab_glyph -> ttf-parser, for the title bar on
     # Wayland without server-side decorations. Waiting for
     # https://github.com/PolyMeilex/sctk-adwaita/issues/99 and
