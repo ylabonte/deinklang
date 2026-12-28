@@ -1884,9 +1884,19 @@ mod tests {
         });
         assert_eq!(quit(&host, &tool, &patient()), Err(Outage::Dropped));
         odd.join().unwrap();
-        // What cannot be talked to cannot be asked.
-        let answers: [(Option<FromService>, Outage); 3] = [
+        // What cannot be talked to cannot be asked: one that says
+        // nothing, and one that says something no service says to a
+        // hello, or not for any reason that leaves it open to a request.
+        let too_late = FromService::Refused(Refused {
+            reason: Refusal::Late,
+            protocol: PROTOCOL,
+            program: PROGRAM.into(),
+            process: 4711,
+            lifetime: Lifetime::Stays,
+        });
+        let answers: [(Option<FromService>, Outage); 4] = [
             (None, Outage::Silent),
+            (Some(too_late), Outage::Dropped),
             (
                 Some(FromService::Closing(Closing::Unknown)),
                 Outage::Dropped,

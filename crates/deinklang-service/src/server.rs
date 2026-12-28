@@ -28,7 +28,7 @@ use crate::audio::Audio;
 use crate::host::{Halves, Listener, Stream};
 use crate::hub::{ClientId, Ending, Hub};
 use crate::mailbox::Latest;
-use crate::proto::{Notice, Request};
+use crate::proto::{Event, Notice, Request};
 use crate::wire::{
     self, Closing, FromClient, FromService, Lines, Next, PROGRAM, PROTOCOL, Refusal, Refused,
     Violation,
@@ -363,9 +363,13 @@ pub fn serve<A: Audio, L: Listener, C>(
                     // leaves that has gone, and this one has not.
                     let full = wire::encode_service(&refused(&hub, Refusal::Full));
                     stream.turn_away(&full);
-                } else if let Some(mut connection) = attend(id, stream, &inbox, &writers) {
-                    connection.deadline = Some(Instant::now() + limits.hello);
-                    connections.insert(id, connection);
+                } else {
+                    // None if the system has no thread left for it.
+                    let attended = attend(id, stream, &inbox, &writers);
+                    connections.extend(attended.map(|mut connection| {
+                        connection.deadline = Some(Instant::now() + limits.hello);
+                        (id, connection)
+                    }));
                 }
             }
             Some(Input::Said(id, said)) => {
@@ -495,10 +499,18 @@ fn deliver<A: Audio>(hub: &mut Hub<A>, connections: &BTreeMap<u64, Connection>) 
     }
 }
 
+/// Whether this is what a hello is answered with.
+fn answers_a_hello(said: &FromService) -> bool {
+    matches!(
+        said,
+        FromService::Refused(_) | FromService::Event(Event::Welcome(_))
+    )
+}
+
 /// How a connection is let go of.
 enum Parting {
-    /// It is told this, in place of whatever was still waiting for it,
-    /// and hung up on once it has it.
+    /// It is told this, in place of the reports that were still waiting
+    /// for it, and hung up on once it has it.
     Told(FromService),
     /// It is hung up on once it has what it was told already.
     Heard,
@@ -521,9 +533,14 @@ fn finish<A: Audio>(
     }
     match parting {
         Parting::Told(last_words) => {
-            // What is still waiting for it is of no use to it now.
-            while connection.mailbox.try_take().is_some() {}
-            connection.mailbox.put(last_words);
+            // What is still waiting for it is of no use to it now, but
+            // for the answer to its hello: that says what it is talking
+            // to, and it is owed that whatever it said next.
+            let waiting = std::iter::from_fn(|| connection.mailbox.try_take());
+            let answer = waiting.filter(answers_a_hello).last();
+            for said in answer.into_iter().chain([last_words]) {
+                connection.mailbox.put(said);
+            }
             connection.mailbox.close();
         }
         // The thread that writes hangs up when the mailbox is empty.
@@ -550,7 +567,7 @@ pub(crate) mod testing {
     use crate::core::Core;
     use crate::host::memory::Memory;
     use crate::host::{Dialer, Host};
-    use crate::proto::{AudioState, Event, Lifetime, Role, Welcome};
+    use crate::proto::{AudioState, Lifetime, Role, Welcome};
     use crate::wire::Hello;
 
     /// How long anything may take before a test gives up. Nothing waits
@@ -845,7 +862,7 @@ mod tests {
     use crate::config::Config;
     use crate::host::memory::Memory;
     use crate::host::{Dialer, Host};
-    use crate::proto::{AudioState, Event, Lifetime, Role, Status};
+    use crate::proto::{AudioState, Lifetime, Role, Status};
     use crate::wire::Hello;
 
     fn warmer(warmth: f32) -> Config {
@@ -1017,11 +1034,19 @@ mod tests {
         // One that does not wait for the answer to its hello before it
         // goes on is told what it is talking to all the same, every
         // time: that much any client of any version can rely on.
+        // The same if what it goes on with is no line of this protocol,
+        // as a request of a protocol to come may well be: it is told
+        // that too, after what it is talking to.
+        let breach = violation(Violation::Malformed);
         for _ in 0..20 {
             let mut hasty = Raw::dial(&host);
             hasty.send(&other);
             hasty.ask(Request::SetBypass(true));
             assert_eq!(hasty.rest(), std::slice::from_ref(&refused));
+            let mut foreign = Raw::dial(&host);
+            foreign.send(&other);
+            foreign.say("{\"type\":\"set_bypass\",\"on\":\"as before\"}");
+            assert_eq!(foreign.rest(), [refused.clone(), breach.clone()]);
         }
         assert!(!service.audio.script().bypass);
         assert!(!service.has_ended());
@@ -1195,6 +1220,18 @@ mod tests {
             client.say(&line);
             let said = client.rest();
             assert_eq!(said.last(), Some(&violation(breach)), "{line:.40}");
+        }
+        // One that does so right after its hello, without waiting to be
+        // welcomed, is answered first all the same, every time: a hello
+        // is answered before the line is closed, whatever comes after it.
+        for _ in 0..20 {
+            let mut hasty = Raw::dial(&host);
+            hasty.hello(Role::Window);
+            hasty.say("not json");
+            let said = hasty.rest();
+            let welcomed = matches!(said.first(), Some(FromService::Event(Event::Welcome(_))));
+            assert!(welcomed, "{said:?}");
+            assert_eq!(said[1..], [violation(Violation::Malformed)]);
         }
         // Nothing of it reached the chain, and nobody else was let down.
         assert_eq!(service.audio.script().settings_changes, 0);

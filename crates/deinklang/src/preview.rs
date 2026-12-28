@@ -3465,6 +3465,42 @@ mod with_a_service {
     }
 
     #[test]
+    fn what_a_service_without_a_file_was_told_is_handed_to_the_next_one_without_a_file() {
+        let host = Memory::new();
+        let first = Serving::start(&host, english(), Lifetime::Stays);
+        let mut window = window_on(&host, None, Config::default());
+        frames_until(&mut window, "the service", |app| {
+            (app.status() == Status::Running).then_some(())
+        });
+        window.state_mut().config.macros.warmth = 0.7;
+        window.state_mut().set_bypass(true);
+        let wanted = warmer(0.7);
+        frames_until(&mut window, "the service to hear of it", |_| {
+            let script = first.audio.script();
+            (script.settings == wanted.effective_settings() && script.bypass).then_some(())
+        });
+
+        // It ends in order, and has nowhere to write what it was told:
+        // what the window shows is all there is of it. The next one
+        // keeps no file either, so nothing newer can be anywhere.
+        end_the_service(&host, &mut window);
+        assert_eq!(first.ended().0, Ok(()));
+        let second = Serving::start(&host, english(), Lifetime::Stays);
+        reconnect(&mut window);
+        assert_eq!(window.state().config, wanted);
+        assert!(window.state().bypass);
+        frames_until(&mut window, "the next service to have it", |_| {
+            let script = second.audio.script();
+            (script.settings == wanted.effective_settings() && script.bypass).then_some(())
+        });
+        assert_eq!(closed(&mut window), "");
+        let welcome = looked_in(&host);
+        assert!(!welcome.service.untouched);
+        assert_eq!(*welcome.config, wanted);
+        assert!(welcome.status.bypass);
+    }
+
+    #[test]
     fn a_list_that_is_open_when_the_line_goes_down_is_closed_and_stays_closed() {
         let host = Memory::new();
         let _service = Serving::start(&host, english(), Lifetime::Stays);

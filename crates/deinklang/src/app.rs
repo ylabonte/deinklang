@@ -228,7 +228,9 @@ pub struct App {
     unsaved: bool,
     /// Whether something that was set here was dropped because the next
     /// service kept another file ([`Self::arrive`]), and the user has
-    /// not put away the word about it yet.
+    /// not put away the word about it yet. It is shown where no other
+    /// problem is, and said once more when the window goes
+    /// ([`Self::leave`]).
     pub left_behind: bool,
     /// Says everything the window shows, in the language in force.
     pub texts: Texts,
@@ -503,9 +505,9 @@ impl App {
     ///
     /// **Nothing**, if the service keeps another file. What was set
     /// here and nobody was told was set in the settings of the file
-    /// before: it is dropped, and the window says so
-    /// ([`Self::left_behind`]). Nothing of one file reaches another, not
-    /// even one control.
+    /// before: it is dropped, and the window says so until the user
+    /// puts that away, or else when it goes ([`Self::left_behind`]).
+    /// Nothing of one file reaches another, not even one control.
     ///
     /// The microphone that was asked for when the window was started is
     /// no setting of any file: it is asked of whatever service comes
@@ -587,11 +589,15 @@ impl App {
     /// over, and the line closed. If there is no line and something was
     /// set that no service has heard of (see [`Self::send_changes`]), it
     /// is lost with the window, and `log` is told: nothing a user has
-    /// set goes without a word.
+    /// set goes without a word. The same is said of what was dropped on
+    /// the way to a service on another file ([`Self::left_behind`]),
+    /// unless the user has put the word about it away: the window may
+    /// have had something more pressing to show in its place, or no
+    /// frame at all since.
     pub fn leave(&mut self, log: &mut dyn Write) {
         self.send_changes();
         let unsent = self.config != self.sent || self.bypass != self.bypass_sent;
-        if unsent || self.input.is_some() {
+        if unsent || self.input.is_some() || self.left_behind {
             let problem = &self.texts.say(Message::NotHandedOver);
             let complaint = self.texts.say(Message::Complaint {
                 program: ID,
@@ -1195,7 +1201,12 @@ mod tests {
     /// What a service says to a window that arrives: what it has, the
     /// file it keeps that in, and whether anybody has told it anything.
     fn welcome(config: &Config, file: Option<&str>, untouched: bool) -> Event {
-        Event::Welcome(Box::new(Welcome {
+        Event::Welcome(Box::new(welcome_of(config, file, untouched)))
+    }
+
+    /// What such a service says to somebody who arrives.
+    fn welcome_of(config: &Config, file: Option<&str>, untouched: bool) -> Welcome {
+        Welcome {
             config: Box::new(config.clone()),
             status: deinklang_service::proto::Status {
                 audio: AudioState::Running,
@@ -1211,7 +1222,7 @@ mod tests {
                 config_file: file.map(str::to_owned),
                 untouched,
             },
-        }))
+        }
     }
 
     /// A window that has read `config` from the usual file, and the line
@@ -1272,12 +1283,17 @@ mod tests {
         assert!(app.bypass && !app.left_behind);
     }
 
-    /// What a service says when it could not write its file.
-    fn not_saved() -> Event {
-        Event::Notice(Some(Notice::NotSaved(deinklang_service::config::Error {
+    /// What is wrong when a service could not write its file.
+    fn could_not_save() -> Notice {
+        Notice::NotSaved(deinklang_service::config::Error {
             path: PODCAST.into(),
             fault: deinklang_service::config::Fault::System("Read-only file system".into()),
-        })))
+        })
+    }
+
+    /// What a service says when it could not write its file.
+    fn not_saved() -> Event {
+        Event::Notice(Some(could_not_save()))
     }
 
     /// How a window comes from one service to the next.
@@ -1416,12 +1432,10 @@ mod tests {
 
         // What a service says of its file when a window arrives counts
         // the same as what it says later.
-        let mut unsaved = welcome(&warmer(0.9), Some(PODCAST), false);
-        if let (Event::Welcome(welcome), Event::Notice(notice)) = (&mut unsaved, not_saved()) {
-            welcome.notice = notice;
-        }
+        let mut unsaved = welcome_of(&warmer(0.9), Some(PODCAST), false);
+        unsaved.notice = Some(could_not_save());
         let (mut app, line) = window(&Config::default());
-        arrive(&mut app, &line, unsaved);
+        arrive(&mut app, &line, Event::Welcome(Box::new(unsaved)));
         assert!(app.notice.is_some());
         line.set_line(Line::Down(Outage::Ended));
         app.tick(&frame);
@@ -1457,6 +1471,13 @@ mod tests {
     fn what_was_set_as_the_line_went_down_is_dropped_with_a_word_if_the_next_service_keeps_another_file()
      {
         let frame = egui::Context::default();
+        let closed = |app: &mut App| {
+            let mut said = Vec::new();
+            app.leave(&mut said);
+            String::from_utf8(said).unwrap()
+        };
+        let not_kept = "deinklang: what was set last in the window did not reach the service and \
+                        is not kept\n";
         for (after, untouched, by_itself) in [
             (Some(USUAL), true, false),
             (Some(USUAL), false, true),
@@ -1482,10 +1503,13 @@ mod tests {
                 assert_eq!((&app.config, app.bypass), (&theirs, false), "{after:?}");
                 assert_eq!(line.asked(), []);
                 assert!(app.left_behind);
-                // Nothing is left to say when the window goes.
-                let mut said = Vec::new();
-                app.leave(&mut said);
-                assert_eq!(said, b"");
+                // A window that goes before the user has put that away
+                // says it once more, where complaints go: something else
+                // may have been on display in its place all the while.
+                assert_eq!(closed(&mut app), not_kept, "{after:?}");
+                // Put away, it has been said, and nothing is left to say.
+                app.left_behind = false;
+                assert_eq!(closed(&mut app), "");
             }
         }
         // With nothing set that nobody was told, nothing was dropped.

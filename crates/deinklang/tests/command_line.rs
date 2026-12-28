@@ -1770,9 +1770,25 @@ mod service {
         };
         let clients: Vec<UnixStream> = (0..16).map(|_| looking_in()).collect();
         // And as many more as it listens to: connections that say
-        // nothing. It gives up on those after a while, and has no room
-        // for another client then either.
-        let silent: Vec<UnixStream> = (0..8).map(|_| place.raw()).collect();
+        // nothing. The next one is told that there is no room and let
+        // go of, whatever it would have said: the end of a line without
+        // a word is what a service leaves that has gone, and this one
+        // has not. It gives up on those that say nothing after a while,
+        // so they are made anew until all were there for the next one.
+        let silent = eventually("every place to be taken", || {
+            let silent: Vec<UnixStream> = (0..8).map(|_| place.raw()).collect();
+            let mut said = String::new();
+            let _ = place.raw().read_to_string(&mut said);
+            let said = wire::decode_service(said.trim_end().as_bytes());
+            let no_room = Ok(FromService::Refused(Refused {
+                reason: Refusal::Full,
+                protocol: PROTOCOL,
+                program: PROGRAM.into(),
+                process: service.child.id(),
+                lifetime: Lifetime::Stays,
+            }));
+            (said == no_room).then_some(silent)
+        });
 
         // Whoever asks next is told that, and not that nothing runs.
         assert_eq!(

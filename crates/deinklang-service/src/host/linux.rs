@@ -215,9 +215,8 @@ impl Stream for SocketStream {
     fn turn_away(self, last_words: &[u8]) {
         // A socket that was only just made has room for a line. If this
         // one has not, or cannot be told not to wait, it goes without.
-        if self.stream.set_nonblocking(true).is_ok() {
-            let _ = (&self.stream).write(last_words);
-        }
+        let unwaiting = self.stream.set_nonblocking(true);
+        let _ = unwaiting.and_then(|()| (&self.stream).write(last_words));
         // Closed by letting go of it. What the other end wrote and nobody
         // here read does not cost it this line: the system hands it what
         // was written to it first, and only then says that nobody is there.

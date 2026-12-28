@@ -770,10 +770,12 @@ weekly run, which is why they wait less.
   no more connections: `deinklang status` and a window say so at once, and
   `deinklang quit` after trying for five seconds, with the service still
   running. A signal ends it all the same.
-* A window that you ask to reconnect after its service ended
-  unexpectedly twice in a row shows what the next service has read from
-  the file. What the last service had been told in its last second or so
-  may not have been written, and is then not in it.
+* If a service ends unexpectedly and the window gets no other by itself
+  (the next one ended as well, or could not be started), the window
+  waits to be asked. When you then press "Reconnect", it shows what the
+  next service has read from the file. What the service that ended had
+  been told in its last second or so may not have been written, and is
+  then not in it.
 * Told to end (`deinklang quit`, Ctrl+C, the signals TERM and HUP), the
   service tells its windows, writes the settings that are not on disk
   yet, lets go of the microphone, and only then ends. A second Ctrl+C,
