@@ -3054,20 +3054,20 @@ fn the_lists_of_the_top_bar_give_their_entries_the_same_room() {
 #[test]
 fn the_virtual_microphone_is_named_in_the_language_of_the_system() {
     // Not in the one the window is set to: other programs list it.
-    let of = |app: &App| match &app.delivery {
-        Delivery::Virtual { name } => name.clone(),
-        Delivery::Direct => String::new(),
-    };
-    let named = |wanted: &[&str], config: Config| of(&App::preview_on_system(config, wanted));
+    let called = |name: &str| Delivery::Virtual { name: name.into() };
+    let named = |wanted: &[&str], config: Config| App::preview_on_system(config, wanted).delivery;
     assert_eq!(
         named(&["de_DE"], speaks(Language::En)),
-        "Deinklang Mikrofon"
+        called("Deinklang Mikrofon")
     );
     assert_eq!(
         named(&["en_GB"], speaks(Language::De)),
-        "Deinklang Microphone"
+        called("Deinklang Microphone")
     );
-    assert_eq!(named(&[], Config::default()), "Deinklang Microphone");
+    assert_eq!(
+        named(&[], Config::default()),
+        called("Deinklang Microphone")
+    );
 
     // The hint on the status quotes that name, in the window's language.
     let mut harness = harness(
@@ -3079,7 +3079,7 @@ fn the_virtual_microphone_is_named_in_the_language_of_the_system() {
         microphone: "Deinklang Mikrofon",
     });
     assert!(hint.starts_with("Select “Deinklang Mikrofon” as the microphone"));
-    assert_eq!(of(harness.state()), "Deinklang Mikrofon");
+    assert_eq!(harness.state().delivery, called("Deinklang Mikrofon"));
 
     // And it is the name the sound system was given.
     let given = |wanted: &[&str], config: Config| {
@@ -3348,6 +3348,17 @@ fn a_microphone_that_is_ready_shows_a_ring_and_its_levels() {
     // The window listens itself, so there is a level, and it moves.
     assert!(harness.state().meters.input.hold > SILENCE_DB);
     assert!(next_frame(&harness) <= Duration::from_millis(33));
+}
+
+#[test]
+fn nothing_is_explained_on_the_status_of_a_virtual_microphone_that_nobody_records_from() {
+    for status in [Status::Ready, Status::NotAttached] {
+        let app = App::preview(Config::default(), status.clone());
+        let mut harness = harness(app, false);
+        settle(&mut harness);
+        assert_eq!(harness.state().status(), status);
+        assert_eq!(harness.state().status_hint(), None);
+    }
 }
 
 #[test]

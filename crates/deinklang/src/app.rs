@@ -1448,7 +1448,7 @@ impl App {
 
     /// What there is to know while all is well: what to pick in the voice
     /// chat, and what the number means.
-    fn status_hint(&self) -> Option<String> {
+    pub fn status_hint(&self) -> Option<String> {
         let texts = self.texts;
         let active = match self.status() {
             Status::Running => true,

@@ -2208,11 +2208,10 @@ stages.highpass stages.leveller stages.limiter";
         assert_eq!(arrived.config, long.config);
         assert_eq!(arrived.service.process, 4242);
         assert_eq!(arrived.service.program, "\u{1}".repeat(MAX_PROGRAM));
-        let Delivery::Virtual { name } = &arrived.delivery else {
-            panic!("{:?}", arrived.delivery);
-        };
         let processed = arrived.status.processed.as_ref().unwrap();
-        for text in [name, &processed.id, &processed.name] {
+        let name = processed.name.clone();
+        assert_eq!(arrived.delivery, Delivery::Virtual { name });
+        for text in [&processed.id, &processed.name] {
             assert!(words.starts_with(text.as_str()) && !text.is_empty());
         }
         let cut = matches!(
