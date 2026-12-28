@@ -311,6 +311,7 @@ fn views(language: Language) -> Vec<(&'static str, App)> {
         program: program.into(),
         process: 4711,
         lifetime: Lifetime::Stays,
+        config_file: None,
     };
     let older = version(0, "0.0.9");
     let newer = version(PROTOCOL + 1, "10.12.3");
@@ -3466,12 +3467,15 @@ mod with_a_service {
         let first = keeping(&host, &file, Lifetime::Stays);
         let started = Started::default();
         let read = Config::load(&file).unwrap();
-        let launcher = launching(&host, &started, None);
-        let mut shown = window_with(&host, Some(launcher), read.clone(), Some(&file), None);
         // One window starts the next service, and the other waits for it.
+        // It is not started before both have lost the one they were on.
+        let (noticed, gate) = channel();
+        let launcher = launching(&host, &started, Some(gate));
+        let mut shown = window_with(&host, Some(launcher), read.clone(), Some(&file), None);
         let waits = {
             let host = host.clone();
             memory::launcher(move |_| {
+                let _ = noticed.send(());
                 let host = host.clone();
                 Ok(memory::on_thread(move || {
                     eventually("somebody else's service", || host.dial().ok().map(drop));
@@ -3756,6 +3760,7 @@ mod with_a_service {
                 program: "0.0.9".into(),
                 process: 4711,
                 lifetime: Lifetime::Stays,
+                config_file: None,
             }));
             let quit = FromClient::Request(Request::Quit);
             'clients: loop {

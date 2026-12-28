@@ -34,6 +34,9 @@ pub enum Notice {
 pub enum Request {
     /// Use this configuration from now on, and remember it.
     SetConfig(Box<Config>),
+    /// Take over everything the window shows, if nobody has told this
+    /// service anything yet; otherwise only what is new in it.
+    HandOver(Box<HandOver>),
     /// Pass the microphone on untouched, or process it again.
     SetBypass(bool),
     /// Start or stop reporting what the displays show.
@@ -52,6 +55,32 @@ pub enum Request {
     EndCalibration { id: u64 },
     /// End the service, and the virtual microphone with it.
     Quit,
+}
+
+/// All that is set in a window or a service.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Everything {
+    pub config: Config,
+    pub bypass: bool,
+}
+
+/// What a window that comes from one service to the next offers it.
+///
+/// Whether the window knows more than the service is for the service to
+/// say. Two windows can come to it at once, and what somebody sets in the
+/// one can cross on its way what the other offers. So the first who tells
+/// a service anything is heard. From then on, an offer changes in what
+/// the service has only what differs between `agreed` and `shown`.
+///
+/// Every offer counts as a change of the configuration and is answered,
+/// taken or not: with [`Event::Status`] and then [`Event::Config`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct HandOver {
+    /// What the window shows.
+    pub shown: Everything,
+    /// What it had last agreed on with a service: where `shown` differs,
+    /// the user has set something that nobody was told yet.
+    pub agreed: Everything,
 }
 
 /// What a program that talks to the service is.
@@ -98,11 +127,12 @@ pub struct ServiceInfo {
     /// may never have reached that file, because it went without a word
     /// and the window's line took up with this one by itself, at once
     /// ([`crate::link::Link::follows_a_crash`]), or because it said that
-    /// it could not write the file, or kept none. Then the window hands
-    /// such a service everything it shows. In every other case it takes
-    /// what the service has, and adds at the most what was set in it
-    /// that no service was told; to a service on another file it hands
-    /// nothing at all.
+    /// it could not write the file, or kept none. Then the window offers
+    /// such a service everything it shows ([`Request::HandOver`]), and
+    /// the service takes it if this still holds when the offer arrives.
+    /// In every other case the window takes what the service has, and
+    /// adds at the most what was set in it that no service was told; to
+    /// a service on another file it hands nothing at all.
     pub untouched: bool,
 }
 
@@ -155,8 +185,9 @@ pub struct Live {
 pub enum Event {
     /// The first report on every line to the service.
     Welcome(Box<Welcome>),
-    /// The configuration in force, after somebody else has changed it.
-    /// Not reported in answer to a window's own changes.
+    /// The configuration in force, after somebody else has changed it,
+    /// or in answer to a [`Request::HandOver`]. Not reported in answer to
+    /// a window's other changes.
     Config {
         config: Box<Config>,
         /// How many of this window's own changes it includes. A report

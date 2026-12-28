@@ -358,16 +358,18 @@ before, and so cannot run next to a service or a window.
 A window and the service have to speak the same protocol. That is a
 number of its own, which changes when what they say to each other does,
 and not with every version of the program. If the service that is running
-speaks an older protocol, the window says so and offers to restart it. One
-that speaks a newer protocol is left alone: the window says so, and that
-`deinklang quit` ends it. A program that was updated without a new
-protocol is not told apart yet: its window connects to the service that
-was running before the update without a word, and that service goes on as
-the version it was started as until it is ended (`deinklang quit`) and
-started again. `deinklang status` says which version is running.
+speaks an older protocol, the window says so and offers to restart it. The
+new one keeps the same configuration file, except in place of a service
+of protocol 1, which does not say which file it keeps. One that speaks a
+newer protocol is left alone: the window says so, and that `deinklang
+quit` ends it. A program that was updated without a new protocol is not
+told apart yet: its window connects to the service that was running
+before the update without a word, and that service goes on as the version
+it was started as until it is ended (`deinklang quit`) and started again.
+`deinklang status` says which version is running.
 
 If the service ends unexpectedly, the window starts the next one, on the
-configuration file of the one before, and hands it the settings it shows;
+configuration file of the one before, and offers it the settings it shows;
 if that one ends as well, the window says so and waits to be told to try
 again. Where there is no place for a service (no `XDG_RUNTIME_DIR`, or an
 operating system other than Linux), the window does the processing
@@ -375,12 +377,23 @@ itself and says so on its error output.
 
 A window that is minimised or covered goes on like any other: it follows
 what the service does, comes to the next one if that one ends, and hands
-on what was set. Only the displays rest until it can be seen again.
+on what was set. Only the displays rest, where the window can know that
+nobody sees them, and the service does not measure for them:
+
+* Minimised, on Windows and on Linux with X11.
+* Covered completely, on X11, if the X server reports it. With a
+  compositor, as most desktops have one, it may not.
+* On Wayland no program is told either of the two. A desktop may stop
+  asking for new pictures of a window that it does not show; after about a
+  second of that, the displays rest. If it goes on asking, they go on.
+
+A window on Windows that is covered and not minimised is drawn as before,
+and its displays go on.
 
 A window that comes to another service than the one it was on shows what
 that service has: a service knows best what is in its file. In two cases
-the window hands over everything it shows instead, provided that the
-service keeps the same file and nobody has told it anything yet:
+the window offers it everything it shows instead, "hear the original"
+included, provided that the service keeps the same file:
 
 * The service before ended unexpectedly, and this one took its place by
   itself. What the one before was told last may not be in the file.
@@ -389,6 +402,12 @@ service keeps the same file and nobody has told it anything yet:
   was set. This holds however much time has passed, and also when you
   press "Reconnect". If the file was changed meanwhile, by hand or from
   another window, that change is replaced by what the window shows.
+
+The service takes the offer only if nobody has told it anything yet. Of
+two windows that come to it after a crash, the first is heard; the second
+shows what the service has by then. A change that was made in a window and
+that no service was told is not lost by this: it is set in what the
+service has.
 
 In every other case the file counts. After a service was ended in order
 (`deinklang quit`, a signal, its last window closed), the file holds

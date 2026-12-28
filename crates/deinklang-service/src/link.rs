@@ -74,8 +74,10 @@ pub enum Outage {
         protocol: u32,
         program: String,
         process: u32,
-        /// How long it goes on, for starting its replacement the same way.
+        /// How long it goes on, and where it keeps its configuration if
+        /// it says so, for starting its replacement the same way.
         lifetime: Lifetime,
+        config_file: Option<String>,
     },
     /// The service keeps its configuration in this file, and not in the
     /// one that was asked for.
