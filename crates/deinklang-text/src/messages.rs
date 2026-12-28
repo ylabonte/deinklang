@@ -152,6 +152,66 @@ messages! {
              davon ab, welche Stufen der Kette eingeschaltet sind. Dazu \
              kommt ein Block des Audiosystems, typisch\u{a0}5\u{a0}ms.",
     }
+    /// The microphone that is processed in place is set up, and nobody
+    /// records from it.
+    StatusReady => {
+        en: "Ready",
+        de: "Bereit",
+    }
+    /// No microphone has been set up for being processed in place.
+    StatusNotSetUp => {
+        en: "Not set up",
+        de: "Nicht eingerichtet",
+    }
+
+    // The lines of the hint on the status where the real microphone is
+    // processed in place, which only Windows does so far. `microphone` is
+    // what the system calls it.
+
+    /// While another program records.
+    InPlaceForAll { microphone: &'a str } => {
+        en: "“{microphone}” is processed for every program.",
+        de: "„{microphone}“ wird für alle Programme bearbeitet.",
+    }
+    /// In its place, and next to [`Self::InPlaceReady`], where not every
+    /// kind of recording was seen to go through the processing.
+    InPlaceNotForAll { microphone: &'a str } => {
+        en: "Some programs ask Windows for the untouched signal and may get \
+             “{microphone}” unprocessed. Chrome, Edge and programs built on \
+             them can be among them.",
+        de: "Manche Programme verlangen von Windows das unveränderte Signal \
+             und bekommen „{microphone}“ womöglich unbearbeitet. Dazu können \
+             Chrome, Edge und darauf aufbauende Programme gehören.",
+    }
+    InPlaceReady { microphone: &'a str } => {
+        en: "“{microphone}” is set up. No other program is recording right \
+             now; as soon as one does, your voice is processed.",
+        de: "„{microphone}“ ist eingerichtet. Gerade nimmt kein anderes \
+             Programm auf; sobald eines aufnimmt, wird deine Stimme \
+             bearbeitet.",
+    }
+    InPlaceKeep => {
+        en: "Keep this microphone selected in your voice chat; there is \
+             nothing to switch.",
+        de: "Lass dieses Mikrofon im Voice-Chat ausgewählt; umstellen musst du \
+             nichts.",
+    }
+    InPlaceDelay => {
+        en: "The number is the delay the processing adds; it depends on which \
+             stages of the chain are switched on.",
+        de: "Die Zahl ist die Verzögerung durch die Bearbeitung; sie hängt \
+             davon ab, welche Stufen der Kette eingeschaltet sind.",
+    }
+    /// On the name of that microphone, which can be too long for its place.
+    InPlaceSetUpOn { name: &'a str, microphone: &'a str } => {
+        en: "{name} is set up on “{microphone}”.",
+        de: "{name} ist für „{microphone}“ eingerichtet.",
+    }
+    /// In the place of that name while there is none.
+    InPlaceNone => {
+        en: "None set up yet",
+        de: "Noch keins eingerichtet",
+    }
     /// Names the control that sets the language.
     LanguageSetting => {
         en: "Language",
@@ -226,6 +286,103 @@ messages! {
     AudioFormat => {
         en: "could not describe the audio format",
         de: "das Audioformat ließ sich nicht beschreiben",
+    }
+    /// Shown while no microphone has been set up for being processed in
+    /// place. That is how everybody starts, and no fault.
+    NotSetUp { name: &'a str } => {
+        en: "{name} is not set up on any microphone yet. Others hear you \
+             unprocessed; what you set is saved.",
+        de: "{name} ist noch für kein Mikrofon eingerichtet. Andere hören \
+             dich unbearbeitet; was du einstellst, wird gespeichert.",
+    }
+    /// The same as a reason.
+    NoMicrophoneSetUp => {
+        en: "no microphone is set up yet",
+        de: "es ist noch kein Mikrofon eingerichtet",
+    }
+
+    // What can be wrong with a microphone that is processed in place, which
+    // only Windows does so far. Whole sentences that stand for themselves,
+    // on the banner of the window and in what `status` prints. The banner
+    // has one line, so they have to fit the smallest window. `name` is the
+    // program's name.
+
+    ProcessorOutdated { name: &'a str } => {
+        en: "This microphone was set up with another version of {name}; \
+             what you set here does not reach it",
+        de: "Dieses Mikrofon wurde mit einer anderen Version von {name} \
+             eingerichtet; was du hier einstellst, kommt dort nicht an",
+    }
+    ProcessorIncomplete { name: &'a str } => {
+        en: "{name} is no longer completely set up on this microphone; an \
+             interruption or a driver update can cause that",
+        de: "{name} ist an diesem Mikrofon nicht mehr vollständig \
+             eingerichtet; Ursache kann eine Unterbrechung oder ein \
+             Treiber-Update sein",
+    }
+    ProcessorUnreadable { name: &'a str } => {
+        en: "The record of how the microphone was set up cannot be read; \
+             without it {name} cannot work with the microphone",
+        de: "Die Aufzeichnung über die Einrichtung des Mikrofons ist nicht \
+             lesbar; ohne sie kann {name} nicht damit arbeiten",
+    }
+    ProcessorSwitchedOff { name: &'a str } => {
+        en: "Windows has switched off the audio enhancements of this \
+             microphone, and {name} is one of them",
+        de: "Windows hat die Audioverbesserungen dieses Mikrofons \
+             ausgeschaltet, und {name} gehört dazu",
+    }
+    ProcessorNotRunning { name: &'a str } => {
+        en: "Windows does not run {name} on this microphone; others hear \
+             you unprocessed",
+        de: "Windows führt {name} an diesem Mikrofon nicht aus; andere \
+             hören dich unbearbeitet",
+    }
+    /// `rate` is what the microphone is set to.
+    ProcessorWrongRate { name: &'a str, rate: Amount } => {
+        en: "The microphone runs at {rate}, which {name} cannot process; \
+             choose 48\u{a0}kHz in Windows' sound settings",
+        de: "Das Mikrofon läuft mit {rate}, damit kann {name} nicht \
+             arbeiten; stell in den Soundeinstellungen von Windows \
+             48\u{a0}kHz ein",
+    }
+    ProcessorFaulted => {
+        en: "The processing has failed for one of your programs; it sends \
+             your voice unprocessed until you restart it",
+        de: "Die Bearbeitung ist bei einem deiner Programme ausgefallen; es \
+             überträgt dich unbearbeitet, bis du es neu startest",
+    }
+    ProcessorAccessDenied => {
+        en: "Windows does not let desktop apps use the microphone; you can \
+             allow it in Windows' privacy settings",
+        de: "Windows erlaubt Desktop-Apps keinen Zugriff auf das Mikrofon; \
+             zulassen kannst du ihn in den Datenschutzeinstellungen",
+    }
+    ProcessorExclusiveUse { name: &'a str } => {
+        en: "Another program uses the microphone exclusively, which bypasses \
+             {name}. Switch off exclusive mode in that program",
+        de: "Ein anderes Programm nutzt das Mikrofon exklusiv und umgeht so \
+             {name}. Schalte den exklusiven Modus in diesem Programm aus",
+    }
+    ProcessorMicrophoneGone { microphone: &'a str } => {
+        en: "Not connected or switched off: {microphone}",
+        de: "Nicht angeschlossen oder ausgeschaltet: {microphone}",
+    }
+    ProcessorOtherUser => {
+        en: "Another user of this computer is active; their settings apply \
+             to the microphone",
+        de: "Ein anderer Benutzer dieses Computers ist aktiv; für das \
+             Mikrofon gelten dessen Einstellungen",
+    }
+    /// `detail` is what the system said.
+    ProcessorProblem { detail: &'a str } => {
+        en: "There is a problem with the microphone: {detail}",
+        de: "Es gibt ein Problem mit dem Mikrofon: {detail}",
+    }
+    /// The same where nothing more is known.
+    ProcessorUnknownProblem => {
+        en: "There is a problem with the microphone",
+        de: "Es gibt ein Problem mit dem Mikrofon",
     }
     /// The configuration could not be written. `reason` is one of the two
     /// below.
@@ -875,6 +1032,22 @@ messages! {
         de: "Vom Mikrofon kam überhaupt nichts an, nicht einmal Stille. Ist \
              es eingesteckt, und ist oben das richtige gewählt?",
     }
+    /// The same two for a microphone that is processed in place, which is
+    /// not chosen in the window. `microphone` is what the system calls it.
+    NoSpeechInPlace { microphone: &'a str } => {
+        en: "No voice was heard in the second part. Is “{microphone}” the \
+             microphone you speak into, and is it turned up?",
+        de: "Im zweiten Teil war keine Stimme zu erkennen. Ist \
+             „{microphone}“ das Mikrofon, in das du sprichst, und ist es \
+             aufgedreht?",
+    }
+    NoSignalInPlace { microphone: &'a str } => {
+        en: "Nothing at all arrived from “{microphone}”, not even silence. \
+             Is it plugged in, and does Windows let desktop apps use it?",
+        de: "Von „{microphone}“ kam überhaupt nichts an, nicht einmal \
+             Stille. Ist es eingesteckt, und erlaubt Windows Desktop-Apps \
+             den Zugriff darauf?",
+    }
     TooShort => {
         en: "The recording was too short. Please try again.",
         de: "Die Aufnahme war zu kurz. Bitte noch einmal versuchen.",
@@ -1004,6 +1177,15 @@ Optionen:
              Verzögerung durch die Bearbeitung: {delay} ms. Beenden mit \
              Strg+C.",
     }
+    /// The same where the real microphone is processed in place.
+    AnnouncementInPlace { delay: Column } => {
+        en: "Running. The microphone itself is processed: keep it selected in \
+             your voice chat. Processing delay: {delay} ms. Press Ctrl+C to \
+             stop.",
+        de: "Läuft. Bearbeitet wird das Mikrofon selbst: Lass es im \
+             Voice-Chat ausgewählt. Verzögerung durch die Bearbeitung: \
+             {delay} ms. Beenden mit Strg+C.",
+    }
     WaitingForAudio => {
         en: "waiting for audio ...",
         de: "warte auf Ton ...",
@@ -1083,6 +1265,21 @@ Optionen:
     StatusSoundRunning { microphone: &'a str } => {
         en: "Sound: running, as \"{microphone}\"",
         de: "Ton: läuft, als „{microphone}“",
+    }
+    /// The same two states of a microphone that is processed in place.
+    StatusSoundInPlace { microphone: &'a str } => {
+        en: "Sound: running, on \"{microphone}\"",
+        de: "Ton: läuft, mit „{microphone}“",
+    }
+    StatusSoundReady { microphone: &'a str } => {
+        en: "Sound: ready, on \"{microphone}\"; no other program is recording",
+        de: "Ton: bereit, mit „{microphone}“; gerade nimmt kein anderes \
+             Programm auf",
+    }
+    /// `problem` is one of the sentences about such a microphone.
+    StatusSoundProblem { problem: &'a str } => {
+        en: "Sound: {problem}",
+        de: "Ton: {problem}",
     }
     StatusSoundConnecting => {
         en: "Sound: connecting to the audio system",

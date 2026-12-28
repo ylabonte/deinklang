@@ -48,10 +48,11 @@ use deinklang_engine::{Error as AudioError, InputDevice, MeterSnapshot};
 use serde::{Deserialize, Serialize};
 
 use crate::analysis::{FLOOR_DB, POINTS};
+use crate::attach::Reach;
 use crate::config::{self, Config, Fault};
 use crate::proto::{
-    AudioState, Event, Everything, HandOver, Lifetime, Live, Notice, Request, Role, ServiceInfo,
-    Status, Welcome,
+    AudioState, Delivery, Event, Everything, HandOver, Lifetime, Live, Notice, ProcessorTrouble,
+    Request, Role, ServiceInfo, Status, Trouble, Welcome,
 };
 use crate::wizard::Phase;
 
@@ -74,7 +75,11 @@ use crate::wizard::Phase;
 ///    replaces it keeps the usual file, or the one the window was told.
 /// 3. `rate` in the status, and `no_signal` among the reasons for which a
 ///    calibration has no result.
-pub const PROTOCOL: u32 = 3;
+/// 4. A microphone that is processed in place: the states `ready` and
+///    `not_attached`, `trouble` in place of `reason` in the state `failed`,
+///    `processed` and `reach` in the status, and `delivery` in place of
+///    `microphone` in the welcome.
+pub const PROTOCOL: u32 = 4;
 /// The longest line, in bytes, the line feed included.
 pub const MAX_LINE: usize = 65_536;
 /// The version of the program, as it is told to the other side.
@@ -222,10 +227,10 @@ enum ServiceLine {
         lifetime: String,
         windows: u32,
         untouched: bool,
-        microphone: String,
+        delivery: DeliveryShape,
         config_file: Option<String>,
         config: Box<Config>,
-        status: StatusShape,
+        status: Box<StatusShape>,
         notice: Option<NoticeShape>,
     },
     Refused {
@@ -278,6 +283,15 @@ struct StatusShape {
     audio: AudioShape,
     bypass: bool,
     rate: u32,
+    processed: Option<InputShape>,
+    reach: String,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "as", rename_all = "snake_case")]
+enum DeliveryShape {
+    Virtual { name: String },
+    Direct,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -285,7 +299,18 @@ struct StatusShape {
 enum AudioShape {
     Connecting,
     Running,
-    Failed { reason: ReasonShape },
+    Ready,
+    NotAttached,
+    Failed { trouble: TroubleShape },
+}
+
+/// A reason for there being no processing, by who gives it: each has kinds
+/// of its own.
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum TroubleShape {
+    Engine(ReasonShape),
+    Processor(ReasonShape),
 }
 
 /// A reason by its kind, with the words of a system where there are any.
@@ -296,6 +321,8 @@ struct ReasonShape {
     words: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    rate: Option<u32>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -437,15 +464,26 @@ fn reason_shape(kind: &str, words: Option<&str>, key: Option<&str>, limit: usize
         kind: kind.to_owned(),
         words: words.map(|words| cut(words, limit)),
         key: key.map(|key| cut(key, limit)),
+        rate: None,
     }
 }
 
 fn audio_shape(state: &AudioState, limit: usize) -> AudioShape {
-    let error = match state {
-        AudioState::Connecting => return AudioShape::Connecting,
-        AudioState::Running => return AudioShape::Running,
-        AudioState::Failed(error) => error,
-    };
+    match state {
+        AudioState::Connecting => AudioShape::Connecting,
+        AudioState::Running => AudioShape::Running,
+        AudioState::Ready => AudioShape::Ready,
+        AudioState::NotAttached => AudioShape::NotAttached,
+        AudioState::Failed(trouble) => AudioShape::Failed {
+            trouble: match trouble {
+                Trouble::Engine(error) => TroubleShape::Engine(engine_shape(error, limit)),
+                Trouble::Processor(it) => TroubleShape::Processor(processor_shape(it, limit)),
+            },
+        },
+    }
+}
+
+fn engine_shape(error: &AudioError, limit: usize) -> ReasonShape {
     let (kind, words) = match error {
         AudioError::Unsupported => ("unsupported", None),
         AudioError::AlreadyRunning => ("already_running", None),
@@ -455,8 +493,38 @@ fn audio_shape(state: &AudioState, limit: usize) -> AudioShape {
         AudioError::Format => ("format", None),
         AudioError::Backend(words) => ("backend", Some(words.as_str())),
     };
-    AudioShape::Failed {
-        reason: reason_shape(kind, words, None, limit),
+    reason_shape(kind, words, None, limit)
+}
+
+fn processor_shape(trouble: &ProcessorTrouble, limit: usize) -> ReasonShape {
+    let kind = match trouble {
+        ProcessorTrouble::Outdated => "outdated",
+        ProcessorTrouble::Incomplete => "incomplete",
+        ProcessorTrouble::Unreadable => "unreadable",
+        ProcessorTrouble::SwitchedOff => "switched_off",
+        ProcessorTrouble::NotRunning => "not_running",
+        ProcessorTrouble::WrongRate(rate) => {
+            return ReasonShape {
+                rate: Some(*rate),
+                ..reason_shape("wrong_rate", None, None, limit)
+            };
+        }
+        ProcessorTrouble::Faulted => "faulted",
+        ProcessorTrouble::AccessDenied => "access_denied",
+        ProcessorTrouble::ExclusiveUse => "exclusive_use",
+        ProcessorTrouble::MicrophoneGone => "microphone_gone",
+        ProcessorTrouble::OtherUser => "other_user",
+        ProcessorTrouble::System(words) => {
+            return reason_shape("system", Some(words), None, limit);
+        }
+    };
+    reason_shape(kind, None, None, limit)
+}
+
+const fn reach_word(reach: Reach) -> &'static str {
+    match reach {
+        Reach::Every => "every",
+        Reach::NotEvery => "not_every",
     }
 }
 
@@ -465,6 +533,11 @@ fn status_shape(status: &Status, limit: usize) -> StatusShape {
         audio: audio_shape(&status.audio, limit),
         bypass: status.bypass,
         rate: status.rate,
+        processed: status.processed.as_ref().map(|device| InputShape {
+            id: cut(&device.id, limit),
+            name: cut(&device.name, limit),
+        }),
+        reach: reach_word(status.reach).to_owned(),
     }
 }
 
@@ -580,14 +653,19 @@ fn service_shape(said: &FromService, limit: usize, devices: usize) -> ServiceLin
             lifetime: lifetime_word(welcome.service.lifetime).to_owned(),
             windows: welcome.service.windows,
             untouched: welcome.service.untouched,
-            microphone: cut(&welcome.microphone, limit),
+            delivery: match &welcome.delivery {
+                Delivery::Virtual { name } => DeliveryShape::Virtual {
+                    name: cut(name, limit),
+                },
+                Delivery::Direct => DeliveryShape::Direct,
+            },
             config_file: welcome
                 .service
                 .config_file
                 .as_deref()
                 .map(|f| cut(f, limit)),
             config: welcome.config.clone(),
-            status: status_shape(&welcome.status, limit),
+            status: Box::new(status_shape(&welcome.status, limit)),
             notice: welcome.notice.as_ref().map(|n| notice_shape(n, limit)),
         },
         Event::Config { config, answered } => ServiceLine::Config {
@@ -726,13 +804,21 @@ fn words_or_kind(shape: ReasonShape) -> String {
     shape.words.unwrap_or(shape.kind)
 }
 
-fn audio_state(shape: AudioShape) -> AudioState {
-    let reason = match shape {
-        AudioShape::Connecting => return AudioState::Connecting,
-        AudioShape::Running => return AudioState::Running,
-        AudioShape::Failed { reason } => reason,
-    };
-    AudioState::Failed(match reason.kind.as_str() {
+fn audio_state(shape: AudioShape) -> Result<AudioState, Violation> {
+    Ok(match shape {
+        AudioShape::Connecting => AudioState::Connecting,
+        AudioShape::Running => AudioState::Running,
+        AudioShape::Ready => AudioState::Ready,
+        AudioShape::NotAttached => AudioState::NotAttached,
+        AudioShape::Failed { trouble } => AudioState::Failed(match trouble {
+            TroubleShape::Engine(reason) => engine_error(reason).into(),
+            TroubleShape::Processor(reason) => processor_trouble(reason)?.into(),
+        }),
+    })
+}
+
+fn engine_error(reason: ReasonShape) -> AudioError {
+    match reason.kind.as_str() {
         "unsupported" => AudioError::Unsupported,
         "already_running" => AudioError::AlreadyRunning,
         "no_answer" => AudioError::NoAnswer,
@@ -740,16 +826,48 @@ fn audio_state(shape: AudioShape) -> AudioState {
         "thread_ended" => AudioError::ThreadEnded,
         "format" => AudioError::Format,
         _ => AudioError::Backend(words_or_kind(reason)),
+    }
+}
+
+fn processor_trouble(reason: ReasonShape) -> Result<ProcessorTrouble, Violation> {
+    Ok(match reason.kind.as_str() {
+        "outdated" => ProcessorTrouble::Outdated,
+        "incomplete" => ProcessorTrouble::Incomplete,
+        "unreadable" => ProcessorTrouble::Unreadable,
+        "switched_off" => ProcessorTrouble::SwitchedOff,
+        "not_running" => ProcessorTrouble::NotRunning,
+        "wrong_rate" => ProcessorTrouble::WrongRate(reason.rate.ok_or(Violation::Malformed)?),
+        "faulted" => ProcessorTrouble::Faulted,
+        "access_denied" => ProcessorTrouble::AccessDenied,
+        "exclusive_use" => ProcessorTrouble::ExclusiveUse,
+        "microphone_gone" => ProcessorTrouble::MicrophoneGone,
+        "other_user" => ProcessorTrouble::OtherUser,
+        // One that is not known here is said to be there, and no more: the
+        // name of its kind would tell nobody anything.
+        _ => ProcessorTrouble::System(reason.words.unwrap_or_default()),
     })
+}
+
+fn input_of(shape: InputShape) -> InputDevice {
+    InputDevice {
+        id: shape.id,
+        name: shape.name,
+    }
 }
 
 fn status_of(shape: StatusShape) -> Result<Status, Violation> {
     // Delays are worked out by dividing by it.
     usable(shape.rate > 0)?;
     Ok(Status {
-        audio: audio_state(shape.audio),
+        audio: audio_state(shape.audio)?,
         bypass: shape.bypass,
         rate: shape.rate,
+        processed: shape.processed.map(input_of),
+        reach: match shape.reach.as_str() {
+            "every" => Reach::Every,
+            "not_every" => Reach::NotEvery,
+            _ => return Err(Violation::Malformed),
+        },
     })
 }
 
@@ -894,16 +1012,21 @@ pub fn decode_service(line: &[u8]) -> Result<FromService, Violation> {
             lifetime,
             windows,
             untouched,
-            microphone,
+            delivery,
             config_file,
             config,
             status,
             notice,
         } => Event::Welcome(Box::new(Welcome {
             config: config_of(config)?,
-            status: status_of(status)?,
+            status: status_of(*status)?,
             notice: notice.map(notice_of).transpose()?,
-            microphone: cut(&microphone, MAX_TEXT),
+            delivery: match delivery {
+                DeliveryShape::Virtual { name } => Delivery::Virtual {
+                    name: cut(&name, MAX_TEXT),
+                },
+                DeliveryShape::Direct => Delivery::Direct,
+            },
             service: ServiceInfo {
                 process,
                 program: cut(&program, MAX_PROGRAM),
@@ -923,13 +1046,7 @@ pub fn decode_service(line: &[u8]) -> Result<FromService, Violation> {
         },
         ServiceLine::Status(status) => Event::Status(status_of(status)?),
         ServiceLine::Notice { notice } => Event::Notice(notice.map(notice_of).transpose()?),
-        ServiceLine::Inputs { inputs } => {
-            let device = |input: InputShape| InputDevice {
-                id: input.id,
-                name: input.name,
-            };
-            Event::Inputs(inputs.into_iter().map(device).collect())
-        }
+        ServiceLine::Inputs { inputs } => Event::Inputs(inputs.into_iter().map(input_of).collect()),
         ServiceLine::Live { meters, bands } => Event::Live(Live {
             meters: meters.as_ref().map(meters_of).transpose()?,
             bands: bands.map(bands_of).transpose()?,
@@ -1049,11 +1166,13 @@ mod tests {
         })
     }
 
-    fn failed(error: AudioError) -> Status {
+    fn failed(trouble: impl Into<Trouble>) -> Status {
         Status {
-            audio: AudioState::Failed(error),
+            audio: AudioState::Failed(trouble.into()),
             bypass: false,
             rate: 44_100,
+            processed: None,
+            reach: Reach::Every,
         }
     }
 
@@ -1064,9 +1183,13 @@ mod tests {
                 audio: AudioState::Running,
                 bypass: false,
                 rate: 48_000,
+                processed: None,
+                reach: Reach::Every,
             },
             notice: None,
-            microphone: "Deinklang Mikrofon".into(),
+            delivery: Delivery::Virtual {
+                name: "Deinklang Mikrofon".into(),
+            },
             service: ServiceInfo {
                 process: 4242,
                 program: "0.1.0".into(),
@@ -1122,6 +1245,49 @@ mod tests {
         requests
     }
 
+    /// One of everything that can be wrong with a microphone that is
+    /// processed in place.
+    fn processor_troubles() -> Vec<ProcessorTrouble> {
+        let listed = |trouble: &ProcessorTrouble| match trouble {
+            ProcessorTrouble::Outdated
+            | ProcessorTrouble::Incomplete
+            | ProcessorTrouble::Unreadable
+            | ProcessorTrouble::SwitchedOff
+            | ProcessorTrouble::NotRunning
+            | ProcessorTrouble::WrongRate(_)
+            | ProcessorTrouble::Faulted
+            | ProcessorTrouble::AccessDenied
+            | ProcessorTrouble::ExclusiveUse
+            | ProcessorTrouble::MicrophoneGone
+            | ProcessorTrouble::OtherUser
+            | ProcessorTrouble::System(_) => (),
+        };
+        let troubles = vec![
+            ProcessorTrouble::Outdated,
+            ProcessorTrouble::Incomplete,
+            ProcessorTrouble::Unreadable,
+            ProcessorTrouble::SwitchedOff,
+            ProcessorTrouble::NotRunning,
+            ProcessorTrouble::WrongRate(384_000),
+            ProcessorTrouble::Faulted,
+            ProcessorTrouble::AccessDenied,
+            ProcessorTrouble::ExclusiveUse,
+            ProcessorTrouble::MicrophoneGone,
+            ProcessorTrouble::OtherUser,
+            ProcessorTrouble::System("Element not found.".into()),
+            ProcessorTrouble::System(String::new()),
+        ];
+        troubles.iter().for_each(listed);
+        troubles
+    }
+
+    fn scarlett() -> InputDevice {
+        InputDevice {
+            id: "{0.0.1.00000000}.{6cf0…}".into(),
+            name: "Mikrofon (Scarlett 2i2 USB)".into(),
+        }
+    }
+
     /// One of everything the service can report, with every reason and
     /// every phase there is.
     fn events() -> Vec<Event> {
@@ -1169,6 +1335,9 @@ mod tests {
         busy.service.lifetime = Lifetime::Stays;
         busy.service.config_file = None;
         busy.service.untouched = false;
+        busy.delivery = Delivery::Direct;
+        busy.status.processed = Some(scarlett());
+        busy.status.reach = Reach::NotEvery;
         all.push(Event::Welcome(Box::new(busy)));
         all.push(Event::Config {
             config: Box::new(Config::default()),
@@ -1186,11 +1355,21 @@ mod tests {
         ];
         errors.iter().for_each(reasons);
         all.extend(errors.map(|error| Event::Status(failed(error))));
-        for audio in [AudioState::Connecting, AudioState::Running] {
+        let troubles = processor_troubles();
+        all.extend(troubles.into_iter().map(|it| Event::Status(failed(it))));
+        let states = [
+            AudioState::Connecting,
+            AudioState::Running,
+            AudioState::Ready,
+            AudioState::NotAttached,
+        ];
+        for audio in states {
             all.push(Event::Status(Status {
                 audio,
                 bypass: true,
                 rate: 48_000,
+                processed: None,
+                reach: Reach::Every,
             }));
         }
 
@@ -1360,7 +1539,7 @@ mod tests {
         );
 
         let line = encode_service(&FromService::Event(Event::Welcome(Box::new(welcome()))));
-        let start = "{\"type\":\"welcome\",\"protocol\":3,\"program\":\"0.1.0\",\"process\":4242,";
+        let start = "{\"type\":\"welcome\",\"protocol\":4,\"program\":\"0.1.0\",\"process\":4242,";
         assert!(text(&line).starts_with(start), "{}", text(&line));
 
         for (closing, line) in [
@@ -1446,14 +1625,26 @@ mod tests {
                 audio: AudioState::Connecting,
                 bypass: false,
                 rate: 48_000,
+                processed: None,
+                reach: Reach::Every,
             })),
-            r#"{"type":"status","audio":{"state":"connecting"},"bypass":false,"rate":48000}"#
+            r#"{"type":"status","audio":{"state":"connecting"},"bypass":false,"rate":48000,"processed":null,"reach":"every"}"#
         );
         assert_eq!(
             reported(Event::Status(failed(AudioError::Backend(
                 "PipeWire: connection refused".into()
             )))),
-            r#"{"type":"status","audio":{"state":"failed","reason":{"kind":"backend","words":"PipeWire: connection refused"}},"bypass":false,"rate":44100}"#
+            r#"{"type":"status","audio":{"state":"failed","trouble":{"engine":{"kind":"backend","words":"PipeWire: connection refused"}}},"bypass":false,"rate":44100,"processed":null,"reach":"every"}"#
+        );
+        let mut in_place = failed(ProcessorTrouble::WrongRate(384_000));
+        in_place.processed = Some(InputDevice {
+            id: "{0.0.1}".into(),
+            name: "Scarlett 2i2".into(),
+        });
+        in_place.reach = Reach::NotEvery;
+        assert_eq!(
+            reported(Event::Status(in_place)),
+            r#"{"type":"status","audio":{"state":"failed","trouble":{"processor":{"kind":"wrong_rate","rate":384000}}},"bypass":false,"rate":44100,"processed":{"id":"{0.0.1}","name":"Scarlett 2i2"},"reach":"not_every"}"#
         );
         assert_eq!(
             reported(Event::Notice(Some(not_saved(Fault::System(
@@ -1532,9 +1723,9 @@ mod tests {
             r#"{"type":"calibration","id":1,"phase":{"at":"intro"},"progress":0.0}"#
         );
         let welcome = reported(Event::Welcome(Box::new(welcome())));
-        let start = r#"{"type":"welcome","protocol":3,"program":"0.1.0","process":4242,"lifetime":"windows","windows":1,"untouched":true,"microphone":"Deinklang Mikrofon","config_file":"/home/u/.config/deinklang/config.toml","config":{"#;
+        let start = r#"{"type":"welcome","protocol":4,"program":"0.1.0","process":4242,"lifetime":"windows","windows":1,"untouched":true,"delivery":{"as":"virtual","name":"Deinklang Mikrofon"},"config_file":"/home/u/.config/deinklang/config.toml","config":{"#;
         assert!(welcome.starts_with(start), "{welcome}");
-        let end = r#"},"status":{"audio":{"state":"running"},"bypass":false,"rate":48000},"notice":null}"#;
+        let end = r#"},"status":{"audio":{"state":"running"},"bypass":false,"rate":48000,"processed":null,"reach":"every"},"notice":null}"#;
         assert!(welcome.ends_with(end), "{welcome}");
     }
 
@@ -1596,7 +1787,7 @@ stages.highpass stages.leveller stages.limiter";
                 PROTOCOL,
                 found.iter().map(String::as_str).collect::<Vec<_>>()
             ),
-            (3, known),
+            (4, known),
             "the keys of the configuration have changed: raise PROTOCOL in \
              wire.rs and bring this list and the number next to it up to date"
         );
@@ -1806,7 +1997,7 @@ stages.highpass stages.leveller stages.limiter";
             b"{\"type\":\"config\",\"answered\":1,\"config\":{\"macros\":{\"air\":1e60}}}".to_vec(),
             welcome_with("\"warmth\":0.0", "\"warmth\":1e60"),
             welcome_with("\"rate\":48000", "\"rate\":0"),
-            b"{\"type\":\"status\",\"audio\":{\"state\":\"running\"},\"bypass\":false,\"rate\":0}"
+            b"{\"type\":\"status\",\"audio\":{\"state\":\"running\"},\"bypass\":false,\"rate\":0,\"processed\":null,\"reach\":\"every\"}"
                 .to_vec(),
         ];
         for line in unusable {
@@ -1822,10 +2013,16 @@ stages.highpass stages.leveller stages.limiter";
             calibration("1", "{\"at\":\"failed\",\"error\":\"bored\"}", "1"),
             calibration("1", "{\"at\":\"failed\"}", "1"),
             calibration("1", "\"silence\"", "0"),
-            b"{\"type\":\"status\",\"audio\":{\"state\":\"asleep\"},\"bypass\":false,\"rate\":48000}".to_vec(),
-            b"{\"type\":\"status\",\"audio\":{\"state\":\"failed\"},\"bypass\":false,\"rate\":48000}".to_vec(),
-            b"{\"type\":\"status\",\"audio\":{\"state\":\"running\"},\"rate\":48000}".to_vec(),
-            b"{\"type\":\"status\",\"audio\":{\"state\":\"running\"},\"bypass\":false}".to_vec(),
+            b"{\"type\":\"status\",\"audio\":{\"state\":\"asleep\"},\"bypass\":false,\"rate\":48000,\"reach\":\"every\"}".to_vec(),
+            b"{\"type\":\"status\",\"audio\":{\"state\":\"failed\"},\"bypass\":false,\"rate\":48000,\"reach\":\"every\"}".to_vec(),
+            b"{\"type\":\"status\",\"audio\":{\"state\":\"running\"},\"rate\":48000,\"reach\":\"every\"}".to_vec(),
+            b"{\"type\":\"status\",\"audio\":{\"state\":\"running\"},\"bypass\":false,\"reach\":\"every\"}".to_vec(),
+            b"{\"type\":\"status\",\"audio\":{\"state\":\"running\"},\"bypass\":false,\"rate\":48000}".to_vec(),
+            b"{\"type\":\"status\",\"audio\":{\"state\":\"running\"},\"bypass\":false,\"rate\":48000,\"reach\":\"most\"}".to_vec(),
+            b"{\"type\":\"status\",\"audio\":{\"state\":\"failed\",\"trouble\":{\"processor\":{\"kind\":\"wrong_rate\"}}},\"bypass\":false,\"rate\":48000,\"reach\":\"every\"}".to_vec(),
+            b"{\"type\":\"status\",\"audio\":{\"state\":\"failed\",\"trouble\":{\"driver\":{\"kind\":\"format\"}}},\"bypass\":false,\"rate\":48000,\"reach\":\"every\"}".to_vec(),
+            welcome_with("\"as\":\"virtual\"", "\"as\":\"cable\""),
+            welcome_with("\"name\":\"Deinklang Mikrofon\"", "\"nickname\":\"it\""),
             b"{\"type\":\"notice\",\"notice\":{\"kind\":\"unhappy\",\"file\":\"x\",\"fault\":{\"kind\":\"system\"}}}".to_vec(),
             b"{\"type\":\"inputs\",\"inputs\":[{\"id\":\"x\"}]}".to_vec(),
             b"{\"type\":\"inputs\",\"inputs\":{}}".to_vec(),
@@ -1833,7 +2030,7 @@ stages.highpass stages.leveller stages.limiter";
             b"{\"type\":\"closing\"}".to_vec(),
             b"[\"closing\",\"asked\"]".to_vec(),
             welcome_with("\"lifetime\":\"windows\"", "\"lifetime\":\"forever\""),
-            welcome_with("\"protocol\":3,", ""),
+            welcome_with("\"protocol\":4,", ""),
             welcome_with("\"windows\":1,", "\"windows\":-1,"),
         ];
         for line in malformed {
@@ -1843,9 +2040,9 @@ stages.highpass stages.leveller stages.limiter";
 
         // A reason of a kind that is not known here is shown by its
         // name, or by the words that came with it.
-        let status = |reason: &str| {
+        let status = |by: &str, reason: &str| {
             let line = format!(
-                "{{\"type\":\"status\",\"audio\":{{\"state\":\"failed\",\"reason\":{reason}}},\"bypass\":false,\"rate\":44100}}"
+                "{{\"type\":\"status\",\"audio\":{{\"state\":\"failed\",\"trouble\":{{\"{by}\":{reason}}}}},\"bypass\":false,\"rate\":44100,\"reach\":\"every\"}}"
             );
             decode_service(line.as_bytes())
         };
@@ -1854,17 +2051,32 @@ stages.highpass stages.leveller stages.limiter";
                 AudioError::Backend(words.into()),
             ))))
         };
-        assert_eq!(status("{\"kind\":\"on_fire\"}"), backend("on_fire"));
         assert_eq!(
-            status("{\"kind\":\"on_fire\",\"words\":\"it burns\"}"),
+            status("engine", "{\"kind\":\"on_fire\"}"),
+            backend("on_fire")
+        );
+        assert_eq!(
+            status("engine", "{\"kind\":\"on_fire\",\"words\":\"it burns\"}"),
             backend("it burns")
         );
         assert_eq!(
-            status("{\"kind\":\"thread_not_started\"}"),
+            status("engine", "{\"kind\":\"thread_not_started\"}"),
             Ok(FromService::Event(Event::Status(failed(
                 AudioError::ThreadNotStarted(String::new())
             ))))
         );
+        // Of a microphone that is processed in place, only the words are.
+        for (reason, words) in [
+            ("{\"kind\":\"on_fire\"}", ""),
+            ("{\"kind\":\"on_fire\",\"words\":\"it burns\"}", "it burns"),
+        ] {
+            assert_eq!(
+                status("processor", reason),
+                Ok(FromService::Event(Event::Status(failed(
+                    ProcessorTrouble::System(words.into())
+                ))))
+            );
+        }
         let notice = decode_service(
             b"{\"type\":\"notice\",\"notice\":{\"kind\":\"not_saved\",\"file\":\"/x\",\"fault\":{\"kind\":\"disk_full\"}}}",
         );
@@ -1974,10 +2186,16 @@ stages.highpass stages.leveller stages.limiter";
         // it and of characters that take six bytes each on the line.
         let words = "\u{1}".repeat(100_000);
         let mut long = welcome();
-        long.microphone = words.clone();
+        long.delivery = Delivery::Virtual {
+            name: words.clone(),
+        };
         long.service.config_file = Some(words.clone());
         long.service.program = words.clone();
         long.status = failed(AudioError::Backend(words.clone()));
+        long.status.processed = Some(InputDevice {
+            id: words.clone(),
+            name: words.clone(),
+        });
         long.notice = Some(Notice::NotSaved(ConfigError {
             path: PathBuf::from(&words),
             fault: Fault::System(words.clone()),
@@ -1990,10 +2208,16 @@ stages.highpass stages.leveller stages.limiter";
         assert_eq!(arrived.config, long.config);
         assert_eq!(arrived.service.process, 4242);
         assert_eq!(arrived.service.program, "\u{1}".repeat(MAX_PROGRAM));
-        assert!(words.starts_with(&arrived.microphone) && !arrived.microphone.is_empty());
+        let Delivery::Virtual { name } = &arrived.delivery else {
+            panic!("{:?}", arrived.delivery);
+        };
+        let processed = arrived.status.processed.as_ref().unwrap();
+        for text in [name, &processed.id, &processed.name] {
+            assert!(words.starts_with(text.as_str()) && !text.is_empty());
+        }
         let cut = matches!(
             &arrived.status.audio,
-            AudioState::Failed(AudioError::Backend(said))
+            AudioState::Failed(Trouble::Engine(AudioError::Backend(said)))
                 if words.starts_with(said.as_str()) && !said.is_empty()
         );
         assert!(cut, "{:?}", arrived.status);

@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::rc::Rc;
 use std::time::Duration;
 
-use crate::audio::Audio;
+use crate::audio::{Audio, Leaving};
 use crate::host;
 use crate::hub::{ClientId, Hub};
 use crate::proto::{AudioState, Event, Lifetime, Request, Role};
@@ -191,7 +191,9 @@ impl<A: Audio> Link for Local<A> {
         shared.hub.disconnect(self.client);
         shared.waiting.remove(&self.client);
         if self.drives {
-            shared.hub.close();
+            // Closing a window is no request for the original microphone:
+            // where the processing can go on without it, it does.
+            shared.hub.close(Leaving::SessionEnds);
         }
     }
 
@@ -205,6 +207,7 @@ impl<A: Audio> Link for Local<A> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::attach::Reach;
     use crate::audio::Scripted;
     use crate::config::Config;
     use crate::core::Core;
@@ -214,7 +217,7 @@ mod tests {
     fn local() -> (Local<Scripted>, Scripted) {
         let audio = Scripted::new(AudioState::Running);
         let core = Core::new(audio.clone(), Config::default(), None);
-        let hub = Hub::new(core, "Microphone".into(), None, Lifetime::Stays);
+        let hub = Hub::new(core, None, Lifetime::Stays);
         (Local::new(hub), audio)
     }
 
@@ -239,6 +242,8 @@ mod tests {
             audio: AudioState::Running,
             bypass: true,
             rate: 48_000,
+            processed: None,
+            reach: Reach::Every,
         };
         assert_eq!(events(&mut link), [Event::Status(status)]);
 
@@ -254,6 +259,16 @@ mod tests {
         link.retry();
         assert_eq!(link.line(), Line::Up);
         assert!(!link.follows_a_crash());
+    }
+
+    #[test]
+    fn closing_the_window_does_not_ask_for_the_original_microphone() {
+        let (mut first, audio) = local();
+        // One window of two going is no end of anything.
+        first.guest().close();
+        assert_eq!(audio.script().leavings, []);
+        first.close();
+        assert_eq!(audio.script().leavings, [Leaving::SessionEnds]);
     }
 
     #[test]

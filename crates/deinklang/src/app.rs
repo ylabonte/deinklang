@@ -9,11 +9,14 @@ use std::time::{Duration, Instant};
 use deinklang_dsp::util::SILENCE_DB;
 use deinklang_engine::identity::{ID, NAME};
 use deinklang_engine::{InputDevice, MeterSnapshot, SAMPLE_RATE};
+use deinklang_service::attach::Reach;
 use deinklang_service::client::Notify;
 use deinklang_service::link::{Line, Link, Outage};
-use deinklang_service::proto::{AudioState, Event, Everything, HandOver, Notice, Request, Welcome};
+use deinklang_service::proto::{
+    self, AudioState, Delivery, Event, Everything, HandOver, Notice, Request, Trouble, Welcome,
+};
 use deinklang_text::{Amount, Language, Message, Preference, Texts};
-use eframe::egui::{self, Align, Align2, Layout, Rect, Sense, Ui, UiBuilder, pos2, vec2};
+use eframe::egui::{self, Align, Align2, Color32, Layout, Rect, Sense, Ui, UiBuilder, pos2, vec2};
 use eframe::egui_wgpu::WgpuError;
 
 use crate::config::Config;
@@ -42,6 +45,9 @@ const MIN_TONE_HEIGHT: f32 = 130.0;
 
 /// Space between the line next to the name and the controls to its right.
 const TAGLINE_CLEARANCE: f32 = 24.0;
+
+/// How wide the name of the microphone in the top bar is.
+const INPUT_WIDTH: f32 = 310.0;
 
 /// How long after one frame the next one comes while there is sound: meters
 /// and spectrum move all the time then.
@@ -278,11 +284,37 @@ fn both(one: &MeterSnapshot, other: &MeterSnapshot) -> MeterSnapshot {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Status {
     Running,
+    /// All is well, and no other program is recording.
+    Ready,
     /// The microphone is being opened, or the service looked for.
     Connecting,
-    Failed(deinklang_engine::Error),
+    /// No microphone has been set up yet.
+    NotAttached,
+    Failed(Trouble),
     /// There is no line to the service that does the processing.
     Offline(Outage),
+}
+
+/// What the banner says.
+struct Problem {
+    words: String,
+    /// Of the banner: what is no fault is not said in red.
+    color: Color32,
+    help: Help,
+}
+
+/// What can be done about it, right there on the banner.
+#[derive(Clone, Copy)]
+enum Help {
+    /// Try to get the line to the service back, with a button that reads
+    /// like this.
+    Line(Message<'static>),
+    /// Open the microphone again.
+    Microphone,
+    /// Nothing but to have read it: a click puts it away.
+    PutAway,
+    /// Nothing. It goes when what it speaks of does.
+    Nothing,
 }
 
 /// What the window is waiting for while its service has not said yet
@@ -356,6 +388,10 @@ pub struct App {
     audio: AudioState,
     /// The rate the voice is processed at, in Hz.
     pub rate: u32,
+    /// The microphone that is processed in place, if one is, and whether
+    /// every program gets it that way.
+    processed: Option<InputDevice>,
+    reach: Reach,
     pub devices: Vec<InputDevice>,
     pub meters: MeterView,
     pub spectrum: Spectrum,
@@ -382,9 +418,9 @@ pub struct App {
     /// The languages the system says its user wants, the most wanted
     /// first. They decide while the language setting leaves it to them.
     wanted: Vec<String>,
-    /// What other programs call the virtual microphone, for telling the
-    /// user which one to pick.
-    pub microphone: String,
+    /// How other programs get the processed voice, for telling the user
+    /// what to pick in them.
+    pub delivery: Delivery,
     /// The audio side of an instance made for looking at the interface.
     #[cfg(test)]
     scripted: Option<deinklang_service::audio::Scripted>,
@@ -408,9 +444,9 @@ impl App {
         wanted: Vec<String>,
     ) -> Self {
         let texts = Texts::new(config.language.resolve(&wanted));
-        // What a service on this system calls it. The service says so
-        // itself as soon as there is one.
-        let microphone = names::in_the_language_of_the_system(&wanted).microphone;
+        // What a service on this system calls it, if it has a microphone of
+        // its own. The service says so itself as soon as there is one.
+        let name = names::in_the_language_of_the_system(&wanted).microphone;
         let opened = Instant::now();
         let mut app = Self {
             sent: config.clone(),
@@ -433,6 +469,8 @@ impl App {
             audio: AudioState::Connecting,
             // Until the service says otherwise.
             rate: SAMPLE_RATE,
+            processed: None,
+            reach: Reach::Every,
             devices: Vec::new(),
             meters: MeterView::default(),
             spectrum: Spectrum::new(),
@@ -444,7 +482,7 @@ impl App {
             left_behind: false,
             texts,
             wanted,
-            microphone,
+            delivery: Delivery::Virtual { name },
             #[cfg(test)]
             scripted: None,
             #[cfg(test)]
@@ -469,7 +507,10 @@ impl App {
         wanted: Vec<String>,
     ) -> Self {
         let mut named = None;
-        let audio = |names| {
+        let audio = |names: deinklang_engine::Names| {
+            if let Delivery::Virtual { name } = &mut scripted.script().delivery {
+                name.clone_from(&names.microphone);
+            }
             named = Some(names);
             scripted.clone()
         };
@@ -488,11 +529,32 @@ impl App {
     pub fn preview(config: Config, status: Status) -> Self {
         let state = match status {
             Status::Running => AudioState::Running,
+            Status::Ready => AudioState::Ready,
             Status::Connecting => AudioState::Connecting,
-            Status::Failed(error) => AudioState::Failed(error),
+            Status::NotAttached => AudioState::NotAttached,
+            Status::Failed(trouble) => AudioState::Failed(trouble),
             Status::Offline(outage) => return Self::offline(config, outage),
         };
         let scripted = deinklang_service::audio::Scripted::new(state);
+        Self::scripted(scripted, config, None, Vec::new())
+    }
+
+    /// Like [`Self::preview`], where the system processes `microphone`
+    /// itself.
+    #[cfg(test)]
+    pub fn preview_in_place(
+        config: Config,
+        state: AudioState,
+        microphone: Option<InputDevice>,
+        reach: Reach,
+    ) -> Self {
+        let scripted = deinklang_service::audio::Scripted::new(state);
+        {
+            let mut script = scripted.script();
+            script.delivery = Delivery::Direct;
+            script.processed = microphone;
+            script.reach = reach;
+        }
         Self::scripted(scripted, config, None, Vec::new())
     }
 
@@ -570,14 +632,27 @@ impl App {
             (Line::Down(outage), _) => Status::Offline(outage.clone()),
             (Line::Connecting, _) | (Line::Up, AudioState::Connecting) => Status::Connecting,
             (Line::Up, AudioState::Running) => Status::Running,
-            (Line::Up, AudioState::Failed(error)) => Status::Failed(error.clone()),
+            (Line::Up, AudioState::Ready) => Status::Ready,
+            (Line::Up, AudioState::NotAttached) => Status::NotAttached,
+            (Line::Up, AudioState::Failed(trouble)) => Status::Failed(trouble.clone()),
         }
     }
 
     /// Whether the window has no way to the sound of this system yet: not a
     /// fault, so it does not look like one.
     pub fn without_sound(&self) -> bool {
-        self.status() == Status::Failed(deinklang_engine::Error::Unsupported)
+        self.status() == Status::Failed(Trouble::Engine(deinklang_engine::Error::Unsupported))
+    }
+
+    /// Whether there is no microphone the window could do anything with:
+    /// none to measure, and none whose original could be heard.
+    pub fn without_microphone(&self) -> bool {
+        self.without_sound() || self.status() == Status::NotAttached
+    }
+
+    /// What the microphone that is processed in place is called.
+    pub fn name_of_processed(&self) -> String {
+        explain::processed(self.texts, self.processed.as_ref())
     }
 
     /// Delay the processing adds with the stages that are switched on, in
@@ -724,16 +799,23 @@ impl App {
         if self.offering.is_none() && self.unsent() {
             self.offering = Some(Offering::of(false));
         }
-        self.audio = welcome.status.audio;
-        self.rate = welcome.status.rate;
+        self.take_audio(welcome.status);
         self.notice = welcome.notice;
-        self.microphone = welcome.microphone;
+        self.delivery = welcome.delivery;
         // A measurement does not outlast the line it ran on, also if no
         // frame was drawn between that line and this one.
         self.wizard = None;
         // It reports the displays to nobody who has not asked for them.
         self.watching = false;
         self.link.send(Request::ListInputs);
+    }
+
+    /// Shows how the audio side is doing.
+    fn take_audio(&mut self, status: proto::Status) {
+        self.audio = status.audio;
+        self.rate = status.rate;
+        self.processed = status.processed;
+        self.reach = status.reach;
     }
 
     /// Whether anything is set here that no service was told.
@@ -904,7 +986,9 @@ impl App {
     /// Whether the displays show, or may show in a moment, something else
     /// than now.
     fn moving(&self) -> bool {
-        self.status() == Status::Running || !self.meters.at_rest() || !self.spectrum.at_rest()
+        matches!(self.status(), Status::Running | Status::Ready)
+            || !self.meters.at_rest()
+            || !self.spectrum.at_rest()
     }
 
     /// How long the window can wait until it looks after itself again, if
@@ -978,8 +1062,6 @@ impl App {
                     }
                 }
                 Event::Status(status) => {
-                    self.audio = status.audio;
-                    self.rate = status.rate;
                     // A status is also reported when something else than
                     // the original has changed.
                     if let Some(offering) = &mut self.offering {
@@ -987,6 +1069,7 @@ impl App {
                     } else {
                         self.take_bypass(status.bypass);
                     }
+                    self.take_audio(status);
                 }
                 Event::Notice(notice) => {
                     self.unsaved = notice.is_some();
@@ -1056,22 +1139,7 @@ impl App {
         place(ui, top, |ui| self.top_bar(ui));
 
         let texts = self.texts;
-        let problem = match (self.status(), &self.notice) {
-            (Status::Offline(outage), _) => Some(texts.say(Message::NoConnection {
-                reason: &explain::outage(texts, &outage),
-            })),
-            (Status::Failed(error), _) if !self.without_sound() => {
-                Some(texts.say(Message::NoSound {
-                    reason: &explain::audio(texts, &error),
-                }))
-            }
-            (_, Some(Notice::NotSaved(error))) => Some(texts.say(Message::NotSaved {
-                reason: &explain::configuration(texts, error),
-            })),
-            (_, None) if self.left_behind => Some(texts.say(Message::LeftBehind)),
-            (_, None) => self.without_sound().then(|| texts.say(Message::NoSoundYet)),
-        };
-        if let Some(problem) = problem {
+        if let Some(problem) = self.problem() {
             let (banner, below) = split_top(rest, 40.0);
             rest = below;
             place(ui, banner, |ui| self.banner(ui, &problem));
@@ -1112,6 +1180,52 @@ impl App {
         }
     }
 
+    /// What the banner has to say, if anything: what keeps the voice from
+    /// being processed first, then what became of the settings, and last
+    /// what is no fault.
+    fn problem(&self) -> Option<Problem> {
+        let texts = self.texts;
+        let (color, words, help) = match (self.status(), &self.notice) {
+            (Status::Offline(outage), _) => {
+                let reason = &explain::outage(texts, &outage);
+                let button = if explain::replaceable(&outage) {
+                    Message::RestartService
+                } else {
+                    Message::Reconnect
+                };
+                let words = texts.say(Message::NoConnection { reason });
+                (theme::BAD, words, Help::Line(button))
+            }
+            (Status::Failed(Trouble::Engine(error)), _) if !self.without_sound() => {
+                let reason = &explain::audio(texts, &error);
+                let words = texts.say(Message::NoSound { reason });
+                (theme::BAD, words, Help::Microphone)
+            }
+            (Status::Failed(Trouble::Processor(trouble)), _) => {
+                let words = explain::processor(texts, &trouble, self.processed.as_ref());
+                (theme::BAD, words, Help::Nothing)
+            }
+            (_, Some(Notice::NotSaved(error))) => {
+                let reason = &explain::configuration(texts, error);
+                let words = texts.say(Message::NotSaved { reason });
+                (theme::BAD, words, Help::PutAway)
+            }
+            (_, None) if self.left_behind => {
+                (theme::BAD, texts.say(Message::LeftBehind), Help::PutAway)
+            }
+            (Status::NotAttached, None) => {
+                let words = texts.say(Message::NotSetUp { name: NAME });
+                (theme::TEXT_DIM, words, Help::Nothing)
+            }
+            (Status::Failed(_), None) => {
+                let words = texts.say(Message::NoSoundYet);
+                (theme::TEXT_DIM, words, Help::Nothing)
+            }
+            (Status::Running | Status::Ready | Status::Connecting, None) => return None,
+        };
+        Some(Problem { words, color, help })
+    }
+
     fn top_bar(&mut self, ui: &mut Ui) {
         let rect = ui.max_rect();
         let texts = self.texts;
@@ -1138,9 +1252,8 @@ impl App {
                 ui.scope(|ui| {
                     self.withhold(ui);
                     self.language_selector(ui);
-                    // Without sound there is no microphone to choose or to
-                    // measure.
-                    if self.without_sound() {
+                    // There may be no microphone to choose or to measure.
+                    if self.without_microphone() {
                         ui.disable();
                     }
                     // The selector has no body, so it wants a little more
@@ -1158,7 +1271,10 @@ impl App {
                         self.wizard = Some(Wizard::new());
                     }
 
-                    self.input_selector(ui);
+                    match self.delivery {
+                        Delivery::Virtual { .. } => self.input_selector(ui),
+                        Delivery::Direct => self.processed_microphone(ui),
+                    }
                 });
                 self.status_display(ui);
             },
@@ -1229,7 +1345,7 @@ impl App {
         };
         let mut choice = self.config.input.clone();
         let combo = egui::ComboBox::from_id_salt("input")
-            .width(310.0)
+            .width(INPUT_WIDTH)
             .truncate()
             .selected_text(current)
             .show_ui(ui, |ui| {
@@ -1249,6 +1365,47 @@ impl App {
         self.select_input(choice);
     }
 
+    /// The microphone that is processed in place, where otherwise one is
+    /// chosen: which one that is, is a fact of the system and no setting.
+    fn processed_microphone(&self, ui: &mut Ui) {
+        let texts = self.texts;
+        let (color, name) = match (&self.processed, self.status()) {
+            (Some(device), _) => (theme::TEXT, device.name.clone()),
+            (None, Status::NotAttached) => (theme::TEXT_MUTED, texts.say(Message::InPlaceNone)),
+            // Not known, or not yet.
+            (None, _) => return,
+        };
+        let (rect, response) = ui.allocate_exact_size(vec2(INPUT_WIDTH, 30.0), Sense::hover());
+        ui.painter().rect_stroke(
+            rect,
+            8.0,
+            egui::Stroke::new(1.0, theme::BORDER),
+            egui::StrokeKind::Inside,
+        );
+        let left = rect.left() + 12.0;
+        let mut line =
+            egui::text::LayoutJob::simple_singleline(name.clone(), theme::medium(13.5), color);
+        line.wrap = egui::text::TextWrapping::truncate_at_width(rect.right() - 12.0 - left);
+        let galley = ui.painter().layout_job(line);
+        let place = pos2(left, rect.center().y - galley.size().y / 2.0);
+        ui.painter().galley(place, galley, color);
+        // A field that says what it is about, which a mere label could not.
+        let about = texts.say(Message::Microphone);
+        response.widget_info(|| {
+            let mut info = egui::WidgetInfo::labeled(egui::Role::TextInput, true, &about);
+            info.current_text_value = Some(name.clone());
+            info
+        });
+        ui.ctx()
+            .accesskit_node_builder(response.id, |node| node.set_read_only());
+        if self.processed.is_some() {
+            response.on_hover_text(texts.say(Message::InPlaceSetUpOn {
+                name: NAME,
+                microphone: &name,
+            }));
+        }
+    }
+
     fn status_display(&self, ui: &mut Ui) {
         let texts = self.texts;
         let (color, text) = match self.status() {
@@ -1258,7 +1415,9 @@ impl App {
                     delay: Amount::delay(self.latency_ms()),
                 },
             ),
+            Status::Ready => (theme::GOOD, Message::StatusReady),
             Status::Connecting => (theme::WARN, Message::StatusConnecting),
+            Status::NotAttached => (theme::TEXT_MUTED, Message::StatusNotSetUp),
             Status::Failed(_) if self.without_sound() => {
                 (theme::TEXT_MUTED, Message::StatusNoSoundYet)
             }
@@ -1269,28 +1428,58 @@ impl App {
                 .layout_no_wrap(texts.say(text), theme::medium(12.5), theme::TEXT_DIM);
         let (rect, response) =
             ui.allocate_exact_size(vec2(galley.size().x + 18.0, 30.0), Sense::hover());
-        ui.painter()
-            .circle_filled(pos2(rect.left() + 4.0, rect.center().y), 4.0, color);
+        let dot = pos2(rect.left() + 4.0, rect.center().y);
+        if self.status() == Status::Ready {
+            // Hollow: all is well, and nothing flows.
+            let edge = egui::Stroke::new(1.5, color);
+            ui.painter().circle_stroke(dot, 3.25, edge);
+        } else {
+            ui.painter().circle_filled(dot, 4.0, color);
+        }
         ui.painter().galley(
             pos2(rect.left() + 16.0, rect.center().y - galley.size().y / 2.0),
             galley,
             theme::TEXT_DIM,
         );
-        if matches!(self.status(), Status::Running) {
-            response.on_hover_text(texts.say(Message::StatusHint {
-                microphone: &self.microphone,
-            }));
+        if let Some(hint) = self.status_hint() {
+            response.on_hover_text(hint);
         }
     }
 
-    fn banner(&mut self, ui: &mut Ui, message: &str) {
-        let rect = ui.max_rect().shrink2(vec2(0.0, 3.0));
-        // What is no fault is not said in red, unless there is a fault too.
-        let color = if self.without_sound() && self.notice.is_none() {
-            theme::TEXT_DIM
-        } else {
-            theme::BAD
+    /// What there is to know while all is well: what to pick in the voice
+    /// chat, and what the number means.
+    fn status_hint(&self) -> Option<String> {
+        let texts = self.texts;
+        let active = match self.status() {
+            Status::Running => true,
+            Status::Ready => false,
+            _ => return None,
         };
+        if let Delivery::Virtual { name } = &self.delivery {
+            return active.then(|| texts.say(Message::StatusHint { microphone: name }));
+        }
+        let microphone = &self.name_of_processed();
+        let mut lines = Vec::new();
+        if !active {
+            lines.push(Message::InPlaceReady { microphone });
+        }
+        match self.reach {
+            Reach::NotEvery => lines.push(Message::InPlaceNotForAll { microphone }),
+            Reach::Every if active => lines.push(Message::InPlaceForAll { microphone }),
+            Reach::Every => {}
+        }
+        lines.push(Message::InPlaceKeep);
+        if active {
+            lines.push(Message::InPlaceDelay);
+        }
+        let lines: Vec<String> = lines.into_iter().map(|line| texts.say(line)).collect();
+        Some(lines.join("\n"))
+    }
+
+    fn banner(&mut self, ui: &mut Ui, problem: &Problem) {
+        let rect = ui.max_rect().shrink2(vec2(0.0, 3.0));
+        let Problem { words, color, help } = problem;
+        let color = *color;
         ui.painter().rect(
             rect,
             10.0,
@@ -1298,22 +1487,16 @@ impl App {
             egui::Stroke::new(1.0, theme::fade(color, 0.5)),
             egui::StrokeKind::Inside,
         );
-        // What can be done about it, if anything.
-        let status = self.status();
-        let remedy = match &status {
-            Status::Offline(outage) if explain::replaceable(outage) => {
-                Some(Message::RestartService)
-            }
-            Status::Failed(_) if self.without_sound() => None,
-            Status::Offline(_) | Status::Failed(_) => Some(Message::Reconnect),
-            Status::Running | Status::Connecting => None,
+        let remedy = match help {
+            Help::Line(message) => Some(*message),
+            Help::Microphone => Some(Message::Reconnect),
+            Help::PutAway | Help::Nothing => None,
         };
-        let retry = remedy.is_some();
         let button = Rect::from_min_max(
             pos2(rect.right() - 138.0, rect.top() + 4.0),
             pos2(rect.right() - 4.0, rect.bottom() - 4.0),
         );
-        let text_right = if retry {
+        let text_right = if remedy.is_some() {
             button.left() - 10.0
         } else {
             rect.right() - 14.0
@@ -1323,7 +1506,7 @@ impl App {
         // ellipsis, and the pointer resting on it shows all of it.
         let left = rect.left() + 14.0;
         let mut line = egui::text::LayoutJob::simple_singleline(
-            message.to_owned(),
+            words.clone(),
             theme::regular(12.5),
             theme::TEXT,
         );
@@ -1336,24 +1519,26 @@ impl App {
             theme::TEXT,
         );
         // Where the message stands; a click anywhere on the banner puts
-        // away one that has no button.
-        let (area, sense) = if retry {
-            let beside_the_button = pos2(text_right, rect.bottom());
-            (
-                Rect::from_min_max(rect.min, beside_the_button),
-                Sense::hover(),
-            )
-        } else {
-            (rect, Sense::click())
+        // away one that can be.
+        let (area, sense) = match help {
+            Help::Line(_) | Help::Microphone => {
+                let beside_the_button = pos2(text_right, rect.bottom());
+                (
+                    Rect::from_min_max(rect.min, beside_the_button),
+                    Sense::hover(),
+                )
+            }
+            Help::PutAway => (rect, Sense::click()),
+            Help::Nothing => (rect, Sense::hover()),
         };
         let mut response = ui.allocate_rect(area, sense);
         if shortened {
-            response = response.on_hover_text(message);
+            response = response.on_hover_text(words);
         }
         if let Some(remedy) = remedy {
             let text = self.texts.say(remedy);
             if widgets::button(ui, button, &text, ButtonKind::Secondary).clicked() {
-                if matches!(status, Status::Offline(_)) {
+                if matches!(help, Help::Line(_)) {
                     self.link.retry();
                 } else {
                     self.refresh_devices();
@@ -1637,13 +1822,17 @@ mod tests {
     fn welcome_of(config: &Config, file: Option<&str>, untouched: bool) -> Welcome {
         Welcome {
             config: Box::new(config.clone()),
-            status: deinklang_service::proto::Status {
+            status: proto::Status {
                 audio: AudioState::Running,
                 bypass: false,
                 rate: SAMPLE_RATE,
+                processed: None,
+                reach: Reach::Every,
             },
             notice: None,
-            microphone: "Microphone".into(),
+            delivery: Delivery::Virtual {
+                name: "Microphone".into(),
+            },
             service: ServiceInfo {
                 process: 4711,
                 program: "0.1.0".into(),
@@ -1708,10 +1897,12 @@ mod tests {
     }
 
     fn status(bypass: bool) -> Event {
-        Event::Status(deinklang_service::proto::Status {
+        Event::Status(proto::Status {
             audio: AudioState::Running,
             bypass,
             rate: SAMPLE_RATE,
+            processed: None,
+            reach: Reach::Every,
         })
     }
 
@@ -1806,10 +1997,12 @@ mod tests {
         let gone = Error::Backend("gone".into());
         for (error, listens) in [(gone, &[true][..]), (Error::Unsupported, &[])] {
             let (mut app, line) = window(&Config::default());
-            line.say(Event::Status(deinklang_service::proto::Status {
-                audio: AudioState::Failed(error.clone()),
+            line.say(Event::Status(proto::Status {
+                audio: AudioState::Failed(error.clone().into()),
                 bypass: false,
                 rate: SAMPLE_RATE,
+                processed: None,
+                reach: Reach::Every,
             }));
             line.0.borrow_mut().line = Line::Up;
             line.0
@@ -1817,7 +2010,7 @@ mod tests {
                 .events
                 .push_front(welcome(&Config::default(), None, true));
             app.tick(&egui::Context::default());
-            assert_eq!(app.status(), Status::Failed(error));
+            assert_eq!(app.status(), Status::Failed(error.into()));
             assert_eq!(line.watched(), listens);
         }
     }
@@ -1827,7 +2020,7 @@ mod tests {
     #[test]
     fn a_calibration_without_a_signal_ends_in_time_also_in_a_window_that_rests() {
         use deinklang_service::core::SIGNAL_PATIENCE_S;
-        let failed = Status::Failed(deinklang_engine::Error::Backend("gone".into()));
+        let failed = Status::Failed(deinklang_engine::Error::Backend("gone".into()).into());
         for (by_the_processor, seen) in [(false, true), (true, true), (true, false)] {
             let mut app = App::preview(Config::default(), failed.clone());
             app.pace = Pace::new(by_the_processor);
@@ -1859,7 +2052,7 @@ mod tests {
     #[test]
     fn the_spectrum_falls_to_its_end_also_after_the_meters() {
         let (mut app, _line) = window_on(&Config::default(), None);
-        app.audio = AudioState::Failed(deinklang_engine::Error::Backend("gone".into()));
+        app.audio = AudioState::Failed(deinklang_engine::Error::Backend("gone".into()).into());
         assert_ne!(app.due_in(true), FRAME_INTERVAL);
         app.spectrum
             .set_bands([-20.0; deinklang_service::analysis::POINTS]);
@@ -2396,7 +2589,7 @@ mod tests {
         let frame = egui::Context::default();
         let audio = Scripted::new(AudioState::Running);
         let core = Core::new(audio.clone(), warmer(0.3), None);
-        let hub = Hub::new(core, "Microphone".into(), None, Lifetime::Stays);
+        let hub = Hub::new(core, None, Lifetime::Stays);
         let mut other = Local::new(hub);
         // The welcome is on its way to this window ...
         let here = other.guest();
@@ -2643,10 +2836,10 @@ mod tests {
 
         // What becomes of the microphone is noticed all the same.
         let gone = deinklang_engine::Error::Backend("gone".into());
-        app.script().state = AudioState::Failed(gone.clone());
+        app.script().state = AudioState::Failed(gone.clone().into());
         time.set(3.0);
         unseen(&mut app, &ctx, minimised());
-        assert_eq!(app.status(), Status::Failed(gone));
+        assert_eq!(app.status(), Status::Failed(gone.into()));
 
         // Back on the screen, the displays are measured again.
         time.set(3.1);
@@ -3041,7 +3234,7 @@ mod tests {
 
         let audio = Scripted::new(AudioState::Running);
         let core = Core::new(audio, Config::default(), None);
-        let hub = Hub::new(core, "Microphone".into(), None, Lifetime::Stays);
+        let hub = Hub::new(core, None, Lifetime::Stays);
         let here = Local::new(hub);
         let mut other = here.guest();
         let mut app = App::new(Box::new(here), Config::default(), None, None, Vec::new());
