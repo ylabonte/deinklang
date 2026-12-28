@@ -125,8 +125,17 @@ does the same and then installs anew. If this computer has no sound, \
 
 /// Said by `install` in that case, before it goes on.
 pub const GOING_ON: &str = "\
-An installation or a removal of Deinklang did not finish. What it changed is \
-put back first.";
+An installation or a removal of Deinklang did not finish. The sound is \
+started, in case it was left stopped. If this installation can go ahead, it \
+then puts back what was changed and installs anew.";
+
+/// Said by `install` in that case when it does not go ahead, after the
+/// reason.
+pub const STILL_UNFINISHED: &str = "\
+Nothing was installed and nothing put back, so what did not finish is still \
+unfinished. `uninstall` puts back what was changed. `install` does the same \
+and then installs, once nothing is in its way. If this computer has no \
+sound, `start-audio` starts the audio services.";
 
 /// Said when there is nothing to do.
 pub const ALREADY_THERE: &str = "\
@@ -140,15 +149,22 @@ GUID or name of a microphone from `list`.";
 /// Said when the microphone the effect is on is not known to Windows.
 pub fn microphone_gone(name: &str) -> String {
     format!(
-        "{name}, which Deinklang is installed on, is not there any more. Name another one with \
+        "{name}, which Deinklang was installed on, is not there any more. Name another one with \
          --endpoint; `list` shows the ones there are."
     )
 }
 
-pub fn newer_installed(installed: &str, ours: &str) -> String {
+/// `whole` is whether it is installed; otherwise it was, or was about to
+/// be, when something was interrupted.
+pub fn newer_installed(installed: &str, ours: &str, whole: bool) -> String {
+    let newer = if whole {
+        "A newer Deinklang is installed"
+    } else {
+        "What did not finish was about a newer Deinklang"
+    };
     format!(
-        "A newer Deinklang is installed (version {installed}, this is {ours}). `install \
-         --downgrade` puts this one in its place."
+        "{newer} (version {installed}, this is {ours}). `install --downgrade` puts this one in \
+         its place."
     )
 }
 
@@ -160,9 +176,13 @@ If that has been so since Deinklang was installed, `uninstall` removes it.";
 /// Said when the settings of the installation that is replaced cannot be
 /// read.
 pub const SETTINGS_LOST: &str = "\
-The mode and the settings of the effect that was there cannot be read (they \
-are missing, damaged or of another version) and are not carried over: the new \
-one begins with its own.";
+The settings of the effect that was there cannot be read (they are missing, \
+damaged or of another version) and are not carried over: the voice chain has \
+its default settings again.";
+
+/// Said after that when not even the mode is known, and none is asked for.
+pub const MODE_LOST: &str = "\
+Its mode is not known either, so the new one starts with the voice chain.";
 
 pub const NO_WAY_BACK: &str = "\
 The effect that was there before cannot be put back: its library, or the \
@@ -177,11 +197,12 @@ Whether it runs could not be seen, but it is in place again exactly as it was.";
 pub const NONE_LEFT: &str = "\
 Deinklang is not installed any more, neither the new build nor the one before.";
 
-/// Said when a file of the installation before cannot be removed.
-pub fn older_file_stays(what: &str, error: &io::Error) -> String {
+/// Said when a file of a build that is not installed cannot be removed: the
+/// one before, or the new one after a way back.
+pub fn other_file_stays(what: &str, error: &io::Error) -> String {
     format!(
-        "The {what} of an older build stays for now: {error}. That is no harm; the next \
-         `install` of another build or `uninstall` removes it."
+        "The {what} of another build stays for now: {error}. That is no harm; a later `install` \
+         or `uninstall` removes it."
     )
 }
 
@@ -267,9 +288,7 @@ pub fn came_to(outcome: Outcome) -> &'static str {
             "The audio engine did not run the effect, although unsigned effects can load. It \
              was taken back."
         }
-        Outcome::WentBack => {
-            "The new effect did not run. The one before it is back in place, as it was."
-        }
+        Outcome::WentBack => "The new effect is not installed. The one before it is back in place.",
         Outcome::UndoIncomplete => {
             "Not everything could be put back. The effect stays registered. Run `uninstall` to \
              try again."
@@ -286,7 +305,8 @@ pub fn came_to(outcome: Outcome) -> &'static str {
         }
         Outcome::PlaceRefused => "The directory of the setup cannot be used. Nothing was changed.",
         Outcome::NewerInstalled => {
-            "A newer Deinklang is installed (`install --downgrade` replaces it). Nothing was changed."
+            "The Deinklang on this computer is of a newer version (`install --downgrade` puts \
+             this one in its place). Nothing was changed."
         }
         Outcome::PartMissing => NO_LIBRARY,
         Outcome::AlreadyWorking => ALREADY_WORKING,
@@ -299,6 +319,21 @@ pub fn came_to(outcome: Outcome) -> &'static str {
              %ProgramData%\\Deinklang\\setup.log says why."
         }
     }
+}
+
+/// The same with what else there is to know: `unfinished` is whether the
+/// backup tells of something that did not finish. An outcome that says so by
+/// itself, or that another setup is at work, is enough.
+pub fn in_the_first_terminal(
+    outcome: Outcome,
+    unfinished: bool,
+) -> impl Iterator<Item = &'static str> {
+    let told = matches!(
+        outcome,
+        Outcome::UndoIncomplete | Outcome::Stopped | Outcome::AlreadyWorking
+    );
+    let more = (unfinished && !told).then_some(UNFINISHED);
+    std::iter::once(came_to(outcome)).chain(more)
 }
 
 pub const ALREADY_WORKING: &str = "\
@@ -415,11 +450,19 @@ mod tests {
             assert!(KEEP_OPEN.contains(way_out), "{way_out}");
         }
         assert!(AUDIO_NOT_STARTED.contains("net start audiosrv"));
-        for without_sound in [AUDIO_NOT_STARTED, WITHOUT_SOUND, STOPPED, UNFINISHED] {
+        for without_sound in [
+            AUDIO_NOT_STARTED,
+            WITHOUT_SOUND,
+            STOPPED,
+            UNFINISHED,
+            STILL_UNFINISHED,
+        ] {
             assert!(without_sound.contains("start-audio"), "{without_sound}");
         }
         assert!(STOPPED.contains("`uninstall`"));
-        assert!(UNFINISHED.contains("`uninstall`"));
+        for unfinished in [UNFINISHED, STILL_UNFINISHED] {
+            assert!(unfinished.contains("`uninstall`") && unfinished.contains("`install`"));
+        }
         assert!(backup_stays(&io::Error::other("in use")).contains("removed: in use."));
         assert!(BACKUP_RECOVERED.contains("backup.toml.old"));
         assert!(NO_LIBRARY.contains("--library"));
@@ -454,6 +497,23 @@ mod tests {
         // Ended by force, or its window closed in the middle.
         for code in [1, 0xC000_013A] {
             assert_eq!(says(code), STOPPED);
+        }
+    }
+
+    #[test]
+    fn the_first_terminal_hears_of_what_is_unfinished_once() {
+        let told = |outcome, unfinished| -> Vec<_> {
+            in_the_first_terminal(outcome, unfinished).collect()
+        };
+        let newer = Outcome::NewerInstalled;
+        assert_eq!(told(newer, false), [came_to(newer)]);
+        assert_eq!(told(newer, true), [came_to(newer), UNFINISHED]);
+        for enough in [
+            Outcome::UndoIncomplete,
+            Outcome::Stopped,
+            Outcome::AlreadyWorking,
+        ] {
+            assert_eq!(told(enough, true), [came_to(enough)]);
         }
     }
 

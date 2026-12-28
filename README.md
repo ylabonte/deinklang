@@ -590,8 +590,11 @@ microphone; its mode, its settings and the switch for unsigned effects are
 kept, and the slot that worked is tried first. `--endpoint` moves it to
 another microphone. The older library and the older settings are only
 removed once the new effect was seen to run; if it does not run, the older
-one is attached again as it was. Settings that this build cannot read are
-not carried over, and `install` says so. If the very same build is
+one is attached again as it was. With `--no-verify` nothing is tested, so
+they go at once and there is no way back. Settings that this build cannot
+read are not carried over, and `install` says so: the effect then has its
+default settings, in the mode it was in, or in the voice chain if that is
+not known. If the very same build is
 installed and everything is in place, `install` tests it and changes
 nothing; if anything is not in order, it installs anew, which repairs it.
 `--replace` does that in any case. A newer version is only replaced with
@@ -604,6 +607,8 @@ If something goes wrong on the way:
   runs. Closing the window starts them before the program goes; logging
   off does not. `uninstall` puts back whatever was changed up to then;
   `install` does that too and then installs anew, on the same microphone.
+  If something keeps it from that, it starts the sound, says what is in
+  the way, and leaves the rest as it is.
   `start-audio` starts the sound (as does `net start audiosrv` at an
   administrator's command prompt), and a restart of the computer brings
   the sound back in any case. Until then `status` says that something did
@@ -644,12 +649,12 @@ If something goes wrong on the way:
   that name before the first installation: look at what is there, remove
   it, and run the setup again.
 
-The effect starts in **probe** mode: it turns the microphone down by 12 dB
-and does nothing else, which is easy to hear and to measure. `mode chain`
-switches to the voice chain, `mode chain --config config.toml` with the
-settings of a Deinklang configuration file (from the Linux program),
-`mode bypass` to doing nothing. The switch takes effect at once, in
-running calls too. The leveller is part of the settings of such a file
+The first time, the effect starts in **probe** mode: it turns the microphone
+down by 12 dB and does nothing else, which is easy to hear and to measure.
+`mode chain` switches to the voice chain, `mode chain --config config.toml`
+with the settings of a Deinklang configuration file (from the Linux
+program), `mode bypass` to doing nothing. The switch takes effect at once,
+in running calls too. The leveller is part of the settings of such a file
 (`levelling_db` under `[macros]`, or in a file saved in the expert view
 `enabled = true` under `[settings.leveller]`), and `status` shows the
 gain it adds.

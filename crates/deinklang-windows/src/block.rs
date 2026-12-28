@@ -428,6 +428,20 @@ impl Block {
         Ok(control.1)
     }
 
+    /// The mode in the file of a block, also of one whose settings cannot be
+    /// used: versions 1 and 2 have it in the same place. A new version of
+    /// the effect takes it over from there. None if the word stands for no
+    /// mode.
+    pub fn stored_mode(bytes: &[u8]) -> Option<Mode> {
+        let (stored, _) = bytes.as_chunks::<4>();
+        let word = |at: usize| stored.get(at).map(|bytes| u32::from_le_bytes(*bytes));
+        if word(AT_MAGIC)? != MAGIC || !(1..=2).contains(&word(AT_VERSION)?) {
+            return None;
+        }
+        let mode = word(AT_MODE)?;
+        Mode::ALL.into_iter().find(|known| known.word() == mode)
+    }
+
     /// Where the block is in this process's memory.
     #[cfg(windows)]
     pub(crate) fn address(&self) -> *const std::ffi::c_void {
@@ -637,6 +651,33 @@ mod tests {
             Block::stored_control(&bytes(&block)),
             Err(Mismatch::Version(1))
         );
+    }
+
+    #[test]
+    fn the_mode_is_known_for_some_blocks_whose_settings_are_not() {
+        for mode in Mode::ALL {
+            let block = Block::in_memory(&control(mode));
+            let stored = |block: &Block| -> Option<Mode> {
+                let bytes: Vec<u8> = block
+                    .words
+                    .iter()
+                    .flat_map(|word| word.load(Ordering::Relaxed).to_le_bytes())
+                    .collect();
+                assert_eq!(Block::stored_mode(&bytes[..AT_MODE * 4]), None);
+                Block::stored_mode(&bytes)
+            };
+            assert_eq!(stored(&block), Some(mode));
+            block.words[AT_VERSION].store(1, Ordering::Relaxed);
+            assert_eq!(stored(&block), Some(mode));
+            block.words[AT_MODE].store(9, Ordering::Relaxed);
+            assert_eq!(stored(&block), None, "no mode this program knows");
+            block.words[AT_MODE].store(mode.word(), Ordering::Relaxed);
+            for (at, other) in [(AT_VERSION, 3), (AT_VERSION, 0), (AT_MAGIC, 0)] {
+                block.words[AT_VERSION].store(2, Ordering::Relaxed);
+                block.words[at].store(other, Ordering::Relaxed);
+                assert_eq!(stored(&block), None);
+            }
+        }
     }
 
     #[test]

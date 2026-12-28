@@ -373,6 +373,11 @@ impl System for Machine<'_> {
         Block::stored_control(&bytes).ok()
     }
 
+    fn read_mode(&self, file: &str) -> Option<Mode> {
+        let bytes = std::fs::read(self.paths.block(file)).ok()?;
+        Block::stored_mode(&bytes)
+    }
+
     fn prepare_block(&mut self, control: &Control) -> io::Result<()> {
         let path = self.paths.block(BLOCK_FILE);
         let prepared = (|| {
@@ -725,7 +730,11 @@ fn elevate(out: &mut dyn Write) -> Outcome {
         Ok(code) => {
             // Only passed on as a code, which does not say what is reached.
             let outcome = exit_code::outcome(code, Reach::NotEvery);
-            print(out, [text::came_to(outcome).to_owned()]);
+            let unfinished = Paths::new().is_ok_and(|paths| {
+                Installation::of(&Journal::load(&paths.backup)) == Installation::Unfinished
+            });
+            let lines = text::in_the_first_terminal(outcome, unfinished);
+            print(out, lines.map(str::to_owned));
             outcome
         }
         Err(error) if error.raw_os_error() == Some(ERROR_CANCELLED.0 as i32) => refuse(

@@ -301,7 +301,8 @@ trial, switch it on again.
   sound.
 * **`An installation or a removal of Deinklang did not finish`.** If no other
   window of the setup is open, run `uninstall`; it puts back what was
-  changed. `install` does the same and then installs anew. If there is no sound, run `start-audio`.
+  changed. `install` does the same and then installs anew. If there is no
+  sound, run `start-audio`.
 * **`Another setup of Deinklang is at work`.** Another window of the setup
   is still open and working. Wait for it.
 * **The microphone `cannot be recorded from`.** Windows does not let desktop

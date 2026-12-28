@@ -1798,6 +1798,17 @@ pub(crate) mod tests {
         journal.finish(&mut registry, "sfx").unwrap();
         assert_eq!(loaded().previous, None);
         assert_eq!(loaded().slot.as_deref(), Some("sfx"));
+
+        // A replacement that cannot be noted does not begin, and the copy,
+        // which was written already, does not say that it did.
+        let [file, copy, _] = files(&scratch.file());
+        std::fs::remove_file(&file).unwrap();
+        std::fs::create_dir(&file).unwrap();
+        assert!(journal.supersede(Some("chain")).is_err());
+        let whole = Journal::read(&copy).unwrap().unwrap().backup;
+        assert_eq!(whole, journal.backup);
+        assert_eq!(whole.slot.as_deref(), Some("sfx"));
+        assert_eq!(whole.previous, None);
     }
 
     #[test]
