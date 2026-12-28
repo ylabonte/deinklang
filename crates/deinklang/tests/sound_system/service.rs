@@ -119,10 +119,26 @@ fn the_calibration_gets_frames_of_the_microphone_and_not_of_the_result() {
         let mut audio = running(session, &turned_by(-12.0));
         audio.listen(true);
         let mut frames = Vec::new();
+        let mut output = Vec::new();
         eventually("a second of the hum in frames", || {
             audio.read_frames(&mut frames);
+            audio.read_output(&mut output);
             (frames.len() >= 50).then_some(())
         });
+        // Every sample was measured once at the most: the frames hold no
+        // more than was delivered. That is as much as came out of the
+        // chain, once the block is through that was on its way.
+        let so_far = output.len();
+        eventually("the next block of the result", || {
+            audio.read_output(&mut output);
+            (output.len() > so_far).then_some(())
+        });
+        let delivered = output.len();
+        assert!(
+            frames.len() * 960 <= delivered,
+            "{} frames of {delivered} samples",
+            frames.len()
+        );
         // The hum has its peak at -20 dBFS, so its power is at -23.
         let last = frames.last().unwrap();
         assert!((last.peak - 0.1).abs() < 0.002, "{last:?}");

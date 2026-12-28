@@ -556,7 +556,8 @@ impl App {
     ///   by itself and at once ([`Link::follows_a_crash`]); or it said
     ///   that it could not write the file, and never that it could; or
     ///   it kept no file; or it was to be offered everything for one of
-    ///   these reasons and went before it took the offer.
+    ///   these reasons, and its line never took the offer. An offer that
+    ///   the line took is not meant, answered or not.
     ///
     /// **What nobody was told yet**, set in what the service has, in
     /// every other case on the same file. That is what was set here in
@@ -588,8 +589,9 @@ impl App {
         self.welcomed = true;
         let service = &welcome.service;
         let same_file = service.keeps(self.origin.as_deref());
-        // Whether the service before can have been told something that
-        // is not in its file.
+        // Whether there can be something that is not in the file: told
+        // to the service before, or in an offer that its line did not
+        // take. One that the line took does not count.
         let ahead = self.link.follows_a_crash()
             || self.unsaved
             || self.origin.is_none()
