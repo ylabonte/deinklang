@@ -500,8 +500,9 @@ kept in `%APPDATA%\deinklang\config\config.toml`.
   that, and on the processor if there is no graphics card. The environment
   variable `WGPU_BACKEND` (`dx12`, `gl`, `vulkan`) picks one. Without a
   graphics card the log has a warning about that at every start.
-* It opens inside what the taskbar leaves of the screen. All controls of
-  the simple view fit on a screen of 1920x1080 at 150 %.
+* It opens inside what the taskbar leaves of the screen, and stays inside
+  when the scale of the screen changes. All controls of the simple view fit
+  on a screen of 1920x1080 at 150 %.
 * `service`, `status` and `quit` say that there is no service on Windows
   yet.
 

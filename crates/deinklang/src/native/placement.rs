@@ -1,5 +1,8 @@
 //! Where on the screen the window opens on Windows. The toolkit keeps it
-//! no larger than the screen, but part of the screen is the taskbar's.
+//! no larger than the screen, but part of the screen is the taskbar's. And
+//! when it is to be put there again.
+
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// The edges of a window or of a part of the screen, in pixels. Those of a
 /// screen to the left of the main one are negative.
@@ -32,6 +35,47 @@ fn along(window: (i32, i32), room: (i32, i32)) -> (i32, i32) {
     (start, start + length)
 }
 
+/// What Windows tells a window of the screen it is on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum News {
+    /// The scale has changed, and the window has grown or shrunk with it.
+    Scale,
+    /// The taskbar leaves more or less of the screen than before.
+    Room,
+}
+
+/// When a window that is open is to be fitted into the screen again: after
+/// a change of the scale. The taskbar grows with it as well, and that can
+/// come later, so the change of the room that follows counts too. No other
+/// does: a window that the user has pushed over the edge is to stay there
+/// when the taskbar changes.
+pub struct Refit {
+    /// Whether the scale has changed and the room not yet.
+    scaled: AtomicBool,
+}
+
+impl Refit {
+    pub const fn new() -> Self {
+        Self {
+            scaled: AtomicBool::new(false),
+        }
+    }
+
+    /// Whether to fit the window after `news`. `placed_by_others` says that
+    /// it is maximised, or being moved by the user, or the like: then it is
+    /// left alone.
+    pub fn is_due(&self, news: News, placed_by_others: bool) -> bool {
+        let scaled = match news {
+            News::Scale => {
+                self.scaled.store(!placed_by_others, Ordering::Relaxed);
+                true
+            }
+            News::Room => self.scaled.swap(false, Ordering::Relaxed),
+        };
+        scaled && !placed_by_others
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -58,6 +102,26 @@ mod tests {
         // It would fit further up and to the left.
         let low = edges(1000, 300, 2000, 1100);
         assert_eq!(within(low, room), edges(920, 208, 1920, 1008));
+    }
+
+    #[test]
+    fn a_window_is_fitted_after_a_change_of_the_scale_and_the_taskbars_answer_to_it() {
+        let refit = Refit::new();
+        // The taskbar was moved: the window stays.
+        assert!(!refit.is_due(News::Room, false));
+        assert!(refit.is_due(News::Scale, false));
+        assert!(refit.is_due(News::Room, false));
+        assert!(!refit.is_due(News::Room, false));
+    }
+
+    #[test]
+    fn a_window_that_is_maximised_or_being_moved_is_left_alone() {
+        let refit = Refit::new();
+        // Dragged to a screen of another scale: no taskbar grows by that.
+        assert!(!refit.is_due(News::Scale, true));
+        assert!(!refit.is_due(News::Room, false));
+        assert!(refit.is_due(News::Scale, false));
+        assert!(!refit.is_due(News::Room, true));
     }
 
     #[test]

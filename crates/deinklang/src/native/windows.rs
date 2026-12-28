@@ -15,9 +15,7 @@ use eframe::wgpu::Backends;
 use eframe::wgpu::rwh::{HasWindowHandle, RawWindowHandle};
 use windows::Wdk::System::SystemServices::RtlGetVersion;
 use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, RECT, WPARAM};
-use windows::Win32::Graphics::Dxgi::{
-    CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, IDXGIFactory1,
-};
+use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory1};
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
 };
@@ -31,15 +29,16 @@ use windows::Win32::System::SystemInformation::OSVERSIONINFOW;
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallWindowProcW, DefWindowProcW, GCLP_HICON, GCLP_HICONSM, GWLP_WNDPROC, GetWindowLongPtrW,
-    GetWindowRect, ICON_BIG, ICON_SMALL, IMAGE_ICON, LR_DEFAULTCOLOR, LoadImageW, MB_ICONERROR,
-    MB_OK, MB_SETFOREGROUND, MB_TOPMOST, MessageBoxW, PostThreadMessageW, SM_CXICON, SM_CXSMICON,
-    SWP_NOACTIVATE, SWP_NOZORDER, SendMessageW, SetClassLongPtrW, SetWindowLongPtrW, SetWindowPos,
-    WM_NULL, WM_SETICON, WM_SETTINGCHANGE, WNDPROC,
+    CallWindowProcW, DefWindowProcW, GCLP_HICON, GCLP_HICONSM, GUI_INMOVESIZE, GUITHREADINFO,
+    GWLP_WNDPROC, GetGUIThreadInfo, GetWindowLongPtrW, GetWindowRect, ICON_BIG, ICON_SMALL,
+    IMAGE_ICON, IsIconic, IsZoomed, LR_DEFAULTCOLOR, LoadImageW, MB_ICONERROR, MB_OK,
+    MB_SETFOREGROUND, MB_SYSTEMMODAL, MB_TOPMOST, MessageBoxW, PostThreadMessageW, SM_CXICON,
+    SM_CXSMICON, SPI_SETWORKAREA, SWP_NOACTIVATE, SWP_NOZORDER, SendMessageW, SetClassLongPtrW,
+    SetWindowLongPtrW, SetWindowPos, WM_DPICHANGED, WM_NULL, WM_SETICON, WM_SETTINGCHANGE, WNDPROC,
 };
 use windows::core::{HSTRING, PCWSTR};
 
-use super::placement::{Edges, within};
+use super::placement::{Edges, News, Refit, within};
 use super::{Dialog, graphics, paths};
 
 /// The number of the icon among the resources of the program file, as the
@@ -94,9 +93,12 @@ fn message_box(text: &str) {
 /// Shows `text` until the user has put it away.
 fn put_up(text: &str) {
     let (text, title) = (HSTRING::from(text), HSTRING::from(NAME));
-    // Windows may refuse to bring a program to the front that the user was
-    // not using, and a minimised one is none. On top it is seen.
-    let style = MB_OK | MB_ICONERROR | MB_SETFOREGROUND | MB_TOPMOST;
+    // Windows may refuse to bring a program to the front that the user is
+    // not using, a minimised one for instance. MB_TOPMOST does not help
+    // then: the dialog opens behind the window in use. With MB_SYSTEMMODAL
+    // it was seen to come on top of that (Windows 11, build 26300). In
+    // spite of its name it keeps nobody from using other programs.
+    let style = MB_OK | MB_ICONERROR | MB_SETFOREGROUND | MB_TOPMOST | MB_SYSTEMMODAL;
     // SAFETY: Both texts end in a zero and outlive the call.
     unsafe { MessageBoxW(None, &text, &title, style) };
 }
@@ -128,11 +130,8 @@ fn has_graphics_hardware() -> bool {
         // The numbers end where there is no further adapter.
         (0..)
             .map_while(|number| factory.EnumAdapters1(number).ok())
-            .any(|adapter| {
-                adapter
-                    .GetDesc1()
-                    .is_ok_and(|about| about.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 == 0)
-            })
+            .filter_map(|adapter| adapter.GetDesc1().ok())
+            .any(|about| !graphics::is_software(about.VendorId, about.DeviceId, about.Flags))
     }
 }
 
@@ -146,7 +145,7 @@ pub fn opened(context: &eframe::CreationContext<'_>) {
     };
     let window = HWND(handle.hwnd.get() as *mut c_void);
     put_icons(window);
-    keep_its_colours(window);
+    mind_the_settings(window);
     fit(window);
     wake_after_a_crash();
 }
@@ -179,15 +178,23 @@ fn put_icons(window: HWND) {
     }
 }
 
-/// What handled the window's messages before [`minding_colours`] did.
+/// What handled the window's messages before [`minding_settings`] did.
 static BEFORE: AtomicIsize = AtomicIsize::new(0);
 
-/// Keeps the title bar as dark as the window. The toolkit makes it dark
+/// Whether the window is to be fitted into the screen once more.
+static REFIT: Refit = Refit::new();
+
+/// Keeps the window as it is to be when a setting of Windows changes.
+///
+/// The title bar stays as dark as the window. The toolkit makes it dark
 /// with the first frame, but reads the system's colours again whenever any
-/// setting of Windows changes, the scale of the screen for one, and eframe
-/// has no option that keeps it from that.
-fn keep_its_colours(window: HWND) {
-    let ours = minding_colours as *const c_void as isize;
+/// setting changes, the scale of the screen for one, and eframe has no
+/// option that keeps it from that.
+///
+/// And all of the window stays on the screen when the scale changes: the
+/// toolkit makes it larger with the scale, however large the screen is.
+fn mind_the_settings(window: HWND) {
+    let ours = minding_settings as *const c_void as isize;
     // SAFETY: The window is this thread's own, and the function is one for
     // messages. Nothing is handled between the two calls: messages arrive
     // on this thread.
@@ -198,8 +205,9 @@ fn keep_its_colours(window: HWND) {
 }
 
 /// Handles the window's messages: the news of a changed setting the way
-/// Windows does for any window, and all others as before.
-unsafe extern "system" fn minding_colours(
+/// Windows does for any window, and all others as before. After a change
+/// of the scale the window is fitted again.
+unsafe extern "system" fn minding_settings(
     window: HWND,
     message: u32,
     w: WPARAM,
@@ -207,12 +215,40 @@ unsafe extern "system" fn minding_colours(
 ) -> LRESULT {
     // SAFETY: The arguments are passed on as they came, to what the window
     // had for this before.
-    unsafe {
+    let answer = unsafe {
         if message == WM_SETTINGCHANGE {
-            return DefWindowProcW(window, message, w, l);
+            DefWindowProcW(window, message, w, l)
+        } else {
+            let before = std::mem::transmute::<isize, WNDPROC>(BEFORE.load(Ordering::Relaxed));
+            CallWindowProcW(before, window, message, w, l)
         }
-        let before = std::mem::transmute::<isize, WNDPROC>(BEFORE.load(Ordering::Relaxed));
-        CallWindowProcW(before, window, message, w, l)
+    };
+    let news = match message {
+        WM_DPICHANGED => News::Scale,
+        WM_SETTINGCHANGE if w.0 == SPI_SETWORKAREA.0 as usize => News::Room,
+        _ => return answer,
+    };
+    if REFIT.is_due(news, is_placed_by_others(window)) {
+        fit(window);
+    }
+    answer
+}
+
+/// Whether it is not for this program to say where the window is: it is
+/// maximised or minimised, or the user is moving it, perhaps to another
+/// screen.
+fn is_placed_by_others(window: HWND) -> bool {
+    let mut about = GUITHREADINFO {
+        cbSize: size_of::<GUITHREADINFO>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: The window is there, and the last call fills a structure of
+    // ours that says how long it is.
+    unsafe {
+        IsZoomed(window).as_bool()
+            || IsIconic(window).as_bool()
+            || GetGUIThreadInfo(GetCurrentThreadId(), &mut about).is_ok()
+                && about.flags.contains(GUI_INMOVESIZE)
     }
 }
 
@@ -316,8 +352,8 @@ mod tests {
         GetThreadDpiAwarenessContext,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DestroyWindow, GetClassLongPtrW, SPI_GETWORKAREA, SystemParametersInfoW,
-        WINDOW_EX_STYLE, WM_GETTEXTLENGTH, WS_OVERLAPPEDWINDOW,
+        CreateWindowExW, DestroyWindow, GWL_STYLE, GetClassLongPtrW, SPI_GETWORKAREA,
+        SystemParametersInfoW, WINDOW_EX_STYLE, WM_GETTEXTLENGTH, WS_MAXIMIZE, WS_OVERLAPPEDWINDOW,
     };
     use windows::core::w;
 
@@ -357,7 +393,7 @@ mod tests {
     fn a_window_and_its_class_get_the_icon_and_the_window_goes_on_as_before() {
         let window = hidden_window(200, 100);
         put_icons(window);
-        keep_its_colours(window);
+        mind_the_settings(window);
         // SAFETY: The window is this thread's own and there until the end.
         unsafe {
             for of_the_class in [GCLP_HICON, GCLP_HICONSM] {
@@ -371,19 +407,60 @@ mod tests {
         }
     }
 
+    /// Where the window is.
+    fn place(window: HWND) -> Edges {
+        let mut frame = RECT::default();
+        // SAFETY: The call fills a structure of ours.
+        unsafe { GetWindowRect(window, &mut frame) }.unwrap();
+        edges(&frame)
+    }
+
+    /// What the taskbar leaves of the main screen.
+    fn room() -> Edges {
+        let mut room = RECT::default();
+        let place = Some((&raw mut room).cast());
+        // SAFETY: The call fills a structure of ours.
+        unsafe { SystemParametersInfoW(SPI_GETWORKAREA, 0, place, Default::default()) }.unwrap();
+        edges(&room)
+    }
+
     #[test]
     fn a_window_that_is_too_large_is_fitted_into_what_the_taskbar_leaves() {
         let window = hidden_window(20_000, 20_000);
         fit(window);
-        let (mut frame, mut room) = (RECT::default(), RECT::default());
-        // SAFETY: Both calls fill a structure of ours.
+        assert_eq!(place(window), room());
+        // SAFETY: The window is this thread's own.
+        unsafe { DestroyWindow(window) }.unwrap();
+    }
+
+    #[test]
+    fn a_window_that_has_grown_with_the_scale_is_fitted_again_unless_it_is_maximised() {
+        let window = hidden_window(20_000, 20_000);
+        mind_the_settings(window);
+        let large = place(window);
+        assert_ne!(large, room());
+        let suggested = RECT {
+            left: large.left,
+            top: large.top,
+            right: large.right,
+            bottom: large.bottom,
+        };
+        // Twice 96 dots an inch, in both directions.
+        let scale = WPARAM(192 | 192 << 16);
+        // SAFETY: The window is this thread's own and there until the end,
+        // and the message comes with the area it is to come with.
         unsafe {
-            GetWindowRect(window, &mut frame).unwrap();
-            let room = Some((&raw mut room).cast());
-            SystemParametersInfoW(SPI_GETWORKAREA, 0, room, Default::default()).unwrap();
-            DestroyWindow(window).unwrap();
+            let area = LPARAM((&raw const suggested) as isize);
+            let style = GetWindowLongPtrW(window, GWL_STYLE);
+            SetWindowLongPtrW(window, GWL_STYLE, style | WS_MAXIMIZE.0 as isize);
+            SendMessageW(window, WM_DPICHANGED, Some(scale), Some(area));
+            assert_eq!(place(window), large);
+            SetWindowLongPtrW(window, GWL_STYLE, style);
+            SendMessageW(window, WM_DPICHANGED, Some(scale), Some(area));
         }
-        assert_eq!(edges(&frame), edges(&room));
+        assert_eq!(place(window), room());
+        // SAFETY: As above.
+        unsafe { DestroyWindow(window) }.unwrap();
     }
 
     #[test]

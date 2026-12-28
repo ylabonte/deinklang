@@ -23,6 +23,20 @@ pub fn backends(hardware: bool) -> Backends {
     }
 }
 
+/// What Windows' own adapter that draws on the processor is known by: the
+/// numbers of its vendor, Microsoft, and of the device.
+const BASIC_RENDER_DRIVER: (u32, u32) = (0x1414, 0x8c);
+
+/// `DXGI_ADAPTER_FLAG_SOFTWARE`, which the binding has on Windows only.
+const SOFTWARE: u32 = 2;
+
+/// Whether an adapter that DXGI describes like this is the processor. Where
+/// that also has to feed the screen Windows lists it twice, and only one of
+/// the two says that it is software.
+pub fn is_software(vendor: u32, device: u32, flags: u32) -> bool {
+    flags & SOFTWARE != 0 || (vendor, device) == BASIC_RENDER_DRIVER
+}
+
 /// How far back an adapter stands: any hardware goes before drawing on the
 /// processor, then Direct3D before anything else.
 fn rank(adapter: &AdapterInfo) -> (bool, bool) {
@@ -92,6 +106,19 @@ pub mod tests {
     fn opengl_is_asked_for_only_where_there_is_hardware() {
         assert_eq!(backends(true), Backends::DX12 | Backends::GL);
         assert_eq!(backends(false), Backends::DX12);
+    }
+
+    #[test]
+    fn the_processor_is_no_hardware_whether_or_not_windows_says_so() {
+        // The two that Windows lists on a machine without a graphics card.
+        assert!(is_software(0x1414, 0x8c, 0));
+        assert!(is_software(0x1414, 0x8c, SOFTWARE));
+        // Somebody else's, which only the flag tells.
+        assert!(is_software(0x10de, 0x2684, SOFTWARE | 1));
+        assert!(!is_software(0x10de, 0x2684, 0));
+        assert!(!is_software(0x10de, 0x8c, 1));
+        // Microsoft has others, that of a remote desktop for one.
+        assert!(!is_software(0x1414, 0x8d, 0));
     }
 
     #[test]
