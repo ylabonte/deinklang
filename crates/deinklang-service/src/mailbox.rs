@@ -300,6 +300,7 @@ mod tests {
             program: "0.1.0".into(),
             process: 1,
             lifetime: Lifetime::Stays,
+            config_file: None,
         });
         mailbox.put(FromService::Event(status(false)));
         mailbox.put(FromService::Closing(Closing::Unused));

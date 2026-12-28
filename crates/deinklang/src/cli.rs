@@ -1153,6 +1153,7 @@ mod tests {
                     program: "9.9.9".into(),
                     process: 4711,
                     lifetime: Lifetime::Stays,
+                    config_file: None,
                 });
                 client
                     .writer

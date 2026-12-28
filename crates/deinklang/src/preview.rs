@@ -152,12 +152,42 @@ fn parameter(harness: &Harness<'_, App>, group: Message<'_>, name: Message<'_>) 
 fn sized_harness(app: App, render: bool, size: [f32; 2]) -> Harness<'static, App> {
     let builder = builder(size);
     let builder = if render { builder.wgpu() } else { builder };
-    // Through the entry point the real window uses.
+    builder.build_ui_state(|ui, app: &mut App| frame(app, ui), app)
+}
+
+/// A frame of a window that can be seen, through the entry points and in
+/// the order the real window uses. Its time is that of the test's frames.
+fn frame(app: &mut App, ui: &mut egui::Ui) {
+    let now = ui.input(|i| i.time);
+    app.clock = Box::new(move || now);
     let mut frame = eframe::Frame::_new_kittest();
-    builder.build_ui_state(
-        move |ui, app: &mut App| eframe::App::ui(app, ui, &mut frame),
-        app,
-    )
+    eframe::App::logic(app, ui.ctx(), &mut frame);
+    eframe::App::ui(app, ui, &mut frame);
+}
+
+/// What eframe does instead of a frame while the window that `info` tells
+/// of cannot be seen: it runs the logic outside of any egui pass. What
+/// that asked of the window system.
+pub fn unseen(
+    app: &mut App,
+    ctx: &egui::Context,
+    info: egui::ViewportInfo,
+) -> Vec<egui::ViewportCommand> {
+    let mut input = egui::RawInput::default();
+    input.viewports.insert(egui::ViewportId::ROOT, info);
+    let mut frame = eframe::Frame::_new_kittest();
+    let mut done = ctx.run_logic(&input, |ctx| eframe::App::logic(app, ctx, &mut frame));
+    let commands = done.viewport_commands.remove(&egui::ViewportId::ROOT);
+    commands.unwrap_or_default()
+}
+
+/// A window of which nothing can be seen because others cover it.
+pub fn covered() -> egui::ViewportInfo {
+    egui::ViewportInfo {
+        minimized: Some(false),
+        occluded: Some(true),
+        ..Default::default()
+    }
 }
 
 /// What every harness here starts from. A character the typeface lacks
@@ -281,6 +311,7 @@ fn views(language: Language) -> Vec<(&'static str, App)> {
         program: program.into(),
         process: 4711,
         lifetime: Lifetime::Stays,
+        config_file: None,
     };
     let older = version(0, "0.0.9");
     let newer = version(PROTOCOL + 1, "10.12.3");
@@ -1588,6 +1619,34 @@ fn a_message_about_saving_can_be_put_away_and_comes_back() {
 }
 
 #[test]
+fn a_click_on_the_banner_puts_away_the_message_on_display_and_not_the_one_behind_it() {
+    let mut app = App::preview(Config::default(), Status::Running);
+    app.notice = Some(Notice::NotSaved(deinklang_service::config::Error {
+        path: "/somewhere/config.toml".into(),
+        fault: deinklang_service::config::Fault::System("read-only".into()),
+    }));
+    app.left_behind = true;
+    let mut harness = harness(app, false);
+    settle(&mut harness);
+    let not_saved = said(&harness, Message::NotSaved { reason: "" });
+    let left_behind = said(&harness, Message::LeftBehind);
+    let click = |harness: &mut Harness<'_, App>, message: &str| {
+        let banner = find_painted(harness, message).unwrap();
+        harness.drag_at(banner.left_center() + vec2(5.0, 0.0));
+        harness.drop_at(banner.left_center() + vec2(5.0, 0.0));
+        settle(harness);
+    };
+    assert!(find_painted(&harness, &left_behind).is_none());
+    click(&mut harness, &not_saved);
+    // The user has not read the other one yet.
+    assert!(find_painted(&harness, &not_saved).is_none());
+    assert!(harness.state().left_behind);
+    click(&mut harness, &left_behind);
+    assert!(find_painted(&harness, &left_behind).is_none());
+    assert!(!harness.state().left_behind);
+}
+
+#[test]
 fn a_reason_that_is_longer_than_the_window_is_wide_is_shortened_and_shown_whole_on_request() {
     // How often the whole message is on display: once on the banner, and
     // once more when the pointer rests on a banner that had to shorten it.
@@ -1997,7 +2056,7 @@ fn the_layout_check_finds_what_it_is_there_for() {
     let small = Rect::from_min_size(Pos2::new(40.0, 600.0), vec2(20.0, 20.0));
     let mut harness = builder(MIN_WINDOW_SIZE).build_ui_state(
         move |ui, app: &mut App| {
-            app.draw(ui);
+            frame(app, ui);
             for clip in [narrow, low, outside] {
                 let mut painter = ui.painter().clone();
                 painter.set_clip_rect(clip);
@@ -2207,7 +2266,7 @@ fn every_text_on_display_comes_from_the_message_tables() {
         let mut seen = Vec::new();
         for (name, mut app) in views(language) {
             app.texts = proof;
-            let mut harness = proof_harness(app, |ui, app| app.draw(ui));
+            let mut harness = proof_harness(app, |ui, app| frame(app, ui));
             // What shows only while the levels are high, and what shows
             // when nothing arrives any more.
             for loud in [&CLIPPING, &SHOUTING] {
@@ -2373,7 +2432,7 @@ fn the_proof_finds_a_text_that_is_written_into_the_interface_code() {
         app.texts = proof;
         let text = written.to_owned();
         let mut harness = proof_harness(app, move |ui, app| {
-            app.draw(ui);
+            frame(app, ui);
             ui.painter().text(
                 Pos2::new(8.0, 8.0),
                 egui::Align2::LEFT_TOP,
@@ -2654,7 +2713,7 @@ mod with_a_service {
     use deinklang_engine::identity::ID;
     use deinklang_service::client::{Order, Patience, Remote, establish, nobody};
     use deinklang_service::host::memory::{self, Memory};
-    use deinklang_service::host::{Host, Launcher, Listener, Stream};
+    use deinklang_service::host::{Dialer, Host, Launcher, Listener, Stream};
     use deinklang_service::proto::{AudioState, Request, Role, Welcome};
     use deinklang_service::wire::{self, FromClient, FromService, Lines, Next, Refusal, Refused};
 
@@ -3402,6 +3461,83 @@ mod with_a_service {
     }
 
     #[test]
+    fn a_window_that_was_covered_during_a_crash_does_not_undo_what_was_set_in_another_since() {
+        let file = file_with("config.toml", 0.5);
+        let host = Memory::new();
+        let first = keeping(&host, &file, Lifetime::Stays);
+        let started = Started::default();
+        let read = Config::load(&file).unwrap();
+        // One window starts the next service, and the other waits for it.
+        // It is not started before both have lost the one they were on.
+        let (noticed, gate) = channel();
+        let launcher = launching(&host, &started, Some(gate));
+        let mut shown = window_with(&host, Some(launcher), read.clone(), Some(&file), None);
+        let waits = {
+            let host = host.clone();
+            memory::launcher(move |_| {
+                let _ = noticed.send(());
+                let host = host.clone();
+                Ok(memory::on_thread(move || {
+                    eventually("somebody else's service", || host.dial().ok().map(drop));
+                }))
+            })
+        };
+        let mut hidden = window_with(&host, Some(Box::new(waits)), read, Some(&file), None);
+        for window in [&mut shown, &mut hidden] {
+            frames_until(window, "the service", |app| {
+                (app.status() == Status::Running).then_some(())
+            });
+        }
+        // From here on one of them is covered: frames of the other go by,
+        // and no frame of this one.
+        let both_until = |shown: &mut Harness<'_, App>,
+                          hidden: &mut Harness<'_, App>,
+                          wanted: &Config| {
+            eventually("both windows to show it, on a service", || {
+                shown.step();
+                let ctx = hidden.ctx.clone();
+                unseen(hidden.state_mut(), &ctx, covered());
+                let shows = |app: &App| app.status() == Status::Running && app.config == *wanted;
+                (shows(shown.state()) && shows(hidden.state())).then_some(())
+            });
+        };
+        // Something is set that the service has not written yet when it
+        // dies.
+        shown.state_mut().config.macros.air = 0.7;
+        let mut wanted = shown.state().config.clone();
+        both_until(&mut shown, &mut hidden, &wanted);
+        host.kill();
+        frames_until(&mut shown, "the next service to have it", |app| {
+            let script = (started.count() == 1).then(|| started.audio(0))?;
+            let has = script.script().settings == wanted.effective_settings();
+            (has && app.status() == Status::Running).then_some(())
+        });
+        eventually("the covered window to come to that service", || {
+            let ctx = hidden.ctx.clone();
+            unseen(hidden.state_mut(), &ctx, covered());
+            (windows_of(&host) == "Windows: 2" && hidden.state().status() == Status::Running)
+                .then_some(())
+        });
+
+        // Later something else is set in the window that can be seen.
+        shown.state_mut().config.macros.warmth = 0.9;
+        wanted.macros.warmth = 0.9;
+        both_until(&mut shown, &mut hidden, &wanted);
+        // The other one is uncovered, and has nothing older to say.
+        hidden.run_steps(5);
+        assert_eq!(hidden.state().config, wanted);
+        assert_eq!(closed(&mut hidden), "");
+        assert_eq!(*looked_in_on(&host, 1).config, wanted);
+        shown.run_steps(5);
+        assert_eq!(shown.state().config, wanted);
+        assert_eq!(closed(&mut shown), "");
+        assert_eq!(*looked_in(&host).config, wanted);
+        drop((first, started));
+        assert_eq!(Config::load(&file).unwrap(), wanted);
+        std::fs::remove_file(file).unwrap();
+    }
+
+    #[test]
     fn what_a_service_could_not_write_is_handed_to_the_next_one_on_that_file() {
         // Whether the service could write the file at its end after
         // all, or not even then.
@@ -3624,6 +3760,7 @@ mod with_a_service {
                 program: "0.0.9".into(),
                 process: 4711,
                 lifetime: Lifetime::Stays,
+                config_file: None,
             }));
             let quit = FromClient::Request(Request::Quit);
             'clients: loop {

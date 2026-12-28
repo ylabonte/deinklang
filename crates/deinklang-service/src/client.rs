@@ -338,6 +338,7 @@ fn greet(
                 program: refused.program,
                 process: refused.process,
                 lifetime: refused.lifetime,
+                config_file: refused.config_file,
             },
             Refusal::Full => Outage::Full,
             Refusal::HelloFirst | Refusal::Late | Refusal::Unknown => Outage::Dropped,
@@ -627,6 +628,7 @@ impl<D: Dialer> Supervisor<D> {
             if let Outage::OtherVersion {
                 protocol,
                 lifetime: theirs,
+                config_file,
                 ..
             } = &outage
             {
@@ -634,6 +636,12 @@ impl<D: Dialer> Supervisor<D> {
                 // is what the user has installed.
                 replace = *protocol < PROTOCOL;
                 order.lifetime = *theirs;
+                // On the file of that one, unless the window was told
+                // another, or cannot be sure which file is meant.
+                let named = config_file.clone().filter(|file| told_apart(file));
+                if self.config_file.is_none() && named.is_some() {
+                    order.config_file = named;
+                }
             }
             shared.set_line(Line::Down(outage));
             let mut state = locked(&shared.state);
@@ -801,12 +809,23 @@ impl Link for Remote {
         let Some(connection) = &state.connection else {
             return false;
         };
+        // A service that has said that it ends reads nothing more, also
+        // while its line is still there. What it is not told is still to
+        // be told to the next one.
+        if connection.closing().is_some() || connection.ended() {
+            return false;
+        }
         let watching = match request {
             Request::Watch(watching) => watching,
             _ => state.watching,
         };
         let said = connection.say(FromClient::Request(request));
         if said {
+            if watching && !state.watching {
+                // Nobody has listened for anything until now: how long
+                // it has said nothing counts from here.
+                locked(&connection.heard.said).heard = Instant::now();
+            }
             state.watching = watching;
         } else {
             // The service does not read. Hanging up is what makes the
@@ -1155,6 +1174,7 @@ mod tests {
                 program: "0.0.9".into(),
                 process: 77,
                 lifetime: Lifetime::Stays,
+                config_file: None,
             })
         };
         let answers = [
@@ -1165,6 +1185,7 @@ mod tests {
                     program: "0.0.9".into(),
                     process: 77,
                     lifetime: Lifetime::Stays,
+                    config_file: None,
                 },
             ),
             (refused(Refusal::Full, PROTOCOL), Outage::Full),
@@ -1311,6 +1332,8 @@ mod tests {
             link.next_event().filter(of_the_next)
         });
         assert_eq!(link.line(), Line::Up);
+        // The one before ended in order: it has written what it knew.
+        assert!(!link.follows_a_crash());
     }
 
     #[test]
@@ -1645,6 +1668,7 @@ mod tests {
                     program: "0.0.9".into(),
                     process: 77,
                     lifetime: Lifetime::Stays,
+                    config_file: None,
                 }));
                 // Whether it is asked to end, before the client goes.
                 let asked = client.line().is_some_and(|line| {
@@ -1658,6 +1682,7 @@ mod tests {
             program: "0.0.9".into(),
             process: 77,
             lifetime: Lifetime::Stays,
+            config_file: None,
         };
 
         // An older one: the window says so. Asked to, it ends that one
@@ -1692,6 +1717,101 @@ mod tests {
     }
 
     #[test]
+    fn an_older_service_is_replaced_by_one_on_the_same_file_if_it_says_which() {
+        let podcast = std::env::temp_dir().join("deinklang-client-test-older.toml");
+        let podcast = podcast.display().to_string();
+        let unreadable = "/home/anna/\u{fffd}.toml".to_owned();
+        let own = std::env::temp_dir().join("deinklang-client-test-own.toml");
+        let own = own.display().to_string();
+        for (theirs, told, ordered) in [
+            (Some(&podcast), None, Some(&podcast)),
+            // One that does not say, or whose file has a name that is no
+            // text: then the next one chooses.
+            (None, None, None),
+            (Some(&unreadable), None, None),
+            // What the window was told counts for more.
+            (Some(&podcast), Some(&own), Some(&own)),
+        ] {
+            let host = Memory::new();
+            let refused = Refused {
+                reason: Refusal::Protocol,
+                protocol: PROTOCOL - 1,
+                program: "0.0.9".into(),
+                process: 77,
+                lifetime: Lifetime::Stays,
+                config_file: theirs.cloned(),
+            };
+            let answer = FromService::Refused(refused);
+            let older = move |client: &mut Raw| {
+                let _ = client.heard();
+                client.answer(&answer);
+                let _ = client.line();
+            };
+            let old = impostor(&host, older.clone());
+            let started = Started::default();
+            let mut link = Remote::new(
+                host.clone(),
+                Some(launching(&host, &started)),
+                hello(Role::Window),
+                told.cloned(),
+                patient(),
+                nobody(),
+            );
+            down(&link);
+            old.join().unwrap();
+            let old = impostor(&host, older);
+            link.retry();
+            let welcome = welcomed(&mut link);
+            old.join().unwrap();
+            assert_eq!(welcome.service.config_file.as_ref(), ordered);
+            let order = Order {
+                lifetime: Lifetime::Stays,
+                config_file: ordered.cloned(),
+            };
+            assert_eq!(*locked(&started.asked), [order]);
+        }
+    }
+
+    #[test]
+    fn a_window_and_a_service_of_the_first_protocol_are_told_apart_by_their_numbers() {
+        // What a service of protocol 1 says to a window of this one, as
+        // it said it.
+        let host = Memory::new();
+        let old = impostor(&host, |client| {
+            let _ = client.heard();
+            client.say(
+                "{\"type\":\"refused\",\"reason\":\"protocol\",\"protocol\":1,\
+                 \"program\":\"0.1.0\",\"process\":77,\"lifetime\":\"stays\"}",
+            );
+            let _ = client.line();
+        });
+        let first = Outage::OtherVersion {
+            protocol: 1,
+            program: "0.1.0".into(),
+            process: 77,
+            lifetime: Lifetime::Stays,
+            config_file: None,
+        };
+        assert_eq!(connect(&host, Role::Window).err(), Some(first));
+        old.join().unwrap();
+
+        // And what a service of this one says to a window of protocol 1.
+        let host = Memory::new();
+        let _service = Service::start(&host);
+        let mut window = Raw::dial(&host);
+        window.say("{\"type\":\"hello\",\"protocol\":1,\"program\":\"0.1.0\",\"role\":\"window\"}");
+        let refused = FromService::Refused(Refused {
+            reason: Refusal::Protocol,
+            protocol: 2,
+            program: PROGRAM.into(),
+            process: std::process::id(),
+            lifetime: Lifetime::Stays,
+            config_file: None,
+        });
+        assert_eq!(window.hear(), refused);
+    }
+
+    #[test]
     fn an_older_service_that_does_not_end_when_asked_is_not_replaced() {
         let host = Memory::new();
         let (release, held) = channel::<()>();
@@ -1703,6 +1823,7 @@ mod tests {
                 program: "0.0.9".into(),
                 process: 77,
                 lifetime: Lifetime::WithWindows,
+                config_file: None,
             }));
             let _ = held.recv();
         });
@@ -1791,6 +1912,96 @@ mod tests {
         assert_eq!(down(&link), Outage::Silent);
         drop(release);
         stuck.join().unwrap();
+    }
+
+    #[test]
+    fn a_service_that_is_watched_again_is_not_blamed_for_its_silence_before() {
+        let host = Memory::new();
+        let (release, held) = channel::<()>();
+        let quiet = impostor(&host, move |client| {
+            let _ = client.heard();
+            let welcome = Service::welcome_of_a_test();
+            client.answer(&FromService::Event(Event::Welcome(Box::new(welcome))));
+            let _ = held.recv();
+        });
+        let mut link = remote(&host, None);
+        welcomed(&mut link);
+        let counts_from = |link: &Remote| {
+            let state = locked(&link.shared.state);
+            let connection = state.connection.as_ref().expect("a line that is up");
+            locked(&connection.heard.said).heard
+        };
+        // A window that was not seen for a while had no reports to
+        // expect. The time it waits for one starts when it asks.
+        let heard = counts_from(&link);
+        assert!(link.send(Request::Watch(true)));
+        let asked = counts_from(&link);
+        assert!(asked > heard);
+        // Asking again does not excuse the service any longer.
+        assert!(link.send(Request::Watch(true)));
+        assert_eq!(counts_from(&link), asked);
+        assert!(link.send(Request::Watch(false)));
+        assert!(link.send(Request::Watch(true)));
+        assert!(counts_from(&link) > asked);
+        drop(release);
+        quiet.join().unwrap();
+    }
+
+    #[test]
+    fn a_service_that_has_said_that_it_ends_is_told_nothing_more() {
+        let host = Memory::new();
+        let (release, held) = channel::<()>();
+        let leaving = impostor(&host, move |client| {
+            let _ = client.heard();
+            let welcome = Service::welcome_of_a_test();
+            client.answer(&FromService::Event(Event::Welcome(Box::new(welcome))));
+            client.answer(&FromService::Closing(Closing::Asked));
+            let _ = held.recv();
+        });
+        let mut link = remote(&host, None);
+        welcomed(&mut link);
+        // Whoever has something to tell keeps it for the next one, also
+        // while the line is still there.
+        eventually("the service's word to arrive", || {
+            (!link.send(Request::SetBypass(true))).then_some(())
+        });
+        assert_eq!(link.line(), Line::Up);
+        drop(release);
+        assert_eq!(down(&link), Outage::Ended);
+        leaving.join().unwrap();
+    }
+
+    #[test]
+    fn nothing_is_told_to_a_line_that_has_ended_and_was_not_cleared_away_yet() {
+        let host = Memory::new();
+        let _service = Service::start(&host);
+        let (connection, _) = connect(&host, Role::Window).unwrap();
+        // The service goes without a word. The thread that looks after a
+        // line takes a moment to notice: here there is none, so that this
+        // moment lasts.
+        host.kill();
+        assert!(connection.wait_for_the_end(Instant::now() + PATIENCE));
+        assert_eq!(connection.closing(), None);
+        let state = State {
+            line: Line::Up,
+            connection: Some(connection),
+            welcome: None,
+            last_words: VecDeque::new(),
+            command: None,
+            watching: false,
+        };
+        let mut link = Remote {
+            shared: Arc::new(Shared {
+                state: Mutex::new(state),
+                changed: Condvar::new(),
+                wake: nobody(),
+            }),
+            patience: patient(),
+            follows_a_crash: false,
+        };
+        // What is set in that moment is not taken for told.
+        assert!(!link.send(Request::SetBypass(true)));
+        assert_eq!(link.line(), Line::Up);
     }
 
     #[test]
@@ -1893,6 +2104,7 @@ mod tests {
             program: PROGRAM.into(),
             process: 4711,
             lifetime: Lifetime::Stays,
+            config_file: None,
         });
         let answers: [(Option<FromService>, Outage); 4] = [
             (None, Outage::Silent),
