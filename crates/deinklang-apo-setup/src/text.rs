@@ -91,12 +91,14 @@ back, and a restart of the computer brings the sound back in any case.";
 pub const WITHOUT_SOUND: &str = "\
 If this computer has no sound, `start-audio` starts the audio services.";
 
-/// Said when the microphone opened before the installation and does not
-/// open any more.
+/// Said when the microphone delivered before the installation and now does
+/// not open or not deliver enough to tell by.
 pub const UNTESTABLE: &str = "\
-The microphone could not be opened in any of the four ways, so nothing can \
-be said about the effect: it may have been unplugged, or another program \
-keeps it to itself. The installation does not stay without a test.";
+Not enough audio arrived from the microphone, so nothing can be said about \
+the effect: the microphone may have been unplugged, may start slowly or \
+stall, or another program keeps it to itself. No other slot is tried, and \
+the installation does not stay without a test. Check that the microphone \
+works in another program, and run `install` again.";
 
 /// Said when the copy of the backup is followed.
 pub const BACKUP_RECOVERED: &str = "\
@@ -158,6 +160,15 @@ pub fn way_out(error: &io::Error) -> &'static str {
 The file lists the original registry values; restore them by hand, delete the \
 file and run `uninstall` again to remove the rest."
     }
+}
+
+/// Added to why a backup could not be begun, when what there is of it
+/// cannot be removed either.
+pub fn beginning_stays(error: &io::Error) -> String {
+    format!(
+        "what there is of it could not be removed ({error}), so the next `install` will ask \
+         for an `uninstall` first"
+    )
 }
 
 /// Said when everything is done but the backup file cannot be removed.

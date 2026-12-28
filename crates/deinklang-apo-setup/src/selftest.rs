@@ -8,6 +8,8 @@
 //! applies, and watches that counter. This module holds the judgement;
 //! opening the streams is `crate::win::streams`.
 
+use std::time::Duration;
+
 use deinklang_service::attach::Reach;
 use serde::{Deserialize, Serialize};
 
@@ -70,6 +72,9 @@ pub enum Verdict {
     Ran,
     /// The stream delivered audio past the object.
     DidNotRun,
+    /// The stream was opened, but hardly any audio arrived: there was
+    /// nothing the object could have been seen to process.
+    NoAudio,
     /// The object was processing before the stream was opened: it runs, but
     /// for some other program's stream, so this kind of stream is not
     /// proven.
@@ -92,15 +97,46 @@ pub struct ModeResult {
 /// stray call.
 pub const ENOUGH_CALLS: u32 = 5;
 
-/// Judges one stream from the object's call counter: how far it moved in
-/// the moment before the stream was opened, and how far while it was open.
-pub fn verdict(calls_before: u32, calls_during: u32) -> Verdict {
+/// Packets of audio that have to arrive from a stream before it says
+/// anything. The engine hands on one for every block it has processed, so
+/// this is well over [`ENOUGH_CALLS`]: a fifth of a second.
+pub const ENOUGH_PACKETS: u32 = 20;
+
+/// How long a test stream runs at least, and how long it is waited for a
+/// microphone that starts slowly. Bluetooth headsets take a second or more
+/// to switch to their microphone.
+const OPEN: Duration = Duration::from_millis(700);
+const LONGEST: Duration = Duration::from_secs(5);
+
+/// Whether so many packets show that the microphone delivers. One or two do
+/// not: a stream can stall right after them.
+pub fn delivers(packets: u32) -> bool {
+    packets >= ENOUGH_PACKETS
+}
+
+/// Whether a recording that waits for the microphone to deliver is over.
+pub fn waited_enough(elapsed: Duration, packets: u32) -> bool {
+    delivers(packets) || elapsed >= LONGEST
+}
+
+/// Whether a test stream that has run for `elapsed` can be judged, or is
+/// not worth waiting for any longer.
+pub fn ran_enough(elapsed: Duration, packets: u32) -> bool {
+    elapsed >= OPEN && waited_enough(elapsed, packets)
+}
+
+/// Judges one stream from the object's call counter (how far it moved in
+/// the moment before the stream was opened, and how far while it was open)
+/// and from how many packets of audio arrived.
+pub fn verdict(calls_before: u32, calls_during: u32, packets: u32) -> Verdict {
     if calls_before > 0 {
         Verdict::Busy
     } else if calls_during >= ENOUGH_CALLS {
         Verdict::Ran
-    } else {
+    } else if delivers(packets) {
         Verdict::DidNotRun
+    } else {
+        Verdict::NoAudio
     }
 }
 
@@ -109,20 +145,30 @@ pub fn verdict(calls_before: u32, calls_during: u32) -> Verdict {
 pub enum Judgement {
     /// The engine loaded it. A busy object counts: something is calling it.
     Loaded,
-    /// At least one stream delivered audio past it, and none through it.
+    /// Audio went past it in a stream that every slot serves, or in all
+    /// that could be opened, and through it in none.
     NotLoaded,
-    /// No stream could be opened, which says nothing about the object:
-    /// another slot would be no better.
+    /// Too little was heard to tell. The object may well run in this slot,
+    /// so trying another could end in one that serves fewer programs.
     Untestable,
 }
 
 pub fn judge(results: &[ModeResult]) -> Judgement {
+    let missed = |result: &&ModeResult| result.verdict == Verdict::DidNotRun;
+    let unheard =
+        |result: &ModeResult| matches!(result.verdict, Verdict::NoAudio | Verdict::Unavailable(_));
     if loaded(results) {
-        Judgement::Loaded
-    } else if results
+        return Judgement::Loaded;
+    }
+    // Some slots leave out raw streams, or those of voice chats, and work
+    // all the same: that such a stream missed the object says nothing as
+    // long as another kind was not heard. No slot leaves out this one.
+    let plain = results
         .iter()
-        .any(|result| result.verdict == Verdict::DidNotRun)
-    {
+        .filter(missed)
+        .any(|result| result.mode == StreamMode::Default);
+    let all_heard = results.iter().any(|result| missed(&result)) && !results.iter().any(unheard);
+    if plain || all_heard {
         Judgement::NotLoaded
     } else {
         Judgement::Untestable
@@ -145,8 +191,8 @@ pub enum Reached {
     DidNotRun,
     /// There is no such stream on this microphone.
     NotOffered,
-    /// The kind of stream could not be tested, or another program kept the
-    /// object busy. Also what anything a later version writes is read as.
+    /// The kind of stream could not be tested, delivered nothing to tell
+    /// by, or another program kept the object busy. Also what anything a later version writes is read as.
     #[default]
     #[serde(other)]
     Unknown,
@@ -170,7 +216,9 @@ impl Reaches {
                 Some(Verdict::Ran) => Reached::Ran,
                 Some(Verdict::DidNotRun) => Reached::DidNotRun,
                 Some(Verdict::NotOffered) => Reached::NotOffered,
-                Some(Verdict::Busy | Verdict::Unavailable(_)) | None => Reached::Unknown,
+                Some(Verdict::Busy | Verdict::NoAudio | Verdict::Unavailable(_)) | None => {
+                    Reached::Unknown
+                }
             }
         };
         Self {
@@ -211,6 +259,9 @@ pub fn table(results: &[ModeResult]) -> Vec<String> {
                 Verdict::Busy => {
                     "not conclusive: the effect was already running for another program".to_owned()
                 }
+                Verdict::NoAudio => {
+                    "not conclusive: hardly any audio arrived from the microphone".to_owned()
+                }
                 Verdict::NotOffered => {
                     "nothing to test: the microphone does not offer it".to_owned()
                 }
@@ -242,16 +293,45 @@ pub(crate) mod tests {
 
     #[test]
     fn a_counter_that_moves_with_the_stream_is_proof() {
-        assert_eq!(verdict(0, 300), Verdict::Ran);
-        assert_eq!(verdict(0, ENOUGH_CALLS), Verdict::Ran);
-        assert_eq!(verdict(0, ENOUGH_CALLS - 1), Verdict::DidNotRun);
-        assert_eq!(verdict(0, 0), Verdict::DidNotRun);
+        assert_eq!(verdict(0, 300, 300), Verdict::Ran);
+        assert_eq!(verdict(0, ENOUGH_CALLS, ENOUGH_PACKETS), Verdict::Ran);
+        // It processed them, whatever became of them after that.
+        assert_eq!(verdict(0, ENOUGH_CALLS, 0), Verdict::Ran);
+        let few = ENOUGH_CALLS - 1;
+        assert_eq!(verdict(0, few, ENOUGH_PACKETS), Verdict::DidNotRun);
+        assert_eq!(verdict(0, 0, 300), Verdict::DidNotRun);
+    }
+
+    #[test]
+    fn an_object_that_was_given_nothing_to_process_is_not_said_not_to_run() {
+        assert_eq!(verdict(0, 0, 0), Verdict::NoAudio);
+        assert_eq!(verdict(0, 0, ENOUGH_PACKETS - 1), Verdict::NoAudio);
+        // As seen in a machine whose sound system stalled: one packet, and
+        // that went through the object.
+        assert_eq!(verdict(0, 1, 1), Verdict::NoAudio);
+    }
+
+    #[test]
+    fn a_microphone_that_starts_slowly_is_waited_for_but_not_for_ever() {
+        let just = |time: Duration| time - Duration::from_millis(1);
+        // One that delivers at once is watched for a moment all the same.
+        assert!(!ran_enough(just(OPEN), 70));
+        assert!(ran_enough(OPEN, 70));
+        assert!(!ran_enough(OPEN, ENOUGH_PACKETS - 1));
+        assert!(!ran_enough(just(LONGEST), 0));
+        assert!(ran_enough(just(LONGEST), ENOUGH_PACKETS));
+        assert!(ran_enough(LONGEST, 0));
+        // Whether it delivers at all is known as soon as it does.
+        assert!(!waited_enough(Duration::ZERO, 1));
+        assert!(waited_enough(Duration::ZERO, ENOUGH_PACKETS));
+        assert!(!waited_enough(just(LONGEST), 0));
+        assert!(waited_enough(LONGEST, 0));
     }
 
     #[test]
     fn a_counter_that_moved_before_proves_nothing_about_this_stream() {
-        assert_eq!(verdict(1, 300), Verdict::Busy);
-        assert_eq!(verdict(40, 0), Verdict::Busy);
+        assert_eq!(verdict(1, 300, 300), Verdict::Busy);
+        assert_eq!(verdict(40, 0, 0), Verdict::Busy);
     }
 
     #[test]
@@ -287,6 +367,42 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_slot_is_only_given_up_when_enough_was_heard_to_say_that_it_does_not_work() {
+        let judged = |verdicts: [Verdict; 4]| {
+            let results: Vec<_> = StreamMode::ALL
+                .into_iter()
+                .zip(verdicts)
+                .map(|(mode, verdict)| ModeResult { mode, verdict })
+                .collect();
+            judge(&results)
+        };
+        let gone = || Verdict::Unavailable("in use".to_owned());
+        use Verdict::{DidNotRun, NoAudio, NotOffered, Ran};
+        assert_eq!(
+            judged([NoAudio, NoAudio, NoAudio, NoAudio]),
+            Judgement::Untestable
+        );
+        // An ordinary stream goes through the object in every slot.
+        assert_eq!(
+            judged([DidNotRun, NoAudio, NoAudio, gone()]),
+            Judgement::NotLoaded
+        );
+        // Others may miss it in a slot that works.
+        for unheard in [NoAudio, gone()] {
+            assert_eq!(
+                judged([unheard, DidNotRun, DidNotRun, DidNotRun]),
+                Judgement::Untestable
+            );
+        }
+        // With nothing left to hear, that is all there is to go by.
+        assert_eq!(
+            judged([NotOffered, DidNotRun, NotOffered, NotOffered]),
+            Judgement::NotLoaded
+        );
+        assert_eq!(judged([NoAudio, NoAudio, Ran, NoAudio]), Judgement::Loaded);
+    }
+
+    #[test]
     fn every_program_is_reached_only_if_every_kind_of_stream_was_seen_to_be() {
         let all = Reaches::of(&results(&StreamMode::ALL));
         assert_eq!(all.reach(), Reach::Every);
@@ -296,6 +412,7 @@ pub(crate) mod tests {
             for (verdict, reached) in [
                 (Verdict::DidNotRun, Reached::DidNotRun),
                 (Verdict::Busy, Reached::Unknown),
+                (Verdict::NoAudio, Reached::Unknown),
                 (Verdict::Unavailable(String::new()), Reached::Unknown),
             ] {
                 results[at].verdict = verdict;
@@ -365,6 +482,11 @@ pub(crate) mod tests {
         assert_eq!(
             table(&all)[0],
             "  default             could not be tested: in use"
+        );
+        all[0].verdict = Verdict::NoAudio;
+        assert_eq!(
+            table(&all)[0],
+            "  default             not conclusive: hardly any audio arrived from the microphone"
         );
     }
 }

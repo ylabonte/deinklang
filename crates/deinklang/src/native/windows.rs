@@ -2,6 +2,7 @@
 //! for it, and gives it no output to print to unless the prompt it was
 //! started at redirects that.
 
+use std::cell::RefCell;
 use std::ffi::c_void;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -30,15 +31,17 @@ use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi};
 use windows::Win32::UI::WindowsAndMessaging::{
     CallWindowProcW, DefWindowProcW, GCLP_HICON, GCLP_HICONSM, GUI_INMOVESIZE, GUITHREADINFO,
-    GWLP_WNDPROC, GetGUIThreadInfo, GetWindowLongPtrW, GetWindowRect, ICON_BIG, ICON_SMALL,
-    IMAGE_ICON, IsIconic, IsZoomed, LR_DEFAULTCOLOR, LoadImageW, MB_ICONERROR, MB_OK,
-    MB_SETFOREGROUND, MB_SYSTEMMODAL, MB_TOPMOST, MessageBoxW, PostThreadMessageW, SM_CXICON,
-    SM_CXSMICON, SPI_SETWORKAREA, SWP_NOACTIVATE, SWP_NOZORDER, SendMessageW, SetClassLongPtrW,
-    SetWindowLongPtrW, SetWindowPos, WM_DPICHANGED, WM_NULL, WM_SETICON, WM_SETTINGCHANGE, WNDPROC,
+    GWLP_WNDPROC, GetGUIThreadInfo, GetWindowLongPtrW, GetWindowPlacement, GetWindowRect, ICON_BIG,
+    ICON_SMALL, IMAGE_ICON, IsIconic, IsWindowVisible, IsZoomed, LR_DEFAULTCOLOR, LoadImageW,
+    MB_ICONERROR, MB_OK, MB_SETFOREGROUND, MB_SYSTEMMODAL, MB_TOPMOST, MessageBoxW, PostMessageW,
+    PostThreadMessageW, SIZE_MINIMIZED, SM_CXICON, SM_CXSMICON, SPI_SETWORKAREA, SW_HIDE,
+    SW_SHOWMAXIMIZED, SW_SHOWMINNOACTIVE, SW_SHOWNA, SWP_NOACTIVATE, SWP_NOZORDER, SendMessageW,
+    SetClassLongPtrW, SetWindowLongPtrW, SetWindowPlacement, SetWindowPos, WINDOWPLACEMENT, WM_APP,
+    WM_DPICHANGED, WM_NULL, WM_SETICON, WM_SETTINGCHANGE, WM_SIZE, WNDPROC,
 };
 use windows::core::{HSTRING, PCWSTR};
 
-use super::placement::{Edges, News, Refit, within};
+use super::placement::{Edges, Refit, Shown, within};
 use super::{Dialog, graphics, paths};
 
 /// The number of the icon among the resources of the program file, as the
@@ -181,8 +184,16 @@ fn put_icons(window: HWND) {
 /// What handled the window's messages before [`minding_settings`] did.
 static BEFORE: AtomicIsize = AtomicIsize::new(0);
 
-/// Whether the window is to be fitted into the screen once more.
-static REFIT: Refit = Refit::new();
+thread_local! {
+    /// What changes of the scale have left to be done about the window. All
+    /// its messages arrive on the thread it belongs to.
+    static REFIT: RefCell<Refit> = const { RefCell::new(Refit::new()) };
+}
+
+/// A message of this program to its own window: to see whether there is
+/// something to be done about its place. Neither Windows nor the toolkit
+/// uses numbers in this range.
+const LOOK: u32 = WM_APP + 1;
 
 /// Keeps the window as it is to be when a setting of Windows changes.
 ///
@@ -192,7 +203,8 @@ static REFIT: Refit = Refit::new();
 /// option that keeps it from that.
 ///
 /// And all of the window stays on the screen when the scale changes: the
-/// toolkit makes it larger with the scale, however large the screen is.
+/// toolkit makes it larger with the scale, however large the screen is. A
+/// minimised one it would leave without a size.
 fn mind_the_settings(window: HWND) {
     let ours = minding_settings as *const c_void as isize;
     // SAFETY: The window is this thread's own, and the function is one for
@@ -205,14 +217,25 @@ fn mind_the_settings(window: HWND) {
 }
 
 /// Handles the window's messages: the news of a changed setting the way
-/// Windows does for any window, and all others as before. After a change
-/// of the scale the window is fitted again.
+/// Windows does for any window, and all others as before. What they say
+/// about the scale and the window's size is noted, and acted upon.
 unsafe extern "system" fn minding_settings(
     window: HWND,
     message: u32,
     w: WPARAM,
     l: LPARAM,
 ) -> LRESULT {
+    if message == LOOK {
+        put_right(window);
+        return LRESULT(0);
+    }
+    let mut later = false;
+    if message == WM_DPICHANGED {
+        // Before the toolkit hears of it, which gives the window a size at
+        // once. The number is the same for both directions, in two halves.
+        let (dpi, shown) = (w.0 as u32 & 0xFFFF, shown(window));
+        later = REFIT.with_borrow_mut(|refit| refit.scale(dpi, shown));
+    }
     // SAFETY: The arguments are passed on as they came, to what the window
     // had for this before.
     let answer = unsafe {
@@ -223,21 +246,52 @@ unsafe extern "system" fn minding_settings(
             CallWindowProcW(before, window, message, w, l)
         }
     };
-    let news = match message {
-        WM_DPICHANGED => News::Scale,
-        WM_SETTINGCHANGE if w.0 == SPI_SETWORKAREA.0 as usize => News::Room,
-        _ => return answer,
-    };
-    if REFIT.is_due(news, is_placed_by_others(window)) {
-        fit(window);
+    match message {
+        WM_DPICHANGED if later => look_later(window),
+        WM_DPICHANGED => put_right(window),
+        WM_SETTINGCHANGE if w.0 == SPI_SETWORKAREA.0 as usize => {
+            REFIT.with_borrow_mut(Refit::room);
+            put_right(window);
+        }
+        WM_SIZE if w.0 == SIZE_MINIMIZED as usize => {
+            if let Some(placement) = placement(window) {
+                // SAFETY: It only asks a window that is there.
+                let dpi = unsafe { GetDpiForWindow(window) };
+                let place = edges(&placement.rcNormalPosition);
+                REFIT.with_borrow_mut(|refit| refit.minimised(place, dpi));
+            }
+        }
+        // The toolkit can give a size to a window that still is minimised.
+        WM_SIZE if shown(window) != Shown::Minimised && REFIT.with_borrow_mut(Refit::back) => {
+            look_later(window);
+        }
+        _ => {}
     }
     answer
 }
 
-/// Whether it is not for this program to say where the window is: it is
-/// maximised or minimised, or the user is moving it, perhaps to another
-/// screen.
-fn is_placed_by_others(window: HWND) -> bool {
+/// Has the window looked after once what is going on with it is over.
+fn look_later(window: HWND) {
+    // SAFETY: A message without anything in it, to a window of this thread.
+    // If the queue is full, the next change of its size does it.
+    let _ = unsafe { PostMessageW(Some(window), LOOK, WPARAM(0), LPARAM(0)) };
+}
+
+/// Does what is to be done about the window's place, if anything is.
+fn put_right(window: HWND) {
+    let shown = shown(window);
+    // Not borrowed any more when the window hears of what is done to it.
+    let due = REFIT.with_borrow_mut(|refit| refit.take(shown));
+    if let Some(place) = due.place {
+        give_place(window, place);
+    }
+    if due.fit {
+        fit(window);
+    }
+}
+
+/// How the window is shown right now.
+fn shown(window: HWND) -> Shown {
     let mut about = GUITHREADINFO {
         cbSize: size_of::<GUITHREADINFO>() as u32,
         ..Default::default()
@@ -245,11 +299,61 @@ fn is_placed_by_others(window: HWND) -> bool {
     // SAFETY: The window is there, and the last call fills a structure of
     // ours that says how long it is.
     unsafe {
-        IsZoomed(window).as_bool()
-            || IsIconic(window).as_bool()
-            || GetGUIThreadInfo(GetCurrentThreadId(), &mut about).is_ok()
-                && about.flags.contains(GUI_INMOVESIZE)
+        if IsIconic(window).as_bool() {
+            Shown::Minimised
+        } else if IsZoomed(window).as_bool() {
+            Shown::Maximised
+        } else if GetGUIThreadInfo(GetCurrentThreadId(), &mut about).is_ok()
+            && about.flags.contains(GUI_INMOVESIZE)
+        {
+            Shown::Moving
+        } else {
+            Shown::Open
+        }
     }
+}
+
+/// How the window is shown, and the place it has in its own size. That is
+/// counted from the corner of what the taskbar leaves, not of the screen,
+/// so it is only good for giving it back.
+fn placement(window: HWND) -> Option<WINDOWPLACEMENT> {
+    let mut placement = WINDOWPLACEMENT {
+        length: size_of::<WINDOWPLACEMENT>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: The window is there, and the call fills a structure of ours
+    // that says how long it is.
+    unsafe { GetWindowPlacement(window, &mut placement) }.ok()?;
+    Some(placement)
+}
+
+/// Gives the window the place it is to have in its own size, and leaves it
+/// minimised, maximised or hidden if it is.
+fn give_place(window: HWND, place: Edges) {
+    let Some(mut placement) = placement(window) else {
+        return;
+    };
+    // SAFETY: It only asks a window that is there.
+    let visible = unsafe { IsWindowVisible(window) }.as_bool();
+    // None of them takes the keyboard from the program in use, except the
+    // one for a maximised window, for which there is no other.
+    let command = match shown(window) {
+        _ if !visible => SW_HIDE,
+        Shown::Minimised => SW_SHOWMINNOACTIVE,
+        Shown::Maximised => SW_SHOWMAXIMIZED,
+        Shown::Open | Shown::Moving => SW_SHOWNA,
+    };
+    placement.showCmd = command.0 as u32;
+    placement.rcNormalPosition = RECT {
+        left: place.left,
+        top: place.top,
+        right: place.right,
+        bottom: place.bottom,
+    };
+    // SAFETY: The window is there, and the structure is what the last call
+    // filled, with another place. If it is refused, the window stays as the
+    // toolkit made it.
+    let _ = unsafe { SetWindowPlacement(window, &placement) };
 }
 
 /// Moves the window to where all of it is on the screen and none behind the
@@ -352,7 +456,8 @@ mod tests {
         GetThreadDpiAwarenessContext,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DestroyWindow, GWL_STYLE, GetClassLongPtrW, SPI_GETWORKAREA,
+        CreateWindowExW, DestroyWindow, DispatchMessageW, GWL_STYLE, GetClassLongPtrW, MSG,
+        PM_REMOVE, PeekMessageW, SPI_GETWORKAREA, SW_SHOWNOACTIVATE, ShowWindow,
         SystemParametersInfoW, WINDOW_EX_STYLE, WM_GETTEXTLENGTH, WS_MAXIMIZE, WS_OVERLAPPEDWINDOW,
     };
     use windows::core::w;
@@ -460,6 +565,52 @@ mod tests {
         }
         assert_eq!(place(window), room());
         // SAFETY: As above.
+        unsafe { DestroyWindow(window) }.unwrap();
+    }
+
+    /// Hands out the messages that are waiting for this thread's windows.
+    fn hand_out() {
+        let mut message = MSG::default();
+        // SAFETY: The calls fill a structure of ours and pass it on.
+        unsafe {
+            while PeekMessageW(&mut message, None, 0, 0, PM_REMOVE).as_bool() {
+                DispatchMessageW(&message);
+            }
+        }
+    }
+
+    #[test]
+    fn a_window_that_was_minimised_when_the_scale_changed_comes_back_with_its_size() {
+        let window = hidden_window(400, 300);
+        mind_the_settings(window);
+        // SAFETY: The window is this thread's own and there until the end,
+        // and the message comes with the area it is to come with.
+        unsafe {
+            let _ = ShowWindow(window, SW_SHOWMINNOACTIVE);
+            assert!(IsIconic(window).as_bool());
+            // As small as the toolkit makes it.
+            let thin = RECT {
+                right: 22,
+                bottom: 56,
+                ..Default::default()
+            };
+            let twice = 2 * GetDpiForWindow(window) as usize;
+            let scale = WPARAM(twice | twice << 16);
+            let area = LPARAM((&raw const thin) as isize);
+            SendMessageW(window, WM_DPICHANGED, Some(scale), Some(area));
+            hand_out();
+            assert!(IsIconic(window).as_bool(), "it stays minimised");
+            let _ = ShowWindow(window, SW_SHOWNOACTIVATE);
+        }
+        hand_out();
+        let twice_as_large = Edges {
+            left: 0,
+            top: 0,
+            right: 800,
+            bottom: 600,
+        };
+        assert_eq!(place(window), within(twice_as_large, room()));
+        // SAFETY: The window is this thread's own.
         unsafe { DestroyWindow(window) }.unwrap();
     }
 

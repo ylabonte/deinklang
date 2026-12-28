@@ -100,8 +100,8 @@ What happens:
 * **All sound stops** for a few seconds, at least once and again for every
   place in which the effect is tried (four at most). Programs that were
   playing or recording may have to be started again.
-* In every such place your microphone is opened four times for a moment.
-  Nothing it hears is kept.
+* In every such place your microphone is opened four times for a moment, or
+  for up to five seconds if it starts slowly. Nothing it hears is kept.
 * If the effect runs, it stays. If not, everything is taken back by itself.
 
 This is what success looks like. The line `Installed as ...` names the place
@@ -116,12 +116,23 @@ the effect got; there are also `legacy pre-mix effect (LFX)`, `stream effect
 Installed as endpoint effect (EFX).
 ```
 
-Other answers for a kind of stream are `the effect did NOT run`, `not
-conclusive: the effect was already running for another program`, `nothing to
-test: the microphone does not offer it` and `could not be tested`, with the
-reason. Many microphones offer no raw mode; that is no fault, and no program
-misses the effect because of it. If the microphone cannot be opened in any
-of the four ways, no further place is tried and everything is taken back.
+Other answers for a kind of stream:
+
+* `the effect did NOT run`: the microphone delivered, and its audio did not
+  pass through the effect.
+* `not conclusive: hardly any audio arrived from the microphone`: there was
+  nothing the effect could have worked on. This says nothing about the
+  effect.
+* `not conclusive: the effect was already running for another program`.
+* `nothing to test: the microphone does not offer it`. Many microphones
+  offer no raw mode; that is no fault, and no program misses the effect
+  because of it.
+* `could not be tested`, with the reason.
+
+If too little was heard to say whether the effect runs, the setup says `Not
+enough audio arrived from the microphone`. No further place is tried then,
+and everything is taken back. Check that the microphone works in another
+program, for instance the Windows sound settings, and install again.
 
 Installed? Go on with section 6.
 

@@ -22,3 +22,29 @@ fn a_backup_and_its_copy_are_written_and_read_back() {
     assert!(!next.exists());
     std::fs::remove_dir_all(&directory).unwrap();
 }
+
+/// Opening the directory is how the flush is done outside Windows, and all
+/// that this one refuses.
+#[cfg(unix)]
+#[test]
+fn the_program_itself_flushes_the_new_names_and_leaves_nothing_if_it_cannot() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let directory =
+        std::env::temp_dir().join(format!("deinklang-flush-test-{}", std::process::id()));
+    std::fs::create_dir_all(&directory).unwrap();
+    let allow = |mode: u32| {
+        std::fs::set_permissions(&directory, PermissionsExt::from_mode(mode)).unwrap();
+    };
+    allow(0o300);
+    // An administrator is refused nothing: then there is nothing to see.
+    let refused = std::fs::File::open(&directory).is_err();
+    let file = directory.join("backup.toml");
+    let begun = Journal::create(&file, "{id}", "Mic", None);
+    allow(0o700);
+    if refused {
+        assert!(begun.is_err());
+        assert_eq!(std::fs::read_dir(&directory).unwrap().count(), 0);
+    }
+    std::fs::remove_dir_all(&directory).unwrap();
+}
