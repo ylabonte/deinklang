@@ -14,7 +14,9 @@ use windows::Win32::System::Com::{CLSCTX_ALL, CoTaskMemFree};
 use windows::core::HSTRING;
 
 use super::endpoints::enumerator;
-use crate::selftest::{ModeResult, StreamFault, StreamMode, Verdict, verdict};
+use crate::selftest::{
+    ModeResult, StreamFault, StreamMode, Verdict, delivers, ran_enough, verdict, waited_enough,
+};
 
 /// How long the object is watched before a stream is opened, to see
 /// whether some other program keeps it busy.
@@ -22,12 +24,6 @@ const QUIET: Duration = Duration::from_millis(300);
 
 /// How often to wait that long for the object to fall idle.
 const SETTLE: u32 = 10;
-
-/// How long a test stream runs.
-const OPEN: Duration = Duration::from_millis(700);
-
-/// How long an ordinary recording may take to deliver its first sound.
-const FIRST_SOUND: Duration = Duration::from_secs(3);
 
 /// How long the microphone gets to come back after the audio services
 /// started.
@@ -59,14 +55,15 @@ fn wait_until_active(endpoint: &HSTRING) -> Result<(), String> {
 }
 
 /// Records from the endpoint until `enough` says so, which is asked every
-/// 20 ms with the time that passed and the number of frames that arrived.
-/// `started` is called right before the stream starts.
+/// 20 ms with the time that passed and the number of packets that arrived,
+/// and returns that number. `started` is called right before the stream
+/// starts.
 fn record(
     endpoint: &HSTRING,
     mode: StreamMode,
     started: impl FnOnce(),
-    mut enough: impl FnMut(Duration, u64) -> bool,
-) -> windows::core::Result<()> {
+    enough: impl Fn(Duration, u32) -> bool,
+) -> windows::core::Result<u32> {
     // SAFETY: plain COM calls on live interfaces, in the order the audio
     // API asks for; the mix format is freed as it asks.
     unsafe {
@@ -108,31 +105,23 @@ fn record(
                 let mut flags = 0;
                 capture.GetBuffer(&mut data, &mut frames, &mut flags, None, None)?;
                 capture.ReleaseBuffer(frames)?;
-                arrived += u64::from(frames);
+                arrived += 1;
             }
         }
-        client.Stop()
+        client.Stop()?;
+        Ok(arrived)
     }
 }
 
 /// Whether the endpoint can be recorded from: opens it the way an ordinary
-/// program does and waits for the first sound. Silence counts, as long as
+/// program does and waits until it delivers. Silence counts, as long as
 /// it arrives.
 pub fn deliver(endpoint: &str) -> Result<(), StreamFault> {
-    let mut delivered = false;
-    let recorded = record(
-        &HSTRING::from(endpoint),
-        StreamMode::Default,
-        || {},
-        |elapsed, arrived| {
-            delivered = arrived > 0;
-            delivered || elapsed > FIRST_SOUND
-        },
-    );
-    match recorded {
-        Ok(()) if delivered => Ok(()),
-        Ok(()) => Err(StreamFault::Unavailable(
-            "it opens, but nothing arrives from it".to_owned(),
+    let endpoint = HSTRING::from(endpoint);
+    match record(&endpoint, StreamMode::Default, || {}, waited_enough) {
+        Ok(packets) if delivers(packets) => Ok(()),
+        Ok(_) => Err(StreamFault::Unavailable(
+            "it opens, but hardly any audio arrives from it, or none".to_owned(),
         )),
         Err(error) if error.code() == E_ACCESSDENIED => Err(StreamFault::Denied(reason(&error))),
         Err(error) => Err(StreamFault::Unavailable(reason(&error))),
@@ -140,16 +129,11 @@ pub fn deliver(endpoint: &str) -> Result<(), StreamFault> {
 }
 
 /// Records for a moment and returns how many blocks the object processed in
-/// that time.
-fn watch(endpoint: &HSTRING, mode: StreamMode, block: Block) -> windows::core::Result<u32> {
+/// that time, and how many packets arrived.
+fn watch(endpoint: &HSTRING, mode: StreamMode, block: Block) -> windows::core::Result<(u32, u32)> {
     let mut before = block.status();
-    record(
-        endpoint,
-        mode,
-        || before = block.status(),
-        |elapsed, _| elapsed >= OPEN,
-    )?;
-    Ok(block.status().calls_since(&before))
+    let packets = record(endpoint, mode, || before = block.status(), ran_enough)?;
+    Ok((block.status().calls_since(&before), packets))
 }
 
 fn reason(error: &windows::core::Error) -> String {
@@ -185,7 +169,7 @@ pub fn test(endpoint: &str, block: Block) -> Vec<ModeResult> {
                     }
                 }
                 watch(&endpoint, mode, block)
-                    .map(|during| verdict(idle, during))
+                    .map(|(during, packets)| verdict(idle, during, packets))
                     .map_err(|error| {
                         if error.code() == AUDCLNT_E_RAW_MODE_UNSUPPORTED {
                             Verdict::NotOffered

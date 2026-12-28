@@ -501,8 +501,9 @@ kept in `%APPDATA%\deinklang\config\config.toml`.
   variable `WGPU_BACKEND` (`dx12`, `gl`, `vulkan`) picks one. Without a
   graphics card the log has a warning about that at every start.
 * It opens inside what the taskbar leaves of the screen, and stays inside
-  when the scale of the screen changes. All controls of the simple view fit
-  on a screen of 1920x1080 at 150 %.
+  when the scale of the screen changes. If it is minimised or maximised at
+  that moment, it is fitted in as soon as it has its own size again. All
+  controls of the simple view fit on a screen of 1920x1080 at 150 %.
 * `service`, `status` and `quit` say that there is no service on Windows
   yet.
 
@@ -573,8 +574,9 @@ and the sound does not stop. Then it
    voice chat does, "raw", and both) to see whether the audio engine
    really runs the effect,
 6. tries the next slot if not, and takes everything back if no slot
-   works, or if the microphone does not open any more. An older
-   installation is put back then.
+   works, or if the microphone does not open any more or hardly delivers
+   any audio, which says nothing about the slot. An older installation is
+   put back then.
 
 A microphone has four slots for effects, and none works with every driver.
 The setup starts with the one Windows applies to every stream and says

@@ -72,6 +72,7 @@ use crate::names;
 use crate::registry::{Registry, Value, same_name};
 use crate::retry::{patiently, pause};
 use crate::selftest::Reaches;
+use crate::text;
 #[cfg(windows)]
 use crate::win::rename_through as rename;
 
@@ -429,15 +430,28 @@ fn write_through(path: &Path, text: &str) -> io::Result<()> {
 /// It returns when the new name is on the disk too: until then a power
 /// failure brings back the version before, which knows nothing of the
 /// change that comes next. That is a step of its own, because it can be
-/// tried again, and the renaming cannot once it is done.
-fn replace(file: &Path, next: &Path, text: &str, mut wait: impl FnMut()) -> io::Result<()> {
+/// tried again, and the renaming cannot once it is done. So if it fails for
+/// good, `text` is in place and an error is returned all the same.
+fn replace(
+    file: &Path,
+    next: &Path,
+    text: &str,
+    settle: &mut Settle,
+    mut wait: impl FnMut(),
+) -> io::Result<()> {
     patiently(TRIES, &mut wait, || write_through(next, text))?;
     patiently(TRIES, &mut wait, || rename(next, file))?;
-    if cfg!(test) {
-        // As in `write_through`.
-        return Ok(());
-    }
     patiently(TRIES, &mut wait, || settle(file))
+}
+
+/// Waits until a file that was renamed is on the disk under its new name:
+/// [`settle`], or what a test has in its place.
+type Settle<'a> = dyn FnMut(&Path) -> io::Result<()> + 'a;
+
+/// [`settle`], which the tests of this crate leave out as they do the
+/// waiting in [`write_through`].
+fn settled(file: &Path) -> io::Result<()> {
+    if cfg!(test) { Ok(()) } else { settle(file) }
 }
 
 /// Waits until a file that was renamed is on the disk under its new name.
@@ -509,6 +523,16 @@ impl Journal {
         endpoint_name: &str,
         enhancements: Option<&Value>,
     ) -> io::Result<Self> {
+        Self::create_with(path, endpoint, endpoint_name, enhancements, &mut settled)
+    }
+
+    fn create_with(
+        path: &Path,
+        endpoint: &str,
+        endpoint_name: &str,
+        enhancements: Option<&Value>,
+        settle: &mut Settle,
+    ) -> io::Result<Self> {
         if path.exists() {
             return Err(io::Error::new(
                 io::ErrorKind::AlreadyExists,
@@ -521,10 +545,19 @@ impl Journal {
             recovered: false,
             backup: Backup::begin(endpoint, endpoint_name, enhancements),
         };
-        if let Err(error) = journal.save() {
-            // The file itself comes last, so there is none.
+        if let Err(error) = journal.save_with(settle) {
+            // Nothing has begun that it could tell of. The file itself can
+            // be there: it comes last, but what failed may be waiting for
+            // its name to be on the disk.
             let _ = remove_spares(path);
-            return Err(error);
+            let removed = patiently(TRIES, pause(PAUSE), || std::fs::remove_file(path));
+            return Err(match removed {
+                Err(why) if why.kind() != io::ErrorKind::NotFound => io::Error::new(
+                    error.kind(),
+                    format!("{error}; {}", text::beginning_stays(&why)),
+                ),
+                _ => error,
+            });
         }
         Ok(journal)
     }
@@ -583,26 +616,42 @@ impl Journal {
     }
 
     pub fn save(&mut self) -> io::Result<()> {
+        self.save_with(&mut settled)
+    }
+
+    fn save_with(&mut self, settle: &mut Settle) -> io::Result<()> {
         self.backup.closed = true;
         let backup = toml::to_string_pretty(&self.backup).map_err(io::Error::other)?;
         let text = format!("{backup}{END}\n");
         let next = newer(&self.path);
         for file in [&copy(&self.path), &self.path] {
-            replace(file, &next, &text, pause(PAUSE))?;
+            replace(file, &next, &text, settle, pause(PAUSE))?;
         }
         Ok(())
     }
 
     /// Notes that the installation is whole, in `slot`.
     pub fn finish(&mut self, registry: &mut dyn Registry, slot: &str) -> io::Result<()> {
+        self.finish_with(registry, slot, &mut settled)
+    }
+
+    fn finish_with(
+        &mut self,
+        registry: &mut dyn Registry,
+        slot: &str,
+        settle: &mut Settle,
+    ) -> io::Result<()> {
         registry.flush()?;
         self.backup.slot = Some(slot.to_owned());
         let previous = self.backup.previous.take();
-        let saved = self.save();
+        let saved = self.save_with(settle);
         if saved.is_err() {
             // What follows is taking back, and must not be saved as whole.
+            // The files may say so already, for the reason in `replace`. If
+            // they cannot be written now either, taking back tries again.
             self.backup.slot = None;
             self.backup.previous = previous;
+            let _ = self.save_with(settle);
         }
         saved
     }
@@ -1224,12 +1273,97 @@ pub(crate) mod tests {
         // Directories stand in for files that cannot be replaced.
         std::fs::create_dir(&next).unwrap();
         std::fs::create_dir(&file).unwrap();
-        assert!(replace(&file, &next, "text", || {}).is_err());
+        assert!(replace(&file, &next, "text", &mut settled, || {}).is_err());
         // Both let go, one after the other.
         let mut in_the_way = vec![file.clone(), next.clone()];
         let wait = || std::fs::remove_dir(in_the_way.pop().unwrap()).unwrap();
-        replace(&file, &next, "text", wait).unwrap();
+        replace(&file, &next, "text", &mut settled, wait).unwrap();
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "text");
+    }
+
+    #[test]
+    fn every_file_is_on_the_disk_under_its_name_before_the_next_step() {
+        let scratch = Scratch::new();
+        let (file, next) = (scratch.file(), newer(&scratch.file()));
+        let mut settled = Vec::new();
+        let mut settle = |renamed: &Path| {
+            // By then it is in place, and the file waits for its copy.
+            assert!(renamed.exists() && !next.exists());
+            assert_eq!(file.exists(), renamed == file);
+            settled.push(renamed.to_owned());
+            Ok(())
+        };
+        Journal::create_with(&file, ENDPOINT, "Mic", None, &mut settle).unwrap();
+        assert_eq!(settled, [copy(&file), file]);
+    }
+
+    #[test]
+    fn a_backup_that_does_not_get_to_the_disk_is_not_left_behind() {
+        for late in [copy as fn(&Path) -> PathBuf, |path| path.to_owned()] {
+            let scratch = Scratch::new();
+            let late = late(&scratch.file());
+            let mut tries = 0;
+            let mut settle = |renamed: &Path| {
+                if renamed != late {
+                    return Ok(());
+                }
+                tries += 1;
+                Err(io::Error::other("held by a scanner"))
+            };
+            let refused = Journal::create_with(&scratch.file(), ENDPOINT, "Mic", None, &mut settle);
+            assert_eq!(refused.unwrap_err().to_string(), "held by a scanner");
+            assert_eq!(tries, TRIES);
+            for file in files(&scratch.file()) {
+                assert!(!file.exists(), "{}", file.display());
+            }
+            // So nothing is in the way of the next installation.
+            Journal::create(&scratch.file(), ENDPOINT, "Mic", None).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_backup_that_can_be_neither_begun_nor_removed_says_so() {
+        let scratch = Scratch::new();
+        let mut settle = |renamed: &Path| {
+            if renamed != scratch.file() {
+                return Ok(());
+            }
+            if renamed.is_file() {
+                // A directory stands in for a file that cannot be removed.
+                std::fs::remove_file(renamed)?;
+                std::fs::create_dir(renamed)?;
+            }
+            Err(io::Error::other("held by a scanner"))
+        };
+        let refused = Journal::create_with(&scratch.file(), ENDPOINT, "Mic", None, &mut settle);
+        let said = refused.unwrap_err().to_string();
+        assert!(said.starts_with("held by a scanner; "), "{said}");
+        assert!(
+            said.contains("unfinished until the next `install`"),
+            "{said}"
+        );
+    }
+
+    #[test]
+    fn an_end_that_does_not_get_to_the_disk_is_not_left_as_one() {
+        let scratch = Scratch::new();
+        let mut registry = MemoryRegistry::default();
+        let mut journal = Journal::create(&scratch.file(), ENDPOINT, "Mic", None).unwrap();
+        // It fails for good, and goes well after that.
+        let mut left = TRIES;
+        let mut settle = |renamed: &Path| {
+            if renamed == scratch.file() && left > 0 {
+                left -= 1;
+                return Err(io::Error::other("held by a scanner"));
+            }
+            Ok(())
+        };
+        let ended = journal.finish_with(&mut registry, "efx", &mut settle);
+        assert!(ended.is_err());
+        for file in [scratch.file(), copy(&scratch.file())] {
+            let written = Journal::read(&file).unwrap().unwrap();
+            assert_eq!(written.backup.slot, None, "{}", file.display());
+        }
     }
 
     #[test]

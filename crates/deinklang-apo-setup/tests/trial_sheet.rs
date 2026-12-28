@@ -81,6 +81,7 @@ fn the_sheet_quotes_the_self_test_as_it_is_printed() {
     let sheet = flat(SHEET);
     for verdict in [
         Verdict::DidNotRun,
+        Verdict::NoAudio,
         Verdict::Busy,
         Verdict::NotOffered,
         Verdict::Unavailable(String::new()),
@@ -113,6 +114,10 @@ fn the_sheet_names_what_the_setup_names() {
         assert!(sheet.contains(&named), "{named}");
     }
     for (quoted, said) in [
+        (
+            "Not enough audio arrived from the microphone",
+            text::UNTESTABLE,
+        ),
         ("Not everything could be put back", text::UNDO_INCOMPLETE),
         (
             "Another setup of Deinklang is at work",

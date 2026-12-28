@@ -19,8 +19,9 @@
 //! 4. Attach the object to one slot of the microphone, start the audio
 //!    services, and run the self-test. If the audio engine did not run the
 //!    object, take the slot back and try the next
-//!    ([`crate::plan::order`]). If the microphone does not open at all any
-//!    more, that says nothing about the slot, and no other one is tried.
+//!    ([`crate::plan::order`]). If the microphone does not open any more, or
+//!    delivers too little to tell by, that says nothing about the slot, and
+//!    no other one is tried.
 //! 5. If the object runs, the installation is whole, and the library and
 //!    the block of the one before go.
 //! 6. If no slot works, or anything fails on the way, take everything
@@ -126,6 +127,10 @@ pub trait System: Registry {
 
     /// Tells the user, and the log file, what is going on.
     fn say(&mut self, line: &str);
+
+    /// Puts what the log file has been told on the disk, for when the power
+    /// fails.
+    fn keep_log(&mut self);
 }
 
 /// What the user asked for.
@@ -749,7 +754,7 @@ enum Attempt {
     Installed(Slot),
     /// No slot works. The audio services are stopped.
     NotLoaded,
-    /// The microphone did not open for the test.
+    /// The microphone did not open for the test, or hardly delivered.
     Untestable,
 }
 
@@ -862,6 +867,8 @@ fn test(system: &mut dyn System, journal: &mut Journal, job: &Job) -> io::Result
         for line in selftest::table(&results) {
             system.say(&line);
         }
+        // The one thing that cannot be found out again afterwards.
+        system.keep_log();
         journal.backup.reaches = Some(Reaches::of(&results));
         selftest::judge(&results)
     });
@@ -1144,14 +1151,16 @@ pub(crate) mod tests {
         pub endpoints: Vec<Endpoint>,
         /// What an ordinary recording runs into.
         pub microphone_fault: Option<StreamFault>,
-        /// From the self-test of this number (from 1) on, the microphone
-        /// does not open.
-        pub gone_from_test: Option<usize>,
+        /// From the self-test of this number (from 1) on, no stream can be
+        /// judged, for this reason.
+        pub unheard_from_test: Option<(usize, Verdict)>,
         /// Steps that fail, by the name they are recorded under.
         pub failing: Vec<&'static str>,
         /// What happened, in order.
         pub steps: Vec<String>,
         pub said: Vec<String>,
+        /// The last line said each time the log was put on the disk.
+        pub kept: Vec<String>,
         pub stages: Vec<Stage>,
         pub audio_running: bool,
         /// The paths of the libraries that are there.
@@ -1451,9 +1460,11 @@ pub(crate) mod tests {
             if self.busy {
                 results[0].verdict = Verdict::Busy;
             }
-            if self.gone_from_test.is_some_and(|first| self.tests >= first) {
+            if let Some((first, verdict)) = &self.unheard_from_test
+                && self.tests >= *first
+            {
                 for result in &mut results {
-                    result.verdict = Verdict::Unavailable("it is gone".to_owned());
+                    result.verdict = verdict.clone();
                 }
             }
             for (test, name, value) in self.windows_writes.clone() {
@@ -1476,6 +1487,10 @@ pub(crate) mod tests {
 
         fn say(&mut self, line: &str) {
             self.said.push(line.to_owned());
+        }
+
+        fn keep_log(&mut self) {
+            self.kept.extend(self.said.last().cloned());
         }
     }
 
@@ -2536,23 +2551,43 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_microphone_that_goes_away_is_not_taken_for_an_effect_that_does_not_load() {
-        for gone_from in [1, 2] {
+    fn a_microphone_that_goes_away_or_stalls_is_not_taken_for_an_effect_that_does_not_load() {
+        let gone = Verdict::Unavailable("it is gone".to_owned());
+        for (from, verdict) in [
+            (1, gone.clone()),
+            (2, gone),
+            (1, Verdict::NoAudio),
+            (2, Verdict::NoAudio),
+        ] {
             let scratch = Scratch::new();
             let mut system = FakeSystem::new(vendor_machine(), &[]);
-            system.gone_from_test = Some(gone_from);
+            system.unheard_from_test = Some((from, verdict));
             let microphone = microphone();
             assert_eq!(
                 install(&mut system, &scratch.file(), &request(&microphone)),
                 Outcome::MicrophoneUnavailable
             );
-            assert_eq!(system.tests, gone_from, "no further slot was tried");
+            assert_eq!(system.tests, from, "no further slot was tried");
+            assert!(system.said("Not enough audio arrived"));
             assert_eq!(system.stages.last(), Some(&Stage::PuttingBack));
             assert_eq!(system.registry.contents(), vendor_machine().contents());
             assert!(system.audio_running);
             assert!(!system.said("The likely reason"));
             assert!(!scratch.file().exists());
         }
+    }
+
+    #[test]
+    fn what_every_self_test_found_is_put_on_the_disk_at_once() {
+        let scratch = Scratch::new();
+        let working: &[StreamMode] = &[StreamMode::Default];
+        let mut system = FakeSystem::new(vendor_machine(), &[(Slot::Stream, working)]);
+        let microphone = microphone();
+        let _ = install(&mut system, &scratch.file(), &request(&microphone));
+        assert_eq!(system.tests, 2);
+        // The last lines of the two tables, and not what comes after them.
+        let line = "  communications+raw  the effect did NOT run";
+        assert_eq!(system.kept, [line, line]);
     }
 
     #[test]

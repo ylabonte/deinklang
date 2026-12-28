@@ -117,7 +117,7 @@ mod tests {
     use crate::journal::{self, Journal, tests::Scratch};
     use crate::names;
     use crate::registry::{Registry, Value};
-    use crate::selftest::StreamFault;
+    use crate::selftest::{StreamFault, Verdict};
     use crate::text;
     use deinklang_dsp::Settings;
     use deinklang_service::attach::{Outcome, Reach, Stage};
@@ -504,7 +504,7 @@ mod tests {
         assert_installed(&system, &scratch.file(), BUILD, "back");
 
         let (mut system, scratch) = up_to_date();
-        system.gone_from_test = Some(1);
+        system.unheard_from_test = Some((1, Verdict::NoAudio));
         assert_eq!(
             install(&mut system, &scratch.file(), &plain()),
             Outcome::MicrophoneUnavailable
@@ -632,7 +632,7 @@ mod tests {
     #[test]
     fn a_microphone_that_goes_away_meanwhile_does_not_cost_the_installation() {
         let (mut system, scratch) = Older::new(BlockOf::This).another();
-        system.gone_from_test = Some(1);
+        system.unheard_from_test = Some((1, Verdict::NoAudio));
         assert_eq!(
             install(&mut system, &scratch.file(), &plain()),
             Outcome::MicrophoneUnavailable
