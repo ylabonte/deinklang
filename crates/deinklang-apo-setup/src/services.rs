@@ -443,16 +443,20 @@ mod tests {
         }
     }
 
+    /// What is done about an event, and whether the sound was started.
+    fn answered(work: &Work, event: ConsoleEvent) -> (Answer, bool) {
+        let mut rescued = false;
+        let answer = work.answer(event, || rescued = true);
+        (answer, rescued)
+    }
+
     #[test]
     fn a_window_closed_while_the_setup_works_starts_the_sound_and_leaves_no_result() {
         let work = Work::default();
-        let mut rescued = false;
-        let interrupt = work.answer(ConsoleEvent::Interrupt, || rescued = true);
-        assert_eq!(interrupt, Answer::GoOn);
-        assert!(!rescued);
-        let closing = work.answer(ConsoleEvent::Closing, || rescued = true);
-        assert_eq!(closing, Answer::LetGo);
-        assert!(rescued);
+        let interrupted = answered(&work, ConsoleEvent::Interrupt);
+        assert_eq!(interrupted, (Answer::GoOn, false));
+        let closed = answered(&work, ConsoleEvent::Closing);
+        assert_eq!(closed, (Answer::LetGo, true));
     }
 
     #[test]
@@ -461,8 +465,7 @@ mod tests {
             let work = Work::new();
             work.done(code);
             for event in [ConsoleEvent::Interrupt, ConsoleEvent::Closing] {
-                let answer = work.answer(event, || panic!("nothing to rescue"));
-                assert_eq!(answer, Answer::End(code));
+                assert_eq!(answered(&work, event), (Answer::End(code), false));
             }
         }
     }

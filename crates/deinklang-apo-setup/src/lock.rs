@@ -47,11 +47,12 @@ mod tests {
                 .open(&path)
                 .unwrap()
         };
-        let mut first = take(open(), 1, || panic!("free")).unwrap();
-        assert!(first.is_some());
         let mut waits = 0;
-        assert!(take(open(), 3, || waits += 1).unwrap().is_none());
-        assert_eq!(waits, 2);
+        let mut wait = || waits += 1;
+        let mut first = take(open(), 3, &mut wait).unwrap();
+        assert!(first.is_some());
+        assert!(take(open(), 3, &mut wait).unwrap().is_none());
+        assert_eq!(waits, 2, "only for the second");
         // The first one ends while the second waits. Nothing has to be
         // cleaned up behind it.
         assert!(take(open(), 2, || first = None).unwrap().is_some());

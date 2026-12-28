@@ -10,7 +10,7 @@ use std::time::Duration;
 use deinklang_windows::identity::{is_library_name, library_name};
 
 use crate::fnv::fnv1a;
-use crate::retry::patiently;
+use crate::retry::{patiently, pause};
 
 include!(concat!(env!("OUT_DIR"), "/library.rs"));
 
@@ -18,10 +18,6 @@ include!(concat!(env!("OUT_DIR"), "/library.rs"));
 /// the library a moment after its services stopped: five seconds.
 const TRIES: u32 = 20;
 const PAUSE: Duration = Duration::from_millis(250);
-
-fn pause() {
-    std::thread::sleep(PAUSE);
-}
 
 /// A library to install.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -56,7 +52,7 @@ impl Library {
         if std::fs::read(&path).is_ok_and(|there| there == *self.bytes) {
             return Ok(path);
         }
-        patiently(TRIES, pause, || {
+        patiently(TRIES, pause(PAUSE), || {
             let mut file = File::create(&path)?;
             file.write_all(&self.bytes)?;
             // It is registered next, and must not be half there after a
@@ -71,7 +67,7 @@ impl Library {
 /// directory if nothing else is in it. Goes on past one that cannot be
 /// removed, and names it.
 pub fn remove_all(directory: &Path) -> io::Result<()> {
-    remove_all_with(directory, pause)
+    remove_all_with(directory, pause(PAUSE))
 }
 
 fn remove_all_with(directory: &Path, mut wait: impl FnMut()) -> io::Result<()> {

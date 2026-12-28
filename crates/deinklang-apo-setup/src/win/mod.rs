@@ -41,7 +41,7 @@ use crate::registry::{Registry, Value};
 use crate::report::{self, BlockReport, Snapshot};
 use crate::selftest::{self, ModeResult, StreamFault};
 use crate::services::AudioServices;
-use crate::{chain_settings, exit_code, lock, names, text};
+use crate::{chain_settings, exit_code, lock, names, retry, text};
 
 /// See `crate::load_from_windows_only`.
 pub fn load_from_windows_only() -> io::Result<()> {
@@ -497,7 +497,7 @@ fn enter(paths: &Paths) -> Result<File, (Outcome, String)> {
         .secure()
         .map_err(|reason| (Outcome::PlaceRefused, reason))?;
     mapping::open_private(&paths.lock)
-        .and_then(|file| lock::take(file, lock::TRIES, || std::thread::sleep(lock::PAUSE)))
+        .and_then(|file| lock::take(file, lock::TRIES, retry::pause(lock::PAUSE)))
         .map_err(|error| {
             let path = paths.lock.display();
             (

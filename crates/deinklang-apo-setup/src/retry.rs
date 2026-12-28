@@ -2,6 +2,12 @@
 //! replaced or removed, and a moment later it can.
 
 use std::io;
+use std::time::Duration;
+
+/// Waiting for `time`, to be done between two tries.
+pub fn pause(time: Duration) -> impl FnMut() {
+    move || std::thread::sleep(time)
+}
 
 /// Tries a file operation up to `tries` times and calls `wait` in between.
 /// Something that is not there will not be there a moment later either.
@@ -48,6 +54,8 @@ mod tests {
         assert_eq!(tried(0, busy), (true, 1, 0));
         assert_eq!(tried(2, busy), (true, 3, 2));
         assert_eq!(tried(3, busy), (false, 3, 2));
+        let in_use = || Err::<(), _>(io::Error::from(busy));
+        assert!(patiently(2, pause(Duration::ZERO), in_use).is_err());
     }
 
     #[test]

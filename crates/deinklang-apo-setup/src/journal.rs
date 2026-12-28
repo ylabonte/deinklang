@@ -60,7 +60,7 @@ use serde::{Deserialize, Serialize};
 use crate::endpoint::is_guid;
 use crate::names;
 use crate::registry::{Registry, Value, same_name};
-use crate::retry::patiently;
+use crate::retry::{patiently, pause};
 use crate::selftest::Reaches;
 
 /// Version of the file format.
@@ -430,7 +430,7 @@ impl Journal {
         let text = format!("{backup}{END}\n");
         let next = newer(&self.path);
         for file in [&copy(&self.path), &self.path] {
-            replace(file, &next, &text, || std::thread::sleep(PAUSE))?;
+            replace(file, &next, &text, pause(PAUSE))?;
         }
         Ok(())
     }
@@ -549,25 +549,18 @@ impl Journal {
         for change in std::mem::take(&mut self.backup.changes).into_iter().rev() {
             let label = format!(r"{}\{}", change.key, change.name);
             let result = match how {
-                Undo::Everything => restore(registry, &change),
-                Undo::Untouched => match registry.get(&change.key, &change.name) {
-                    Ok(now) if now.as_ref().map(Stored::from) == change.after => {
-                        restore(registry, &change)
-                    }
-                    // Put back already, by a run that was interrupted.
-                    Ok(now) if now.as_ref().map(Stored::from) == change.before => Ok(()),
-                    Ok(_) => {
-                        undone.notes.push(format!(
-                            "Left {label} as it is: it was changed after the installation."
-                        ));
-                        Ok(())
-                    }
-                    Err(error) => Err(error),
-                },
+                Undo::Everything => restore(registry, &change).map(|()| true),
+                Undo::Untouched => restore_untouched(registry, &change),
             };
-            if let Err(error) = result {
-                undone.failures.push(format!("{label}: {error}"));
-                remaining.push(change);
+            match result {
+                Ok(true) => {}
+                Ok(false) => undone.notes.push(format!(
+                    "Left {label} as it is: it was changed after the installation."
+                )),
+                Err(error) => {
+                    undone.failures.push(format!("{label}: {error}"));
+                    remaining.push(change);
+                }
             }
         }
         remaining.reverse();
@@ -614,6 +607,19 @@ fn restore(registry: &mut dyn Registry, change: &Change) -> io::Result<()> {
         }
         None => registry.delete_value(&change.key, &change.name),
     }
+}
+
+/// The same, unless the value is somebody else's by now; returns whether it
+/// is what it was before the change.
+fn restore_untouched(registry: &mut dyn Registry, change: &Change) -> io::Result<bool> {
+    let now = registry.get(&change.key, &change.name)?;
+    let now = now.as_ref().map(Stored::from);
+    if now == change.after {
+        restore(registry, change)?;
+        return Ok(true);
+    }
+    // Put back already, by a run that was interrupted.
+    Ok(now == change.before)
 }
 
 /// Removes a key that was created; returns whether it is gone.
