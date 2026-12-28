@@ -72,7 +72,9 @@ use crate::wizard::Phase;
 /// 2. `hand_over`, and `config_file` in `refused`. A service of protocol 1
 ///    does not name its file when it refuses somebody, so the one that
 ///    replaces it keeps the usual file, or the one the window was told.
-pub const PROTOCOL: u32 = 2;
+/// 3. `rate` in the status, and `no_signal` among the reasons for which a
+///    calibration has no result.
+pub const PROTOCOL: u32 = 3;
 /// The longest line, in bytes, the line feed included.
 pub const MAX_LINE: usize = 65_536;
 /// The version of the program, as it is told to the other side.
@@ -275,6 +277,7 @@ struct EverythingShape {
 struct StatusShape {
     audio: AudioShape,
     bypass: bool,
+    rate: u32,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -461,6 +464,7 @@ fn status_shape(status: &Status, limit: usize) -> StatusShape {
     StatusShape {
         audio: audio_shape(&status.audio, limit),
         bypass: status.bypass,
+        rate: status.rate,
     }
 }
 
@@ -506,6 +510,7 @@ fn phase_shape(phase: &Phase) -> PhaseShape {
             error: match error {
                 CalibrationError::TooShort => "too_short",
                 CalibrationError::NoSpeech => "no_speech",
+                CalibrationError::NoSignal => "no_signal",
             }
             .to_owned(),
         },
@@ -738,11 +743,14 @@ fn audio_state(shape: AudioShape) -> AudioState {
     })
 }
 
-fn status_of(shape: StatusShape) -> Status {
-    Status {
+fn status_of(shape: StatusShape) -> Result<Status, Violation> {
+    // Delays are worked out by dividing by it.
+    usable(shape.rate > 0)?;
+    Ok(Status {
         audio: audio_state(shape.audio),
         bypass: shape.bypass,
-    }
+        rate: shape.rate,
+    })
 }
 
 fn notice_of(shape: NoticeShape) -> Result<Notice, Violation> {
@@ -792,6 +800,7 @@ fn phase_of(shape: PhaseShape) -> Result<Phase, Violation> {
         PhaseShape::Failed { error } => Phase::Finished(Err(match error.as_str() {
             "too_short" => CalibrationError::TooShort,
             "no_speech" => CalibrationError::NoSpeech,
+            "no_signal" => CalibrationError::NoSignal,
             _ => return Err(Violation::Malformed),
         })),
     })
@@ -892,7 +901,7 @@ pub fn decode_service(line: &[u8]) -> Result<FromService, Violation> {
             notice,
         } => Event::Welcome(Box::new(Welcome {
             config: config_of(config)?,
-            status: status_of(status),
+            status: status_of(status)?,
             notice: notice.map(notice_of).transpose()?,
             microphone: cut(&microphone, MAX_TEXT),
             service: ServiceInfo {
@@ -912,7 +921,7 @@ pub fn decode_service(line: &[u8]) -> Result<FromService, Violation> {
             config: config_of(config)?,
             answered: id_of(answered)?,
         },
-        ServiceLine::Status(status) => Event::Status(status_of(status)),
+        ServiceLine::Status(status) => Event::Status(status_of(status)?),
         ServiceLine::Notice { notice } => Event::Notice(notice.map(notice_of).transpose()?),
         ServiceLine::Inputs { inputs } => {
             let device = |input: InputShape| InputDevice {
@@ -1044,6 +1053,7 @@ mod tests {
         Status {
             audio: AudioState::Failed(error),
             bypass: false,
+            rate: 44_100,
         }
     }
 
@@ -1053,6 +1063,7 @@ mod tests {
             status: Status {
                 audio: AudioState::Running,
                 bypass: false,
+                rate: 48_000,
             },
             notice: None,
             microphone: "Deinklang Mikrofon".into(),
@@ -1144,7 +1155,11 @@ mod tests {
             | Phase::Silence
             | Phase::Speech
             | Phase::Finished(Ok(_))
-            | Phase::Finished(Err(CalibrationError::TooShort | CalibrationError::NoSpeech)) => (),
+            | Phase::Finished(Err(
+                CalibrationError::TooShort
+                | CalibrationError::NoSpeech
+                | CalibrationError::NoSignal,
+            )) => (),
         };
 
         let mut all = vec![Event::Welcome(Box::new(welcome()))];
@@ -1175,6 +1190,7 @@ mod tests {
             all.push(Event::Status(Status {
                 audio,
                 bypass: true,
+                rate: 48_000,
             }));
         }
 
@@ -1212,6 +1228,7 @@ mod tests {
             Phase::Finished(Ok(report())),
             Phase::Finished(Err(CalibrationError::TooShort)),
             Phase::Finished(Err(CalibrationError::NoSpeech)),
+            Phase::Finished(Err(CalibrationError::NoSignal)),
         ];
         all_phases.iter().for_each(phases);
         all.extend(all_phases.map(|phase| Event::Calibration {
@@ -1329,12 +1346,12 @@ mod tests {
         // A refusal of another version: for a reason not known here, and
         // without saying how long it goes on.
         let other =
-            br#"{"type":"refused","reason":"licence","protocol":3,"program":"2.0","process":7}"#;
+            br#"{"type":"refused","reason":"licence","protocol":9,"program":"2.0","process":7}"#;
         assert_eq!(
             decode_service(other),
             Ok(FromService::Refused(Refused {
                 reason: Refusal::Unknown,
-                protocol: 3,
+                protocol: 9,
                 program: "2.0".into(),
                 process: 7,
                 lifetime: Lifetime::WithWindows,
@@ -1343,7 +1360,7 @@ mod tests {
         );
 
         let line = encode_service(&FromService::Event(Event::Welcome(Box::new(welcome()))));
-        let start = "{\"type\":\"welcome\",\"protocol\":2,\"program\":\"0.1.0\",\"process\":4242,";
+        let start = "{\"type\":\"welcome\",\"protocol\":3,\"program\":\"0.1.0\",\"process\":4242,";
         assert!(text(&line).starts_with(start), "{}", text(&line));
 
         for (closing, line) in [
@@ -1427,15 +1444,16 @@ mod tests {
         assert_eq!(
             reported(Event::Status(Status {
                 audio: AudioState::Connecting,
-                bypass: false
+                bypass: false,
+                rate: 48_000,
             })),
-            r#"{"type":"status","audio":{"state":"connecting"},"bypass":false}"#
+            r#"{"type":"status","audio":{"state":"connecting"},"bypass":false,"rate":48000}"#
         );
         assert_eq!(
             reported(Event::Status(failed(AudioError::Backend(
                 "PipeWire: connection refused".into()
             )))),
-            r#"{"type":"status","audio":{"state":"failed","reason":{"kind":"backend","words":"PipeWire: connection refused"}},"bypass":false}"#
+            r#"{"type":"status","audio":{"state":"failed","reason":{"kind":"backend","words":"PipeWire: connection refused"}},"bypass":false,"rate":44100}"#
         );
         assert_eq!(
             reported(Event::Notice(Some(not_saved(Fault::System(
@@ -1500,15 +1518,23 @@ mod tests {
         assert_eq!(
             reported(Event::Calibration {
                 id: 1,
+                phase: Phase::Finished(Err(CalibrationError::NoSignal)),
+                progress: 1.0
+            }),
+            r#"{"type":"calibration","id":1,"phase":{"at":"failed","error":"no_signal"},"progress":1.0}"#
+        );
+        assert_eq!(
+            reported(Event::Calibration {
+                id: 1,
                 phase: Phase::Intro,
                 progress: 0.0
             }),
             r#"{"type":"calibration","id":1,"phase":{"at":"intro"},"progress":0.0}"#
         );
         let welcome = reported(Event::Welcome(Box::new(welcome())));
-        let start = r#"{"type":"welcome","protocol":2,"program":"0.1.0","process":4242,"lifetime":"windows","windows":1,"untouched":true,"microphone":"Deinklang Mikrofon","config_file":"/home/u/.config/deinklang/config.toml","config":{"#;
+        let start = r#"{"type":"welcome","protocol":3,"program":"0.1.0","process":4242,"lifetime":"windows","windows":1,"untouched":true,"microphone":"Deinklang Mikrofon","config_file":"/home/u/.config/deinklang/config.toml","config":{"#;
         assert!(welcome.starts_with(start), "{welcome}");
-        let end = r#"},"status":{"audio":{"state":"running"},"bypass":false},"notice":null}"#;
+        let end = r#"},"status":{"audio":{"state":"running"},"bypass":false,"rate":48000},"notice":null}"#;
         assert!(welcome.ends_with(end), "{welcome}");
     }
 
@@ -1570,7 +1596,7 @@ stages.highpass stages.leveller stages.limiter";
                 PROTOCOL,
                 found.iter().map(String::as_str).collect::<Vec<_>>()
             ),
-            (2, known),
+            (3, known),
             "the keys of the configuration have changed: raise PROTOCOL in \
              wire.rs and bring this list and the number next to it up to date"
         );
@@ -1779,6 +1805,9 @@ stages.highpass stages.leveller stages.limiter";
             b"{\"type\":\"config\",\"answered\":9007199254740993,\"config\":{}}".to_vec(),
             b"{\"type\":\"config\",\"answered\":1,\"config\":{\"macros\":{\"air\":1e60}}}".to_vec(),
             welcome_with("\"warmth\":0.0", "\"warmth\":1e60"),
+            welcome_with("\"rate\":48000", "\"rate\":0"),
+            b"{\"type\":\"status\",\"audio\":{\"state\":\"running\"},\"bypass\":false,\"rate\":0}"
+                .to_vec(),
         ];
         for line in unusable {
             let decoded = decode_service(&line);
@@ -1793,9 +1822,10 @@ stages.highpass stages.leveller stages.limiter";
             calibration("1", "{\"at\":\"failed\",\"error\":\"bored\"}", "1"),
             calibration("1", "{\"at\":\"failed\"}", "1"),
             calibration("1", "\"silence\"", "0"),
-            b"{\"type\":\"status\",\"audio\":{\"state\":\"asleep\"},\"bypass\":false}".to_vec(),
-            b"{\"type\":\"status\",\"audio\":{\"state\":\"failed\"},\"bypass\":false}".to_vec(),
-            b"{\"type\":\"status\",\"audio\":{\"state\":\"running\"}}".to_vec(),
+            b"{\"type\":\"status\",\"audio\":{\"state\":\"asleep\"},\"bypass\":false,\"rate\":48000}".to_vec(),
+            b"{\"type\":\"status\",\"audio\":{\"state\":\"failed\"},\"bypass\":false,\"rate\":48000}".to_vec(),
+            b"{\"type\":\"status\",\"audio\":{\"state\":\"running\"},\"rate\":48000}".to_vec(),
+            b"{\"type\":\"status\",\"audio\":{\"state\":\"running\"},\"bypass\":false}".to_vec(),
             b"{\"type\":\"notice\",\"notice\":{\"kind\":\"unhappy\",\"file\":\"x\",\"fault\":{\"kind\":\"system\"}}}".to_vec(),
             b"{\"type\":\"inputs\",\"inputs\":[{\"id\":\"x\"}]}".to_vec(),
             b"{\"type\":\"inputs\",\"inputs\":{}}".to_vec(),
@@ -1803,7 +1833,7 @@ stages.highpass stages.leveller stages.limiter";
             b"{\"type\":\"closing\"}".to_vec(),
             b"[\"closing\",\"asked\"]".to_vec(),
             welcome_with("\"lifetime\":\"windows\"", "\"lifetime\":\"forever\""),
-            welcome_with("\"protocol\":2,", ""),
+            welcome_with("\"protocol\":3,", ""),
             welcome_with("\"windows\":1,", "\"windows\":-1,"),
         ];
         for line in malformed {
@@ -1815,7 +1845,7 @@ stages.highpass stages.leveller stages.limiter";
         // name, or by the words that came with it.
         let status = |reason: &str| {
             let line = format!(
-                "{{\"type\":\"status\",\"audio\":{{\"state\":\"failed\",\"reason\":{reason}}},\"bypass\":false}}"
+                "{{\"type\":\"status\",\"audio\":{{\"state\":\"failed\",\"reason\":{reason}}},\"bypass\":false,\"rate\":44100}}"
             );
             decode_service(line.as_bytes())
         };

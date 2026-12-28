@@ -64,7 +64,9 @@ pub struct Everything {
     pub bypass: bool,
 }
 
-/// What a window that comes from one service to the next offers it.
+/// What a window that comes to a service offers it: everything it shows,
+/// if it comes from another service and that may be the newest there is,
+/// or what was set in it that no service was told.
 ///
 /// Whether the window knows more than the service is for the service to
 /// say. Two windows can come to it at once, and what somebody sets in the
@@ -127,9 +129,11 @@ pub struct ServiceInfo {
     /// may never have reached that file, because it went without a word
     /// and the window's line took up with this one by itself, at once
     /// ([`crate::link::Link::follows_a_crash`]), or because it said that
-    /// it could not write the file, or kept none. Then the window offers
-    /// such a service everything it shows ([`Request::HandOver`]), and
-    /// the service takes it if this still holds when the offer arrives.
+    /// it could not write the file, or kept none, or because the window
+    /// was to offer it all of that and it went before it took it. Then
+    /// the window offers such a service everything it shows
+    /// ([`Request::HandOver`]), and the service takes it if this still
+    /// holds when the offer arrives.
     /// In every other case the window takes what the service has, and
     /// adds at the most what was set in it that no service was told; to
     /// a service on another file it hands nothing at all.
@@ -167,6 +171,9 @@ pub struct Welcome {
 pub struct Status {
     pub audio: AudioState,
     pub bypass: bool,
+    /// The rate the voice is processed at, in Hz; never zero. The delay
+    /// of the processing and the curve of the tone depend on it.
+    pub rate: u32,
 }
 
 /// One moment of what the displays show.

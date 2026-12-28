@@ -2,6 +2,7 @@
 //! every view, and to render pictures of them for looking at.
 
 use deinklang_dsp::calibration::{self, Hints, Report};
+use deinklang_dsp::eq::response_db;
 use deinklang_dsp::{Calibration, Macros, Settings, Stage};
 use deinklang_engine::identity::NAME;
 use deinklang_engine::{InputDevice, MeterSnapshot, SAMPLE_RATE};
@@ -10,7 +11,7 @@ use deinklang_service::link::Outage;
 use deinklang_service::proto::{Lifetime, Notice};
 use deinklang_service::wire::PROTOCOL;
 use deinklang_text::{Amount, Language, Message, Preference, Texts, proof};
-use eframe::egui::{self, Event, Key, Modifiers, Pos2, Rect, Shape, Vec2, vec2};
+use eframe::egui::{self, Event, Key, Modifiers, Pos2, Rect, Shape, Stroke, Vec2, vec2};
 use egui_kittest::Harness;
 use egui_kittest::kittest::{NodeT, Queryable};
 
@@ -375,6 +376,10 @@ fn views(language: Language) -> Vec<(&'static str, App)> {
         (
             "wizard-too-short",
             wizard(|w| w.finish_with(Err(calibration::Error::TooShort))),
+        ),
+        (
+            "wizard-no-signal",
+            wizard(|w| w.finish_with(Err(calibration::Error::NoSignal))),
         ),
     ]
 }
@@ -1732,6 +1737,81 @@ fn the_curve_names_its_bands_only_while_the_equaliser_runs() {
     }
 }
 
+/// By how many decibels the curve of the tone raises the frequency `hz`,
+/// read off the picture the way an eye would: from the lines of its grid.
+fn curve_db(harness: &Harness<'_, App>, hz: f32) -> f32 {
+    let shapes = &harness.output().shapes;
+    let (plot, curve) = shapes
+        .iter()
+        .find_map(|clipped| match &clipped.shape {
+            Shape::Path(path) if path.stroke == Stroke::new(2.0, theme::ACCENT).into() => {
+                Some((clipped.clip_rect, &path.points))
+            }
+            _ => None,
+        })
+        .expect("the curve is on display");
+    // From -12 dB at the bottom to 12 dB at the top.
+    let lines: Vec<f32> = shapes
+        .iter()
+        .filter(|clipped| clipped.clip_rect == plot)
+        .filter_map(|clipped| match clipped.shape {
+            Shape::LineSegment { points: [a, b], .. } if a.y == b.y => Some(a.y),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(lines.len(), 5);
+    // The width of the plot is the range of the spectrum, in ratios.
+    let (low, high) = (crate::spectrum::MIN_HZ, crate::spectrum::MAX_HZ);
+    let x = plot.left() + plot.width() * (hz / low).ln() / (high / low).ln();
+    let after = curve.iter().position(|point| point.x >= x).unwrap();
+    let (a, b) = (curve[after - 1], curve[after]);
+    let y = a.y + (b.y - a.y) * (x - a.x) / (b.x - a.x);
+    -12.0 + 24.0 * (lines[0] - y) / (lines[0] - lines[4])
+}
+
+/// The rate is the service's to say. A delay is the same time at any rate
+/// but for the conversion, and a filter close to half the rate is not the
+/// same filter.
+#[test]
+fn the_stages_and_the_curve_go_by_the_rate_the_service_reports() {
+    const HZ: f32 = 12_000.0;
+    let config = Config {
+        macros: Macros {
+            air: 1.0,
+            ..Macros::default()
+        },
+        ..Config::default()
+    };
+    let mut harness = harness(speaking(config), false);
+    let mut heights = Vec::new();
+    for (rate, delay) in [(48_000, "20\u{a0}ms"), (44_100, "20.9\u{a0}ms")] {
+        harness.state().script().rate = rate;
+        settle(&mut harness);
+        assert_eq!(harness.state().rate, rate);
+
+        let chip = harness
+            .get_by_label(&stage(&harness, Message::NoiseFilter))
+            .rect();
+        let on_the_chip: Vec<String> = painted(&harness)
+            .into_iter()
+            .filter(|(_, rect)| chip.contains_rect(*rect))
+            .map(|(text, _)| text)
+            .collect();
+        assert!(
+            on_the_chip.iter().any(|text| text == delay),
+            "{on_the_chip:?}"
+        );
+
+        let settings = harness.state().config.effective_settings();
+        let expected = response_db(&settings.highpass, &settings.eq, rate as f32, HZ);
+        let height = curve_db(&harness, HZ);
+        assert!((height - expected).abs() < 0.01, "{height} for {expected}");
+        heights.push(height);
+    }
+    // Else the curve would say nothing about the rate.
+    assert!((heights[0] - heights[1]).abs() > 0.05, "{heights:?}");
+}
+
 #[test]
 fn escape_closes_the_calibration() {
     let mut harness = started();
@@ -1798,6 +1878,47 @@ fn a_recording_that_was_too_short_says_so_and_can_be_repeated() {
         harness.state().wizard.as_ref().map(|w| w.phase().clone()),
         Some(Phase::Silence)
     );
+}
+
+#[test]
+fn a_calibration_with_a_dead_microphone_ends_with_a_sentence_in_both_languages() {
+    for language in Language::ALL {
+        let mut harness = harness(speaking(speaks(language)), false);
+        settle(&mut harness);
+        harness
+            .get_by_label(&said(&harness, Message::Calibrate))
+            .click();
+        settle(&mut harness);
+        harness
+            .get_by_label(&said(&harness, Message::StartMeasuring))
+            .click();
+        settle(&mut harness);
+        let ended = |harness: &Harness<'_, App>| {
+            harness
+                .query_by_label(&said(harness, Message::NoSignal))
+                .is_some()
+        };
+        // Thirty frames of the window are a second of its time.
+        for _ in 0..80 {
+            harness.step();
+            assert!(!ended(&harness));
+        }
+        for _ in 0..15 {
+            harness.step();
+        }
+        assert!(ended(&harness));
+
+        // Plugged in, it can be tried again.
+        harness
+            .get_by_label(&said(&harness, Message::Repeat))
+            .click();
+        settle(&mut harness);
+        harness.state().script().input = vec![0.001; SAMPLE_RATE as usize];
+        settle(&mut harness);
+        let wizard = harness.state().wizard.as_ref().unwrap();
+        assert_eq!(*wizard.phase(), Phase::Silence);
+        assert!(wizard.progress() > 0.3);
+    }
 }
 
 #[test]
@@ -2318,6 +2439,7 @@ fn every_text_on_display_comes_from_the_message_tables() {
             Message::German,
             Message::HintNoisy,
             Message::TooShort,
+            Message::NoSignal,
             Message::NotSaved {
                 reason: &proof.say(Message::FileProblem {
                     file: "/home/anna/.config/deinklang/config.toml",

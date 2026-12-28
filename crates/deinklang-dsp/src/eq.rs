@@ -169,6 +169,7 @@ impl Equalizer {
     }
 }
 
+#[derive(Clone, Debug)]
 pub struct Highpass {
     sample_rate: f32,
     sections: [Biquad; 2],
