@@ -514,7 +514,9 @@ mod tests {
     #[test]
     fn the_setup_is_called_what_it_is_built_as() {
         let manifest = include_str!("../../deinklang-apo-setup/Cargo.toml");
-        assert!(manifest.contains(&format!("name = \"{SETUP}\"\n")));
+        // By lines: a checkout on Windows ends them in its own way.
+        let name = format!("name = \"{SETUP}\"");
+        assert!(manifest.lines().any(|line| line == name));
     }
 
     #[test]
