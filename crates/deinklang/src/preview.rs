@@ -477,10 +477,11 @@ fn the_mark_of_the_program_stands_at_the_left_of_the_top_bar() {
         let side = icon::SIDE;
         (rect.size() - vec2(side, side)).length() < 0.01 && fill == theme::ACCENT
     };
-    let at = painted
-        .iter()
-        .position(|shape| filled(shape).is_some_and(square));
-    let at = at.expect("the mark is not there");
+    let marks: Vec<usize> = (0..painted.len())
+        .filter(|&at| filled(painted[at]).is_some_and(square))
+        .collect();
+    assert_eq!(marks.len(), 1);
+    let at = marks[0];
     let (mark, ground) = filled(painted[at]).unwrap();
     assert!(mark.right() < name.x && mark.y_range().contains(name.y));
     // With its waveform on it.
@@ -613,19 +614,11 @@ fn find_painted(harness: &Harness<'_, App>, part: &str) -> Option<Rect> {
         .find_map(|(text, rect)| text.contains(part).then_some(rect))
 }
 
-/// Every shape painted in the last frame, those in groups one by one.
+/// Every shape painted in the last frame, in the order of painting. None
+/// of those that are looked at here is part of a group.
 fn shapes<'a>(harness: &'a Harness<'_, App>) -> Vec<&'a Shape> {
-    fn collect<'a>(shape: &'a Shape, into: &mut Vec<&'a Shape>) {
-        match shape {
-            Shape::Vec(shapes) => shapes.iter().for_each(|shape| collect(shape, into)),
-            shape => into.push(shape),
-        }
-    }
-    let mut all = Vec::new();
-    for clipped in &harness.output().shapes {
-        collect(&clipped.shape, &mut all);
-    }
-    all
+    let shapes = &harness.output().shapes;
+    shapes.iter().map(|clipped| &clipped.shape).collect()
 }
 
 /// The colour of the dot in front of the status that reads `status`.

@@ -648,8 +648,8 @@ mod tests {
     #[test]
     fn a_crash_of_the_window_is_told_once_and_ends_the_program_all_the_same() {
         let told = Cell::new(0);
-        let tell = || told.set(told.get() + 1);
-        assert_eq!(minding_crashes(|| "closed", tell), "closed");
+        let count = || told.set(told.get() + 1);
+        assert_eq!(minding_crashes(|| "closed", count), "closed");
         assert_eq!(told.get(), 0);
 
         // On the way to the word about it everything of the window has gone.
@@ -667,7 +667,7 @@ mod tests {
         };
         let tell = || {
             assert!(gone.get());
-            told.set(told.get() + 1);
+            count();
         };
         let ending = panic::catch_unwind(AssertUnwindSafe(|| minding_crashes(window, tell)));
         let crash = ending.unwrap_err();
@@ -681,7 +681,7 @@ mod tests {
         // A crash in the telling is the end too, and is not told in turn.
         let window = || panic!("this crash is part of a test");
         let tell = || {
-            told.set(told.get() + 1);
+            count();
             panic!("and so is this one");
         };
         let ending = panic::catch_unwind(AssertUnwindSafe(|| minding_crashes(window, tell)));
