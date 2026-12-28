@@ -14,9 +14,10 @@
 //! them back comes before everything else: a service of the sound card's
 //! maker that does not start again is reported, not treated as a failure,
 //! and a console window that is closed half-way still starts them
-//! ([`console_event`]).
+//! ([`Work::answer`]).
 
 use std::io;
+use std::sync::atomic::{AtomicU16, Ordering};
 
 /// The service that builds the endpoints, and the audio service proper.
 pub const BUILDER: &str = "AudioEndpointBuilder";
@@ -56,18 +57,26 @@ pub struct AudioServices {
     /// The services this stopped and has not started again, in the order
     /// they stopped.
     stopped: Vec<String>,
+    down: bool,
 }
 
 impl AudioServices {
     /// Stops both services and what depends on them. Returns the names of
     /// the services that were running and are stopped now.
     pub fn stop(&mut self, manager: &mut dyn Manager) -> io::Result<Vec<String>> {
+        self.down = true;
         let before = self.stopped.len();
         stop(manager, BUILDER, &mut self.stopped)?;
         // Stops with the builder as one of its dependents, unless the
         // dependency is not there for some reason.
         stop(manager, AUDIO, &mut self.stopped)?;
         Ok(self.stopped[before..].to_vec())
+    }
+
+    /// Whether the audio services were to be stopped and have not been
+    /// started since, so that the machine may be without sound.
+    pub fn down(&self) -> bool {
+        self.down
     }
 
     /// Starts both services, and then whatever `stop` stopped with them.
@@ -79,6 +88,7 @@ impl AudioServices {
     pub fn start(&mut self, manager: &mut dyn Manager) -> io::Result<Vec<String>> {
         manager.start(BUILDER)?;
         manager.start(AUDIO)?;
+        self.down = false;
         let mut failures = Vec::new();
         let mut waiting = Vec::new();
         // The other way round: what stopped last was depended on.
@@ -111,17 +121,77 @@ pub enum ConsoleEvent {
 /// (`CTRL_C_EVENT` 0, `CTRL_BREAK_EVENT` 1, `CTRL_CLOSE_EVENT` 2,
 /// `CTRL_LOGOFF_EVENT` 5, `CTRL_SHUTDOWN_EVENT` 6; Learn, "HandlerRoutine
 /// callback function").
-///
-/// While the machine is being changed, an interrupt is not obeyed: the
-/// audio services may be stopped and the registry half-way, and the work
-/// ends by itself within a minute or two. Closing cannot be refused; the
-/// audio services are started before the program goes, and the backup
-/// lets `uninstall` put the rest back.
 pub fn console_event(code: u32) -> Option<ConsoleEvent> {
     match code {
         0 | 1 => Some(ConsoleEvent::Interrupt),
         2 | 5 | 6 => Some(ConsoleEvent::Closing),
         _ => None,
+    }
+}
+
+/// What the program does about a [`ConsoleEvent`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Answer {
+    /// Go on working and tell the user why.
+    GoOn,
+    /// End now, with this exit code.
+    End(u8),
+    /// Let Windows end the program, with a code of Windows' own.
+    LetGo,
+}
+
+/// Whether the work is done, and with which exit code. The console's events
+/// arrive on a thread of their own and are answered by this.
+///
+/// It matters beyond this program: when Windows ends one because its window
+/// was closed, the exit code is Windows' own, and whoever waits for the
+/// setup would read "ended before it was done". That is true while the
+/// setup works, and wrong once it only waits for somebody to close the
+/// window, whichever way they do it.
+#[derive(Debug)]
+pub struct Work(AtomicU16);
+
+impl Work {
+    /// No exit code, which has eight bits.
+    const NOT_DONE: u16 = u16::MAX;
+
+    pub const fn new() -> Self {
+        Self(AtomicU16::new(Self::NOT_DONE))
+    }
+
+    /// The machine is not touched any more; `code` says what came of it.
+    pub fn done(&self, code: u8) {
+        self.0.store(code.into(), Ordering::SeqCst);
+    }
+
+    fn code(&self) -> Option<u8> {
+        u8::try_from(self.0.load(Ordering::SeqCst)).ok()
+    }
+
+    /// While the machine is being changed, an interrupt is not obeyed: the
+    /// audio services may be stopped and the registry half-way, and the
+    /// work ends by itself within a minute or two. Closing cannot be
+    /// refused; `rescue` starts the audio services before the program goes,
+    /// and the backup lets `uninstall` put the rest back. Afterwards there
+    /// is nothing left to protect but the exit code.
+    pub fn answer(&self, event: ConsoleEvent, rescue: impl FnOnce()) -> Answer {
+        if let Some(code) = self.code() {
+            return Answer::End(code);
+        }
+        match event {
+            ConsoleEvent::Interrupt => Answer::GoOn,
+            ConsoleEvent::Closing => {
+                rescue();
+                // That takes seconds, in which the work may have ended.
+                self.code().map_or(Answer::LetGo, Answer::End)
+            }
+        }
+    }
+}
+
+impl Default for Work {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -347,12 +417,15 @@ mod tests {
             let mut manager = Fake::typical();
             let mut services = AudioServices::default();
             services.stop(&mut manager).unwrap();
+            assert!(services.down());
             manager.stubborn = vec![stubborn];
             assert!(services.start(&mut manager).is_err());
+            assert!(services.down());
             assert!(!manager.running.contains(&"VendorAudio"));
 
             manager.stubborn.clear();
             assert!(services.start(&mut manager).unwrap().is_empty());
+            assert!(!services.down());
             assert!(manager.running.contains(&"VendorAudio"));
             assert!(manager.running.contains(&"VendorPanel"));
         }
@@ -368,5 +441,39 @@ mod tests {
         for unknown in [3, 4, 7, u32::MAX] {
             assert_eq!(console_event(unknown), None);
         }
+    }
+
+    /// What is done about an event, and whether the sound was started.
+    fn answered(work: &Work, event: ConsoleEvent) -> (Answer, bool) {
+        let mut rescued = false;
+        let answer = work.answer(event, || rescued = true);
+        (answer, rescued)
+    }
+
+    #[test]
+    fn a_window_closed_while_the_setup_works_starts_the_sound_and_leaves_no_result() {
+        let work = Work::default();
+        let interrupted = answered(&work, ConsoleEvent::Interrupt);
+        assert_eq!(interrupted, (Answer::GoOn, false));
+        let closed = answered(&work, ConsoleEvent::Closing);
+        assert_eq!(closed, (Answer::LetGo, true));
+    }
+
+    #[test]
+    fn a_finished_window_can_be_closed_in_any_way_and_the_result_stays() {
+        for code in [0, 3, 20, u8::MAX] {
+            let work = Work::new();
+            work.done(code);
+            for event in [ConsoleEvent::Interrupt, ConsoleEvent::Closing] {
+                assert_eq!(answered(&work, event), (Answer::End(code), false));
+            }
+        }
+    }
+
+    #[test]
+    fn work_that_ends_while_the_window_closes_still_says_what_came_of_it() {
+        let work = Work::new();
+        let answer = work.answer(ConsoleEvent::Closing, || work.done(7));
+        assert_eq!(answer, Answer::End(7));
     }
 }

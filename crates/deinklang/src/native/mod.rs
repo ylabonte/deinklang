@@ -1,0 +1,170 @@
+//! What the program asks of the operating system it runs on, apart from
+//! what the service has a layer of its own for
+//! ([`deinklang_service::host`]).
+//!
+//! Each platform that does something in its own way has a file here that
+//! answers the same six questions; every other one shares `other.rs`:
+//!
+//! * `console()`: makes what a command prints appear at the prompt it was
+//!   typed at.
+//! * `dialog()`: how to tell the user that the program failed, if nobody
+//!   can read its error output.
+//! * `prepare(options, texts, icon)`: what the window is to be opened with.
+//!   `icon` draws the one for systems that ask the window for it.
+//! * `opened(context)`: what is left to do once the window is there.
+//! * `plain(path)`: a path that was looked up, the way users write it.
+//! * `version()`: the system and its version, for a report.
+//!
+//! The rest of the program asks here and does not know which system it is
+//! on.
+
+use deinklang_engine::{Error, InputDevice, Names};
+use deinklang_service::audio::System;
+use eframe::wgpu;
+
+use crate::logbook;
+
+#[cfg(any(windows, test))]
+mod graphics;
+#[cfg(any(windows, test))]
+mod paths;
+#[cfg(any(windows, test))]
+mod placement;
+
+#[cfg(not(windows))]
+#[path = "other.rs"]
+mod platform;
+#[cfg(windows)]
+#[path = "windows.rs"]
+mod platform;
+
+pub use platform::{console, dialog, plain, prepare, version};
+
+/// Shows a text to the user in a window of the system's and returns when
+/// they have put it away.
+pub type Dialog = fn(&str);
+
+/// The audio side of this system, which other programs are to list under
+/// `names`.
+pub fn audio(names: Names) -> System {
+    System::new(names)
+}
+
+/// The microphones that are plugged in.
+pub fn inputs() -> Result<Vec<InputDevice>, Error> {
+    deinklang_engine::inputs()
+}
+
+/// What Windows calls the adapter that draws on the processor. Through
+/// OpenGL it shows up as well, and there does not say what it is.
+const BY_THE_PROCESSOR: &str = "Microsoft Basic Render";
+
+/// Whether an adapter is no hardware, but the processor.
+fn is_the_processor(adapter: &wgpu::AdapterInfo) -> bool {
+    adapter.device_type == wgpu::DeviceType::Cpu || adapter.name.contains(BY_THE_PROCESSOR)
+}
+
+/// What draws the window, if that is known.
+fn adapter(context: &eframe::CreationContext<'_>) -> Option<wgpu::AdapterInfo> {
+    let state = context.wgpu_render_state.as_ref();
+    state.map(|state| state.adapter.get_info())
+}
+
+/// Whether the window is drawn by the processor, for which a frame is a lot
+/// of work.
+pub fn drawn_by_the_processor(context: &eframe::CreationContext<'_>) -> bool {
+    adapter(context).as_ref().is_some_and(is_the_processor)
+}
+
+/// Takes note of the window that was opened.
+pub fn opened(context: &eframe::CreationContext<'_>) {
+    let drawn = adapter(context).as_ref().map(drawn_by);
+    logbook::note(drawn.as_deref().unwrap_or("Graphics: unknown"));
+    platform::opened(context);
+}
+
+/// What draws the window, for a report.
+fn drawn_by(adapter: &wgpu::AdapterInfo) -> String {
+    let wgpu::AdapterInfo {
+        name,
+        backend,
+        device_type,
+        driver,
+        driver_info,
+        ..
+    } = adapter;
+    let driver = format!("{driver} {driver_info}");
+    let driver = match driver.trim() {
+        "" => "unknown",
+        driver => driver,
+    };
+    format!("Graphics: {name} ({device_type:?}) through {backend:?}, driver {driver}")
+}
+
+#[cfg(test)]
+mod tests {
+    use deinklang_text::Language;
+
+    use super::*;
+    use crate::icon;
+
+    #[test]
+    fn a_report_names_the_adapter_and_what_it_is_driven_through() {
+        let mut adapter = graphics::tests::adapter(
+            "GeForce",
+            wgpu::Backend::Dx12,
+            wgpu::DeviceType::DiscreteGpu,
+        );
+        assert_eq!(
+            drawn_by(&adapter),
+            "Graphics: GeForce (DiscreteGpu) through Dx12, driver unknown"
+        );
+        adapter.driver_info = "32.0.15".into();
+        assert!(drawn_by(&adapter).ends_with("through Dx12, driver 32.0.15"));
+    }
+
+    #[test]
+    fn a_window_that_is_not_drawn_by_any_adapter_opens_all_the_same() {
+        let mut options = eframe::NativeOptions::default();
+        options.viewport.title = Some("a window".into());
+        let texts = deinklang_text::Texts::new(Language::En);
+        prepare(&mut options, texts, icon::of_the_window);
+        assert_eq!(options.viewport.title.as_deref(), Some("a window"));
+        // Windows takes the icon from the program file.
+        let icon = options.viewport.icon.unwrap();
+        assert_eq!(icon.is_empty(), cfg!(windows));
+        let context = eframe::CreationContext::_new_kittest(eframe::egui::Context::default());
+        opened(&context);
+        assert!(!drawn_by_the_processor(&context));
+    }
+
+    #[test]
+    fn a_computer_without_a_graphics_card_draws_on_its_processor() {
+        use wgpu::{Backend, DeviceType};
+        for (name, backend, device_type, is_it) in [
+            ("GeForce", Backend::Dx12, DeviceType::DiscreteGpu, false),
+            ("GeForce", Backend::Gl, DeviceType::Other, false),
+            ("llvmpipe", Backend::Vulkan, DeviceType::Cpu, true),
+            (
+                "Microsoft Basic Render Driver",
+                Backend::Dx12,
+                DeviceType::Cpu,
+                true,
+            ),
+            (
+                "D3D12 (Microsoft Basic Render Driver)",
+                Backend::Gl,
+                DeviceType::Other,
+                true,
+            ),
+        ] {
+            let adapter = graphics::tests::adapter(name, backend, device_type);
+            assert_eq!(is_the_processor(&adapter), is_it, "{name}");
+        }
+    }
+
+    #[test]
+    fn the_system_has_a_name() {
+        assert!(!version().is_empty());
+    }
+}

@@ -10,5 +10,9 @@ publish.workspace = true
 # For the language setting, which is stored with the configuration.
 serde = { version = "1.0.230", features = ["derive"] }
 
+[target.'cfg(windows)'.dependencies]
+# For asking which languages the user wants.
+windows = { version = "0.101.0", features = ["Win32_Globalization"] }
+
 [lints]
 workspace = true

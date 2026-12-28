@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
-"""Collects the licence texts of what is built into the Windows effect and
-its setup.
+"""Collects the licence texts of what is built into Deinklang for Windows.
 
     ci/licences.py TARGET LLVM_MINGW PACKAGE...
 
@@ -9,8 +8,10 @@ crate that is linked into the PACKAGEs for TARGET, then those of what the
 linker adds from the llvm-mingw in the directory LLVM_MINGW. A text that
 several crates share word for word is printed once, below all their names.
 
-Nothing is left out quietly: a crate that brings no licence text along
-is an error, and so is a README without its section.
+Nothing is left out quietly. A crate that brings no licence text along
+gets the text of its licence from ci/licence-texts, if it may be used under
+one whose text is the same for everybody. Any other is an error, and so is
+a README without its section.
 
 Rust's standard library has a file of its own (ci/build-windows.sh).
 
@@ -27,6 +28,11 @@ ROOT = Path(__file__).resolve().parent.parent
 SECTION = "## Third-party material\n"
 NAMES = ("LICENSE", "LICENCE", "COPYING", "NOTICE", "COPYRIGHT")
 RULE = "=" * 72
+# The licences that name no holder in their text, as published by the
+# Apache Software Foundation and by Boost.
+COMMON = {
+    name: ROOT / "ci" / "licence-texts" / f"{name}.txt" for name in ("Apache-2.0", "BSL-1.0")
+}
 
 
 def cargo(*arguments):
@@ -81,6 +87,9 @@ def main(target, llvm_mingw, *packages):
         directory = Path(package["manifest_path"]).parent
         files = sorted(f for f in directory.iterdir() if f.name.upper().startswith(NAMES))
         if not files:
+            offered = (package["license"] or "").split(" OR ")
+            files = [COMMON[name] for name in offered if name in COMMON]
+        if not files:
             sys.exit(f"{' '.join(crate)} ({package['license']}) has no licence text")
         for file in files:
             add(f"{' '.join(crate)} ({package['license']})", file)
@@ -95,8 +104,7 @@ def main(target, llvm_mingw, *packages):
     print("What is built into Deinklang for Windows besides its own code, and the")
     print("licences of it. Deinklang's own is in LICENSE.txt, those of Rust's standard")
     print("library are in rust-library-licences.html.\n")
-    print("First the project's own list, in which the typeface is for the window that")
-    print("this package does not have yet:\n")
+    print("First the project's own list:\n")
     print(own_notices().strip())
     for text, names in texts.items():
         print(f"\n{RULE}")

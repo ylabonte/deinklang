@@ -1,16 +1,21 @@
 //! What the setup tells the user in more than a line.
 
+use std::io;
+
+use deinklang_service::attach::Outcome;
 use deinklang_windows::Mode;
 
+use crate::retry::in_use;
+
 pub const USAGE: &str = "\
-Attaches Deinklang's voice processing to a microphone as a Windows audio effect.
+Attaches Deinklang's voice processing to a microphone as an effect of Windows.
 
   deinklang-apo-setup list
       The microphones Windows knows, with their effects.
   deinklang-apo-setup status
       What is installed, and whether the effect is running.
   deinklang-apo-setup install --endpoint WHICH [--allow-unsigned] [--mode MODE]
-                              [--slot SLOT] [--no-verify]
+                              [--slot SLOT] [--no-verify] [--library FILE]
       Attaches the effect to one microphone and tests it. WHICH is the
       number, the GUID or a part of the name from `list`.
       --allow-unsigned  set the switch that lets Windows load effects that
@@ -19,8 +24,13 @@ Attaches Deinklang's voice processing to a microphone as a Windows audio effect.
       --slot SLOT       efx, lfx, sfx or mfx: use this effect slot only
                         instead of trying them in turn
       --no-verify       keep the registration without testing it
+      --library FILE    install this library instead of the one inside this
+                        program, for trying one out
   deinklang-apo-setup uninstall
       Removes the effect and restores what the installation changed.
+  deinklang-apo-setup start-audio
+      Starts the Windows audio services, if an interrupted installation
+      left the computer without sound.
   deinklang-apo-setup selftest
       Opens the microphone in four ways and reports whether the effect ran.
   deinklang-apo-setup mode MODE [--config FILE]
@@ -30,7 +40,8 @@ Attaches Deinklang's voice processing to a microphone as a Windows audio effect.
       of the chain from.
 
 `install` and `uninstall` change the registry of the machine and restart the
-Windows audio services; they ask for administrator rights. Every change is
+Windows audio services; they and `start-audio` ask for administrator rights.
+`install` checks the microphone before it changes anything. Every change is
 recorded in %ProgramData%\\Deinklang\\backup.toml before it is made, and
 everything that is done is written to %ProgramData%\\Deinklang\\setup.log.
 ";
@@ -75,10 +86,164 @@ pauses for a moment, more than once. Keep this window open until it says \
 what came of it. If it is closed before that, `uninstall` puts everything \
 back, and a restart of the computer brings the sound back in any case.";
 
+/// Said where the setup ends without having touched the audio services,
+/// which an earlier run may have left stopped.
+pub const WITHOUT_SOUND: &str = "\
+If this computer has no sound, `start-audio` starts the audio services.";
+
+/// Said when the microphone delivered before the installation and now does
+/// not open or not deliver enough to tell by.
+pub const UNTESTABLE: &str = "\
+Not enough audio arrived from the microphone, so nothing can be said about \
+the effect: the microphone may have been unplugged, may start slowly or \
+stall, or another program keeps it to itself. No other slot is tried, and \
+the installation does not stay without a test. Check that the microphone \
+works in another program, and run `install` again.";
+
+/// Said when the copy of the backup is followed.
+pub const BACKUP_RECOVERED: &str = "\
+The backup file is damaged. Its copy (backup.toml.old) is used instead: both \
+are written before every change.";
+
+/// Said by `install` and `status` where a backup does not name an
+/// installation that is whole. `status` cannot tell whether another setup
+/// is at work: that takes administrator rights.
+pub const UNFINISHED: &str = "\
+An installation or a removal of Deinklang did not finish: it was interrupted, \
+or something could not be put back, or another window of the setup is still \
+at work. Run `uninstall`: it puts back what was changed. If this computer has \
+no sound, `start-audio` starts the audio services.";
+
+/// Said when Ctrl-C is pressed in the middle of the work.
+pub const NOT_STOPPING: &str = "\
+Not stopping half-way: the audio services may be down and the registry \
+half-changed. This ends by itself within a minute or two.";
+
+/// Said by the program the user started when the one with administrator
+/// rights is gone without a word.
+pub const STOPPED: &str = "\
+The setup ended before it was done. `uninstall` puts back what was changed. \
+If there is no sound: `start-audio`, or a restart of the computer.";
+
+/// Said in a window that closes with the program.
+pub const PRESS_ENTER: &str = "Press Enter to close this window.";
+
+/// Added to why a file cannot be read or written, when another program has
+/// it open: nothing is wrong with it then.
+pub const IN_USE: &str = " \
+Another program has the file open, an editor for instance: close it and try \
+again.";
+
+/// Why a file cannot be read or written, as a sentence's end, and what to do
+/// if that is another program.
+pub fn reason(error: &io::Error) -> String {
+    format!("{error}.{}", if in_use(error) { IN_USE } else { "" })
+}
+
+/// Said by `uninstall` when it cannot note down that it begins.
+pub fn not_updated(error: &io::Error) -> String {
+    format!(
+        "The backup cannot be updated: {} Nothing was changed. Run `uninstall` to try again.",
+        reason(error)
+    )
+}
+
+/// What to do about a backup that `error` keeps from being read.
+pub fn way_out(error: &io::Error) -> &'static str {
+    if in_use(error) {
+        IN_USE
+    } else if error.kind() == io::ErrorKind::Unsupported {
+        // Of a newer version, which the error says.
+        ""
+    } else {
+        " \
+The file lists the original registry values; restore them by hand, delete the \
+file and run `uninstall` again to remove the rest."
+    }
+}
+
+/// Added to why a backup could not be begun, when what there is of it
+/// cannot be removed either.
+pub fn beginning_stays(error: &io::Error) -> String {
+    format!(
+        "what there is of it could not be removed ({error}), so the next `install` will ask \
+         for an `uninstall` first"
+    )
+}
+
+/// Said when everything is done but the backup file cannot be removed.
+pub fn backup_stays(error: &io::Error) -> String {
+    format!(
+        "The backup file could not be removed: {error}. Nothing is left to put back, but the \
+         next `install` will ask for an `uninstall` first."
+    )
+}
+
+/// What the setup with administrator rights came to, for the terminal it
+/// was started from: its own window, which said more, may be closed by now.
+pub fn came_to(outcome: Outcome) -> &'static str {
+    match outcome {
+        Outcome::Done { tested: true, .. } => "Done.",
+        Outcome::Done { tested: false, .. } => {
+            "Installed, but not tested. `selftest` tells whether the effect runs."
+        }
+        Outcome::AlreadyThere => {
+            "Deinklang is installed already. Run `uninstall` first. Nothing was changed."
+        }
+        Outcome::Declined => "Administrator rights were not granted. Nothing was changed.",
+        Outcome::NothingLoaded { consent: false } => {
+            "The audio engine did not run the effect, and it was taken back. The likely reason \
+             is that Windows refuses unsigned effects (--allow-unsigned)."
+        }
+        Outcome::NothingLoaded { consent: true } => {
+            "The audio engine did not run the effect, although unsigned effects can load. It \
+             was taken back."
+        }
+        Outcome::WentBack => "The new effect did not run. The one before it is back in place.",
+        Outcome::UndoIncomplete => {
+            "Not everything could be put back. The effect stays registered. Run `uninstall` to \
+             try again."
+        }
+        Outcome::SoundNotStarted => AUDIO_NOT_STARTED,
+        Outcome::NoSuchMicrophone => {
+            "There is no such microphone; `list` names them. Nothing was changed."
+        }
+        Outcome::MicrophoneDenied => {
+            "Windows does not let this program use the microphone. Nothing was changed."
+        }
+        Outcome::MicrophoneUnavailable => {
+            "The microphone cannot be tested, so nothing was installed on it."
+        }
+        Outcome::PlaceRefused => "The directory of the setup cannot be used. Nothing was changed.",
+        Outcome::NewerInstalled => "A newer Deinklang is installed. Nothing was changed.",
+        Outcome::PartMissing => NO_LIBRARY,
+        Outcome::AlreadyWorking => ALREADY_WORKING,
+        Outcome::Unreadable => {
+            "The backup of the installation cannot be read. Nothing was changed."
+        }
+        Outcome::Stopped => STOPPED,
+        Outcome::Failed => {
+            "The setup failed. `status` shows what is there now, and the end of \
+             %ProgramData%\\Deinklang\\setup.log says why."
+        }
+    }
+}
+
+pub const ALREADY_WORKING: &str = "\
+Another setup of Deinklang is at work on this computer. Wait until it is \
+done. Nothing was changed.";
+
+/// Said when the program was built without the effect inside.
+pub const NO_LIBRARY: &str = "\
+This setup was built without the effect inside, so there is nothing to \
+install (ci/build-windows.sh builds one with it; --library names a library \
+to install instead).";
+
 pub const AUDIO_NOT_STARTED: &str = "\
 The Windows audio services did not start again: there is no sound until \
-they run. `net start audiosrv` at an administrator's command prompt starts \
-them, and so does a restart of the computer.";
+they run. `deinklang-apo-setup start-audio` tries it again, \
+`net start audiosrv` at an administrator's command prompt does the same, and \
+a restart of the computer starts them in any case.";
 
 /// Said when the value that switches a microphone's effects off was put
 /// back to what it held before the installation.
@@ -141,6 +306,8 @@ The effect is in bypass mode and leaves the signal alone. \
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::exit_code;
+    use deinklang_service::attach::Reach;
 
     #[test]
     fn the_switch_is_explained_with_its_price() {
@@ -175,9 +342,49 @@ mod tests {
             assert!(KEEP_OPEN.contains(way_out), "{way_out}");
         }
         assert!(AUDIO_NOT_STARTED.contains("net start audiosrv"));
+        for without_sound in [AUDIO_NOT_STARTED, WITHOUT_SOUND, STOPPED, UNFINISHED] {
+            assert!(without_sound.contains("start-audio"), "{without_sound}");
+        }
+        assert!(STOPPED.contains("`uninstall`"));
+        assert!(UNFINISHED.contains("`uninstall`"));
+        assert!(backup_stays(&io::Error::other("in use")).contains("removed: in use."));
+        assert!(BACKUP_RECOVERED.contains("backup.toml.old"));
+        assert!(NO_LIBRARY.contains("--library"));
         assert!(ENHANCEMENTS_OFF.contains("Disable_SysFx"));
         assert!(ENHANCEMENTS_OFF.contains("`uninstall`"));
         assert!(ENHANCEMENTS_RESTORED.contains("on again"));
+    }
+
+    #[test]
+    fn a_backup_somebody_has_open_is_not_for_restoring_by_hand() {
+        let says = |kind: io::ErrorKind| way_out(&kind.into());
+        assert_eq!(says(io::ErrorKind::ResourceBusy), IN_USE);
+        assert!(IN_USE.contains("close it and try again"));
+        assert!(says(io::ErrorKind::InvalidData).contains("by hand"));
+        assert_eq!(says(io::ErrorKind::Unsupported), "");
+        assert!(not_updated(&io::ErrorKind::ResourceBusy.into()).contains(IN_USE));
+        let full = not_updated(&io::Error::other("the disk is full"));
+        assert!(
+            full.contains("updated: the disk is full. Nothing"),
+            "{full}"
+        );
+    }
+
+    #[test]
+    fn the_first_terminal_hears_what_came_of_the_setup() {
+        // Every exit code the setup with administrator rights can leave.
+        let says = |code: u32| came_to(exit_code::outcome(code, Reach::NotEvery));
+        let known: Vec<_> = (0..=20).filter(|code| ![1, 2].contains(code)).collect();
+        for code in &known {
+            let same = known.iter().filter(|other| says(**other) == says(*code));
+            assert_eq!(same.count(), 1, "{code}: {}", says(*code));
+        }
+        assert_eq!(says(0), "Done.");
+        assert!(says(7).contains("`deinklang-apo-setup start-audio`"));
+        // Ended by force, or its window closed in the middle.
+        for code in [1, 0xC000_013A] {
+            assert_eq!(says(code), STOPPED);
+        }
     }
 
     #[test]
@@ -189,7 +396,15 @@ mod tests {
 
     #[test]
     fn the_usage_names_every_command() {
-        for command in ["list", "status", "install", "uninstall", "selftest", "mode"] {
+        for command in [
+            "list",
+            "status",
+            "install",
+            "uninstall",
+            "start-audio",
+            "selftest",
+            "mode",
+        ] {
             assert!(
                 USAGE.contains(&format!("deinklang-apo-setup {command}")),
                 "{command}"

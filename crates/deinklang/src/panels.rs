@@ -52,6 +52,9 @@ pub fn meters(app: &mut App, ui: &mut Ui) {
     };
     let pressed = crate::app::place(ui, button, |ui| {
         app.withhold(ui);
+        if app.without_sound() {
+            ui.disable();
+        }
         widgets::button(ui, button, &texts.say(text), kind)
             .on_hover_text(texts.say(Message::OriginalHint))
             .clicked()
@@ -190,23 +193,39 @@ pub fn tone(app: &App, ui: &mut Ui, settings: &Settings) {
             theme::TEXT_MUTED,
         );
     }
+    // In a low window the numbers would run into each other, and the lines
+    // through them: then there is only every other line, and it begins
+    // behind its number instead of below it.
+    let low = y_of(0.0) - y_of(6.0) < 14.0;
+    let step = if low { 12.0 } else { 6.0 };
     for db in [-12.0_f32, -6.0, 0.0, 6.0, 12.0] {
+        if db % step != 0.0 {
+            continue;
+        }
         let stroke = if db == 0.0 {
             Stroke::new(1.0, theme::BORDER)
         } else {
             grid
         };
-        painter.line_segment(
-            [pos2(plot.left(), y_of(db)), pos2(plot.right(), y_of(db))],
-            stroke,
-        );
-        painter.text(
-            pos2(plot.left() + 8.0, y_of(db) - 3.0),
-            Align2::LEFT_BOTTOM,
+        let y = y_of(db);
+        let (place, anchor) = if low {
+            (pos2(plot.left() + 8.0, y), Align2::LEFT_CENTER)
+        } else {
+            (pos2(plot.left() + 8.0, y - 3.0), Align2::LEFT_BOTTOM)
+        };
+        let number = painter.text(
+            place,
+            anchor,
             texts.amount(Amount::decibels(db, 0).signed()),
             theme::regular(10.5),
             theme::TEXT_MUTED,
         );
+        let begins = if low {
+            number.right() + 6.0
+        } else {
+            plot.left()
+        };
+        painter.line_segment([pos2(begins, y), pos2(plot.right(), y)], stroke);
     }
 
     // What leaves the chain right now.

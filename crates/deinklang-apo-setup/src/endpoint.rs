@@ -86,9 +86,18 @@ pub fn is_registered(registry: &dyn Registry, guid: &str) -> io::Result<bool> {
         && registry.key_exists(&format!(r"{key}\Properties"))?)
 }
 
+/// Why no endpoint could be chosen; the reason is for the user.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Unselected {
+    /// None matches, or more than one.
+    Unknown(String),
+    /// There is one, but it is unplugged or switched off.
+    NotActive(String),
+}
+
 /// The endpoint the user means by `wanted`: its number in the list (from
 /// 1), its GUID, or a part of its name that no other endpoint shares.
-pub fn select<'a>(endpoints: &'a [Endpoint], wanted: &str) -> Result<&'a Endpoint, String> {
+pub fn select<'a>(endpoints: &'a [Endpoint], wanted: &str) -> Result<&'a Endpoint, Unselected> {
     let wanted = wanted.trim();
     let by_number = wanted
         .parse::<usize>()
@@ -109,22 +118,26 @@ pub fn select<'a>(endpoints: &'a [Endpoint], wanted: &str) -> Result<&'a Endpoin
             });
             match (matches.next(), matches.next()) {
                 (Some(only), None) => only,
-                (None, _) => return Err(format!("no microphone matches \"{wanted}\"")),
+                (None, _) => {
+                    return Err(Unselected::Unknown(format!(
+                        "No microphone matches \"{wanted}\"; `list` shows the ones there are."
+                    )));
+                }
                 (Some(_), Some(_)) => {
-                    return Err(format!(
+                    return Err(Unselected::Unknown(format!(
                         "\"{wanted}\" matches more than one microphone; use the number or the \
-                         GUID from `list`"
-                    ));
+                         GUID from `list`."
+                    )));
                 }
             }
         }
     };
     if found.presence != Presence::Active {
-        return Err(format!(
-            "{} is {}; the effect can only be attached to, and tested on, an active microphone",
+        return Err(Unselected::NotActive(format!(
+            "{} is {}; the effect can only be attached to, and tested on, an active microphone.",
             found.name,
             found.presence.label()
-        ));
+        )));
     }
     Ok(found)
 }
@@ -428,17 +441,25 @@ pub(crate) mod tests {
         for (wanted, reason) in [
             ("scarlett", "more than one"),
             ("microphone", "more than one"),
-            ("webcam", "no microphone matches"),
-            ("", "no microphone matches"),
-            ("99", "no microphone matches"),
-            ("4", "no microphone matches"),
-            ("{}", "no microphone matches"),
-            // Found, but nothing to attach to.
-            ("3", "is unplugged"),
-            ("line", "is unplugged"),
+            ("webcam", "No microphone matches"),
+            ("", "No microphone matches"),
+            ("99", "No microphone matches"),
+            ("4", "No microphone matches"),
+            ("{}", "No microphone matches"),
         ] {
             let refused = select(&endpoints, wanted).unwrap_err();
-            assert!(refused.contains(reason), "{wanted}: {refused}");
+            assert!(
+                matches!(&refused, Unselected::Unknown(said) if said.contains(reason)),
+                "{wanted}: {refused:?}"
+            );
+        }
+        // Found, but nothing to attach to.
+        for wanted in ["3", "line"] {
+            let refused = select(&endpoints, wanted).unwrap_err();
+            assert!(
+                matches!(&refused, Unselected::NotActive(said) if said.contains("is unplugged")),
+                "{wanted}: {refused:?}"
+            );
         }
         assert!(select(&[], "1").is_err());
     }

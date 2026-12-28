@@ -373,7 +373,8 @@ configuration file of the one before, and offers it the settings it shows;
 if that one ends as well, the window says so and waits to be told to try
 again. Where there is no place for a service (no `XDG_RUNTIME_DIR`, or an
 operating system other than Linux), the window does the processing
-itself and says so on its error output.
+itself and says so on its error output. On Windows it cannot do that yet
+(see [below](#the-window)), and what it says goes into its log.
 
 A window that is minimised or covered goes on like any other: it follows
 what the service does, comes to the next one if that one ends, and hands
@@ -387,8 +388,13 @@ nobody sees them, and the service does not measure for them:
   asking for new pictures of a window that it does not show; after about a
   second of that, the displays rest. If it goes on asking, they go on.
 
-A window on Windows that is covered and not minimised is drawn as before,
-and its displays go on.
+A window on Windows that is covered and not minimised is drawn as before.
+What is set is saved whether the window can be seen or not.
+
+While there is sound, the window is drawn some thirty times a second, and
+ten times if the processor has to draw it for want of a graphics card.
+Without sound it is drawn when something changes, and once a second while
+the microphone has failed: by that it knows that the service still works.
 
 A window that comes to another service than the one it was on shows what
 that service has: a service knows best what is in its file. In two cases
@@ -443,21 +449,22 @@ window switches the service to that microphone.
 
 The language is one of the settings: `language = "system"` follows the
 system (on Linux the variables `LANGUAGE`, `LC_ALL`, `LC_MESSAGES` and
-`LANG`, as gettext reads them), `"en"` and `"de"` set it. Anything but
-German is answered in English. A service speaks the language that was
-set when it started.
+`LANG`, as gettext reads them, on Windows the preferred display languages),
+`"en"` and `"de"` set it. Anything but German is answered in English. A
+service speaks the language that was set when it started.
 
 ## Windows (experimental)
 
-On Windows there is no window yet, only the voice chain itself, as an audio
-effect on the real microphone: every program that records from that
-microphone gets the processed voice, and nothing has to be selected in the
-voice chat. It is what Equalizer APO does for loudspeakers: a library (an
-"audio processing object") that the Windows audio engine loads into its
-own process, and registry entries that attach it to one microphone. No
-driver is involved.
+On Windows there are two parts that do not work together yet. The voice
+chain runs as an audio effect on the real microphone, and the window opens
+but has no sound (see [below](#the-window)). With the effect, every program
+that records from that microphone gets the processed voice, and nothing has
+to be selected in the voice chat. The effect is what Equalizer APO does for
+loudspeakers: a library (an "audio processing object") that the Windows
+audio engine loads into its own process, and registry entries that attach it
+to one microphone. No driver is involved.
 
-**This has not run with real hardware yet.** It has run in a virtual
+**The effect has not run with real hardware yet.** It has run in a virtual
 machine with Windows 11 26H2 and a microphone at 44.1 kHz: without a
 signature, in all four kinds of stream the setup tests, in probe and in
 chain mode, and it was removed cleanly. What a real sound card and its
@@ -470,6 +477,35 @@ prints.
 [docs/windows-trial.md](docs/windows-trial.md) leads through a first trial
 on a PC: what to look up before, what happens to the sound, what is
 changed and how it is taken back, and what to report.
+
+### The window
+
+`deinklang.exe` is the window and the command line in one program, as on
+Linux. It cannot process sound yet: it says so, and what has to do with the
+microphone cannot be used. Everything else can be tried, and settings are
+kept in `%APPDATA%\deinklang\config\config.toml`.
+
+* Started from Explorer it opens no console. Started with a command at a
+  prompt it prints there. The prompt does not wait for a program with a
+  window, though, so its next line can come before the output;
+  `start /wait deinklang status` in cmd, or a redirection in PowerShell
+  (`.\deinklang status | Out-Host`), waits.
+* What Linux gets on the error output is in
+  `%LOCALAPPDATA%\deinklang\window.log`: the version, Windows' build, the
+  graphics adapter, warnings, and where the program crashed if it did. The
+  log of the run before is next to it as `window.old.log`. A window that
+  cannot open says why in a dialog, and one that crashes says so in a
+  dialog that names the log.
+* It is drawn through Direct3D 12, or OpenGL where there is no adapter for
+  that, and on the processor if there is no graphics card. The environment
+  variable `WGPU_BACKEND` (`dx12`, `gl`, `vulkan`) picks one. Without a
+  graphics card the log has a warning about that at every start.
+* It opens inside what the taskbar leaves of the screen, and stays inside
+  when the scale of the screen changes. If it is minimised or maximised at
+  that moment, it is fitted in as soon as it has its own size again. All
+  controls of the simple view fit on a screen of 1920x1080 at 150 %.
+* `service`, `status` and `quit` say that there is no service on Windows
+  yet.
 
 ### The package
 
@@ -492,12 +528,20 @@ LLVM_MINGW=/path/to/llvm-mingw ci/build-windows.sh    # result in dist/windows
 On Windows, with the Rust toolchain for MSVC:
 
 ```
-cargo build --release --package deinklang-apo --package deinklang-apo-setup
+cargo build --release --workspace
 ```
 
-Either way there are two files that belong into one folder:
-`deinklang_apo.dll` (the effect) and `deinklang-apo-setup.exe`. The script
-adds the licence texts and the sheet for a trial. Install
+The script gives two programs: `deinklang.exe`, the window, and
+`deinklang-apo-setup.exe`, the setup with the effect inside; it builds the
+effect first and the setup around it. Next to them it puts the licence
+texts and the sheet for a trial. It also looks into what it built
+(`ci/check-windows.py`): what kind of program each is, that icon, version
+and manifest are in it, and that it needs no library Windows does not
+bring.
+
+A plain `cargo build` gives the window, the library `deinklang_apo.dll` and
+a setup without it; set `DEINKLANG_APO_DLL` to the library's path while the
+setup is built, or pass the library to `install` with `--library`. Install
 the release build only: the audio engine calls the effect a few hundred
 times a second, and an unoptimised build does not keep up.
 
@@ -509,12 +553,18 @@ deinklang-apo-setup install --endpoint 1    attach to microphone 1 and test
 deinklang-apo-setup mode chain              run the voice chain
 deinklang-apo-setup status                  what is installed, is it running
 deinklang-apo-setup uninstall               put everything back
+deinklang-apo-setup start-audio             start Windows' sound again
 ```
 
-`install` and `uninstall` ask for administrator rights. `install`
+`install`, `uninstall` and `start-audio` ask for administrator rights, and
+only one of them works at a time. `install` first checks what it can
+without a change: that nothing is installed yet, that the microphone is
+connected, and that it can be recorded from. If not, it says so and the
+sound does not stop. Then it
 
 1. stops the Windows audio services (all sound pauses for a few seconds),
-2. copies the library to `%ProgramFiles%\Deinklang` and registers it,
+2. stores the library in `%ProgramFiles%\Deinklang`, under a name that
+   tells its build, and registers it,
 3. writes the effect into one slot of the chosen microphone, after
    recording every registry value it is about to change in
    `%ProgramData%\Deinklang\backup.toml`,
@@ -522,7 +572,8 @@ deinklang-apo-setup uninstall               put everything back
    voice chat does, "raw", and both) to see whether the audio engine
    really runs the effect,
 5. tries the next slot if not, and takes everything back if no slot
-   works.
+   works, or if the microphone does not open any more or hardly delivers
+   any audio, which says nothing about the slot.
 
 A microphone has four slots for effects, and none works with every driver.
 The setup starts with the one Windows applies to every stream and says
@@ -536,10 +587,29 @@ If something goes wrong on the way:
 * **The window was closed, or the machine went down, in the middle.** The
   audio services are stopped and started several times while `install`
   runs. Closing the window starts them before the program goes; logging
-  off does not. `uninstall` puts back whatever was changed up to then, and
-  a restart of the computer brings the sound back in any case (so does
-  `net start audiosrv` at an administrator's command prompt). Ctrl-C is
-  ignored while the machine is being changed.
+  off does not. `uninstall` puts back whatever was changed up to then,
+  `start-audio` starts the sound (as does `net start audiosrv` at an
+  administrator's command prompt), and a restart of the computer brings
+  the sound back in any case. Until then `install` and `status` say that
+  something did not finish, and not that Deinklang is installed. Ctrl-C is
+  ignored while the machine is being changed. Once the setup asks for
+  Enter it is done, and its window can be closed in any way: the terminal
+  it was started from still says what came of it, and the exit code does.
+* **The backup is damaged.** The file and a copy of it, `backup.toml.old`,
+  are on the disk before the registry is changed, and they are only
+  shortened or removed once the registry with the original values is on
+  the disk too. If the file is empty or was cut off, the setup follows the
+  copy and says so. If both are damaged, or a newer Deinklang wrote the
+  file, nothing is changed.
+* **The backup is in use.** If another program has the file open, the
+  setup says so and changes nothing: close that program and try again.
+* **The settings are damaged.** They are in `%ProgramData%\Deinklang` as
+  well, in the file the effect shares with the setup, which is on the disk
+  before the setup says that it is done. Should it be damaged all the
+  same, the effect turns the microphone down by 12 dB and does nothing
+  else. `status` says so, and `mode chain` makes the file anew. If it is
+  missing, `uninstall` and `install` do. If the installation was
+  interrupted as well, `uninstall` is what helps.
 * **A value cannot be put back.** Then nothing else is removed either:
   the effect stays registered and its library stays in place, because a
   microphone that names an effect Windows cannot find loses all its
@@ -608,17 +678,18 @@ was; `uninstall` puts that back.
   off.
 * A driver update or a larger Windows update can rewrite the microphone's
   effects; then run `uninstall` and `install` again.
-* There are no meters and no calibration on Windows; `status` shows the
-  levels of the last moment.
-* Effect and setup have to come from the same build. The memory they
-  share has a version, which the leveller raised to 2, and a block of
-  another version is not used: `mode` and `status` of the new setup say
-  which version they found and change nothing, and `install` does not
-  replace an effect that is installed. For now, updating is `uninstall`
-  and then the new `install` (that `install` replaces an older
-  installation by itself is issue 34). Until then the installed effect
-  goes on as it was, also after a restart, in the mode and with the
-  settings it has; it knows nothing of the leveller.
+* There are no meters and no calibration for the effect;
+  `deinklang-apo-setup status` shows the highest levels since the recording
+  began.
+* Effect and setup have to come from the same build; `status` says whether
+  they do. The memory they share has a version, which the leveller raised to
+  2, and a block of another version is not used: `mode` and `status` of the
+  new setup say which version they found and change nothing, and `install`
+  does not replace an effect that is installed. For now, updating is
+  `uninstall` and then the new `install` (that `install` replaces an older
+  installation by itself is issue 34). Until then the installed effect goes
+  on as it was, also after a restart, in the mode and with the settings it
+  has; it knows nothing of the leveller.
 * Only 64-bit Intel/AMD is built and tested.
 
 ## How the code is organised
@@ -643,8 +714,8 @@ and the engine report reasons, not sentences; the window and the command line
 put them into words. To add a text, add a message and say it with
 `Texts::say`; to add a language, add it to the list of languages in `lib.rs`
 and follow the compiler. Which languages the user wants is the one question
-that is asked differently on every system (`locale.rs`); Linux and other Unix
-systems are asked, Windows and macOS not yet, where the program speaks
+that is asked differently on every system (`locale.rs`); Linux, other Unix
+systems and Windows are asked, macOS not yet, where the program speaks
 English unless told otherwise. The Windows setup tool speaks English only
 and keeps its own texts.
 
@@ -664,9 +735,20 @@ Unix socket in `$XDG_RUNTIME_DIR/deinklang`, and the signals TERM, INT
 and HUP. A stand-in in memory (`host/memory.rs`) serves the tests. Windows
 and macOS each need an implementation of these interfaces and nothing
 else; the module documentation says what one has to provide. Until they
-have one, the window there does the processing itself.
+have one, the window there is on its own, and would do the processing
+itself if it had sound.
 
-Everything else specific to an operating system is in
+What a program with a window needs from the system besides sound is in
+`crates/deinklang/src/native`: the console of the prompt, a dialog where
+nobody reads the error output, the graphics adapter, the icon, how a path
+is written. Hardly anything of it is to be done anywhere but on Windows.
+The icon is drawn by the program itself (`icon.rs`), in the window as in
+the file Windows needs, `crates/deinklang/assets/deinklang.ico`, which a
+test holds against the drawing. That test leaves the file as it should be
+in `target/icon`, with a picture of every size: after a change to the
+drawing, look at them and copy the file from there.
+
+What is specific to a system about sound is in
 `crates/deinklang-engine/src/backend`. A platform has to deliver the
 microphone signal and offer the processed signal as a virtual microphone;
 the module documentation spells out the three items a new platform module
@@ -686,6 +768,11 @@ cargo test                                         # everything
 # pictures of every view in both languages, in target/preview
 cargo test -p deinklang render_views -- --ignored
 ```
+
+Windows has no variables for the language as Linux has. So that a test, or
+you, can run the program in another one than the system's, it takes
+`DEINKLANG_SYSTEM_LANGUAGES` (language tags such as `de-AT,en`, the most
+wanted first) for what the system would answer, on every system.
 
 The interface tests run without a display. Rendering the pictures needs a
 graphics adapter. Two of the interface tests look at every view in both
@@ -745,19 +832,24 @@ To get the summary locally, without the comparison
 ci/coverage.sh /tmp/coverage && ci/report.py coverage /tmp/coverage
 ```
 
-The Windows crates are also built, linted and tested on Windows. There a
-test loads the built library, the debug build and the release build, and
-drives it the way the audio engine does, on its own and as a part of
-another object, once through the `windows` crate and once through slot
-numbers taken from Microsoft's headers; two processes exchange settings
-and meters through the shared block; and the setup's directory is checked
-for what it accepts (these tests need administrator rights and are
-skipped without `-- --include-ignored`). The library of the package, which
-is built on Linux, is loaded and driven the same way. Of
-`docs/windows-trial.md`, the commands, the self-test's output and the names
-of slots, registry values and directories are held against the setup's own;
-most of the other messages it quotes are not.
-Attaching to a real microphone is not tested automatically.
+Everything is also built, linted and tested on Windows, but for the three
+longest tests of the voice chain, which hear the same code on Linux. The
+pictures of the views are drawn there as well and kept with the run
+(`views-on-windows`). A test loads the built library, the debug build and
+the release build, and drives it the way the audio engine does, on its own
+and as a part of another object, once through the `windows` crate and once
+through slot numbers taken from Microsoft's headers; two processes exchange
+settings and meters through the shared block; and the setup's directory is
+checked for what it accepts and its lock for who can take it (these tests
+need administrator rights and are skipped without `-- --include-ignored`).
+The library of the package, which is built on Linux, is loaded and driven
+the same way, and the setup of the package is checked for carrying that
+very file. The setup's decisions are tested everywhere against a machine in
+memory: every single change it makes is let fail once, and the program
+ended before every one. Of `docs/windows-trial.md`, the commands, the
+self-test's output and the names of slots, registry values and directories
+are held against the setup's own; most of the other messages it quotes are
+not. Attaching to a real microphone is not tested automatically.
 
 Dependencies are kept up to date by Dependabot (`.github/dependabot.yml`):
 once a week it proposes newer crates (also the ones that only come in
@@ -875,6 +967,9 @@ version. It comes without any warranty. The full text is in
 * The Windows crates use Microsoft's
   [windows](https://github.com/microsoft/windows-rs) crates, MIT or
   Apache-2.0.
+* `ci/licence-texts` has the Apache License 2.0 and the Boost Software
+  License 1.0 as published, for the list in the Windows package: some
+  crates name their licence and leave its text out.
 * The layout of the COM object in `crates/deinklang-apo/src/com.rs` (one
   table of functions per interface at the head of the object, and a private
   `IUnknown` for aggregation) follows

@@ -12,13 +12,24 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::time::Duration;
 
+use deinklang_engine::Error as AudioError;
+
 use crate::audio::Audio;
 use crate::config::Config;
 use crate::core::{Core, Report};
+use crate::link::NOTHING_DUE;
 use crate::proto::{
-    Event, Everything, HandOver, Lifetime, Notice, Request, Role, ServiceInfo, Welcome,
+    AudioState, Event, Everything, HandOver, Lifetime, Notice, Request, Role, ServiceInfo, Welcome,
 };
 use crate::wizard::Phase;
+
+/// How often the displays are measured while somebody looks.
+const DISPLAY_INTERVAL: Duration = Duration::from_millis(33);
+/// How often it is looked what has become of the microphone, and whoever
+/// looks at the displays hears something while there is nothing to
+/// measure: a window takes a service that says nothing at all for stuck
+/// ([`crate::client::Patience::silence`]).
+const SIGN_OF_LIFE: Duration = Duration::from_secs(1);
 
 /// How long a service that a window started stays after its last window
 /// has gone, in seconds: closing the window and opening it again, or one
@@ -304,21 +315,41 @@ impl<A: Audio> Hub<A> {
     }
 
     /// How long the next tick can wait: the rate of the displays while
-    /// somebody looks, a measurement records or a change waits to be
-    /// written; a little slower while something is about to happen without
-    /// anybody asking; a second otherwise.
+    /// somebody looks or a measurement records, and until a change has
+    /// waited long enough to be written; a little longer than that rate
+    /// while something is about to happen without anybody asking; a second
+    /// otherwise, also for displays that a failed microphone leaves with
+    /// nothing to show. Where the system has no sound for this program and
+    /// nobody looks, nothing is due.
     pub fn due_in(&self) -> Duration {
         let waiting_to_end = self.lifetime == Lifetime::WithWindows && self.windows() == 0;
-        if self.clients.values().any(|client| client.watching)
-            || self.core.measuring()
-            || self.core.unsaved()
-        {
-            Duration::from_millis(33)
-        } else if waiting_to_end || self.core.retrying() {
-            Duration::from_millis(100)
-        } else {
-            Duration::from_secs(1)
+        let watched = self.clients.values().any(|client| client.watching);
+        let audio = self.audio();
+        let failed = matches!(audio, AudioState::Failed(_));
+        if watched && !failed || self.core.measuring() {
+            return DISPLAY_INTERVAL;
         }
+        let otherwise = if waiting_to_end || self.core.retrying() {
+            Duration::from_millis(100)
+        } else if !watched && audio == AudioState::Failed(AudioError::Unsupported) {
+            NOTHING_DUE
+        } else {
+            SIGN_OF_LIFE
+        };
+        let saving = self.core.save_due_in().map(Duration::from_secs_f64);
+        saving.map_or(otherwise, |saving| {
+            saving.clamp(DISPLAY_INTERVAL, otherwise)
+        })
+    }
+
+    /// How the audio side is doing.
+    pub fn audio(&self) -> AudioState {
+        self.core.status().audio
+    }
+
+    /// Whether there are reports nobody has fetched yet.
+    pub fn has_reports(&self) -> bool {
+        !self.events.is_empty()
     }
 
     /// The next report and who it is for, oldest first.
@@ -419,12 +450,13 @@ impl<A: Audio> Hub<A> {
 mod tests {
     use std::path::PathBuf;
 
+    use deinklang_dsp::calibration::Error as CalibrationError;
     use deinklang_engine::{InputDevice, MeterSnapshot, SAMPLE_RATE};
 
     use super::*;
     use crate::audio::Scripted;
     use crate::config::Config;
-    use crate::core::SAVE_DELAY_S;
+    use crate::core::{SAVE_DELAY_S, SIGNAL_PATIENCE_S};
     use crate::proto::{AudioState, Live, Status};
     use crate::server::testing::{only, welcome_in};
 
@@ -1058,6 +1090,11 @@ mod tests {
         // The change wants its tick in time, whoever is there.
         assert_eq!(hub.due_in(), Duration::from_millis(33));
         hub.tick(10.0);
+        // And then the one with which it is written, and none in between.
+        assert_eq!(hub.due_in(), Duration::from_secs_f64(SAVE_DELAY_S));
+        hub.tick(10.0 + SAVE_DELAY_S - 0.01);
+        assert_eq!(hub.due_in(), Duration::from_millis(33));
+        assert!(!path.exists());
         hub.tick(10.0 + SAVE_DELAY_S);
         assert_eq!(Config::load(&path).unwrap(), warmer(0.3));
         assert_eq!(hub.due_in(), Duration::from_secs(1));
@@ -1096,6 +1133,68 @@ mod tests {
         assert_eq!(welcome.notice, Some(notice));
         drop(hub);
         std::fs::remove_file(&blocker).unwrap();
+    }
+
+    #[test]
+    fn where_there_is_no_sound_only_a_change_wants_a_tick() {
+        let audio = Scripted::new(AudioState::Failed(AudioError::Unsupported));
+        let core = Core::new(audio, Config::default(), None);
+        let mut hub = Hub::new(core, "Microphone".into(), None, Lifetime::Stays);
+        let window = arrived(&mut hub, Role::Window);
+        hub.tick(0.0);
+        assert_eq!(hub.due_in(), NOTHING_DUE);
+        hub.handle(window, set(&warmer(0.3)));
+        assert_eq!(hub.due_in(), Duration::from_millis(33));
+        hub.tick(1.0);
+        hub.tick(1.0 + SAVE_DELAY_S);
+        assert_eq!(hub.due_in(), NOTHING_DUE);
+    }
+
+    #[test]
+    fn whoever_looks_hears_once_a_second_from_a_service_whose_microphone_failed() {
+        for error in [AudioError::Backend("gone".into()), AudioError::Unsupported] {
+            let audio = Scripted::new(AudioState::Failed(error));
+            let core = Core::new(audio.clone(), Config::default(), None);
+            let mut hub = Hub::new(core, "Microphone".into(), None, Lifetime::Stays);
+            let window = arrived(&mut hub, Role::Window);
+            hub.handle(window, Request::Watch(true));
+            assert_eq!(hub.due_in(), SIGN_OF_LIFE);
+            assert!(2 * SIGN_OF_LIFE < crate::client::Patience::default().silence);
+            let _ = events(&mut hub);
+            hub.tick(1.0);
+            let heard = events(&mut hub);
+            assert!(matches!(&heard[..], [(_, Event::Live(_))]), "{heard:?}");
+            // With the microphone back the displays move again.
+            audio.script().state = AudioState::Running;
+            assert_eq!(hub.due_in(), DISPLAY_INTERVAL);
+        }
+    }
+
+    #[test]
+    fn a_calibration_on_a_microphone_that_failed_gets_its_ticks_until_it_has_ended() {
+        for error in [AudioError::Backend("gone".into()), AudioError::Unsupported] {
+            let audio = Scripted::new(AudioState::Failed(error));
+            let core = Core::new(audio, Config::default(), None);
+            let mut hub = Hub::new(core, "Microphone".into(), None, Lifetime::Stays);
+            let window = arrived(&mut hub, Role::Window);
+            hub.tick(0.0);
+            let resting = hub.due_in();
+            assert!(resting >= SIGN_OF_LIFE);
+
+            hub.handle(window, Request::StartCalibration { id: 1 });
+            let _ = events(&mut hub);
+            assert_eq!(hub.due_in(), DISPLAY_INTERVAL);
+            hub.tick(1.0);
+            assert_eq!(hub.due_in(), DISPLAY_INTERVAL);
+            hub.tick(1.0 + SIGNAL_PATIENCE_S);
+            let ended = Event::Calibration {
+                id: 1,
+                phase: Phase::Finished(Err(CalibrationError::NoSignal)),
+                progress: 1.0,
+            };
+            assert_eq!(events(&mut hub), [(window, ended)]);
+            assert_eq!(hub.due_in(), resting);
+        }
     }
 
     #[test]

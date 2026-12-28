@@ -6,8 +6,8 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use deinklang_engine::Names;
 use deinklang_engine::identity::ID;
+use deinklang_engine::{Error, Names};
 use deinklang_service::audio::Audio;
 use deinklang_service::client::{Notify, Order, Patience, Remote};
 use deinklang_service::config::Config;
@@ -15,7 +15,7 @@ use deinklang_service::core::Core;
 use deinklang_service::host::{Dialer, Fault, Launcher};
 use deinklang_service::hub::Hub;
 use deinklang_service::link::{Link, Local};
-use deinklang_service::proto::{Lifetime, Role};
+use deinklang_service::proto::{AudioState, Lifetime, Role};
 use deinklang_service::wire::{Hello, PROGRAM, PROTOCOL};
 use deinklang_text::{Message, Texts};
 
@@ -74,13 +74,13 @@ pub fn local<A: Audio + 'static>(
     config: &Config,
     path: Option<PathBuf>,
     wanted: &[String],
-) -> Box<dyn Link> {
+) -> Local<A> {
     let names = names::in_the_language_of_the_system(wanted);
     let microphone = names.microphone.clone();
     let core = Core::new(audio(names), config.clone(), path);
     // Nothing ends it but the window going.
     let hub = Hub::new(core, microphone, None, Lifetime::Stays);
-    Box::new(Local::new(hub))
+    Local::new(hub)
 }
 
 /// What a window is started with, as far as its line is concerned.
@@ -106,7 +106,8 @@ impl Start {
 
 /// The line of a window. `place` is how the service of this user is
 /// reached, or why it cannot be: then the window does the processing
-/// itself, as it would without a service, and says so on `log`.
+/// itself, as it would without a service, and says so on `log`, unless
+/// this system has no sound for it.
 /// `launcher` starts a service if none is running, and `wake` tells the
 /// window that there is something new.
 pub fn of_a_window<D: Dialer, A: Audio + 'static>(
@@ -128,15 +129,21 @@ pub fn of_a_window<D: Dialer, A: Audio + 'static>(
         }
         Err(fault) => {
             let texts = start.texts;
-            let reason = &explain::place(texts, &fault);
-            let problem = &texts.say(Message::WithoutService { reason });
-            let complaint = texts.say(Message::Complaint {
-                program: ID,
-                problem,
-            });
-            // If nobody reads it there is nothing to do about that.
-            let _ = writeln!(log, "{complaint}");
-            local(audio, &start.config, start.path, &start.wanted)
+            let link = local(audio, &start.config, start.path, &start.wanted);
+            // Where the window has no way to the sound either, nobody does
+            // the processing. The window says that itself, and it is no
+            // news for a log that is read when something is wrong.
+            if link.audio() != AudioState::Failed(Error::Unsupported) {
+                let reason = &explain::place(texts, &fault);
+                let problem = &texts.say(Message::WithoutService { reason });
+                let complaint = texts.say(Message::Complaint {
+                    program: ID,
+                    problem,
+                });
+                // If nobody reads it there is nothing to do about that.
+                let _ = writeln!(log, "{complaint}");
+            }
+            Box::new(link)
         }
     }
 }
@@ -164,7 +171,7 @@ mod tests {
     use deinklang_service::host::NoPlace;
     use deinklang_service::host::memory::{self, Memory};
     use deinklang_service::link::{Line, Outage};
-    use deinklang_service::proto::{AudioState, Event};
+    use deinklang_service::proto::Event;
     use deinklang_text::{Language, proof};
 
     use super::*;
@@ -317,6 +324,18 @@ mod tests {
             "deinklang: the window does the processing itself: the service is not supported \
              on this platform yet\n"
         );
+    }
+
+    #[test]
+    fn a_window_that_has_no_way_to_the_sound_does_not_claim_to_process_it() {
+        let fault = || Fault::NoPlace(NoPlace::Unsupported);
+        let on = |error| {
+            let audio = Scripted::new(AudioState::Failed(error));
+            line_of(Err(fault()), &audio, start(Language::En, false)).1
+        };
+        assert_eq!(on(Error::Unsupported), "");
+        // Any other trouble with the sound is one it goes on minding.
+        assert_ne!(on(Error::Backend("gone".into())), "");
     }
 
     #[test]

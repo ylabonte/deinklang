@@ -32,6 +32,12 @@ impl Spectrum {
         &self.levels
     }
 
+    /// Whether nothing is on display, and nothing on its way there: then
+    /// one moment looks like the next.
+    pub fn at_rest(&self) -> bool {
+        self.measured.is_none() && self.levels.iter().all(|level| *level <= FLOOR_DB)
+    }
+
     /// Advances the display by `dt` seconds; call once per frame.
     pub fn update(&mut self, dt: f32) {
         let fall = FALL_DB_PER_S * dt;
@@ -97,9 +103,13 @@ mod tests {
         spectrum.update(0.5);
         assert_eq!(spectrum.levels()[40], -60.0);
 
+        assert!(!spectrum.at_rest());
         for _ in 0..100 {
             spectrum.update(0.5);
         }
         assert!(spectrum.levels().iter().all(|&l| l == FLOOR_DB));
+        assert!(spectrum.at_rest());
+        spectrum.set_bands(peak_at(40, -60.0));
+        assert!(!spectrum.at_rest(), "it is not on display yet");
     }
 }

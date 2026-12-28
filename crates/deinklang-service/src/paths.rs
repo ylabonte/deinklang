@@ -63,6 +63,26 @@ impl Platform {
             Self::Windows | Self::MacOs => None,
         }
     }
+
+    /// The environment variable that names the place for what belongs to
+    /// this computer.
+    fn state_variable(self) -> Option<&'static str> {
+        match self {
+            Self::Windows => Some("LOCALAPPDATA"),
+            Self::MacOs | Self::Xdg => None,
+        }
+    }
+
+    /// The directory for the logs of the window and the service, from the
+    /// content of [`Self::state_variable`]. Only where a program that has
+    /// a window has no error output anybody could read: elsewhere it says
+    /// there what there is to say.
+    fn state_dir(self, named: Option<OsString>) -> Option<PathBuf> {
+        match self {
+            Self::Windows => absolute(named).map(|local| local.join(ID)),
+            Self::MacOs | Self::Xdg => None,
+        }
+    }
 }
 
 /// The environment variable that names the user's runtime directory.
@@ -72,6 +92,12 @@ pub const RUNTIME_VARIABLE: &str = "XDG_RUNTIME_DIR";
 /// environment have a place for it.
 pub fn runtime_dir() -> Option<PathBuf> {
     Platform::CURRENT.runtime_dir(std::env::var_os(RUNTIME_VARIABLE))
+}
+
+/// The directory for the logs, if the platform keeps any.
+pub fn state_dir() -> Option<PathBuf> {
+    let platform = Platform::CURRENT;
+    platform.state_dir(platform.state_variable().and_then(std::env::var_os))
 }
 
 /// The directory for the configuration file, if the platform has a place
@@ -123,6 +149,23 @@ mod tests {
         for named in [None, Some(OsString::from("roaming"))] {
             assert_eq!(Platform::Windows.config_dir(named, home()), None);
         }
+    }
+
+    #[test]
+    fn only_windows_keeps_logs_and_not_in_the_profile_that_travels() {
+        assert_eq!(Platform::Windows.state_variable(), Some("LOCALAPPDATA"));
+        assert_eq!(
+            Platform::Windows.state_dir(Some("/local".into())),
+            Some(PathBuf::from("/local").join(ID))
+        );
+        for named in [None, Some(OsString::from("local"))] {
+            assert_eq!(Platform::Windows.state_dir(named), None);
+        }
+        for other in [Platform::Xdg, Platform::MacOs] {
+            assert_eq!(other.state_variable(), None);
+            assert_eq!(other.state_dir(Some("/local".into())), None);
+        }
+        assert_eq!(state_dir(), None);
     }
 
     #[test]

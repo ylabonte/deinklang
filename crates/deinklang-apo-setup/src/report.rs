@@ -7,7 +7,7 @@ use deinklang_windows::block::{Counter, Levels};
 use deinklang_windows::{Control, State, Status};
 
 use crate::endpoint::{Endpoint, FxState};
-use crate::journal::Backup;
+use crate::journal::Journal;
 use crate::names;
 use crate::plan::Slot;
 use crate::registry::Registry;
@@ -50,6 +50,8 @@ pub struct BlockReport {
     pub control: Option<Control>,
     pub earlier: Status,
     pub now: Status,
+    /// Read without starting them afresh: somebody else may be showing
+    /// them.
     pub levels: Levels,
 }
 
@@ -57,10 +59,13 @@ pub struct BlockReport {
 pub struct Snapshot<'a> {
     /// The backup of the installation; an error is the reason it cannot be
     /// read.
-    pub backup: Result<Option<&'a Backup>, String>,
-    /// Whether the library is where it was installed.
+    pub backup: Result<Option<&'a Journal>, String>,
+    /// The build of the effect this program carries, if it does.
+    pub carried: Option<u64>,
+    /// Whether the library is where its registration says.
     pub library_present: bool,
-    /// The shared block; an error is the reason it cannot be read.
+    /// The shared block; an error says why it cannot be used and what helps
+    /// ([`crate::shared_block::explained`]).
     pub block: Result<BlockReport, String>,
 }
 
@@ -68,13 +73,38 @@ pub fn status(registry: &dyn Registry, snapshot: &Snapshot) -> io::Result<Vec<St
     let mut lines = Vec::new();
 
     match &snapshot.backup {
-        Ok(Some(backup)) => {
-            let slot = backup
-                .slot
-                .as_deref()
-                .and_then(Slot::from_name)
-                .map_or("in no slot (the installation did not finish)", Slot::title);
-            lines.push(format!("Installed on {}: {slot}.", backup.endpoint_name));
+        Ok(Some(journal)) => {
+            let backup = &journal.backup;
+            lines.push(match &backup.slot {
+                Some(slot) => {
+                    // A slot this program does not know is shown as it is.
+                    let known = Slot::from_name(slot).map(Slot::title);
+                    format!(
+                        "Installed on {}: {}.",
+                        backup.endpoint_name,
+                        known.unwrap_or(slot)
+                    )
+                }
+                None => format!(
+                    "NOT properly installed on {}. {}",
+                    backup.endpoint_name,
+                    text::UNFINISHED
+                ),
+            });
+            if journal.recovered {
+                lines.push(format!("  {}", text::BACKUP_RECOVERED));
+            }
+            if let Some(build) = &backup.build {
+                let same = snapshot.carried.map(|build| format!("{build:016x}"));
+                lines.push(format!(
+                    "  Build of the effect: {build}{}",
+                    match same {
+                        Some(carried) if carried == *build => ", the one inside this program",
+                        Some(_) => ", NOT the one inside this program",
+                        None => "",
+                    }
+                ));
+            }
             let guid = backup.endpoint_guid();
             for line in FxState::read(registry, guid)?.describe() {
                 lines.push(format!("  {line}"));
@@ -166,9 +196,8 @@ fn block(report: &BlockReport, lines: &mut Vec<String>) {
             "  The effect is processing audio right now: {doing}"
         ));
         lines.push(format!(
-            "  Levels: input peak {:.1} dBFS, output peak {:.1} dBFS; reduction by gate {:.1}, \
-             compressor {:.1}, de-esser {:.1}, limiter {:.1} dB; gain by leveller {:.1} dB; \
-             voice {:.2}",
+            "  Highest levels since the recording began: input peak {:.1} dBFS, output peak {:.1} dBFS; reduction by gate {:.1}, \
+             compressor {:.1}, de-esser {:.1}, limiter {:.1} dB; gain by leveller {:.1} dB",
             lin_to_db(levels.input_peak),
             lin_to_db(levels.output_peak),
             levels.gate_db,
@@ -176,7 +205,11 @@ fn block(report: &BlockReport, lines: &mut Vec<String>) {
             levels.deesser_db,
             levels.limiter_db,
             levels.leveller_db,
-            levels.voice
+        ));
+        // Not a highest level: the chain only keeps the latest.
+        lines.push(format!(
+            "  Probability that somebody is speaking at this moment: {:.0} %",
+            100.0 * levels.voice
         ));
     }
 
@@ -212,9 +245,8 @@ mod tests {
     use super::*;
     use crate::endpoint::Presence;
     use crate::endpoint::tests::{GUID, endpoint};
-    use crate::install::tests::{FakeSystem, bare_machine, microphone};
-    use crate::install::{Request, install};
-    use crate::journal::Journal;
+    use crate::install::Request;
+    use crate::install::tests::{FakeSystem, bare_machine, installed, microphone};
     use crate::journal::tests::Scratch;
     use crate::names::pid;
     use crate::registry::Value;
@@ -259,7 +291,7 @@ mod tests {
             control: block.read_control().map(|(_, control)| control),
             earlier: block.status(),
             now: block.status(),
-            levels: block.take_levels(),
+            levels: block.peek_levels(),
         }
     }
 
@@ -268,6 +300,7 @@ mod tests {
         let registry = bare_machine();
         let snapshot = Snapshot {
             backup: Ok(None),
+            carried: None,
             library_present: false,
             block: Err("there is none".to_owned()),
         };
@@ -289,43 +322,53 @@ mod tests {
         let mut system = FakeSystem::new(bare_machine(), &[(Slot::Endpoint, &StreamMode::ALL)]);
         let microphone = microphone();
         let request = Request {
-            endpoint: &microphone,
+            microphone: microphone.guid(),
             allow_unsigned: true,
             mode: Mode::Probe,
             slot: None,
             verify: true,
         };
-        assert!(install(&mut system, &scratch.file(), &request));
+        assert!(installed(&mut system, &scratch.file(), &request));
         let journal = Journal::load(&scratch.file()).unwrap().unwrap();
 
         let mut snapshot = Snapshot {
-            backup: Ok(Some(&journal.backup)),
+            backup: Ok(Some(&journal)),
+            carried: Some(0xAB),
             library_present: true,
             block: Ok(idle_block()),
         };
         let lines = status(&system, &snapshot).unwrap();
         assert_eq!(
-            lines[..7],
+            lines[..8],
             [
                 "Installed on Microphone (Scarlett 2i2 USB): endpoint effect (EFX).",
+                "  Build of the effect: 00000000000000ab, the one inside this program",
                 "  endpoint effect (EFX): {00FC2DDE-A6EB-4EA6-AD32-98820846177C} (Deinklang)",
                 "  modes with endpoint effects: Default",
-                r"COM class: registered, C:\Program Files\Deinklang\deinklang_apo.dll (the file is there)",
+                r"COM class: registered, C:\Program Files\Deinklang\deinklang_apo-00000000000000ab.dll (the file is there)",
                 "Audio processing object: registered",
                 "DisableProtectedAudioDG: 1 (unsigned effects can load)",
                 "Shared block: mode probe",
             ]
         );
-        assert!(lines[7].contains("not processing audio right now"));
+        assert!(lines[8].contains("not processing audio right now"));
         assert_eq!(
-            lines[8],
+            lines[9],
             "  No stream has been started since the block was created."
         );
-        assert!(lines[9].starts_with("  Counted: 0 object(s) created"));
-        assert_eq!(lines.len(), 10);
+        assert!(lines[10].starts_with("  Counted: 0 object(s) created"));
+        assert_eq!(lines.len(), 11);
 
         snapshot.library_present = false;
-        assert!(status(&system, &snapshot).unwrap()[3].contains("THE FILE IS MISSING"));
+        assert!(status(&system, &snapshot).unwrap()[4].contains("THE FILE IS MISSING"));
+        // Another build than the one at hand, and none at hand.
+        for (carried, says) in [
+            (Some(1), "ab, NOT the one inside this program"),
+            (None, "ab"),
+        ] {
+            snapshot.carried = carried;
+            assert!(status(&system, &snapshot).unwrap()[1].ends_with(says));
+        }
 
         // Windows gave up on the microphone's effects: the installation is
         // there and runs nothing, and the status says why.
@@ -343,12 +386,19 @@ mod tests {
             Some(text::ENHANCEMENTS_OFF)
         );
         let lines = status(&system, &snapshot).unwrap();
-        assert_eq!(lines.len(), 12);
+        assert_eq!(lines.len(), 13);
         assert_eq!(
-            lines[3],
+            lines[4],
             "  audio enhancements are switched off: no effect runs"
         );
-        assert_eq!(lines[4], format!("  {}", text::ENHANCEMENTS_OFF));
+        assert_eq!(lines[5], format!("  {}", text::ENHANCEMENTS_OFF));
+
+        // The copy, in place of a damaged backup.
+        std::fs::write(scratch.file(), "").unwrap();
+        let journal = Journal::load(&scratch.file()).unwrap().unwrap();
+        snapshot.backup = Ok(Some(&journal));
+        let lines = status(&system, &snapshot).unwrap();
+        assert_eq!(lines[1], format!("  {}", text::BACKUP_RECOVERED));
     }
 
     #[test]
@@ -376,11 +426,12 @@ mod tests {
             control: block.read_control().map(|(_, control)| control),
             earlier,
             now: block.status(),
-            levels: block.take_levels(),
+            levels: block.peek_levels(),
         };
         let lines = |report: &BlockReport| {
             let snapshot = Snapshot {
                 backup: Ok(None),
+                carried: None,
                 library_present: false,
                 block: Ok(*report),
             };
@@ -391,9 +442,9 @@ mod tests {
             [
                 "Shared block: mode chain",
                 "  The effect is processing audio right now: the voice chain",
-                "  Levels: input peak -6.0 dBFS, output peak -12.0 dBFS; reduction by gate 0.0, \
-                 compressor 3.0, de-esser 0.0, limiter 0.0 dB; gain by leveller 9.5 dB; voice \
-                 0.90",
+                "  Highest levels since the recording began: input peak -6.0 dBFS, output peak -12.0 dBFS; reduction by gate 0.0, \
+                 compressor 3.0, de-esser 0.0, limiter 0.0 dB; gain by leveller 9.5 dB",
+                "  Probability that somebody is speaking at this moment: 90 %",
                 "  Last stream: 48000 Hz, 2 channel(s), up to 480 frames a block, in process 4242",
                 "  Counted: 1 object(s) created (1 of them as part of the audio engine's own), 1 \
                  initialised, 1 stream(s) started and 0 ended, 1 blocks and 480 frames processed, \
@@ -438,16 +489,29 @@ mod tests {
         let registry = bare_machine().with(names::AUDIO, &[(names::SWITCH, Value::dword(0))]);
         let scratch = Scratch::new();
         // An installation that was interrupted before a slot was found.
-        let journal = Journal::create(&scratch.file(), &microphone().id, "Mic").unwrap();
+        let journal = Journal::create(&scratch.file(), &microphone().id, "Mic", None).unwrap();
         let snapshot = Snapshot {
-            backup: Ok(Some(&journal.backup)),
+            backup: Ok(Some(&journal)),
+            carried: None,
             library_present: false,
             block: Err("cannot be opened".to_owned()),
         };
         let lines = status(&registry, &snapshot).unwrap();
         assert_eq!(
             lines[0],
-            "Installed on Mic: in no slot (the installation did not finish)."
+            format!("NOT properly installed on Mic. {}", text::UNFINISHED)
+        );
+        // A slot of some later version.
+        let mut later = Journal::load(&scratch.file()).unwrap().unwrap();
+        later.backup.slot = Some("xfx".to_owned());
+        let of_later = Snapshot {
+            backup: Ok(Some(&later)),
+            block: Err(String::new()),
+            ..snapshot
+        };
+        assert_eq!(
+            status(&registry, &of_later).unwrap()[0],
+            "Installed on Mic: xfx."
         );
         assert!(lines.contains(
             &"DisableProtectedAudioDG: 0 (Windows may refuse unsigned effects)".to_owned()

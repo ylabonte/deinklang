@@ -4,6 +4,7 @@
 //! around that core, with the line between it and its windows.
 
 pub mod analysis;
+pub mod attach;
 pub mod audio;
 pub mod client;
 pub mod config;

@@ -26,8 +26,37 @@ pub const MINOR_VERSION: u32 = 0;
 /// `APO_FLAG_DEFAULT`.
 pub const APO_FLAGS: u32 = 0x1 | 0x2 | 0x4 | 0x8;
 
-/// The library that contains the object.
+/// The library that contains the object, as the compiler names it.
 pub const DLL_NAME: &str = "deinklang_apo.dll";
+
+/// What the library is called where it is installed. The build is part of
+/// the name, so that two of them can lie side by side: Windows does not let
+/// go of a library that is in use.
+pub fn library_name(build: u64) -> String {
+    let (stem, extension) = stem_and_extension();
+    format!("{stem}-{build:016x}{extension}")
+}
+
+/// Whether a file of this name is an installed library of any build. The
+/// first ones carried no build in their name.
+pub fn is_library_name(name: &str) -> bool {
+    let (stem, extension) = stem_and_extension();
+    let name = name.to_ascii_lowercase();
+    let Some(build) = name
+        .strip_prefix(stem)
+        .and_then(|rest| rest.strip_suffix(extension))
+    else {
+        return false;
+    };
+    build.is_empty()
+        || build.strip_prefix('-').is_some_and(|digits| {
+            digits.len() == 16 && digits.bytes().all(|byte| byte.is_ascii_hexdigit())
+        })
+}
+
+fn stem_and_extension() -> (&'static str, &'static str) {
+    DLL_NAME.split_at(DLL_NAME.len() - ".dll".len())
+}
 
 /// Directory below `%ProgramData%` (the shared block, the backup, the log)
 /// and below `%ProgramFiles%` (the library).
@@ -65,5 +94,30 @@ mod tests {
         );
         // Leading zeros in every group survive.
         assert_eq!(guid_string(1), "{00000000-0000-0000-0000-000000000001}");
+    }
+
+    #[test]
+    fn an_installed_library_is_known_by_its_name_whatever_its_build() {
+        assert_eq!(library_name(0xAB), "deinklang_apo-00000000000000ab.dll");
+        for ours in [
+            library_name(0),
+            library_name(u64::MAX),
+            library_name(7).to_uppercase(),
+            DLL_NAME.to_owned(),
+        ] {
+            assert!(is_library_name(&ours), "{ours}");
+        }
+        for other in [
+            "",
+            "deinklang_apo",
+            "deinklang_apo.dll.txt",
+            "deinklang_apo-.dll",
+            "deinklang_apo-12.dll",
+            "deinklang_apo-00000000000000xy.dll",
+            "deinklang_apo00000000000000ab.dll",
+            "my-deinklang_apo.dll",
+        ] {
+            assert!(!is_library_name(other), "{other}");
+        }
     }
 }

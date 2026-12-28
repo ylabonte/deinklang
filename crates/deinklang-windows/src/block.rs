@@ -26,8 +26,8 @@
 //! Every local user can write the file. Nothing read from it is trusted:
 //! see [`crate::wire`] and `Mode::from_word`.
 
-use std::fmt;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::{fmt, io};
 
 use deinklang_dsp::{Meters, Settings};
 
@@ -298,6 +298,8 @@ pub enum Mismatch {
     Version(u32),
     /// The right version with the wrong length: damaged.
     Length(u32),
+    /// A file that is shorter than a block: so many bytes.
+    Short(u64),
 }
 
 impl fmt::Display for Mismatch {
@@ -312,11 +314,45 @@ impl fmt::Display for Mismatch {
                 f,
                 "shared block says it is {found} words long instead of {WORDS}"
             ),
+            Self::Short(found) => {
+                write!(f, "shared block is {found} bytes long instead of {BYTES}")
+            }
         }
     }
 }
 
 impl std::error::Error for Mismatch {}
+
+/// What keeps a block's file from being used, by what can be done about
+/// it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Trouble {
+    /// There is no file.
+    Missing,
+    /// There is one, and what it holds is no block: a power failure may
+    /// leave zeros in place of what was written last. Nobody can be using
+    /// it, so it can be made anew where it is.
+    Damaged,
+    /// It is the block of another version, whose effect may be using it.
+    OtherVersion,
+    /// The file could not be looked into.
+    Unreachable,
+}
+
+impl Trouble {
+    /// What an error of `mapping::open` stands for.
+    pub fn of(error: &io::Error) -> Self {
+        let mismatch = error
+            .get_ref()
+            .and_then(|inner| inner.downcast_ref::<Mismatch>());
+        match mismatch {
+            Some(Mismatch::Version(_)) => Self::OtherVersion,
+            Some(Mismatch::NotABlock | Mismatch::Length(_) | Mismatch::Short(_)) => Self::Damaged,
+            None if error.kind() == io::ErrorKind::NotFound => Self::Missing,
+            None => Self::Unreachable,
+        }
+    }
+}
 
 /// A view of a shared block. Copies refer to the same memory.
 ///
@@ -374,6 +410,12 @@ impl Block {
         Box::leak(Box::new(std::array::from_fn(|_| AtomicU32::new(0))))
     }
 
+    /// Where the block is in this process's memory.
+    #[cfg(windows)]
+    pub(crate) fn address(&self) -> *const std::ffi::c_void {
+        self.words.as_ptr().cast()
+    }
+
     // The tools' side.
 
     /// Hands new settings to the object. One writer at a time.
@@ -420,6 +462,23 @@ impl Block {
         }
     }
 
+    /// Reads the meters and leaves them as they are, for somebody who only
+    /// looks: starting them afresh would take the peaks away from whoever
+    /// shows them.
+    pub fn peek_levels(&self) -> Levels {
+        let look = |at: usize| f32::from_bits(self.words[at].load(Ordering::Relaxed));
+        Levels {
+            input_peak: look(AT_INPUT_PEAK),
+            output_peak: look(AT_OUTPUT_PEAK),
+            gate_db: look(AT_GATE),
+            compressor_db: look(AT_COMPRESSOR),
+            deesser_db: look(AT_DEESSER),
+            limiter_db: look(AT_LIMITER),
+            voice: look(AT_VOICE),
+            leveller_db: look(AT_LEVELLER),
+        }
+    }
+
     // The object's side. Everything below is safe on the realtime thread.
 
     /// Number that changes whenever the settings were written.
@@ -456,12 +515,15 @@ impl Block {
         self.words[counter.at()].fetch_add(1, Ordering::Relaxed);
     }
 
-    /// A stream started in `process` with this format.
+    /// A stream started in `process` with this format. The meters begin
+    /// anew with it: what an earlier recording left in them says nothing
+    /// about this one.
     pub fn stream_started(&self, process: u32, rate: u32, channels: u32, max_frames: u32) {
         self.words[AT_PROCESS].store(process, Ordering::Relaxed);
         self.words[AT_RATE].store(rate, Ordering::Relaxed);
         self.words[AT_CHANNELS].store(channels, Ordering::Relaxed);
         self.words[AT_MAX_FRAMES].store(max_frames, Ordering::Relaxed);
+        self.take_levels();
         self.count(Counter::Locked);
     }
 
@@ -507,6 +569,27 @@ mod tests {
             mode,
             settings: Macros::default().to_settings(&Calibration::default()),
         }
+    }
+
+    #[test]
+    fn what_is_wrong_with_a_file_is_told_by_what_can_be_done_about_it() {
+        let holds = |mismatch: Mismatch| io::Error::new(io::ErrorKind::InvalidData, mismatch);
+        let after_a_power_failure = Block::check(Block::zeroed()).unwrap_err();
+        for (error, trouble) in [
+            (holds(after_a_power_failure), Trouble::Damaged),
+            (holds(Mismatch::Length(3)), Trouble::Damaged),
+            (holds(Mismatch::Short(0)), Trouble::Damaged),
+            (holds(Mismatch::Version(1)), Trouble::OtherVersion),
+            (io::ErrorKind::NotFound.into(), Trouble::Missing),
+            (io::ErrorKind::PermissionDenied.into(), Trouble::Unreachable),
+            (io::Error::other("something else"), Trouble::Unreachable),
+        ] {
+            assert_eq!(Trouble::of(&error), trouble, "{error}");
+        }
+        assert_eq!(
+            Mismatch::Short(100).to_string(),
+            "shared block is 100 bytes long instead of 512"
+        );
     }
 
     #[test]
@@ -720,7 +803,10 @@ mod tests {
                 ..Meters::default()
             });
         }
+        // Looking changes nothing.
+        let seen = block.peek_levels();
         let levels = block.take_levels();
+        assert_eq!(seen, levels);
         assert_eq!(levels.input_peak, 0.5);
         assert_eq!(levels.output_peak, 0.25);
         assert_eq!(levels.compressor_db, 6.0);
@@ -733,6 +819,14 @@ mod tests {
         assert_eq!(idle.input_peak, 0.0);
         assert_eq!(idle.compressor_db, 0.0);
         assert_eq!(idle.leveller_db, 0.0);
+
+        // A new recording starts with its own.
+        block.publish(&Meters {
+            input_peak: 1.0,
+            ..Meters::default()
+        });
+        block.stream_started(42, 48_000, 2, 480);
+        assert_eq!(block.peek_levels().input_peak, 0.0);
 
         // A broken value does not stick.
         block.publish(&Meters {

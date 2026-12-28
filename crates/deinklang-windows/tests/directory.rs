@@ -9,12 +9,22 @@
 //! (the CI machine does): `cargo test -- --include-ignored`.
 #![cfg(windows)]
 
+use std::fs::File;
 use std::io;
+use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use deinklang_dsp::Settings;
 use deinklang_windows::{Control, Mode, mapping};
+use windows::Win32::Foundation::{CloseHandle, HANDLE};
+use windows::Win32::Security::{
+    CreateRestrictedToken, CreateWellKnownSid, DISABLE_MAX_PRIVILEGE, ImpersonateLoggedOnUser,
+    PSID, SECURITY_MAX_SID_SIZE, SID_AND_ATTRIBUTES, TOKEN_DUPLICATE, TOKEN_QUERY,
+    WinBuiltinAdministratorsSid,
+};
+use windows::Win32::Storage::FileSystem::{READ_CONTROL, WRITE_DAC};
+use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
 /// A path of this test's own that does not exist yet.
 fn scratch(name: &str) -> PathBuf {
@@ -106,6 +116,106 @@ fn what_somebody_without_administrator_rights_made_is_refused() {
     std::fs::remove_dir_all(&directory).unwrap();
 }
 
+/// Runs `work` with the rights an ordinary program of this account has:
+/// the membership in the administrators counts for nothing but refusals,
+/// and the privileges are gone. That is the token Windows gives to what an
+/// administrator starts without being asked for consent.
+fn as_an_ordinary_user<T: Send>(work: impl FnOnce() -> T + Send) -> T {
+    // On a thread of its own, because the rights are the thread's and go
+    // with it.
+    std::thread::scope(|scope| {
+        let worker = scope.spawn(|| {
+            let mut administrators = [0_u32; SECURITY_MAX_SID_SIZE as usize / 4];
+            let mut size = SECURITY_MAX_SID_SIZE;
+            let sid = PSID(administrators.as_mut_ptr().cast());
+            let mut own = HANDLE::default();
+            let mut ordinary = HANDLE::default();
+            // SAFETY: the buffer is as long as `size` says and outlives the
+            // calls; both tokens are open until they are closed here, and
+            // the thread keeps a copy of its own.
+            unsafe {
+                CreateWellKnownSid(WinBuiltinAdministratorsSid, None, Some(sid), &mut size)
+                    .unwrap();
+                let access = TOKEN_DUPLICATE | TOKEN_QUERY;
+                OpenProcessToken(GetCurrentProcess(), access, &mut own).unwrap();
+                let disabled = [SID_AND_ATTRIBUTES {
+                    Sid: sid,
+                    Attributes: 0,
+                }];
+                CreateRestrictedToken(
+                    own,
+                    DISABLE_MAX_PRIVILEGE,
+                    Some(&disabled),
+                    None,
+                    None,
+                    &mut ordinary,
+                )
+                .unwrap();
+                ImpersonateLoggedOnUser(ordinary).unwrap();
+                CloseHandle(ordinary).unwrap();
+                CloseHandle(own).unwrap();
+            }
+            work()
+        });
+        worker.join().unwrap()
+    })
+}
+
+#[test]
+#[ignore = "needs administrator rights"]
+fn an_ordinary_user_cannot_take_the_lock_of_the_setup() {
+    as_the_setup();
+    let directory = scratch("lock");
+    mapping::secure_directory(&directory).unwrap();
+    let path = directory.join("setup.lock");
+
+    // Once the way the setup leaves it, and once found with the access the
+    // directory hands down, which lets every user read.
+    for found in [false, true] {
+        if found {
+            std::fs::remove_file(&path).unwrap();
+            std::fs::write(&path, "").unwrap();
+        }
+        let lock = mapping::open_private(&path).unwrap();
+        lock.try_lock().unwrap();
+        let second = mapping::open_private(&path).unwrap();
+        assert!(second.try_lock().is_err(), "two setups at once");
+        drop(second);
+        drop(lock);
+        mapping::open_private(&path).unwrap().try_lock().unwrap();
+
+        // Locking takes a handle that may read or write. Without one, with
+        // none that could change the access list, and without the right to
+        // remove the file, there is nothing left to try.
+        let refused = as_an_ordinary_user(|| {
+            let mut refused = vec![
+                File::open(&path).map(drop),
+                File::options().write(true).open(&path).map(drop),
+                std::fs::remove_file(&path),
+            ];
+            for access in [READ_CONTROL, WRITE_DAC] {
+                let opened = File::options().access_mode(access.0).open(&path);
+                refused.push(opened.map(drop));
+            }
+            refused
+        });
+        for (at, result) in refused.into_iter().enumerate() {
+            let error = result.expect_err(&format!("attempt {at} went through"));
+            assert_eq!(error.kind(), io::ErrorKind::PermissionDenied, "{at}");
+        }
+    }
+
+    // It is the lock that refuses: the same user reads an ordinary file.
+    let ordinary = scratch("ordinary");
+    std::fs::write(&ordinary, "x").unwrap();
+    assert_eq!(
+        as_an_ordinary_user(|| std::fs::read(&ordinary)).unwrap(),
+        b"x"
+    );
+    std::fs::remove_file(&ordinary).unwrap();
+    std::fs::remove_dir_all(&directory).unwrap();
+}
+
 #[test]
 #[ignore = "needs administrator rights"]
 fn a_link_is_not_followed() {
@@ -124,6 +234,7 @@ fn a_link_is_not_followed() {
     assert_refused(mapping::verify_file(&block), "is a link");
     assert_refused(mapping::open(&block), "is a link");
     assert_refused(mapping::open_or_create(&block, &control()), "is a link");
+    assert_refused(mapping::open_private(&block), "is a link");
     assert_eq!(std::fs::read(&target).unwrap(), [0xAB_u8; 600]);
 
     std::fs::remove_dir(&link).unwrap();

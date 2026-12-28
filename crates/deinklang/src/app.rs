@@ -3,6 +3,7 @@
 use std::io::Write;
 #[cfg(test)]
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use deinklang_dsp::util::SILENCE_DB;
@@ -13,12 +14,13 @@ use deinklang_service::link::{Line, Link, Outage};
 use deinklang_service::proto::{AudioState, Event, Everything, HandOver, Notice, Request, Welcome};
 use deinklang_text::{Amount, Language, Message, Preference, Texts};
 use eframe::egui::{self, Align, Align2, Layout, Rect, Sense, Ui, UiBuilder, pos2, vec2};
+use eframe::egui_wgpu::WgpuError;
 
 use crate::config::Config;
 use crate::spectrum::Spectrum;
 use crate::widgets::{self, ButtonKind};
 use crate::wizard::{Phase, Wizard};
-use crate::{explain, names, panels, theme};
+use crate::{explain, icon, logbook, names, native, panels, theme};
 
 /// Space around and between the cards.
 pub const GAP: f32 = 14.0;
@@ -30,15 +32,24 @@ const SIMPLE_CONTROLS_HEIGHT: f32 = 230.0;
 const EXPERT_CONTROLS_HEIGHT: f32 = 372.0;
 /// Size of the window when it opens.
 pub const WINDOW_SIZE: [f32; 2] = [1120.0, 800.0];
-/// The smallest the window can be made.
-pub const MIN_WINDOW_SIZE: [f32; 2] = [1060.0, 740.0];
+/// The smallest the window can be made. A screen of 1920x1080 at 150 %, as
+/// laptops have it, leaves about 634 below a title bar and above the
+/// taskbar, and the controls of the simple view have to be complete there.
+pub const MIN_WINDOW_SIZE: [f32; 2] = [1060.0, 620.0];
+/// What the tone curve keeps of the height when it gets tight: the expert
+/// view scrolls, so it gives way.
+const MIN_TONE_HEIGHT: f32 = 130.0;
 
 /// Space between the line next to the name and the controls to its right.
 const TAGLINE_CLEARANCE: f32 = 24.0;
 
-/// How long after one frame the next one comes: meters and spectrum move
-/// all the time.
+/// How long after one frame the next one comes while there is sound: meters
+/// and spectrum move all the time then.
 const FRAME_INTERVAL: Duration = Duration::from_millis(33);
+/// The same where the processor draws the window, for want of a graphics
+/// adapter: a frame takes it many times as long, and the voice chain and
+/// whatever the user is playing need it more.
+const SLOW_FRAME_INTERVAL: Duration = Duration::from_millis(100);
 /// How soon a window that nobody can see looks after itself again, at the
 /// soonest. eframe lets a minimised one do so no more often than this.
 const UNSEEN_INTERVAL: Duration = Duration::from_millis(100);
@@ -82,6 +93,49 @@ impl Offer {
     }
 }
 
+/// How often the window is drawn at the most, where it is not the user who
+/// moves something. The window and what wakes it share one.
+#[derive(Clone)]
+pub struct Pace {
+    interval: Duration,
+    /// When the window last looked after itself.
+    passed: Arc<Mutex<Option<Instant>>>,
+}
+
+impl Pace {
+    /// `by_the_processor` says whether that is what draws the window.
+    pub fn new(by_the_processor: bool) -> Self {
+        Self {
+            interval: if by_the_processor {
+                SLOW_FRAME_INTERVAL
+            } else {
+                FRAME_INTERVAL
+            },
+            passed: Arc::default(),
+        }
+    }
+
+    fn pass(&self) {
+        *self.last() = Some(Instant::now());
+    }
+
+    /// How long what has arrived now waits to be shown. At the rate of the
+    /// displays the service has something new again and again, which must
+    /// not come on top of the frames that are due anyway.
+    fn wait(&self) -> Duration {
+        self.left(self.last().map(|at| at.elapsed()))
+    }
+
+    /// What is left of the interval, `since` the last frame.
+    fn left(&self, since: Option<Duration>) -> Duration {
+        since.map_or(Duration::ZERO, |since| self.interval.saturating_sub(since))
+    }
+
+    fn last(&self) -> MutexGuard<'_, Option<Instant>> {
+        self.passed.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
 /// One level meter with the usual ballistics: quick up, slow down, and a
 /// line that remembers the highest peak for a moment.
 #[derive(Clone, Copy)]
@@ -106,6 +160,13 @@ impl Default for Level {
 impl Level {
     const HOLD_S: f32 = 1.2;
     const FALL_DB_PER_S: f32 = 36.0;
+
+    /// Whether it shows nothing.
+    fn at_rest(&self) -> bool {
+        [self.rms, self.peak, self.hold]
+            .iter()
+            .all(|level| *level <= SILENCE_DB)
+    }
 
     fn update(&mut self, rms_db: f32, peak_db: f32, dt: f32) {
         let fall = Self::FALL_DB_PER_S * dt;
@@ -161,6 +222,19 @@ impl MeterView {
         }
     }
 
+    /// Whether everything has fallen back: then one moment looks like the
+    /// next.
+    fn at_rest(&self) -> bool {
+        let idle = [
+            self.gate_db,
+            self.compressor_db,
+            self.deesser_db,
+            self.limiter_db,
+            self.leveller_db,
+        ];
+        self.input.at_rest() && self.output.at_rest() && idle.iter().all(|shown| *shown <= 0.0)
+    }
+
     /// Lets everything fall back while no audio arrives.
     fn decay(&mut self, dt: f32) {
         self.update(
@@ -179,6 +253,24 @@ impl MeterView {
             },
             dt,
         );
+    }
+}
+
+/// The extremes of two moments that are shown as one: a window that is
+/// drawn less often than the service measures loses no peak.
+fn both(one: &MeterSnapshot, other: &MeterSnapshot) -> MeterSnapshot {
+    MeterSnapshot {
+        input_peak_db: one.input_peak_db.max(other.input_peak_db),
+        input_rms_db: one.input_rms_db.max(other.input_rms_db),
+        output_peak_db: one.output_peak_db.max(other.output_peak_db),
+        output_rms_db: one.output_rms_db.max(other.output_rms_db),
+        gate_db: one.gate_db.max(other.gate_db),
+        compressor_db: one.compressor_db.max(other.compressor_db),
+        deesser_db: one.deesser_db.max(other.deesser_db),
+        limiter_db: one.limiter_db.max(other.limiter_db),
+        leveller_db: one.leveller_db.max(other.leveller_db),
+        voice: one.voice.max(other.voice),
+        active: one.active || other.active,
     }
 }
 
@@ -237,6 +329,7 @@ pub struct App {
     offering: Option<Offering>,
     link: Box<dyn Link>,
     pub clock: Clock,
+    pace: Pace,
     /// When the window last looked after itself ([`Self::pass`]).
     passed_at: Option<f64>,
     /// How many passes there have been since the last frame was drawn,
@@ -328,6 +421,7 @@ impl App {
             line: link.line(),
             link,
             clock: Box::new(move || opened.elapsed().as_secs_f64()),
+            pace: Pace::new(false),
             passed_at: None,
             without_a_frame: 0,
             watching: false,
@@ -381,7 +475,7 @@ impl App {
         };
         let file = path.as_ref().map(|path| path.display().to_string());
         let link = crate::line::local(audio, &config, path, &wanted);
-        let mut app = Self::new(link, config, file, None, wanted);
+        let mut app = Self::new(Box::new(link), config, file, None, wanted);
         app.scripted = Some(scripted);
         app.named = named;
         app
@@ -478,6 +572,12 @@ impl App {
             (Line::Up, AudioState::Running) => Status::Running,
             (Line::Up, AudioState::Failed(error)) => Status::Failed(error.clone()),
         }
+    }
+
+    /// Whether the window has no way to the sound of this system yet: not a
+    /// fault, so it does not look like one.
+    pub fn without_sound(&self) -> bool {
+        self.status() == Status::Failed(deinklang_engine::Error::Unsupported)
     }
 
     /// Delay the processing adds with the stages that are switched on, in
@@ -764,6 +864,7 @@ impl App {
     /// [`Self::leave`] hands over what is left.
     fn tick(&mut self, ctx: &egui::Context) {
         let seen = self.can_be_seen(ctx.input(|i| i.viewport().visible()));
+        self.pace.pass();
         self.pass(seen, (self.clock)());
         // A list that was open when the controls stopped being offered
         // goes with them: an entry in it is a control like any other,
@@ -795,26 +896,46 @@ impl App {
     /// not stand still in a window that is back on the screen.
     fn is_drawn(&mut self, ctx: &egui::Context) {
         if self.without_a_frame > PASSES_WITHOUT_A_FRAME {
-            ctx.request_repaint_after(FRAME_INTERVAL);
+            ctx.request_repaint_after(self.pace.interval);
         }
         self.without_a_frame = 0;
     }
 
-    /// How long the window can wait until it looks after itself again, if
-    /// nothing arrives. What arrives wakes it.
-    fn due_in(&self, seen: bool) -> Duration {
-        if seen {
-            FRAME_INTERVAL
-        } else {
-            self.link.due_in().max(UNSEEN_INTERVAL)
-        }
+    /// Whether the displays show, or may show in a moment, something else
+    /// than now.
+    fn moving(&self) -> bool {
+        self.status() == Status::Running || !self.meters.at_rest() || !self.spectrum.at_rest()
     }
 
-    /// Tells the service whether to measure for the displays: only while
-    /// somebody can see them.
+    /// How long the window can wait until it looks after itself again, if
+    /// nothing arrives. What arrives wakes it, and so does the user.
+    fn due_in(&self, seen: bool) -> Duration {
+        let link = self.link.due_in();
+        if !seen {
+            return link.max(UNSEEN_INTERVAL);
+        }
+        if self.moving() {
+            return self.pace.interval;
+        }
+        // The controls of a window without a line are dimmed after a while.
+        let dimming = match (self.offer, self.without_line_since, self.passed_at) {
+            (Offer::Held, Some(since), Some(now)) => {
+                Duration::from_secs_f64((since + DIM_AFTER_S - now).max(0.0))
+            }
+            _ => link,
+        };
+        link.min(dimming).max(self.pace.interval)
+    }
+
+    /// Tells the service whether to report what the displays show: only
+    /// while somebody can see them. Also with a failed microphone, when
+    /// the service has little to say: from what it does say the window
+    /// knows that it is not stuck. Only a system without sound for this
+    /// program, where the window is on its own, will never have any.
     fn watch(&mut self, seen: bool) {
-        if self.welcomed && self.watching != seen && self.link.send(Request::Watch(seen)) {
-            self.watching = seen;
+        let watch = seen && !self.without_sound();
+        if self.welcomed && self.watching != watch && self.link.send(Request::Watch(watch)) {
+            self.watching = watch;
         }
     }
 
@@ -829,7 +950,7 @@ impl App {
         self.line = self.link.line();
         self.link.advance(now);
 
-        let mut metered = false;
+        let mut measured: Option<MeterSnapshot> = None;
         while let Some(event) = self.link.next_event() {
             match event {
                 Event::Welcome(welcome) => {
@@ -873,9 +994,8 @@ impl App {
                 }
                 Event::Inputs(devices) => self.devices = devices,
                 Event::Live(live) => {
-                    if let Some(snapshot) = live.meters {
-                        self.meters.update(&snapshot, dt);
-                        metered = true;
+                    if let Some(new) = live.meters {
+                        measured = Some(measured.map_or(new, |before| both(&before, &new)));
                     }
                     if let Some(bands) = live.bands {
                         self.spectrum.set_bands(*bands);
@@ -913,8 +1033,9 @@ impl App {
             Offer::Held if dimmed => Offer::Dimmed,
             offer => offer,
         };
-        if !metered {
-            self.meters.decay(dt);
+        match &measured {
+            Some(snapshot) => self.meters.update(snapshot, dt),
+            None => self.meters.decay(dt),
         }
         self.spectrum.update(dt);
 
@@ -939,14 +1060,16 @@ impl App {
             (Status::Offline(outage), _) => Some(texts.say(Message::NoConnection {
                 reason: &explain::outage(texts, &outage),
             })),
-            (Status::Failed(error), _) => Some(texts.say(Message::NoSound {
-                reason: &explain::audio(texts, &error),
-            })),
+            (Status::Failed(error), _) if !self.without_sound() => {
+                Some(texts.say(Message::NoSound {
+                    reason: &explain::audio(texts, &error),
+                }))
+            }
             (_, Some(Notice::NotSaved(error))) => Some(texts.say(Message::NotSaved {
                 reason: &explain::configuration(texts, error),
             })),
             (_, None) if self.left_behind => Some(texts.say(Message::LeftBehind)),
-            (_, None) => None,
+            (_, None) => self.without_sound().then(|| texts.say(Message::NoSoundYet)),
         };
         if let Some(problem) = problem {
             let (banner, below) = split_top(rest, 40.0);
@@ -961,7 +1084,8 @@ impl App {
         place(ui, meters, |ui| panels::meters(self, ui));
 
         let controls_height = if self.config.expert {
-            EXPERT_CONTROLS_HEIGHT
+            let others = CHAIN_HEIGHT + 2.0 * GAP + MIN_TONE_HEIGHT;
+            EXPERT_CONTROLS_HEIGHT.min(main.height() - others)
         } else {
             SIMPLE_CONTROLS_HEIGHT + panels::simple_extra_height(texts)
         };
@@ -993,19 +1117,10 @@ impl App {
         let texts = self.texts;
         let painter = ui.painter();
 
-        // Mark: a rounded square with a little waveform.
-        let mark = Rect::from_min_size(pos2(rect.left(), rect.center().y - 15.0), vec2(30.0, 30.0));
-        painter.rect_filled(mark, 9.0, theme::ACCENT);
-        for (index, height) in [8.0_f32, 16.0, 11.0, 5.0].into_iter().enumerate() {
-            let x = mark.left() + 8.0 + 4.7 * index as f32;
-            painter.rect_filled(
-                Rect::from_center_size(pos2(x, mark.center().y), vec2(2.6, height)),
-                1.3,
-                egui::Color32::from_rgb(0x24, 0x16, 0x06),
-            );
-        }
+        let mark = pos2(rect.left(), rect.center().y - icon::SIDE / 2.0);
+        icon::paint(painter, mark);
         let title = painter.text(
-            pos2(mark.right() + 11.0, rect.center().y),
+            pos2(mark.x + icon::SIDE + 11.0, rect.center().y),
             Align2::LEFT_CENTER,
             NAME,
             theme::semibold(18.5),
@@ -1023,6 +1138,11 @@ impl App {
                 ui.scope(|ui| {
                     self.withhold(ui);
                     self.language_selector(ui);
+                    // Without sound there is no microphone to choose or to
+                    // measure.
+                    if self.without_sound() {
+                        ui.disable();
+                    }
                     // The selector has no body, so it wants a little more
                     // air.
                     ui.add_space(4.0);
@@ -1139,6 +1259,9 @@ impl App {
                 },
             ),
             Status::Connecting => (theme::WARN, Message::StatusConnecting),
+            Status::Failed(_) if self.without_sound() => {
+                (theme::TEXT_MUTED, Message::StatusNoSoundYet)
+            }
             Status::Failed(_) | Status::Offline(_) => (theme::BAD, Message::StatusFailed),
         };
         let galley =
@@ -1162,11 +1285,17 @@ impl App {
 
     fn banner(&mut self, ui: &mut Ui, message: &str) {
         let rect = ui.max_rect().shrink2(vec2(0.0, 3.0));
+        // What is no fault is not said in red, unless there is a fault too.
+        let color = if self.without_sound() && self.notice.is_none() {
+            theme::TEXT_DIM
+        } else {
+            theme::BAD
+        };
         ui.painter().rect(
             rect,
             10.0,
-            theme::fade(theme::BAD, 0.12),
-            egui::Stroke::new(1.0, theme::fade(theme::BAD, 0.5)),
+            theme::fade(color, 0.12),
+            egui::Stroke::new(1.0, theme::fade(color, 0.5)),
             egui::StrokeKind::Inside,
         );
         // What can be done about it, if anything.
@@ -1175,6 +1304,7 @@ impl App {
             Status::Offline(outage) if explain::replaceable(outage) => {
                 Some(Message::RestartService)
             }
+            Status::Failed(_) if self.without_sound() => None,
             Status::Offline(_) | Status::Failed(_) => Some(Message::Reconnect),
             Status::Running | Status::Connecting => None,
         };
@@ -1249,11 +1379,16 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         self.is_drawn(ui.ctx());
         self.draw(ui);
+        // What was set in this frame is handed on by the pass before the
+        // next one, which nothing else may ask for.
+        if self.offer == Offer::Usable && self.unsent() {
+            ui.ctx().request_repaint();
+        }
     }
 
     fn on_exit(&mut self) {
         // What it has to say goes where complaints go.
-        self.leave(&mut std::io::stderr());
+        self.leave(&mut logbook::pen());
     }
 }
 
@@ -1288,6 +1423,27 @@ fn viewport() -> egui::ViewportBuilder {
         .with_min_inner_size(MIN_WINDOW_SIZE)
 }
 
+/// What the window is opened with. `texts` says why it cannot be, if the
+/// system finds that out.
+fn options(texts: Texts) -> eframe::NativeOptions {
+    let mut options = eframe::NativeOptions {
+        viewport: viewport(),
+        ..Default::default()
+    };
+    native::prepare(&mut options, texts, icon::of_the_window);
+    options
+}
+
+/// Why the window could not be opened. What this program found out itself
+/// comes back from the window toolkit behind two remarks of the toolkit's,
+/// in English; it is a whole sentence without them.
+fn refusal(error: &eframe::Error) -> String {
+    match error {
+        eframe::Error::Wgpu(WgpuError::CustomNativeAdapterSelectionError(ours)) => ours.clone(),
+        other => other.to_string(),
+    }
+}
+
 /// Opens the window and returns when it has been closed, or with what the
 /// window system said if it could not be opened. `line` makes the line to
 /// the service once there is a window, and is handed what tells the window
@@ -1302,21 +1458,61 @@ pub fn run(
     input: Option<String>,
     wanted: Vec<String>,
 ) -> Result<(), String> {
-    let options = eframe::NativeOptions {
-        viewport: viewport(),
-        ..Default::default()
-    };
+    let texts = Texts::new(config.language.resolve(&wanted));
     eframe::run_native(
         NAME,
-        options,
+        options(texts),
         Box::new(move |context| {
-            theme::install(&context.egui_ctx);
-            let window = context.egui_ctx.clone();
-            let link = line(std::sync::Arc::new(move || window.request_repaint()));
-            Ok(Box::new(App::new(link, config, file, input, wanted)))
+            let furnishing = furnished(context, line);
+            Ok(Box::new(furnishing.window(config, file, input, wanted)))
         }),
     )
-    .map_err(|e| e.to_string())
+    .map_err(|error| refusal(&error))
+}
+
+/// What a window needs of the system it was opened on.
+pub struct Furnishing {
+    link: Box<dyn Link>,
+    pace: Pace,
+}
+
+impl Furnishing {
+    /// The window; the arguments are those of [`App::new`].
+    pub fn window(
+        self,
+        config: Config,
+        file: Option<String>,
+        input: Option<String>,
+        wanted: Vec<String>,
+    ) -> App {
+        App {
+            pace: self.pace,
+            ..App::new(self.link, config, file, input, wanted)
+        }
+    }
+}
+
+/// Makes the window that was opened look the way it is to look, and the
+/// line that tells it when there is something new to show.
+pub fn furnished(
+    context: &eframe::CreationContext<'_>,
+    line: impl FnOnce(Notify) -> Box<dyn Link>,
+) -> Furnishing {
+    let pace = Pace::new(native::drawn_by_the_processor(context));
+    furnished_at(pace, context, line)
+}
+
+/// The same for a window that is drawn at `pace`.
+fn furnished_at(
+    pace: Pace,
+    context: &eframe::CreationContext<'_>,
+    line: impl FnOnce(Notify) -> Box<dyn Link>,
+) -> Furnishing {
+    native::opened(context);
+    theme::install(&context.egui_ctx);
+    let (window, paced) = (context.egui_ctx.clone(), pace.clone());
+    let link = line(Arc::new(move || window.request_repaint_after(paced.wait())));
+    Furnishing { link, pace }
 }
 
 #[cfg(test)]
@@ -1325,6 +1521,7 @@ mod tests {
     use std::collections::VecDeque;
     use std::rc::Rc;
 
+    use deinklang_dsp::calibration::Error as CalibrationError;
     use deinklang_service::audio::Scripted;
     use deinklang_service::proto::{Lifetime, ServiceInfo};
     use deinklang_text::proof;
@@ -1522,6 +1719,155 @@ mod tests {
     fn shown(app: &mut App, ctx: &egui::Context) {
         app.tick(ctx);
         app.is_drawn(ctx);
+    }
+
+    #[test]
+    fn whoever_is_on_the_line_can_have_the_window_drawn_again() {
+        let context = eframe::CreationContext::_new_kittest(egui::Context::default());
+        let window = context.egui_ctx.clone();
+        let kept: Rc<RefCell<Option<Notify>>> = Rc::default();
+        let keeper = kept.clone();
+        let _link = furnished(&context, move |notify| {
+            *keeper.borrow_mut() = Some(notify);
+            Box::new(Played::new(Line::Connecting))
+        });
+        // A new window draws a few frames in any case. Nothing here shows
+        // the pictures they are made of.
+        for _ in 0..5 {
+            let mut frame = window.run_ui(egui::RawInput::default(), |_| {});
+            frame.textures_delta.clear();
+        }
+        assert!(!window.has_requested_repaint());
+        kept.borrow().as_ref().unwrap()();
+        assert!(window.has_requested_repaint());
+    }
+
+    #[test]
+    fn news_from_the_service_waits_for_the_frame_that_is_due_at_the_pace_of_the_window() {
+        let context = eframe::CreationContext::_new_kittest(egui::Context::default());
+        let ctx = context.egui_ctx.clone();
+        let asked = Arc::new(Mutex::new(None));
+        let asking = asked.clone();
+        ctx.set_repaint_observer(move |info| *asking.lock().unwrap() = Some(info.delay));
+        // So long that no machine is too slow for it.
+        let pace = Pace {
+            interval: Duration::from_secs(3600),
+            passed: Arc::default(),
+        };
+        let kept: Rc<RefCell<Option<Notify>>> = Rc::default();
+        let keeper = kept.clone();
+        let line = Played::new(Line::Up);
+        line.say(welcome(&Config::default(), None, true));
+        let link = Box::new(line.clone());
+        let furnishing = furnished_at(pace, &context, move |notify| {
+            *keeper.borrow_mut() = Some(notify);
+            link
+        });
+        let mut app = furnishing.window(Config::default(), None, None, Vec::new());
+        let news = || {
+            kept.borrow().as_ref().unwrap()();
+            asked.lock().unwrap().take()
+        };
+        // Nothing was drawn yet, so nothing is due that could be waited for.
+        assert_eq!(news(), Some(Duration::ZERO));
+        app.tick(&ctx);
+        // The window has sound: its next frame is due by its own pace ...
+        let due = asked.lock().unwrap().take();
+        assert_eq!(due, Some(Duration::from_secs(3600)));
+        // ... and the news comes with that frame, not on top of it.
+        let waits = news().unwrap();
+        assert!(waits > Duration::ZERO && waits <= Duration::from_secs(3600));
+    }
+
+    #[test]
+    fn a_window_is_furnished_with_the_pace_of_the_adapter_that_draws_it() {
+        use egui_kittest::wgpu::create_render_state;
+        use wgpu::{Backends, NoopBackendOptions};
+        // An adapter that draws nothing, and passes for the processor.
+        let mut setup = eframe::egui_wgpu::WgpuSetupCreateNew::without_display_handle();
+        setup.instance_descriptor.backends = Backends::NOOP;
+        setup.instance_descriptor.backend_options.noop = NoopBackendOptions {
+            enable: true,
+            ..Default::default()
+        };
+        let state = create_render_state(setup.into(), Default::default());
+        let mut context = eframe::CreationContext::_new_kittest(egui::Context::default());
+        for (drawn_by, interval) in [(None, FRAME_INTERVAL), (Some(state), SLOW_FRAME_INTERVAL)] {
+            context.wgpu_render_state = drawn_by;
+            let furnishing = furnished(&context, |_| Box::new(Played::new(Line::Connecting)));
+            let app = furnishing.window(Config::default(), None, None, Vec::new());
+            assert_eq!(app.pace.interval, interval);
+        }
+    }
+
+    #[test]
+    fn a_window_listens_to_a_service_whose_microphone_failed_but_not_where_there_is_no_sound() {
+        use deinklang_engine::Error;
+        let gone = Error::Backend("gone".into());
+        for (error, listens) in [(gone, &[true][..]), (Error::Unsupported, &[])] {
+            let (mut app, line) = window(&Config::default());
+            line.say(Event::Status(deinklang_service::proto::Status {
+                audio: AudioState::Failed(error.clone()),
+                bypass: false,
+                rate: SAMPLE_RATE,
+            }));
+            line.0.borrow_mut().line = Line::Up;
+            line.0
+                .borrow_mut()
+                .events
+                .push_front(welcome(&Config::default(), None, true));
+            app.tick(&egui::Context::default());
+            assert_eq!(app.status(), Status::Failed(error));
+            assert_eq!(line.watched(), listens);
+        }
+    }
+
+    /// Nothing moves in a window whose microphone has failed, so it could
+    /// rest, but a measurement in it has to come to its end.
+    #[test]
+    fn a_calibration_without_a_signal_ends_in_time_also_in_a_window_that_rests() {
+        use deinklang_service::core::SIGNAL_PATIENCE_S;
+        let failed = Status::Failed(deinklang_engine::Error::Backend("gone".into()));
+        for (by_the_processor, seen) in [(false, true), (true, true), (true, false)] {
+            let mut app = App::preview(Config::default(), failed.clone());
+            app.pace = Pace::new(by_the_processor);
+            let mut now = 0.0;
+            app.pass(seen, now);
+            let resting = app.due_in(seen);
+            assert!(resting >= Duration::from_secs(1), "{resting:?}");
+
+            app.wizard = Some(Wizard::new());
+            app.start_calibration();
+            let ended = |app: &App| {
+                let ended = Phase::Finished(Err(CalibrationError::NoSignal));
+                *app.wizard.as_ref().unwrap().phase() == ended
+            };
+            // The window looks after itself exactly when it says it will.
+            while !ended(&app) && now < 60.0 {
+                now += app.due_in(seen).as_secs_f64();
+                app.pass(seen, now);
+            }
+            assert!(ended(&app));
+            let latest = SIGNAL_PATIENCE_S + 3.0 * SLOW_FRAME_INTERVAL.as_secs_f64();
+            assert!(now >= SIGNAL_PATIENCE_S && now <= latest, "{now}");
+            // Once that is shown it can rest again.
+            app.pass(seen, now);
+            assert_eq!(app.due_in(seen), resting);
+        }
+    }
+
+    #[test]
+    fn the_spectrum_falls_to_its_end_also_after_the_meters() {
+        let (mut app, _line) = window_on(&Config::default(), None);
+        app.audio = AudioState::Failed(deinklang_engine::Error::Backend("gone".into()));
+        assert_ne!(app.due_in(true), FRAME_INTERVAL);
+        app.spectrum
+            .set_bands([-20.0; deinklang_service::analysis::POINTS]);
+        app.spectrum.update(0.1);
+        assert!(app.meters.at_rest());
+        assert_eq!(app.due_in(true), FRAME_INTERVAL);
+        app.spectrum.update(60.0);
+        assert_ne!(app.due_in(true), FRAME_INTERVAL);
     }
 
     #[test]
@@ -2305,8 +2651,6 @@ mod tests {
         // Back on the screen, the displays are measured again.
         time.set(3.1);
         app.tick(&egui::Context::default());
-        time.set(3.2);
-        app.tick(&egui::Context::default());
         assert!(readings(&app) > before);
         std::fs::remove_file(file).unwrap();
     }
@@ -2328,6 +2672,81 @@ mod tests {
         app.on_exit();
         assert_eq!(Config::load(&file).unwrap(), warmer(0.8));
         std::fs::remove_file(file).unwrap();
+    }
+
+    #[test]
+    fn a_window_that_looks_for_its_service_waits_for_news_or_until_it_dims() {
+        let (mut app, line) = window(&Config::default());
+        let time = Rc::new(std::cell::Cell::new(0.0));
+        let clock = time.clone();
+        app.clock = Box::new(move || clock.get());
+        let ctx = egui::Context::default();
+        app.tick(&ctx);
+        assert_eq!(app.offer, Offer::Held);
+        assert_eq!(app.due_in(true), Duration::from_secs_f64(DIM_AFTER_S));
+        time.set(DIM_AFTER_S - 0.1);
+        app.tick(&ctx);
+        let left = app.due_in(true).as_secs_f64();
+        assert!((left - 0.1).abs() < 1e-6, "{left}");
+        time.set(DIM_AFTER_S);
+        app.tick(&ctx);
+        assert_eq!(app.offer, Offer::Dimmed);
+        // Nothing changes by itself any more. Whoever has news wakes it.
+        assert_eq!(app.due_in(true), deinklang_service::link::NOTHING_DUE);
+        arrive(&mut app, &line, welcome(&warmer(0.3), Some(USUAL), true));
+        assert_eq!(app.due_in(true), FRAME_INTERVAL);
+    }
+
+    #[test]
+    fn a_window_the_processor_draws_is_drawn_less_often_and_loses_no_peak() {
+        let (mut app, line) = window_on(&Config::default(), None);
+        assert_eq!(app.due_in(true), FRAME_INTERVAL);
+        app.pace = Pace::new(true);
+        assert_eq!(app.due_in(true), SLOW_FRAME_INTERVAL);
+
+        // Three measurements arrive for one frame. They count as one: the
+        // highest is shown, and nothing falls three times.
+        app.clock = Box::new(|| 0.1);
+        app.passed_at = Some(0.0);
+        app.meters.output.peak = -10.0;
+        for input_peak_db in [-30.0, -6.0, -40.0] {
+            let quiet = MeterSnapshot {
+                input_peak_db,
+                input_rms_db: SILENCE_DB,
+                output_peak_db: SILENCE_DB,
+                output_rms_db: SILENCE_DB,
+                gate_db: 0.0,
+                compressor_db: -input_peak_db,
+                deesser_db: 0.0,
+                limiter_db: 0.0,
+                leveller_db: 0.0,
+                voice: 0.0,
+                active: true,
+            };
+            line.say(Event::Live(deinklang_service::proto::Live {
+                meters: Some(quiet),
+                bands: None,
+            }));
+        }
+        app.tick(&egui::Context::default());
+        assert_eq!(app.meters.input.peak, -6.0);
+        assert_eq!(app.meters.compressor_db, 40.0);
+        let fallen = -10.0 - 0.1 * Level::FALL_DB_PER_S;
+        assert!((app.meters.output.peak - fallen).abs() < 1e-3);
+    }
+
+    #[test]
+    fn what_arrives_right_after_a_frame_waits_for_the_next() {
+        for (by_the_processor, interval) in [(false, FRAME_INTERVAL), (true, SLOW_FRAME_INTERVAL)] {
+            let pace = Pace::new(by_the_processor);
+            // Before the first frame, and after a rest, at once.
+            assert_eq!(pace.wait(), Duration::ZERO);
+            assert_eq!(pace.left(Some(2 * interval)), Duration::ZERO);
+            assert_eq!(pace.left(Some(Duration::ZERO)), interval);
+            assert_eq!(pace.left(Some(interval / 2)), interval - interval / 2);
+            pace.pass();
+            assert!(pace.wait() <= interval);
+        }
     }
 
     #[test]
@@ -2598,6 +3017,19 @@ mod tests {
         assert_eq!(viewport.app_id.as_deref(), Some(ID));
         assert_eq!(viewport.inner_size, Some(WINDOW_SIZE.into()));
         assert_eq!(viewport.min_inner_size, Some(MIN_WINDOW_SIZE.into()));
+    }
+
+    #[test]
+    fn a_window_that_no_adapter_can_draw_says_so_in_whole_sentences_of_its_language() {
+        for language in Language::ALL {
+            let texts = Texts::proof(language);
+            let ours = texts.say(Message::NoGraphics);
+            let refused = WgpuError::CustomNativeAdapterSelectionError(ours.clone());
+            assert_eq!(refusal(&eframe::Error::Wgpu(refused)), ours);
+        }
+        // What only the toolkit knows is left in its words.
+        let other = eframe::Error::AppCreation("no reason".into());
+        assert!(refusal(&other).contains("no reason"));
     }
 
     #[test]
