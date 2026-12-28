@@ -183,21 +183,61 @@ jobs:
       - uses: taiki-e/install-action@fa9a24974447b01f323a039fb99616ba813a2037 # v2.91.10
         with:
           tool: cargo-llvm-cov@0.9.4
+      # A pull request is compared with what it is aimed at. The run on
+      # main has measured that commit already and kept the result under a
+      # name made of all that decides the numbers (ci/coverage.sh --key).
+      # If there is none under exactly that name, it is measured here.
+      #
+      # Only runs on main save one. What a pull request's run might save by
+      # itself, GitHub shows to later runs of that pull request alone, not
+      # to main or to another one.
+      - name: Name the measurement to compare with
+        id: base
+        run: |
+          script="$PWD/ci/coverage.sh"
+          if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
+            # What is checked out is the pull request merged into its
+            # target. The first parent of that merge is the target as it
+            # was merged into, which the event's own record of it need not
+            # be when the target has moved on since.
+            git worktree add ../base "$(git rev-parse HEAD^1)"
+            cd ../base
+          fi
+          # With this commit's script, also where the base has another one.
+          key=$("$script" --key)
+          echo "key=$key" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: kept
+        with:
+          key: ${{ steps.base.outputs.key }}
+          path: ${{ runner.temp }}/before
+          # On main only the question whether it is there already.
+          lookup-only: ${{ github.event_name != 'pull_request' }}
+      - name: Share the compiled dependencies with the base
+        if: github.event_name == 'pull_request' && steps.kept.outputs.cache-hit != 'true'
+        # Before anything of this commit is built: its own test programs
+        # must not be taken for the base's.
+        run: if [ -d target ]; then cp --archive target ../base/target; fi
       - name: Measure this commit
         run: ci/coverage.sh "$RUNNER_TEMP/now"
       - name: Measure what the pull request is aimed at
-        if: github.event_name == 'pull_request'
+        if: github.event_name == 'pull_request' && steps.kept.outputs.cache-hit != 'true'
         run: |
-          # What is checked out is the pull request merged into its
-          # target. The first parent of that merge is the target as it
-          # was merged into, which the event's own record of it need not
-          # be when the target has moved on since.
-          git worktree add ../base "$(git rev-parse HEAD^1)"
           # Measured the way this commit measures, also where the base
           # measures differently.
           script="$PWD/ci/coverage.sh"
           cd ../base
           CARGO_TARGET_DIR="$PWD/target" "$script" "$RUNNER_TEMP/before"
+      # In the place where a pull request looks for it: the path is part of
+      # what a cache is found by.
+      - name: Lay the measurement out for pull requests
+        if: github.event_name == 'push' && steps.kept.outputs.cache-hit != 'true'
+        run: cp --recursive "$RUNNER_TEMP/now" "$RUNNER_TEMP/before"
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: github.event_name == 'push' && steps.kept.outputs.cache-hit != 'true'
+        with:
+          key: ${{ steps.base.outputs.key }}
+          path: ${{ runner.temp }}/before
       - name: Summarise
         id: summarise
         # Also when a step before it failed: then the summary says which
@@ -206,14 +246,17 @@ jobs:
         env:
           HEAD: ${{ github.event.pull_request.head.sha }}
           BASE_BRANCH: ${{ github.event.pull_request.base.ref }}
+          KEPT: ${{ steps.kept.outputs.cache-hit }}
         run: |
           report="$RUNNER_TEMP/report.md"
           if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
             python3 ci/report.py coverage "$RUNNER_TEMP/now" "$RUNNER_TEMP/before" > "$report"
             # A pull request is run as it would be after merging.
             base=$(git rev-parse HEAD^1)
-            printf '\n<sub>Run for %s merged into `%s` (%s).</sub>\n' \
-              "${HEAD:0:7}" "$BASE_BRANCH" "${base:0:7}" >> "$report"
+            origin="measured in this run"
+            if [ "$KEPT" = true ]; then origin="as measured by the run on main"; fi
+            printf '\n<sub>Run for %s merged into `%s` (%s, %s).</sub>\n' \
+              "${HEAD:0:7}" "$BASE_BRANCH" "${base:0:7}" "$origin" >> "$report"
           else
             python3 ci/report.py coverage "$RUNNER_TEMP/now" > "$report"
           fi

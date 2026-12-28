@@ -473,12 +473,12 @@ changed and how it is taken back, and what to report.
 
 ### The package
 
-Every run of the CI builds the files on Linux, loads the library on
-Windows and keeps the result for 30 days: on the page of a
-[run](https://github.com/ylabonte/deinklang/actions/workflows/ci.yml) on
-`main`, under "Artifacts", as `deinklang-windows` (GitHub asks for a
-login). The job "Windows package on Windows" has to be green. Nothing in
-the package is signed.
+Every run of the CI builds the files on Linux, loads the library on Windows
+and keeps the result for 30 days: on the page of a [run on
+`main`](https://github.com/ylabonte/deinklang/actions/workflows/ci.yml?query=branch%3Amain+event%3Apush)
+(the event has to be "push", not a pull request), under "Artifacts", as
+`deinklang-windows` (GitHub asks for a login). The job "Windows package on
+Windows" has to be green. Nothing in the package is signed.
 
 ### Building
 
@@ -715,10 +715,12 @@ is there while it runs, whatever windows come and go.
 
 Every pull request is checked for formatting, lints (warnings count as
 errors), tests, and the licences and advisories of the dependencies
-(`deny.toml`). It also may not lower the share of lines the tests run:
-there is no fixed bar, the pull request is measured against the commit it
-is aimed at. Two lines are allowed for, because a few lines in the audio
-threads run or do not run depending on timing.
+(`deny.toml`). It also may not lower the share of lines the tests run: there
+is no fixed bar, the pull request is measured against the commit it is aimed
+at. The run on `main` keeps its measurement of that commit for this; where
+there is none, the pull request's run makes it. Two lines are allowed for,
+because a few lines in the audio threads run or do not run depending on
+timing.
 
 The run leaves a summary as a comment on the pull request and keeps it up
 to date: how many tests passed and failed on Linux, by test program, and
