@@ -5,6 +5,7 @@
 use std::ffi::c_void;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicIsize, Ordering};
 
 use deinklang_engine::identity::NAME;
 use deinklang_text::Texts;
@@ -13,7 +14,13 @@ use eframe::egui_wgpu::WgpuSetupCreateNew;
 use eframe::wgpu::Backends;
 use eframe::wgpu::rwh::{HasWindowHandle, RawWindowHandle};
 use windows::Wdk::System::SystemServices::RtlGetVersion;
-use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, WPARAM};
+use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Graphics::Dxgi::{
+    CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, IDXGIFactory1,
+};
+use windows::Win32::Graphics::Gdi::{
+    GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
+};
 use windows::Win32::Storage::FileSystem::{FILE_TYPE_UNKNOWN, GetFileType};
 use windows::Win32::System::Console::{
     ATTACH_PARENT_PROCESS, AttachConsole, GetStdHandle, STD_ERROR_HANDLE, STD_HANDLE,
@@ -21,13 +28,18 @@ use windows::Win32::System::Console::{
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::SystemInformation::OSVERSIONINFOW;
+use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi};
 use windows::Win32::UI::WindowsAndMessaging::{
-    ICON_BIG, ICON_SMALL, IMAGE_ICON, LR_DEFAULTCOLOR, LoadImageW, MB_ICONERROR, MB_OK,
-    MB_SETFOREGROUND, MessageBoxW, SM_CXICON, SM_CXSMICON, SendMessageW, WM_SETICON,
+    CallWindowProcW, DefWindowProcW, GCLP_HICON, GCLP_HICONSM, GWLP_WNDPROC, GetWindowLongPtrW,
+    GetWindowRect, ICON_BIG, ICON_SMALL, IMAGE_ICON, LR_DEFAULTCOLOR, LoadImageW, MB_ICONERROR,
+    MB_OK, MB_SETFOREGROUND, MB_TOPMOST, MessageBoxW, PostThreadMessageW, SM_CXICON, SM_CXSMICON,
+    SWP_NOACTIVATE, SWP_NOZORDER, SendMessageW, SetClassLongPtrW, SetWindowLongPtrW, SetWindowPos,
+    WM_NULL, WM_SETICON, WM_SETTINGCHANGE, WNDPROC,
 };
 use windows::core::{HSTRING, PCWSTR};
 
+use super::placement::{Edges, within};
 use super::{Dialog, graphics, paths};
 
 /// The number of the icon among the resources of the program file, as the
@@ -82,7 +94,9 @@ fn message_box(text: &str) {
 /// Shows `text` until the user has put it away.
 fn put_up(text: &str) {
     let (text, title) = (HSTRING::from(text), HSTRING::from(NAME));
-    let style = MB_OK | MB_ICONERROR | MB_SETFOREGROUND;
+    // Windows may refuse to bring a program to the front that the user was
+    // not using, and a minimised one is none. On top it is seen.
+    let style = MB_OK | MB_ICONERROR | MB_SETFOREGROUND | MB_TOPMOST;
     // SAFETY: Both texts end in a zero and outlive the call.
     unsafe { MessageBoxW(None, &text, &title, style) };
 }
@@ -94,7 +108,7 @@ pub fn prepare(options: &mut eframe::NativeOptions, texts: Texts, _icon: fn() ->
     options.viewport.icon = Some(Arc::new(IconData::default()));
     let mut setup = WgpuSetupCreateNew::without_display_handle();
     if Backends::from_env().is_none() {
-        setup.instance_descriptor.backends = graphics::BACKENDS;
+        setup.instance_descriptor.backends = graphics::backends(has_graphics_hardware());
     }
     setup.native_adapter_selector = Some(Arc::new(move |adapters, surface| {
         graphics::choose(adapters, surface, texts)
@@ -102,8 +116,27 @@ pub fn prepare(options: &mut eframe::NativeOptions, texts: Texts, _icon: fn() ->
     options.wgpu_options.wgpu_setup = setup.into();
 }
 
-/// Gives the window the icon of the program file, in the sizes that its
-/// title bar and the taskbar show.
+/// Whether Windows knows a graphics adapter that is not the processor. If
+/// it does not say, there may be one.
+fn has_graphics_hardware() -> bool {
+    // SAFETY: The calls take nothing of ours, and fill a structure that the
+    // binding hands over.
+    unsafe {
+        let Ok(factory) = CreateDXGIFactory1::<IDXGIFactory1>() else {
+            return true;
+        };
+        // The numbers end where there is no further adapter.
+        (0..)
+            .map_while(|number| factory.EnumAdapters1(number).ok())
+            .any(|adapter| {
+                adapter
+                    .GetDesc1()
+                    .is_ok_and(|about| about.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 == 0)
+            })
+    }
+}
+
+/// What is left to do while the window is there and not yet on the screen.
 pub fn opened(context: &eframe::CreationContext<'_>) {
     let Ok(handle) = context.window_handle() else {
         return;
@@ -112,19 +145,127 @@ pub fn opened(context: &eframe::CreationContext<'_>) {
         return;
     };
     let window = HWND(handle.hwnd.get() as *mut c_void);
-    // SAFETY: The window is this thread's own and stays while `context` is
-    // borrowed.
+    put_icons(window);
+    keep_its_colours(window);
+    fit(window);
+    wake_after_a_crash();
+}
+
+/// Gives the window the icon of the program file, in the sizes that its
+/// title bar and the taskbar show.
+///
+/// Its class gets them as well. The taskbar asks the window for its icon
+/// when it appears, and does not wait long for the answer; that is when the
+/// first frame is drawn, which can take longer. Then it takes the icon of
+/// the class, for which it need not ask the window, and stays with that.
+fn put_icons(window: HWND) {
+    // SAFETY: The window is this thread's own and there.
     let dpi = unsafe { GetDpiForWindow(window) };
-    for (kind, metric) in [(ICON_BIG, SM_CXICON), (ICON_SMALL, SM_CXSMICON)] {
+    for (kind, of_the_class, metric) in [
+        (ICON_BIG, GCLP_HICON, SM_CXICON),
+        (ICON_SMALL, GCLP_HICONSM, SM_CXSMICON),
+    ] {
         // SAFETY: It only looks a number up.
         let size = unsafe { GetSystemMetricsForDpi(metric, dpi) };
         if let Some(icon) = icon(size) {
-            let (kind, icon) = (WPARAM(kind as usize), LPARAM(icon.0 as isize));
-            // SAFETY: The icon is never destroyed, so the window can show
-            // it for as long as it is there.
-            unsafe { SendMessageW(window, WM_SETICON, Some(kind), Some(icon)) };
+            let (kind, icon) = (WPARAM(kind as usize), icon.0 as isize);
+            // SAFETY: The icon is never destroyed, so the window and its
+            // class can show it for as long as they are there.
+            unsafe {
+                SendMessageW(window, WM_SETICON, Some(kind), Some(LPARAM(icon)));
+                SetClassLongPtrW(window, of_the_class, icon);
+            }
         }
     }
+}
+
+/// What handled the window's messages before [`minding_colours`] did.
+static BEFORE: AtomicIsize = AtomicIsize::new(0);
+
+/// Keeps the title bar as dark as the window. The toolkit makes it dark
+/// with the first frame, but reads the system's colours again whenever any
+/// setting of Windows changes, the scale of the screen for one, and eframe
+/// has no option that keeps it from that.
+fn keep_its_colours(window: HWND) {
+    let ours = minding_colours as *const c_void as isize;
+    // SAFETY: The window is this thread's own, and the function is one for
+    // messages. Nothing is handled between the two calls: messages arrive
+    // on this thread.
+    unsafe {
+        BEFORE.store(GetWindowLongPtrW(window, GWLP_WNDPROC), Ordering::Relaxed);
+        SetWindowLongPtrW(window, GWLP_WNDPROC, ours);
+    }
+}
+
+/// Handles the window's messages: the news of a changed setting the way
+/// Windows does for any window, and all others as before.
+unsafe extern "system" fn minding_colours(
+    window: HWND,
+    message: u32,
+    w: WPARAM,
+    l: LPARAM,
+) -> LRESULT {
+    // SAFETY: The arguments are passed on as they came, to what the window
+    // had for this before.
+    unsafe {
+        if message == WM_SETTINGCHANGE {
+            return DefWindowProcW(window, message, w, l);
+        }
+        let before = std::mem::transmute::<isize, WNDPROC>(BEFORE.load(Ordering::Relaxed));
+        CallWindowProcW(before, window, message, w, l)
+    }
+}
+
+/// Moves the window to where all of it is on the screen and none behind the
+/// taskbar, and makes it smaller if it has to be.
+fn fit(window: HWND) {
+    let mut about = MONITORINFO {
+        cbSize: size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    let mut frame = RECT::default();
+    // SAFETY: The window is there, and the calls fill structures of ours, of
+    // which the first says how long it is.
+    unsafe {
+        let screen = MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST);
+        if !GetMonitorInfoW(screen, &mut about).as_bool()
+            || GetWindowRect(window, &mut frame).is_err()
+        {
+            return;
+        }
+        let place = within(edges(&frame), edges(&about.rcWork));
+        if place != edges(&frame) {
+            let (width, height) = (place.right - place.left, place.bottom - place.top);
+            let flags = SWP_NOZORDER | SWP_NOACTIVATE;
+            // If it is refused, the window stays as the toolkit made it.
+            let _ = SetWindowPos(window, None, place.left, place.top, width, height, flags);
+        }
+    }
+}
+
+fn edges(area: &RECT) -> Edges {
+    Edges {
+        left: area.left,
+        top: area.top,
+        right: area.right,
+        bottom: area.bottom,
+    }
+}
+
+/// Has a crash of this thread, the window's, come to its end at once. The
+/// toolkit catches it and goes on with it after the next message to the
+/// thread; a minimised window may get none for as long as it is, and all
+/// that while the thread would run in circles and the user hear nothing.
+fn wake_after_a_crash() {
+    // SAFETY: It takes nothing and cannot fail.
+    let thread = unsafe { GetCurrentThreadId() };
+    let usual = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |crash| {
+        usual(crash);
+        // SAFETY: A message that means nothing and carries nothing. If the
+        // thread is gone there is nobody to wake.
+        let _ = unsafe { PostThreadMessageW(thread, WM_NULL, WPARAM(0), LPARAM(0)) };
+    }));
 }
 
 /// The icon of the program file, `size` pixels wide.
@@ -174,6 +315,11 @@ mod tests {
         AreDpiAwarenessContextsEqual, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
         GetThreadDpiAwarenessContext,
     };
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DestroyWindow, GetClassLongPtrW, SPI_GETWORKAREA, SystemParametersInfoW,
+        WINDOW_EX_STYLE, WM_GETTEXTLENGTH, WS_OVERLAPPEDWINDOW,
+    };
+    use windows::core::w;
 
     use super::*;
 
@@ -182,6 +328,62 @@ mod tests {
         for size in [16, 20, 24, 32, 40, 48, 64, 96, 256] {
             assert!(icon(size).is_some(), "{size}");
         }
+    }
+
+    /// A window that is never shown, `width` and `height` pixels large, of a
+    /// class that every program has.
+    fn hidden_window(width: i32, height: i32) -> HWND {
+        // SAFETY: The texts are constants, and the class is Windows' own.
+        unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE::default(),
+                w!("STATIC"),
+                w!("a title"),
+                WS_OVERLAPPEDWINDOW,
+                0,
+                0,
+                width,
+                height,
+                None,
+                None,
+                None,
+                None,
+            )
+        }
+        .unwrap()
+    }
+
+    #[test]
+    fn a_window_and_its_class_get_the_icon_and_the_window_goes_on_as_before() {
+        let window = hidden_window(200, 100);
+        put_icons(window);
+        keep_its_colours(window);
+        // SAFETY: The window is this thread's own and there until the end.
+        unsafe {
+            for of_the_class in [GCLP_HICON, GCLP_HICONSM] {
+                assert_ne!(GetClassLongPtrW(window, of_the_class), 0);
+            }
+            // What is no news of a setting is still handled by the class.
+            let length = SendMessageW(window, WM_GETTEXTLENGTH, None, None);
+            assert_eq!(length.0, 7);
+            SendMessageW(window, WM_SETTINGCHANGE, None, None);
+            DestroyWindow(window).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_window_that_is_too_large_is_fitted_into_what_the_taskbar_leaves() {
+        let window = hidden_window(20_000, 20_000);
+        fit(window);
+        let (mut frame, mut room) = (RECT::default(), RECT::default());
+        // SAFETY: Both calls fill a structure of ours.
+        unsafe {
+            GetWindowRect(window, &mut frame).unwrap();
+            let room = Some((&raw mut room).cast());
+            SystemParametersInfoW(SPI_GETWORKAREA, 0, room, Default::default()).unwrap();
+            DestroyWindow(window).unwrap();
+        }
+        assert_eq!(edges(&frame), edges(&room));
     }
 
     #[test]

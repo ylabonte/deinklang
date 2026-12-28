@@ -12,13 +12,19 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::time::Duration;
 
+use deinklang_engine::Error as AudioError;
+
 use crate::audio::Audio;
 use crate::config::Config;
 use crate::core::{Core, Report};
+use crate::link::NOTHING_DUE;
 use crate::proto::{
-    Event, Everything, HandOver, Lifetime, Notice, Request, Role, ServiceInfo, Welcome,
+    AudioState, Event, Everything, HandOver, Lifetime, Notice, Request, Role, ServiceInfo, Welcome,
 };
 use crate::wizard::Phase;
+
+/// How often the displays are measured while somebody looks.
+const DISPLAY_INTERVAL: Duration = Duration::from_millis(33);
 
 /// How long a service that a window started stays after its last window
 /// has gone, in seconds: closing the window and opening it again, or one
@@ -304,21 +310,37 @@ impl<A: Audio> Hub<A> {
     }
 
     /// How long the next tick can wait: the rate of the displays while
-    /// somebody looks, a measurement records or a change waits to be
-    /// written; a little slower while something is about to happen without
-    /// anybody asking; a second otherwise.
+    /// somebody looks or a measurement records, and until a change has
+    /// waited long enough to be written; a little longer than that rate
+    /// while something is about to happen without anybody asking; a second
+    /// otherwise, for noticing what becomes of the microphone. Where there
+    /// is no sound nothing becomes of it.
     pub fn due_in(&self) -> Duration {
         let waiting_to_end = self.lifetime == Lifetime::WithWindows && self.windows() == 0;
-        if self.clients.values().any(|client| client.watching)
-            || self.core.measuring()
-            || self.core.unsaved()
-        {
-            Duration::from_millis(33)
-        } else if waiting_to_end || self.core.retrying() {
+        if self.clients.values().any(|client| client.watching) || self.core.measuring() {
+            return DISPLAY_INTERVAL;
+        }
+        let otherwise = if waiting_to_end || self.core.retrying() {
             Duration::from_millis(100)
+        } else if self.audio() == AudioState::Failed(AudioError::Unsupported) {
+            NOTHING_DUE
         } else {
             Duration::from_secs(1)
-        }
+        };
+        let saving = self.core.save_due_in().map(Duration::from_secs_f64);
+        saving.map_or(otherwise, |saving| {
+            saving.clamp(DISPLAY_INTERVAL, otherwise)
+        })
+    }
+
+    /// How the audio side is doing.
+    pub fn audio(&self) -> AudioState {
+        self.core.status().audio
+    }
+
+    /// Whether there are reports nobody has fetched yet.
+    pub fn has_reports(&self) -> bool {
+        !self.events.is_empty()
     }
 
     /// The next report and who it is for, oldest first.
@@ -1056,6 +1078,11 @@ mod tests {
         // The change wants its tick in time, whoever is there.
         assert_eq!(hub.due_in(), Duration::from_millis(33));
         hub.tick(10.0);
+        // And then the one with which it is written, and none in between.
+        assert_eq!(hub.due_in(), Duration::from_secs_f64(SAVE_DELAY_S));
+        hub.tick(10.0 + SAVE_DELAY_S - 0.01);
+        assert_eq!(hub.due_in(), Duration::from_millis(33));
+        assert!(!path.exists());
         hub.tick(10.0 + SAVE_DELAY_S);
         assert_eq!(Config::load(&path).unwrap(), warmer(0.3));
         assert_eq!(hub.due_in(), Duration::from_secs(1));
@@ -1094,6 +1121,21 @@ mod tests {
         assert_eq!(welcome.notice, Some(notice));
         drop(hub);
         std::fs::remove_file(&blocker).unwrap();
+    }
+
+    #[test]
+    fn where_there_is_no_sound_only_a_change_wants_a_tick() {
+        let audio = Scripted::new(AudioState::Failed(AudioError::Unsupported));
+        let core = Core::new(audio, Config::default(), None);
+        let mut hub = Hub::new(core, "Microphone".into(), None, Lifetime::Stays);
+        let window = arrived(&mut hub, Role::Window);
+        hub.tick(0.0);
+        assert_eq!(hub.due_in(), NOTHING_DUE);
+        hub.handle(window, set(&warmer(0.3)));
+        assert_eq!(hub.due_in(), Duration::from_millis(33));
+        hub.tick(1.0);
+        hub.tick(1.0 + SAVE_DELAY_S);
+        assert_eq!(hub.due_in(), NOTHING_DUE);
     }
 
     #[test]

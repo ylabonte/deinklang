@@ -28,6 +28,8 @@ use crate::logbook;
 mod graphics;
 #[cfg(any(windows, test))]
 mod paths;
+#[cfg(any(windows, test))]
+mod placement;
 
 #[cfg(not(windows))]
 #[path = "other.rs"]
@@ -53,10 +55,30 @@ pub fn inputs() -> Result<Vec<InputDevice>, Error> {
     deinklang_engine::inputs()
 }
 
+/// What Windows calls the adapter that draws on the processor. Through
+/// OpenGL it shows up as well, and there does not say what it is.
+const BY_THE_PROCESSOR: &str = "Microsoft Basic Render";
+
+/// Whether an adapter is no hardware, but the processor.
+fn is_the_processor(adapter: &wgpu::AdapterInfo) -> bool {
+    adapter.device_type == wgpu::DeviceType::Cpu || adapter.name.contains(BY_THE_PROCESSOR)
+}
+
+/// What draws the window, if that is known.
+fn adapter(context: &eframe::CreationContext<'_>) -> Option<wgpu::AdapterInfo> {
+    let state = context.wgpu_render_state.as_ref();
+    state.map(|state| state.adapter.get_info())
+}
+
+/// Whether the window is drawn by the processor, for which a frame is a lot
+/// of work.
+pub fn drawn_by_the_processor(context: &eframe::CreationContext<'_>) -> bool {
+    adapter(context).as_ref().is_some_and(is_the_processor)
+}
+
 /// Takes note of the window that was opened.
 pub fn opened(context: &eframe::CreationContext<'_>) {
-    let state = context.wgpu_render_state.as_ref();
-    let drawn = state.map(|state| drawn_by(&state.adapter.get_info()));
+    let drawn = adapter(context).as_ref().map(drawn_by);
     logbook::note(drawn.as_deref().unwrap_or("Graphics: unknown"));
     platform::opened(context);
 }
@@ -113,6 +135,32 @@ mod tests {
         assert_eq!(icon.is_empty(), cfg!(windows));
         let context = eframe::CreationContext::_new_kittest(eframe::egui::Context::default());
         opened(&context);
+        assert!(!drawn_by_the_processor(&context));
+    }
+
+    #[test]
+    fn a_computer_without_a_graphics_card_draws_on_its_processor() {
+        use wgpu::{Backend, DeviceType};
+        for (name, backend, device_type, is_it) in [
+            ("GeForce", Backend::Dx12, DeviceType::DiscreteGpu, false),
+            ("GeForce", Backend::Gl, DeviceType::Other, false),
+            ("llvmpipe", Backend::Vulkan, DeviceType::Cpu, true),
+            (
+                "Microsoft Basic Render Driver",
+                Backend::Dx12,
+                DeviceType::Cpu,
+                true,
+            ),
+            (
+                "D3D12 (Microsoft Basic Render Driver)",
+                Backend::Gl,
+                DeviceType::Other,
+                true,
+            ),
+        ] {
+            let adapter = graphics::tests::adapter(name, backend, device_type);
+            assert_eq!(is_the_processor(&adapter), is_it, "{name}");
+        }
     }
 
     #[test]

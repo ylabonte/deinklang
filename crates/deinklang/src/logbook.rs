@@ -206,7 +206,7 @@ mod tests {
     use deinklang_text::{Language, Message, Texts};
 
     use super::*;
-    use crate::app::{App, furnished};
+    use crate::app::furnished;
     use crate::line::local;
 
     /// A directory of its own for one test, removed at the end.
@@ -365,8 +365,9 @@ mod tests {
         let context = eframe::CreationContext::_new_kittest(context);
         let audio = Scripted::new(AudioState::Running);
         let config = Config::default();
-        let link = furnished(&context, |_| local(|_| audio, &config, None, &[]));
-        let mut window = App::new(link, config, None, None, Vec::new());
+        let line = local(|_| audio, &config, None, &[]);
+        let furnished = furnished(&context, |_| Box::new(line));
+        let mut window = furnished.window(config, None, None, Vec::new());
         window.left_behind = true;
         eframe::App::on_exit(&mut window);
         log::logger().flush();

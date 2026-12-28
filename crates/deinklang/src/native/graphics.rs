@@ -7,21 +7,26 @@
 //! `WGPU_BACKEND` overrules the choice.
 
 use deinklang_text::{Message, Texts};
-use eframe::wgpu::{Adapter, AdapterInfo, Backend, Backends, DeviceType, Surface};
+use eframe::wgpu::{Adapter, AdapterInfo, Backend, Backends, Surface};
 
-/// What is looked at, if the user does not say otherwise.
-pub const BACKENDS: Backends = Backends::DX12.union(Backends::GL);
+use super::is_the_processor;
 
-/// What Windows calls the adapter that draws on the processor. Through
-/// OpenGL it shows up as well, and there does not say what it is.
-const BY_THE_PROCESSOR: &str = "Microsoft Basic Render";
+/// What is looked at, if the user does not say otherwise. OpenGL only where
+/// there is `hardware`: without any there is nothing it could be needed
+/// for, and all Windows then has of it is a version from 1997, which costs
+/// a moment to find and a warning in the log to turn down.
+pub fn backends(hardware: bool) -> Backends {
+    if hardware {
+        Backends::DX12 | Backends::GL
+    } else {
+        Backends::DX12
+    }
+}
 
 /// How far back an adapter stands: any hardware goes before drawing on the
 /// processor, then Direct3D before anything else.
 fn rank(adapter: &AdapterInfo) -> (bool, bool) {
-    let by_the_processor =
-        adapter.device_type == DeviceType::Cpu || adapter.name.contains(BY_THE_PROCESSOR);
-    (by_the_processor, adapter.backend != Backend::Dx12)
+    (is_the_processor(adapter), adapter.backend != Backend::Dx12)
 }
 
 /// The adapter for the window that shows `surface`. Of several that stand
@@ -54,6 +59,7 @@ fn foremost<A>(
 #[cfg(test)]
 pub mod tests {
     use deinklang_text::{Language, proof};
+    use eframe::wgpu::DeviceType;
 
     use super::*;
 
@@ -80,7 +86,12 @@ pub mod tests {
         // Which hardware it is makes no difference: Windows' order decides.
         let built_in = adapter("Radeon Graphics", Dx12, DeviceType::IntegratedGpu);
         assert_eq!(rank(&built_in), rank(&wanted[0]));
-        assert!(!BACKENDS.contains(Backends::VULKAN));
+    }
+
+    #[test]
+    fn opengl_is_asked_for_only_where_there_is_hardware() {
+        assert_eq!(backends(true), Backends::DX12 | Backends::GL);
+        assert_eq!(backends(false), Backends::DX12);
     }
 
     #[test]

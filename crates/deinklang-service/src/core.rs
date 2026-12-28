@@ -141,6 +141,16 @@ impl<A: Audio> Core<A> {
         self.config != self.saved
     }
 
+    /// How many seconds after the last tick a change that is waiting to be
+    /// written is due, if there is one. The first tick after it was made
+    /// starts the clock, so that one is due at once.
+    pub fn save_due_in(&self) -> Option<f64> {
+        self.unsaved().then(|| {
+            self.changed_at
+                .map_or(0.0, |at| (at + SAVE_DELAY_S - self.now).max(0.0))
+        })
+    }
+
     /// Whether a calibration is recording.
     pub fn measuring(&self) -> bool {
         self.wizard

@@ -1,6 +1,8 @@
 //! Runs the interface without a window, audio or disk: as a smoke test of
 //! every view, and to render pictures of them for looking at.
 
+use std::time::Duration;
+
 use deinklang_dsp::calibration::{self, Hints, Report};
 use deinklang_dsp::util::SILENCE_DB;
 use deinklang_dsp::{Calibration, Macros, Settings, Stage};
@@ -8,7 +10,7 @@ use deinklang_engine::identity::NAME;
 use deinklang_engine::{InputDevice, MeterSnapshot, SAMPLE_RATE};
 use deinklang_service::config::{Error as ConfigError, Fault};
 use deinklang_service::link::Outage;
-use deinklang_service::proto::{Lifetime, Notice};
+use deinklang_service::proto::{AudioState, Lifetime, Notice};
 use deinklang_service::wire::PROTOCOL;
 use deinklang_text::{Amount, Language, Message, Preference, Texts, proof};
 use eframe::egui::{self, Color32, Event, Key, Modifiers, Pos2, Rect, Shape, Vec2, vec2};
@@ -411,10 +413,15 @@ fn scroll_to_the_end(harness: &mut Harness<'_, App>) {
     assert!(shows_the_last, "the parameters did not scroll to their end");
 }
 
+/// What is left for the window on a screen of 1920x1080 at 150 %, above
+/// the taskbar and below its title bar.
+const LAPTOP_SIZE: [f32; 2] = [1264.0, 634.0];
+
 /// Shows every scene there is a picture of, one after the other, each
 /// under the name of its picture: every view in the window as it opens
-/// (`simple-de`) and in the smallest window with every stage working hard,
-/// which is when space is tightest (`simple-de-small`); the parameters the
+/// (`simple-de`), and in the window as it opens on a laptop
+/// (`simple-de-laptop`) and the smallest one (`simple-de-small`) with every
+/// stage working hard, which is when space is tightest; the parameters the
 /// expert view has further down (`expert-de-end`); the lists behind the
 /// two selectors of the top bar (`microphones-de`, `languages-de`). The
 /// pictures and the check of the layout go through the same scenes: what
@@ -423,6 +430,7 @@ fn scenes(language: Language, render: bool, mut show: impl FnMut(&str, &mut Harn
     let tag = language.tag();
     for (size, moment, suffix) in [
         (WINDOW_SIZE, &SPEECH, ""),
+        (LAPTOP_SIZE, &SHOUTING, "-laptop"),
         (MIN_WINDOW_SIZE, &SHOUTING, "-small"),
     ] {
         for (name, app) in views(language) {
@@ -462,6 +470,72 @@ fn a_view_without_sound_shows_none() {
     }
     // There are views of either kind.
     assert!(with > 0 && without > 0);
+}
+
+/// When the window wants its next frame, if nothing arrives and nobody
+/// touches it.
+fn next_frame(harness: &Harness<'_, App>) -> Duration {
+    harness.output().viewport_output[&egui::ViewportId::ROOT].repaint_delay
+}
+
+/// Draws the window as often as it asks for it, and says how many frames it
+/// took until it asked for none within the next minutes.
+fn frames_until_it_rests(harness: &mut Harness<'_, App>) -> usize {
+    (0..200)
+        .find(|_| {
+            let rests = next_frame(harness) > Duration::from_secs(600);
+            if !rests {
+                harness.step();
+            }
+            rests
+        })
+        .expect("a window without sound that goes on drawing")
+}
+
+#[test]
+fn a_window_without_sound_is_not_drawn_again_until_something_happens() {
+    for expert in [false, true] {
+        let mut config = Config::default();
+        config.set_expert(expert);
+        let unsupported = Status::Failed(deinklang_engine::Error::Unsupported);
+        let mut harness = harness(App::preview(config, unsupported), false);
+        frames_until_it_rests(&mut harness);
+
+        // A click is drawn at once, reaches the service without another
+        // touch, and then there is quiet again.
+        let settings = harness.state().script().settings;
+        harness
+            .get_by_label(&stage(&harness, Message::NoiseFilter))
+            .click();
+        harness.step();
+        assert_eq!(next_frame(&harness), Duration::ZERO);
+        frames_until_it_rests(&mut harness);
+        let app = harness.state();
+        assert!(!app.config.effective_settings().denoise.enabled);
+        assert_eq!(app.script().settings, app.config.effective_settings());
+        assert_ne!(app.script().settings, settings);
+    }
+}
+
+#[test]
+fn a_window_with_sound_moves_steadily_and_comes_to_rest_when_the_sound_ends() {
+    let mut harness = started();
+    animate(&mut harness, 10, &SPEECH);
+    let next = next_frame(&harness);
+    let interval = Duration::from_millis(33);
+    assert!(next > Duration::ZERO && next <= interval, "{next:?}");
+
+    let gone = deinklang_engine::Error::Backend("gone".into());
+    harness.state().script().state = AudioState::Failed(gone);
+    harness.step();
+    // The bars fall back first, and are not left hanging. After that the
+    // window only looks once a second whether the sound is back.
+    let steps = (0..500).find(|_| {
+        harness.step();
+        next_frame(&harness) > 10 * interval
+    });
+    assert!(steps.is_some_and(|steps| steps > 10), "{steps:?}");
+    assert_eq!(harness.state().meters.input.hold, SILENCE_DB);
 }
 
 #[test]
@@ -2156,7 +2230,7 @@ fn the_layout_check_finds_what_it_is_there_for() {
     let low = Rect::from_min_size(Pos2::new(40.0, 400.0), vec2(300.0, 6.0));
     let outside = Rect::from_min_size(Pos2::new(-40.0, 500.0), vec2(4000.0, 30.0));
     let small = Rect::from_min_size(Pos2::new(40.0, 600.0), vec2(20.0, 20.0));
-    let mut harness = builder(MIN_WINDOW_SIZE).build_ui_state(
+    let mut harness = builder(WINDOW_SIZE).build_ui_state(
         move |ui, app: &mut App| {
             frame(app, ui);
             for clip in [narrow, low, outside] {

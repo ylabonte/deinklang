@@ -8,7 +8,11 @@ use std::time::Duration;
 use crate::audio::Audio;
 use crate::host;
 use crate::hub::{ClientId, Hub};
-use crate::proto::{Event, Lifetime, Request, Role};
+use crate::proto::{AudioState, Event, Lifetime, Request, Role};
+
+/// How long to wait where nothing is due at all: long enough to cost
+/// nothing, and short enough for any clock to count with.
+pub const NOTHING_DUE: Duration = Duration::from_secs(60 * 60);
 
 pub trait Link {
     /// Hands a request to the service, and says whether it was handed
@@ -20,10 +24,11 @@ pub trait Link {
     /// once per frame, and while no frame is drawn again after
     /// [`Self::due_in`].
     fn advance(&mut self, now: f64);
-    /// How long the next call of [`Self::advance`] can wait. A service
-    /// with a clock of its own does not depend on it.
+    /// How long the next call of [`Self::advance`] can wait, if nothing is
+    /// sent meanwhile. A service with a clock of its own does not depend
+    /// on it, and wakes the window when it has something to say.
     fn due_in(&self) -> Duration {
-        Duration::from_secs(1)
+        NOTHING_DUE
     }
     /// What the service has reported, oldest first. Of a line that has
     /// come up, the first is always [`Event::Welcome`]; what the line
@@ -136,6 +141,11 @@ impl<A: Audio> Local<A> {
         }
     }
 
+    /// How the audio side of the hub is doing.
+    pub fn audio(&self) -> AudioState {
+        self.shared.borrow().hub.audio()
+    }
+
     /// Another window on the same hub. It leaves the time to the first.
     pub fn guest(&self) -> Self {
         let client = self.shared.borrow_mut().hub.connect(Role::Window);
@@ -160,7 +170,14 @@ impl<A: Audio> Link for Local<A> {
     }
 
     fn due_in(&self) -> Duration {
-        self.shared.borrow().hub.due_in()
+        let shared = self.shared.borrow();
+        // What this window has asked for was answered on the spot, and
+        // nobody else says that there is something to fetch.
+        let waiting = shared.waiting.get(&self.client);
+        if shared.hub.has_reports() || waiting.is_some_and(|events| !events.is_empty()) {
+            return Duration::ZERO;
+        }
+        shared.hub.due_in()
     }
 
     fn next_event(&mut self) -> Option<Event> {
@@ -191,7 +208,7 @@ mod tests {
     use crate::audio::Scripted;
     use crate::config::Config;
     use crate::core::Core;
-    use crate::proto::{AudioState, Status};
+    use crate::proto::Status;
     use crate::server::testing::{only, welcome_in};
 
     fn local() -> (Local<Scripted>, Scripted) {
@@ -209,11 +226,14 @@ mod tests {
     fn a_window_on_a_hub_of_its_own_is_welcomed_and_served() {
         let (mut link, audio) = local();
         assert_eq!(link.line(), Line::Up);
+        assert_eq!(link.audio(), AudioState::Running);
         let welcome = welcome_in(only(&events(&mut link)));
         assert_eq!(welcome.service.windows, 1);
         assert_eq!(welcome.service.lifetime, Lifetime::Stays);
 
         assert!(link.send(Request::SetBypass(true)));
+        // Its answer is there already, for whoever asks how long to wait.
+        assert_eq!(link.due_in(), Duration::ZERO);
         assert!(audio.script().bypass);
         let status = Status {
             audio: AudioState::Running,

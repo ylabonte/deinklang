@@ -389,8 +389,11 @@ nobody sees them, and the service does not measure for them:
   second of that, the displays rest. If it goes on asking, they go on.
 
 A window on Windows that is covered and not minimised is drawn as before.
-As long as the window has no sound there, its displays have nothing to
-show in any case; what is set is saved whether it can be seen or not.
+What is set is saved whether the window can be seen or not.
+
+While there is sound, the window is drawn some thirty times a second, and
+ten times if the processor has to draw it for want of a graphics card.
+Without sound it is drawn when something changes, and not otherwise.
 
 A window that comes to another service than the one it was on shows what
 that service has: a service knows best what is in its file. In two cases
@@ -494,7 +497,10 @@ kept in `%APPDATA%\deinklang\config\config.toml`.
   dialog that names the log.
 * It is drawn through Direct3D 12, or OpenGL where there is no adapter for
   that, and on the processor if there is no graphics card. The environment
-  variable `WGPU_BACKEND` (`dx12`, `gl`, `vulkan`) picks one.
+  variable `WGPU_BACKEND` (`dx12`, `gl`, `vulkan`) picks one. Without a
+  graphics card the log has a warning about that at every start.
+* It opens inside what the taskbar leaves of the screen. All controls of
+  the simple view fit on a screen of 1920x1080 at 150 %.
 * `service`, `status` and `quit` say that there is no service on Windows
   yet.
 
@@ -591,6 +597,14 @@ If something goes wrong on the way:
   the disk too. If the file is empty or was cut off, the setup follows the
   copy and says so. If both are damaged, or a newer Deinklang wrote the
   file, nothing is changed.
+* **The backup is in use.** If another program has the file open, the
+  setup says so and changes nothing: close that program and try again.
+* **The settings are damaged.** They are in `%ProgramData%\Deinklang` as
+  well, in the file the effect shares with the setup, which is on the disk
+  before the setup says that it is done. Should it be damaged all the
+  same, the effect turns the microphone down by 12 dB and does nothing
+  else. `status` says so, and `mode chain` makes the file anew. If it is
+  missing, `uninstall` and `install` do.
 * **A value cannot be put back.** Then nothing else is removed either:
   the effect stays registered and its library stays in place, because a
   microphone that names an effect Windows cannot find loses all its
@@ -813,23 +827,24 @@ To get the summary locally, without the comparison
 ci/coverage.sh /tmp/coverage && ci/report.py coverage /tmp/coverage
 ```
 
-Everything is also built, linted and tested on Windows, and the pictures of
-the views are drawn there and kept with the run (`views-on-windows`). There
-a test loads the built library, the debug build and the release build, and
-drives it the way the audio engine does, on its own and as a part of another
-object, once through the `windows` crate and once through slot numbers taken
-from Microsoft's headers; two processes exchange settings and meters through
-the shared block; and the setup's directory is checked for what it accepts
-and its lock for who can take it (these tests need administrator rights and
-are skipped without `-- --include-ignored`). The library of the package,
-which is built on Linux, is loaded and driven the same way, and the setup of
-the package is checked for carrying that very file. The setup's decisions
-are tested everywhere against a machine in memory: every single change it
-makes is let fail once, and the program ended before every one. Of
-`docs/windows-trial.md`, the commands, the self-test's output and the names
-of slots, registry values and directories are held against the setup's own;
-most of the other messages it quotes are not. Attaching to a real microphone
-is not tested automatically.
+Everything is also built, linted and tested on Windows, but for the three
+longest tests of the voice chain, which hear the same code on Linux. The
+pictures of the views are drawn there as well and kept with the run
+(`views-on-windows`). A test loads the built library, the debug build and
+the release build, and drives it the way the audio engine does, on its own
+and as a part of another object, once through the `windows` crate and once
+through slot numbers taken from Microsoft's headers; two processes exchange
+settings and meters through the shared block; and the setup's directory is
+checked for what it accepts and its lock for who can take it (these tests
+need administrator rights and are skipped without `-- --include-ignored`).
+The library of the package, which is built on Linux, is loaded and driven
+the same way, and the setup of the package is checked for carrying that
+very file. The setup's decisions are tested everywhere against a machine in
+memory: every single change it makes is let fail once, and the program
+ended before every one. Of `docs/windows-trial.md`, the commands, the
+self-test's output and the names of slots, registry values and directories
+are held against the setup's own; most of the other messages it quotes are
+not. Attaching to a real microphone is not tested automatically.
 
 Dependencies are kept up to date by Dependabot (`.github/dependabot.yml`):
 once a week it proposes newer crates (also the ones that only come in
