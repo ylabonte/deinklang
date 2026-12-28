@@ -7,8 +7,9 @@ use deinklang_apo_setup::args::{self, Command};
 use deinklang_apo_setup::plan::Slot;
 use deinklang_apo_setup::selftest::{ModeResult, StreamMode, Verdict, table};
 use deinklang_apo_setup::{names, text};
+use deinklang_service::attach::Outcome;
 use deinklang_windows::Mode;
-use deinklang_windows::identity::{BLOCK_FILE, DIRECTORY, DLL_NAME};
+use deinklang_windows::identity::{BLOCK_FILE, DIRECTORY, library_name};
 
 const SHEET: &str = include_str!("../../../docs/windows-trial.md");
 
@@ -39,6 +40,7 @@ fn the_setup_understands_every_command_of_the_sheet() {
         Command::Status,
         Command::SelfTest,
         Command::Uninstall,
+        Command::StartAudio,
     ] {
         assert!(commands.contains(&wanted), "{wanted:?}");
     }
@@ -80,6 +82,7 @@ fn the_sheet_quotes_the_self_test_as_it_is_printed() {
     for verdict in [
         Verdict::DidNotRun,
         Verdict::Busy,
+        Verdict::NotOffered,
         Verdict::Unavailable(String::new()),
     ] {
         let lines = table(&[ModeResult {
@@ -98,17 +101,41 @@ fn the_sheet_quotes_the_self_test_as_it_is_printed() {
 #[test]
 fn the_sheet_names_what_the_setup_names() {
     let sheet = flat(SHEET);
+    // The sheet cannot know the build, which is a number in the name.
+    let library = library_name(0).replace(&"0".repeat(16), "…");
     for named in [
         names::SWITCH.to_owned(),
         names::class_key(),
         names::apo_key(),
-        format!(r"%ProgramFiles%\{DIRECTORY}\{DLL_NAME}"),
+        format!(r"%ProgramFiles%\{DIRECTORY}\{library}"),
         format!(r"%ProgramData%\{DIRECTORY}\{BLOCK_FILE}"),
     ] {
         assert!(sheet.contains(&named), "{named}");
     }
-    let quoted = "Not everything could be put back";
-    assert!(sheet.contains(quoted) && text::UNDO_INCOMPLETE.starts_with(quoted));
+    for (quoted, said) in [
+        ("Not everything could be put back", text::UNDO_INCOMPLETE),
+        (
+            "Another setup of Deinklang is at work",
+            text::ALREADY_WORKING,
+        ),
+        (
+            "An installation or a removal of Deinklang did not finish",
+            text::UNFINISHED,
+        ),
+        (
+            "The setup ended before it was done",
+            text::came_to(Outcome::Stopped),
+        ),
+        (
+            "Deinklang is installed already",
+            text::came_to(Outcome::AlreadyThere),
+        ),
+        ("Press Enter to close this window.", text::PRESS_ENTER),
+    ] {
+        let quoted = format!("`{quoted}`");
+        assert!(sheet.contains(&quoted), "{quoted}");
+        assert!(said.starts_with(quoted.trim_matches('`')), "{said}");
+    }
     let way_out = "net start audiosrv";
     assert!(sheet.contains(way_out) && text::AUDIO_NOT_STARTED.contains(way_out));
 }

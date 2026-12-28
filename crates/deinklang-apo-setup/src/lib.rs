@@ -8,6 +8,7 @@
 //!
 //! * records every value before it changes it ([`journal`]) and puts
 //!   exactly that back on `uninstall`,
+//! * checks what can be checked before the first change,
 //! * proves that the audio engine runs the effect instead of trusting the
 //!   registry ([`selftest`]), and
 //! * takes everything back if it does not ([`install`]).
@@ -19,12 +20,17 @@
 
 pub mod args;
 pub mod endpoint;
+pub mod exit_code;
+mod fnv;
 pub mod install;
 pub mod journal;
+pub mod library;
+pub mod lock;
 pub mod names;
 pub mod plan;
 pub mod registry;
 pub mod report;
+pub mod retry;
 pub mod selftest;
 pub mod services;
 pub mod text;
@@ -38,10 +44,6 @@ use deinklang_dsp::Settings;
 use deinklang_service::config::{self, Config, Fault};
 
 use crate::args::{Command, Invocation};
-
-/// Exit codes: 0 done, 1 not done, 2 not understood.
-const FAILED: u8 = 1;
-const MISUSED: u8 = 2;
 
 /// The settings the voice chain runs with: those of a Deinklang
 /// configuration file, or without one the defaults of the program.
@@ -70,6 +72,18 @@ fn in_words(error: config::Error) -> String {
     }
 }
 
+/// From here on Windows loads libraries for this program from its own
+/// directory only. Otherwise it would look next to the program first, which
+/// lies in a folder the user can write: whatever is put there under the
+/// right name would run with administrator rights. What the program names
+/// in its import table is loaded before its first line runs; that this is
+/// nothing but Windows' own is checked by `ci/build-windows.sh`.
+pub fn load_from_windows_only() -> std::io::Result<()> {
+    #[cfg(windows)]
+    win::load_from_windows_only()?;
+    Ok(())
+}
+
 /// Runs the program with the arguments after its name and returns the exit
 /// code.
 pub fn run(arguments: impl IntoIterator<Item = String>, out: &mut dyn Write) -> u8 {
@@ -78,19 +92,19 @@ pub fn run(arguments: impl IntoIterator<Item = String>, out: &mut dyn Write) -> 
         Err(reason) => {
             // Nothing to do about a console that is gone.
             let _ = write!(out, "{reason}\n\n{}", text::USAGE);
-            return MISUSED;
+            return exit_code::MISUSED;
         }
     };
     if invocation.command == Command::Help {
         let _ = write!(out, "{}", text::USAGE);
-        return 0;
+        return exit_code::DONE;
     }
     on_this_platform(&invocation, out)
 }
 
 #[cfg(windows)]
 fn on_this_platform(invocation: &Invocation, out: &mut dyn Write) -> u8 {
-    if win::run(invocation, out) { 0 } else { FAILED }
+    win::run(invocation, out)
 }
 
 #[cfg(not(windows))]
@@ -99,7 +113,7 @@ fn on_this_platform(_invocation: &Invocation, out: &mut dyn Write) -> u8 {
         out,
         "This tool sets up an audio effect of Windows and does nothing anywhere else."
     );
-    FAILED
+    exit_code::FAILED
 }
 
 #[cfg(test)]
@@ -127,10 +141,16 @@ mod tests {
 
     #[cfg(not(windows))]
     #[test]
+    fn elsewhere_there_is_nothing_to_say_about_loading_libraries() {
+        assert!(load_from_windows_only().is_ok());
+    }
+
+    #[cfg(not(windows))]
+    #[test]
     fn elsewhere_the_tool_says_what_it_is_for() {
         for line in ["list", "uninstall", "install --endpoint 1"] {
             let (code, printed) = run_line(line);
-            assert_eq!(code, 1);
+            assert_eq!(code, exit_code::FAILED);
             assert!(printed.contains("Windows"), "{printed}");
         }
     }

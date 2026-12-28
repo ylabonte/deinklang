@@ -12,7 +12,9 @@
 //! [`crate::trust`].
 
 use std::ffi::OsString;
+use std::fs::File;
 use std::io;
+use std::os::windows::io::FromRawHandle;
 use std::path::{Path, PathBuf};
 use std::ptr;
 
@@ -59,6 +61,10 @@ const DIRECTORY_ACCESS: &str =
 /// The shared block: as above, but the audio engine and the user may write
 /// as well. Writing a file does not include deleting or replacing it.
 const BLOCK_ACCESS: &str = "D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FRFW;;;LS)(A;;FRFW;;;IU)";
+
+/// A file that is no business of anybody without administrator rights: not
+/// even reading, which the directory's list would hand down to every user.
+const PRIVATE_ACCESS: &str = "D:P(A;;FA;;;SY)(A;;FA;;;BA)";
 
 /// Other programs may do anything with a file while this one has it open.
 const SHARED: FILE_SHARE_MODE =
@@ -316,6 +322,39 @@ pub fn verify_file(path: &Path) -> io::Result<()> {
         Err(error) => return Err(error.into()),
     };
     trust::judge(Expected::File, &inspect(&handle)?).map_err(|refusal| refused(path, refusal))
+}
+
+/// Opens the file at `path`, and creates it if it is missing, so that only
+/// administrators and the system can open it as well. For the file whose
+/// lock keeps two setups apart: locking a file takes no more than the right
+/// to read it (Learn, "LockFileEx"), so whoever may read it could keep the
+/// setup from ever working.
+///
+/// One that is there already has to be what [`trust::judge`] accepts, and
+/// gets the access list again.
+pub fn open_private(path: &Path) -> io::Result<File> {
+    let access = Descriptor::new(PRIVATE_ACCESS)?;
+    let wanted = FILE_GENERIC_READ | FILE_GENERIC_WRITE | READ_CONTROL | WRITE_DAC;
+    // SAFETY: path and attributes are valid for the duration of the call. A
+    // link at the path is opened itself, and refused below.
+    let handle = Owned(unsafe {
+        CreateFileW(
+            &HSTRING::from(path),
+            wanted.0,
+            SHARED,
+            Some(&access.attributes()),
+            OPEN_ALWAYS,
+            FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
+            None,
+        )
+    }?);
+    trust::judge(Expected::File, &inspect(&handle)?).map_err(|refusal| refused(path, refusal))?;
+    access.apply(&handle)?;
+    let raw = handle.0.0;
+    // From here on the file closes the handle.
+    std::mem::forget(handle);
+    // SAFETY: an open handle of a file that nothing else owns.
+    Ok(unsafe { File::from_raw_handle(raw) })
 }
 
 /// A mapped view of a block file, unmapped when dropped.

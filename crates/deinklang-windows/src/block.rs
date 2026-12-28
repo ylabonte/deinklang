@@ -420,6 +420,23 @@ impl Block {
         }
     }
 
+    /// Reads the meters and leaves them as they are, for somebody who only
+    /// looks: starting them afresh would take the peaks away from whoever
+    /// shows them.
+    pub fn peek_levels(&self) -> Levels {
+        let look = |at: usize| f32::from_bits(self.words[at].load(Ordering::Relaxed));
+        Levels {
+            input_peak: look(AT_INPUT_PEAK),
+            output_peak: look(AT_OUTPUT_PEAK),
+            gate_db: look(AT_GATE),
+            compressor_db: look(AT_COMPRESSOR),
+            deesser_db: look(AT_DEESSER),
+            limiter_db: look(AT_LIMITER),
+            voice: look(AT_VOICE),
+            leveller_db: look(AT_LEVELLER),
+        }
+    }
+
     // The object's side. Everything below is safe on the realtime thread.
 
     /// Number that changes whenever the settings were written.
@@ -456,12 +473,15 @@ impl Block {
         self.words[counter.at()].fetch_add(1, Ordering::Relaxed);
     }
 
-    /// A stream started in `process` with this format.
+    /// A stream started in `process` with this format. The meters begin
+    /// anew with it: what an earlier recording left in them says nothing
+    /// about this one.
     pub fn stream_started(&self, process: u32, rate: u32, channels: u32, max_frames: u32) {
         self.words[AT_PROCESS].store(process, Ordering::Relaxed);
         self.words[AT_RATE].store(rate, Ordering::Relaxed);
         self.words[AT_CHANNELS].store(channels, Ordering::Relaxed);
         self.words[AT_MAX_FRAMES].store(max_frames, Ordering::Relaxed);
+        self.take_levels();
         self.count(Counter::Locked);
     }
 
@@ -720,7 +740,10 @@ mod tests {
                 ..Meters::default()
             });
         }
+        // Looking changes nothing.
+        let seen = block.peek_levels();
         let levels = block.take_levels();
+        assert_eq!(seen, levels);
         assert_eq!(levels.input_peak, 0.5);
         assert_eq!(levels.output_peak, 0.25);
         assert_eq!(levels.compressor_db, 6.0);
@@ -733,6 +756,14 @@ mod tests {
         assert_eq!(idle.input_peak, 0.0);
         assert_eq!(idle.compressor_db, 0.0);
         assert_eq!(idle.leveller_db, 0.0);
+
+        // A new recording starts with its own.
+        block.publish(&Meters {
+            input_peak: 1.0,
+            ..Meters::default()
+        });
+        block.stream_started(42, 48_000, 2, 480);
+        assert_eq!(block.peek_levels().input_peak, 0.0);
 
         // A broken value does not stick.
         block.publish(&Meters {

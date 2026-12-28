@@ -18,8 +18,12 @@ pub enum Command {
         mode: Mode,
         slot: Option<Slot>,
         verify: bool,
+        /// A library to install in place of the one the program carries.
+        library: Option<PathBuf>,
     },
     Uninstall,
+    /// Starts the audio services, for a machine that was left without them.
+    StartAudio,
     SelfTest,
     Mode {
         mode: Mode,
@@ -32,7 +36,10 @@ impl Command {
     /// Whether the command changes the machine and so needs administrator
     /// rights.
     pub fn needs_administrator(&self) -> bool {
-        matches!(self, Self::Install { .. } | Self::Uninstall)
+        matches!(
+            self,
+            Self::Install { .. } | Self::Uninstall | Self::StartAudio
+        )
     }
 }
 
@@ -46,6 +53,26 @@ pub struct Invocation {
 
 /// The flag by which the program tells its elevated self apart.
 pub const RELAUNCHED: &str = "--relaunched-as-administrator";
+
+const LIBRARY: &str = "--library";
+
+/// The arguments for the program's elevated self. That one starts in a
+/// directory Windows chooses, so a file named from this one has to be
+/// named in full.
+pub fn for_elevated_self(arguments: impl IntoIterator<Item = String>) -> Vec<String> {
+    let mut passed: Vec<String> = Vec::new();
+    for argument in arguments {
+        let full = passed
+            .last()
+            .is_some_and(|before| before == LIBRARY)
+            .then(|| std::path::absolute(&argument).ok())
+            .flatten()
+            .and_then(|path| path.to_str().map(str::to_owned));
+        passed.push(full.unwrap_or(argument));
+    }
+    passed.push(RELAUNCHED.to_owned());
+    passed
+}
 
 /// Joins arguments into the one string Windows passes to a program, so
 /// that the program gets them back as they are. The rules are those by
@@ -128,6 +155,10 @@ pub fn parse(arguments: impl IntoIterator<Item = String>) -> Result<Invocation, 
             nothing_more(&mut rest)?;
             Command::Uninstall
         }
+        "start-audio" => {
+            nothing_more(&mut rest)?;
+            Command::StartAudio
+        }
         "selftest" => {
             nothing_more(&mut rest)?;
             Command::SelfTest
@@ -138,6 +169,7 @@ pub fn parse(arguments: impl IntoIterator<Item = String>) -> Result<Invocation, 
             let mut chosen_mode = Mode::Probe;
             let mut slot = None;
             let mut verify = true;
+            let mut library = None;
             while let Some(option) = rest.next() {
                 match option.as_str() {
                     "--endpoint" => endpoint = Some(value(&option, &mut rest)?),
@@ -150,6 +182,7 @@ pub fn parse(arguments: impl IntoIterator<Item = String>) -> Result<Invocation, 
                         })?);
                     }
                     "--no-verify" => verify = false,
+                    LIBRARY => library = Some(PathBuf::from(value(&option, &mut rest)?)),
                     other => return Err(format!("`install` takes no \"{other}\"")),
                 }
             }
@@ -169,6 +202,7 @@ pub fn parse(arguments: impl IntoIterator<Item = String>) -> Result<Invocation, 
                 mode: chosen_mode,
                 slot,
                 verify,
+                library,
             }
         }
         "mode" => {
@@ -196,6 +230,7 @@ pub fn parse(arguments: impl IntoIterator<Item = String>) -> Result<Invocation, 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::Path;
 
     fn parsed(line: &str) -> Result<Invocation, String> {
         parse(line.split_whitespace().map(str::to_owned))
@@ -228,6 +263,19 @@ mod tests {
     }
 
     #[test]
+    fn the_elevated_self_finds_the_same_library() {
+        let line = "install --library built.dll --endpoint 1";
+        let passed = for_elevated_self(line.split(' ').map(str::to_owned));
+        let named = Path::new(&passed[2]);
+        assert!(named.is_absolute(), "{passed:?}");
+        assert!(named.ends_with("built.dll"));
+        assert_eq!(passed[3..], ["--endpoint", "1", RELAUNCHED]);
+        // Nothing to name is for the elevated self to complain about.
+        let passed = for_elevated_self(["install", LIBRARY, ""].map(str::to_owned));
+        assert_eq!(passed, ["install", LIBRARY, "", RELAUNCHED]);
+    }
+
+    #[test]
     fn the_plain_commands_are_read() {
         assert_eq!(command(""), Command::Help);
         for help in ["help", "--help", "-h", "/?"] {
@@ -237,6 +285,7 @@ mod tests {
         assert_eq!(command("status"), Command::Status);
         assert_eq!(command("uninstall"), Command::Uninstall);
         assert_eq!(command("selftest"), Command::SelfTest);
+        assert_eq!(command("start-audio"), Command::StartAudio);
     }
 
     #[test]
@@ -249,6 +298,7 @@ mod tests {
                 mode: Mode::Probe,
                 slot: None,
                 verify: true,
+                library: None,
             }
         );
     }
@@ -265,8 +315,14 @@ mod tests {
                 mode: Mode::Chain,
                 slot: Some(Slot::Stream),
                 verify: false,
+                library: None,
             }
         );
+        assert!(matches!(
+            command("install --library built.dll --endpoint 1"),
+            Command::Install { library: Some(library), .. }
+                if library == Path::new("built.dll")
+        ));
         // A name with a space arrives as one argument.
         let spaced = parse(["install", "--endpoint", "Scarlett 2i2"].map(str::to_owned));
         assert!(matches!(
@@ -301,6 +357,8 @@ mod tests {
             ("status now", "`status` takes no \"now\""),
             ("uninstall --force", "`uninstall` takes no"),
             ("selftest 1", "`selftest` takes no"),
+            ("start-audio now", "`start-audio` takes no"),
+            ("install --endpoint 1 --library", "--library needs a value"),
             ("install", "needs --endpoint"),
             ("install --endpoint", "--endpoint needs a value"),
             (
@@ -332,6 +390,7 @@ mod tests {
     fn only_changes_to_the_machine_need_an_administrator() {
         assert!(command("install --endpoint 1").needs_administrator());
         assert!(command("uninstall").needs_administrator());
+        assert!(command("start-audio").needs_administrator());
         for harmless in ["list", "status", "selftest", "mode probe", "help"] {
             assert!(!command(harmless).needs_administrator(), "{harmless}");
         }

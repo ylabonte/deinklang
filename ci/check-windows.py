@@ -1,13 +1,20 @@
 #!/usr/bin/env python3
-"""Looks into the program files of the Windows package.
+"""Looks into the program files that ci/build-windows.sh built.
 
-    ci/check-windows.py DIRECTORY
+    ci/check-windows.py DIST
 
 Fails if one of them is not what Windows is to find: a window that brings
 a console along, a program without its version, icon or manifest, an
 effect with a manifest (Microsoft names one as a reason for the audio
 engine not to load a library), or a file that needs a library which is not
 a part of every Windows 10 and 11.
+
+For the setup the last one is a matter of safety as well. It runs with
+administrator rights from a folder the user can write. What its import
+table names is loaded before its first line, and may be looked for in that
+folder first, unless it is one of the libraries Windows only takes from its
+own directory. So there may be nothing in the table but those (BASE) and
+the API sets, which are no files.
 
 Needs llvm-readobj on PATH and Python 3.10 or later, nothing besides its
 standard library.
@@ -22,7 +29,8 @@ ROOT = Path(__file__).resolve().parent.parent
 MANIFEST = ROOT / "crates/deinklang-windows/build/program.manifest"
 
 # What every program for Windows may need, besides the API sets (api-ms-win-
-# ...), which Windows resolves itself and no file can stand in for.
+# ...), which Windows resolves itself and no file can stand in for. Add only
+# what nobody can plant next to the setup (see above).
 BASE = {
     "advapi32", "bcryptprimitives", "combase", "kernel32", "ntdll", "ole32",
     "oleaut32", "rpcrt4", "sechost", "shell32", "user32",
@@ -37,9 +45,9 @@ WINDOW = {
 GUI, CONSOLE = "WINDOWS_GUI", "WINDOWS_CUI"
 FILES = {
     # Subsystem (a library has none that counts), resources, libraries.
-    "deinklang.exe": (GUI, {"ICON", "GROUP_ICON", "VERSIONINFO", "MANIFEST"}, BASE | WINDOW),
-    "deinklang-apo-setup.exe": (CONSOLE, {"VERSIONINFO", "MANIFEST"}, BASE),
-    "deinklang_apo.dll": (None, set(), BASE),
+    "windows/deinklang.exe": (GUI, {"ICON", "GROUP_ICON", "VERSIONINFO", "MANIFEST"}, BASE | WINDOW),
+    "windows/deinklang-apo-setup.exe": (CONSOLE, {"VERSIONINFO", "MANIFEST"}, BASE),
+    "windows-library/deinklang_apo.dll": (None, set(), BASE),
 }
 
 

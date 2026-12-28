@@ -15,11 +15,15 @@ use std::os::windows::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use deinklang_windows::identity::{BLOCK_FILE, DIRECTORY, DLL_NAME};
+use deinklang_service::attach::{Outcome, Reach, Stage};
+use deinklang_windows::identity::{BLOCK_FILE, DIRECTORY};
 use deinklang_windows::{Control, Mode, mapping};
 use windows::Win32::Foundation::ERROR_CANCELLED;
 use windows::Win32::Security::{SE_BACKUP_NAME, SE_RESTORE_NAME};
 use windows::Win32::System::Com::CoTaskMemFree;
+use windows::Win32::System::LibraryLoader::{
+    LOAD_LIBRARY_SEARCH_SYSTEM32, SetDefaultDllDirectories,
+};
 use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::UI::Shell::{
     FOLDERID_ProgramData, FOLDERID_ProgramFiles, KF_FLAG_DEFAULT, SHGetKnownFolderPath,
@@ -29,14 +33,22 @@ use windows::core::GUID;
 use self::registry::WindowsRegistry;
 use self::services::ServiceManager;
 use crate::args::{self, Command, Invocation};
-use crate::endpoint;
+use crate::endpoint::Endpoint;
 use crate::install::{self, Request, System};
-use crate::journal::Journal;
+use crate::journal::{self, Journal};
+use crate::library::{self, Library};
 use crate::registry::{Registry, Value};
 use crate::report::{self, BlockReport, Snapshot};
-use crate::selftest::{self, ModeResult, StreamMode, Verdict};
+use crate::selftest::{self, ModeResult, StreamFault};
 use crate::services::AudioServices;
-use crate::{chain_settings, text};
+use crate::{chain_settings, exit_code, lock, names, retry, text};
+
+/// See `crate::load_from_windows_only`.
+pub fn load_from_windows_only() -> io::Result<()> {
+    // SAFETY: takes a flag and changes how later calls look for libraries.
+    unsafe { SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32) }?;
+    Ok(())
+}
 
 /// Where Windows keeps one of its folders, such as `%ProgramData%`. Asked
 /// of Windows and not of the environment: whoever starts the program can
@@ -63,6 +75,8 @@ struct Paths {
     backup: PathBuf,
     log: PathBuf,
     block: PathBuf,
+    /// Held while a setup changes the machine ([`lock`]).
+    lock: PathBuf,
 }
 
 impl Paths {
@@ -74,6 +88,7 @@ impl Paths {
             // Where the processing object in the audio engine looks, which
             // goes by that process's environment (`mapping::block_path`).
             block: directory.join(BLOCK_FILE),
+            lock: directory.join("setup.lock"),
             directory,
         })
     }
@@ -83,8 +98,9 @@ impl Paths {
     /// administrator rights writes there or follows what it finds.
     fn secure(&self) -> Result<(), String> {
         let secured = mapping::secure_directory(&self.directory).and_then(|()| {
-            [&self.backup, &self.log, &self.block]
+            [&self.log, &self.block, &self.lock]
                 .into_iter()
+                .chain(&journal::files(&self.backup))
                 .try_for_each(|file| mapping::verify_file(file))
         });
         secured.map_err(|error| {
@@ -100,24 +116,17 @@ impl Paths {
 
 /// Where the library goes: `%ProgramFiles%\Deinklang`, which every account
 /// may read and only administrators may write.
-fn library_path() -> io::Result<PathBuf> {
-    Ok(known_folder(&FOLDERID_ProgramFiles)?
-        .join(DIRECTORY)
-        .join(DLL_NAME))
+fn library_directory() -> io::Result<PathBuf> {
+    Ok(known_folder(&FOLDERID_ProgramFiles)?.join(DIRECTORY))
 }
 
-/// Tries a file operation for a few seconds: the audio engine lets go of
-/// the library a moment after its services stopped.
-fn patiently<T>(mut operation: impl FnMut() -> io::Result<T>) -> io::Result<T> {
-    let mut tries = 0;
-    loop {
-        match operation() {
-            Err(error) if error.kind() != io::ErrorKind::NotFound && tries < 20 => {
-                tries += 1;
-                std::thread::sleep(Duration::from_millis(250));
-            }
-            result => return result,
-        }
+/// The library to install: the one the user names, or else the one inside
+/// this program.
+fn library_at_hand(named: Option<&Path>) -> Result<Library, String> {
+    match named {
+        Some(path) => Library::read(path)
+            .map_err(|error| format!("{} cannot be read: {error}.", path.display())),
+        None => Library::embedded().ok_or_else(|| text::NO_LIBRARY.to_owned()),
     }
 }
 
@@ -129,23 +138,31 @@ struct Machine<'a> {
     registry: WindowsRegistry,
     services: AudioServices,
     paths: Paths,
+    /// What there is to install, or why there is nothing.
+    library: Result<Library, String>,
 }
 
 impl<'a> Machine<'a> {
-    fn new(out: &'a mut dyn Write, paths: Paths) -> Self {
+    fn new(out: &'a mut dyn Write, paths: Paths, library: Result<Library, String>) -> Self {
         let log = File::options().create(true).append(true).open(&paths.log);
-        let mut machine = Self {
+        let path = paths.log.display().to_string();
+        let mut machine = Self::without_log(out, paths, library);
+        match log {
+            Ok(file) => machine.log = Some(file),
+            Err(error) => machine.say(&format!("No log is written: {path}: {error}")),
+        }
+        machine
+    }
+
+    fn without_log(out: &'a mut dyn Write, paths: Paths, library: Result<Library, String>) -> Self {
+        Self {
             out,
-            log: log.as_ref().ok().and_then(|file| file.try_clone().ok()),
+            log: None,
             registry: WindowsRegistry::machine(),
             services: AudioServices::default(),
             paths,
-        };
-        if let Err(error) = log {
-            let path = machine.paths.log.display().to_string();
-            machine.say(&format!("No log is written: {path}: {error}"));
+            library,
         }
-        machine
     }
 
     /// Writes a line to the log alone.
@@ -209,6 +226,11 @@ impl Registry for Machine<'_> {
         let result = self.registry.delete_key(key);
         self.step(&format!("registry: delete key HKLM\\{key}"), result)
     }
+
+    fn flush(&mut self) -> io::Result<()> {
+        let result = self.registry.flush();
+        self.step("registry: waited until it is on the disk", result)
+    }
 }
 
 impl System for Machine<'_> {
@@ -246,43 +268,37 @@ impl System for Machine<'_> {
         Ok(())
     }
 
+    fn endpoints(&mut self) -> io::Result<Vec<Endpoint>> {
+        endpoints::capture()
+    }
+
+    fn try_microphone(&mut self, endpoint: &str) -> Result<(), StreamFault> {
+        self.record("trying the microphone");
+        streams::deliver(endpoint)
+    }
+
+    fn library(&self) -> Result<u64, String> {
+        self.library
+            .as_ref()
+            .map(|library| library.build)
+            .map_err(Clone::clone)
+    }
+
     fn install_library(&mut self) -> io::Result<String> {
-        let copied = (|| {
-            let program = std::env::current_exe()?;
-            let source = program.with_file_name(DLL_NAME);
-            if !source.is_file() {
-                return Err(io::Error::new(
-                    io::ErrorKind::NotFound,
-                    format!("{DLL_NAME} is not next to this program"),
-                ));
-            }
-            let destination = library_path()?;
-            if let Some(directory) = destination.parent() {
-                std::fs::create_dir_all(directory)?;
-            }
-            patiently(|| std::fs::copy(&source, &destination))?;
-            Ok(destination)
-        })();
-        let what = match &copied {
-            Ok(destination) => format!("files: copied the library to {}", destination.display()),
-            Err(_) => "files: copy the library".to_owned(),
+        let stored = match &self.library {
+            Ok(library) => library_directory().and_then(|directory| library.store(&directory)),
+            Err(reason) => Err(io::Error::other(reason.clone())),
         };
-        self.step(&what, copied.as_ref().map(|_| ()).map_err(clone_error))?;
-        copied.map(|destination| destination.display().to_string())
+        let what = match &stored {
+            Ok(path) => format!("files: stored the library as {}", path.display()),
+            Err(_) => "files: store the library".to_owned(),
+        };
+        self.step(&what, stored.as_ref().map(|_| ()).map_err(clone_error))?;
+        stored.map(|path| path.display().to_string())
     }
 
     fn remove_library(&mut self) -> io::Result<()> {
-        let removed = library_path().and_then(|library| {
-            match patiently(|| std::fs::remove_file(&library)) {
-                Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
-                _ => {}
-            }
-            // Goes only if nothing else is in it.
-            if let Some(directory) = library.parent() {
-                let _ = std::fs::remove_dir(directory);
-            }
-            Ok(())
-        });
+        let removed = library_directory().and_then(|directory| library::remove_all(&directory));
         self.step("files: removed the library", removed)
     }
 
@@ -313,9 +329,13 @@ impl System for Machine<'_> {
         self.step("files: removed the shared block", removed)
     }
 
-    fn self_test(&mut self, endpoint: &str) -> Vec<ModeResult> {
+    fn self_test(&mut self, endpoint: &str) -> io::Result<Vec<ModeResult>> {
         self.record("self-test");
         self_test(endpoint, &self.paths.block)
+    }
+
+    fn stage(&mut self, stage: Stage) {
+        self.record(&format!("stage: {stage:?}"));
     }
 
     fn say(&mut self, line: &str) {
@@ -331,18 +351,24 @@ fn clone_error(error: &io::Error) -> io::Error {
     io::Error::new(error.kind(), error.to_string())
 }
 
-fn self_test(endpoint: &str, block: &Path) -> Vec<ModeResult> {
-    match mapping::open(block) {
-        Ok(block) => streams::test(endpoint, block),
-        Err(error) => StreamMode::ALL
-            .into_iter()
-            .map(|mode| ModeResult {
-                mode,
-                verdict: Verdict::Unavailable(format!(
-                    "the shared block cannot be opened: {error}"
-                )),
-            })
-            .collect(),
+fn self_test(endpoint: &str, block: &Path) -> io::Result<Vec<ModeResult>> {
+    let block = mapping::open(block).map_err(|error| {
+        io::Error::new(
+            error.kind(),
+            format!("the shared block cannot be opened: {error}"),
+        )
+    })?;
+    Ok(streams::test(endpoint, block))
+}
+
+impl Drop for Machine<'_> {
+    /// Nothing the setup does is meant to panic. If something does all the
+    /// same while the audio services are stopped, they come back before the
+    /// program goes; the backup has the rest.
+    fn drop(&mut self) {
+        if std::thread::panicking() && self.services.down() {
+            let _ = self.start_audio();
+        }
     }
 }
 
@@ -353,15 +379,15 @@ fn print(out: &mut dyn Write, lines: impl IntoIterator<Item = String>) {
     }
 }
 
-/// What a command came to: whether it did what it was asked, or why it
-/// could not begin.
-type Outcome = Result<bool, String>;
+/// What a command that only looks came to: whether it did what it was
+/// asked, or why it could not begin.
+type Looked = Result<bool, String>;
 
 fn explained<T>(what: &str, result: io::Result<T>) -> Result<T, String> {
     result.map_err(|error| format!("{what}: {error}"))
 }
 
-fn list(out: &mut dyn Write) -> Outcome {
+fn list(out: &mut dyn Write) -> Looked {
     explained("COM", endpoints::initialize_com())?;
     let endpoints = explained("Listing the microphones", endpoints::capture())?;
     let lines = report::list(&WindowsRegistry::machine(), &endpoints);
@@ -369,7 +395,7 @@ fn list(out: &mut dyn Write) -> Outcome {
     Ok(true)
 }
 
-fn status(out: &mut dyn Write) -> Outcome {
+fn status(out: &mut dyn Write) -> Looked {
     let paths = explained("Paths", Paths::new())?;
     let journal = Journal::load(&paths.backup);
     let block = mapping::open(&paths.block)
@@ -380,24 +406,31 @@ fn status(out: &mut dyn Write) -> Outcome {
                 control: block.read_control().map(|(_, control)| control),
                 earlier,
                 now: block.status(),
-                levels: block.take_levels(),
+                levels: block.peek_levels(),
             }
         })
         .map_err(|error| format!("cannot be opened: {error}"));
+    let registry = WindowsRegistry::machine();
+    let registered = explained(
+        "Reading the registry",
+        registry.get(&names::server_key(), ""),
+    )?
+    .and_then(|value| value.as_string());
     let snapshot = Snapshot {
         backup: match &journal {
-            Ok(journal) => Ok(journal.as_ref().map(|journal| &journal.backup)),
+            Ok(journal) => Ok(journal.as_ref()),
             Err(error) => Err(error.to_string()),
         },
-        library_present: library_path().is_ok_and(|library| library.is_file()),
+        carried: library::BUILD,
+        library_present: registered.is_some_and(|library| Path::new(&library).is_file()),
         block,
     };
-    let lines = report::status(&WindowsRegistry::machine(), &snapshot);
+    let lines = report::status(&registry, &snapshot);
     print(out, explained("Reading the registry", lines)?);
     Ok(true)
 }
 
-fn set_mode(out: &mut dyn Write, mode: Mode, config: Option<&Path>) -> Outcome {
+fn set_mode(out: &mut dyn Write, mode: Mode, config: Option<&Path>) -> Looked {
     let paths = explained("Paths", Paths::new())?;
     let block = mapping::open(&paths.block).map_err(|error| {
         format!("The shared block cannot be opened ({error}). Is the effect installed?")
@@ -412,12 +445,15 @@ fn set_mode(out: &mut dyn Write, mode: Mode, config: Option<&Path>) -> Outcome {
     Ok(true)
 }
 
-fn run_self_test(out: &mut dyn Write) -> Outcome {
+fn run_self_test(out: &mut dyn Write) -> Looked {
     let paths = explained("Paths", Paths::new())?;
     let journal = explained("The backup", Journal::load(&paths.backup))?
         .ok_or("The effect is not installed (there is no backup).")?;
     explained("COM", endpoints::initialize_com())?;
-    let results = self_test(&journal.backup.endpoint, &paths.block);
+    let results = explained(
+        "The self-test",
+        self_test(&journal.backup.endpoint, &paths.block),
+    )?;
     print(out, selftest::table(&results));
     let note =
         report::enhancements_note(&WindowsRegistry::machine(), journal.backup.endpoint_guid());
@@ -441,70 +477,113 @@ fn enable_privileges(machine: &mut Machine) {
     }
 }
 
-fn change(invocation: &Invocation, out: &mut dyn Write) -> Outcome {
-    let paths = explained("Paths", Paths::new())?;
+/// Says why something did not begin, and returns what that is.
+fn refuse(out: &mut dyn Write, outcome: Outcome, reason: String) -> Outcome {
+    print(out, [reason]);
+    outcome
+}
+
+/// Makes sure of the setup's directory and that no other setup is at work.
+/// Until the file that is returned is closed, none can begin.
+fn enter(paths: &Paths) -> Result<File, (Outcome, String)> {
     // Before anything is created, and before anything that is there
     // already is read or written.
     explained(
         "Making the administrators the owner of what the setup creates",
         mapping::own_as_administrators(),
-    )?;
-    paths.secure()?;
-    if let Err(error) = services::guard_console() {
-        print(
-            out,
-            [format!(
-                "Closing this window while the setup runs cannot be noticed ({error}): leave \
-                 it open until the setup says what came of it."
-            )],
-        );
-    }
-    let outcome = change_guarded(invocation, out, paths);
-    services::release_console();
-    outcome
+    )
+    .map_err(|reason| (Outcome::Failed, reason))?;
+    paths
+        .secure()
+        .map_err(|reason| (Outcome::PlaceRefused, reason))?;
+    mapping::open_private(&paths.lock)
+        .and_then(|file| lock::take(file, lock::TRIES, retry::pause(lock::PAUSE)))
+        .map_err(|error| {
+            let path = paths.lock.display();
+            (
+                Outcome::Failed,
+                format!("{path} cannot be locked: {error}. Nothing was changed."),
+            )
+        })?
+        .ok_or_else(|| (Outcome::AlreadyWorking, text::ALREADY_WORKING.to_owned()))
 }
 
-/// The part of [`change`] during which the console window is watched.
-fn change_guarded(invocation: &Invocation, out: &mut dyn Write, paths: Paths) -> Outcome {
+/// Installs or removes the effect.
+fn change(command: &Command, out: &mut dyn Write) -> Outcome {
+    let paths = match Paths::new() {
+        Ok(paths) => paths,
+        Err(error) => return refuse(out, Outcome::Failed, format!("Paths: {error}")),
+    };
+    // Held until the work is done.
+    let _lock = match enter(&paths) {
+        Ok(lock) => lock,
+        Err((outcome, reason)) => return refuse(out, outcome, reason),
+    };
     let backup = paths.backup.clone();
-    match &invocation.command {
-        Command::Install {
-            endpoint,
-            allow_unsigned,
-            mode,
-            slot,
-            verify,
-        } => {
-            explained("COM", endpoints::initialize_com())?;
-            let endpoints = explained("Listing the microphones", endpoints::capture())?;
-            let endpoint = endpoint::select(&endpoints, endpoint)?;
-            let mut machine = Machine::new(out, paths);
-            machine.record(&format!("install on {} {}", endpoint.name, endpoint.id));
-            enable_privileges(&mut machine);
-            let request = Request {
-                endpoint,
-                allow_unsigned: *allow_unsigned,
-                mode: *mode,
-                slot: *slot,
-                verify: *verify,
-            };
-            Ok(install::install(&mut machine, &backup, &request))
+    let Command::Install {
+        endpoint,
+        allow_unsigned,
+        mode,
+        slot,
+        verify,
+        library,
+    } = command
+    else {
+        let mut machine = Machine::new(out, paths, Err(String::new()));
+        machine.record("uninstall");
+        enable_privileges(&mut machine);
+        return install::uninstall(&mut machine, &backup);
+    };
+    if let Err(error) = endpoints::initialize_com() {
+        return refuse(out, Outcome::Failed, format!("COM: {error}"));
+    }
+    let mut machine = Machine::new(out, paths, library_at_hand(library.as_deref()));
+    machine.record(&format!("install on {endpoint}"));
+    enable_privileges(&mut machine);
+    let request = Request {
+        microphone: endpoint,
+        allow_unsigned: *allow_unsigned,
+        mode: *mode,
+        slot: *slot,
+        verify: *verify,
+    };
+    install::install(&mut machine, &backup, &request)
+}
+
+/// Starts the audio services. Not while another setup is at work, which has
+/// stopped them for a reason; but a directory that is not in order is no
+/// reason to leave the machine without sound.
+fn start_sound(out: &mut dyn Write) -> Outcome {
+    let paths = match Paths::new() {
+        Ok(paths) => paths,
+        Err(error) => return refuse(out, Outcome::Failed, format!("Paths: {error}")),
+    };
+    let nothing = Err(String::new());
+    match enter(&paths) {
+        Ok(_lock) => {
+            let mut machine = Machine::new(out, paths, nothing);
+            machine.record("start-audio");
+            install::start_sound(&mut machine)
         }
-        _ => {
-            let mut machine = Machine::new(out, paths);
-            machine.record("uninstall");
-            enable_privileges(&mut machine);
-            Ok(install::uninstall(&mut machine, &backup))
-        }
+        Err((Outcome::AlreadyWorking, reason)) => refuse(out, Outcome::AlreadyWorking, reason),
+        Err(_) => install::start_sound(&mut Machine::without_log(out, paths, nothing)),
     }
 }
 
 /// Starts the program anew with administrator rights and passes on what
 /// it came to.
 fn elevate(out: &mut dyn Write) -> Outcome {
-    let program = explained("This program's path", std::env::current_exe())?;
-    let mut arguments: Vec<String> = std::env::args().skip(1).collect();
-    arguments.push(args::RELAUNCHED.to_owned());
+    let program = match std::env::current_exe() {
+        Ok(program) => program,
+        Err(error) => {
+            return refuse(
+                out,
+                Outcome::Failed,
+                format!("This program's path: {error}"),
+            );
+        }
+    };
+    let arguments = args::for_elevated_self(std::env::args().skip(1));
     print(
         out,
         [
@@ -514,41 +593,83 @@ fn elevate(out: &mut dyn Write) -> Outcome {
         ],
     );
     match elevation::run_elevated(&program, &args::command_line(&arguments)) {
-        Ok(code) => Ok(code == 0),
-        Err(error) if error.raw_os_error() == Some(ERROR_CANCELLED.0 as i32) => {
-            Err("Administrator rights were not granted. Nothing was changed.".to_owned())
+        Ok(code) => {
+            // Only passed on as a code, which does not say what is reached.
+            let outcome = exit_code::outcome(code, Reach::NotEvery);
+            print(out, [text::came_to(outcome).to_owned()]);
+            outcome
         }
-        Err(error) => Err(format!("Asking for administrator rights failed: {error}")),
+        Err(error) if error.raw_os_error() == Some(ERROR_CANCELLED.0 as i32) => refuse(
+            out,
+            Outcome::Declined,
+            "Administrator rights were not granted. Nothing was changed.".to_owned(),
+        ),
+        Err(error) => refuse(
+            out,
+            Outcome::Failed,
+            format!("Asking for administrator rights failed: {error}"),
+        ),
     }
 }
 
-/// Carries out a command; returns whether it did what it was asked.
-pub fn run(invocation: &Invocation, out: &mut dyn Write) -> bool {
-    let outcome = match &invocation.command {
+/// Carries out a command that needs administrator rights, or has it carried
+/// out.
+fn with_rights(invocation: &Invocation, out: &mut dyn Write) -> Outcome {
+    if elevation::is_elevated() {
+        match &invocation.command {
+            Command::StartAudio => start_sound(out),
+            command => change(command, out),
+        }
+    } else if invocation.relaunched {
+        refuse(
+            out,
+            Outcome::Declined,
+            "Windows did not grant administrator rights. Nothing was changed.".to_owned(),
+        )
+    } else {
+        elevate(out)
+    }
+}
+
+/// Carries out a command and returns the exit code.
+pub fn run(invocation: &Invocation, out: &mut dyn Write) -> u8 {
+    let looked = match &invocation.command {
         Command::Help => Ok(true),
         Command::List => list(out),
         Command::Status => status(out),
         Command::SelfTest => run_self_test(out),
         Command::Mode { mode, config } => set_mode(out, *mode, config.as_deref()),
-        Command::Install { .. } | Command::Uninstall => {
-            if elevation::is_elevated() {
-                change(invocation, out)
-            } else if invocation.relaunched {
-                Err("Windows did not grant administrator rights. Nothing was changed.".to_owned())
-            } else {
-                elevate(out)
+        Command::Install { .. } | Command::Uninstall | Command::StartAudio => {
+            // Not in the program that only waits for the one with the
+            // rights: there is nothing to protect in that one.
+            if (invocation.relaunched || elevation::is_elevated())
+                && let Err(error) = services::guard_console()
+            {
+                print(
+                    out,
+                    [format!(
+                        "Closing this window cannot be noticed ({error}): leave it open until \
+                         the setup says what came of it, and close it with Enter."
+                    )],
+                );
             }
+            let code = exit_code::exit_code(with_rights(invocation, out));
+            services::done(code);
+            if invocation.relaunched {
+                // The window closes with the program.
+                print(out, [text::PRESS_ENTER.to_owned()]);
+                let _ = out.flush();
+                let _ = io::stdin().read_line(&mut String::new());
+            }
+            return code;
         }
     };
-    let done = outcome.unwrap_or_else(|reason| {
-        print(out, [reason]);
-        false
-    });
-    if invocation.relaunched {
-        // The window closes with the program.
-        print(out, ["Press Enter to close this window.".to_owned()]);
-        let _ = out.flush();
-        let _ = io::stdin().read_line(&mut String::new());
+    match looked {
+        Ok(true) => exit_code::DONE,
+        Ok(false) => exit_code::FAILED,
+        Err(reason) => {
+            print(out, [reason]);
+            exit_code::FAILED
+        }
     }
-    done
 }

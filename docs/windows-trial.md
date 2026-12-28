@@ -42,16 +42,13 @@ on a Windows server.
 
 1. Windows marks what comes from the internet. Right-click the zip file >
    Properties > Unblock, if that is offered.
-2. Extract the whole zip file into a folder. The setup and the effect have to
-   stay next to each other; starting the setup from inside the zip file
-   does not work.
+2. Extract the whole zip file into a folder of its own.
 3. Right-click into the folder > Open in Terminal. Every command below is
    typed there.
 
 | File | What it is |
 | --- | --- |
-| `deinklang-apo-setup.exe` | The setup, a program for the terminal |
-| `deinklang_apo.dll` | The effect, which the setup installs |
+| `deinklang-apo-setup.exe` | The setup, a program for the terminal, with the effect inside |
 | `deinklang.exe` | The window, to look at: it has no sound on Windows yet |
 | `windows-trial.txt` | This sheet; its last line names the source |
 | `LICENSE.txt` | The licence of Deinklang |
@@ -92,10 +89,14 @@ kinds of stream apart while another program uses the microphone.
 Instead of `1`, take the number that `list` gave your microphone. Windows
 asks for administrator rights, and the work goes on in a second window. It
 takes one or two minutes. **Leave that window open** until it says
-`Press Enter to close this window.`
+`Press Enter to close this window.` Then it is done and can be closed in any
+way; the first window says in short what came of it.
 
 What happens:
 
+* First your microphone is opened once for a moment, before anything is
+  changed. If it cannot be recorded from, the setup says why and ends with
+  `Nothing was changed.`
 * **All sound stops** for a few seconds, at least once and again for every
   place in which the effect is tried (four at most). Programs that were
   playing or recording may have to be started again.
@@ -116,9 +117,11 @@ Installed as endpoint effect (EFX).
 ```
 
 Other answers for a kind of stream are `the effect did NOT run`, `not
-conclusive: the effect was already running for another program` and `could
-not be tested`, with the reason. Many microphones offer no raw mode; that is
-no fault.
+conclusive: the effect was already running for another program`, `nothing to
+test: the microphone does not offer it` and `could not be tested`, with the
+reason. Many microphones offer no raw mode; that is no fault, and no program
+misses the effect because of it. If the microphone cannot be opened in any
+of the four ways, no further place is tried and everything is taken back.
 
 Installed? Go on with section 6.
 
@@ -244,10 +247,11 @@ What the installation changes, and what `uninstall` does with it:
 
 | What | Afterwards |
 | --- | --- |
-| `%ProgramFiles%\Deinklang\deinklang_apo.dll` | removed |
+| `%ProgramFiles%\Deinklang\deinklang_apo-….dll` (the effect; the name says which build) | removed |
 | `%ProgramData%\Deinklang\shared.bin` (mode, settings, levels) | removed |
-| `%ProgramData%\Deinklang\backup.toml` (the values before) | removed |
+| `%ProgramData%\Deinklang\backup.toml`, `backup.toml.old` (the values before, and a copy of them) | removed |
 | `%ProgramData%\Deinklang\setup.log` | **stays**, see below |
+| `%ProgramData%\Deinklang\setup.lock` (empty) | **stays** |
 | Registry: the effects of this one microphone (`FxProperties`) | as before |
 | Registry: two keys that make the effect known to Windows | removed |
 | Registry: `DisableProtectedAudioDG`, with `--allow-unsigned` only | as before |
@@ -266,15 +270,28 @@ trial, switch it on again.
 
 ## If something goes wrong
 
-* **No sound.** Restart the PC. Or start a terminal as administrator and
-  type `net start audiosrv`.
+* **No sound.** Type the command below, or restart the PC. In a terminal
+  that was started as administrator, `net start audiosrv` does the same.
+
+```
+.\deinklang-apo-setup start-audio
+```
+
 * **The window was closed in the middle, or the PC went down.** Run
   `uninstall`: it puts back what was changed up to then.
 * **The microphone is silent or sounds wrong.** `mode bypass` takes the
   processing out at once, `uninstall` the whole effect.
 * **`Deinklang is installed already`.** Run `uninstall` first.
-* **`deinklang_apo.dll is not next to this program`.** Extract the whole zip
-  file (section 2).
+* **`The setup ended before it was done`.** The second window was closed too
+  early or ended by force. Run `uninstall`, and `start-audio` if there is no
+  sound.
+* **`An installation or a removal of Deinklang did not finish`.** If no other
+  window of the setup is open, run `uninstall`; it puts back what was
+  changed. If there is no sound, run `start-audio`.
+* **`Another setup of Deinklang is at work`.** Another window of the setup
+  is still open and working. Wait for it.
+* **The microphone `cannot be recorded from`.** Windows does not let desktop
+  apps use it: see "Access to the microphone" in section 1.
 * **Windows says that it blocked the program.** Smart App Control is on, or
   the zip file was not unblocked (sections 1 and 2). Nothing was changed.
 

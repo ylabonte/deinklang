@@ -9,9 +9,15 @@
 //!
 //! ```toml
 //! version = 1
+//! closed = true       # the last line says that this is all of it
 //! endpoint = "{0.0.1.00000000}.{6b4e9d1c-...}"
 //! endpoint_name = "Microphone (Scarlett 2i2 USB)"
-//! slot = "efx"
+//! slot = "efx"        # only while the installation is whole
+//! build = "85944171f73967e8"
+//!
+//! [reaches]           # what the self-test saw
+//! default = "ran"
+//! raw = "unknown"     # ... and the other two
 //!
 //! [[keys]]            # keys that did not exist before
 //! key = 'SOFTWARE\Classes\CLSID\{00FC2DDE-...}'
@@ -23,7 +29,20 @@
 //! [changes.after]     # no "before": the value did not exist
 //! kind = 1
 //! data = "7b0030003000..."
+//! # end of the backup
 //! ```
+//!
+//! Three rules make the file tell the truth wherever the program is ended
+//! or the power fails:
+//!
+//! * It lists a change before the registry has it, and until the registry
+//!   on the disk has the original back. So it may name too much, which is
+//!   harmless, and never too little.
+//! * It names a slot only while an installation is whole
+//!   ([`Journal::finish`], [`Journal::reopen`]).
+//! * Its copy, `backup.toml.old`, is written first and knows the same, so
+//!   that nothing is lost if the file itself is damaged. The copy alone
+//!   means nothing: whether there is an installation is the file's to say.
 //!
 //! `uninstall` follows the file with administrator rights, and can get
 //! past access lists with them. So a file is only followed if all it names
@@ -31,17 +50,30 @@
 //! values of the one microphone, the switch for unsigned effects, and the
 //! processing object's own two keys.
 
-use std::io;
+use std::fs::File;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
 use crate::endpoint::is_guid;
 use crate::names;
 use crate::registry::{Registry, Value, same_name};
+use crate::retry::{patiently, pause};
+use crate::selftest::Reaches;
 
 /// Version of the file format.
 const VERSION: u32 = 1;
+
+/// The last line. A file that was cut off can still be good TOML, only with
+/// a change missing or, worse, without the value a change replaced.
+const END: &str = "# end of the backup";
+
+/// How often and how long to wait for whoever is reading the file while it
+/// is to be replaced: one second. In tests nobody will let go of it.
+const TRIES: u32 = 20;
+const PAUSE: Duration = Duration::from_millis(if cfg!(test) { 0 } else { 50 });
 
 /// A registry value in the file.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -105,15 +137,26 @@ pub struct CreatedKey {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Backup {
     version: u32,
+    /// Whether the file ends with [`END`]. The first ones did not.
+    #[serde(default)]
+    closed: bool,
     /// The microphone the object is attached to, as the audio API names it.
     pub endpoint: String,
     pub endpoint_name: String,
-    /// The slot in use, once one was found to work.
+    /// The slot in use. Missing from before the first change of anything
+    /// that is done to the machine until an installation is whole.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub slot: Option<String>,
     /// Where the library was copied to.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub library: Option<String>,
+    /// Which build of the library that is, as in the file's name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build: Option<String>,
+    /// For which kinds of stream the self-test saw the object run. Missing
+    /// if it was not run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reaches: Option<Reaches>,
     /// What the value that switches the microphone's effects off
     /// ([`names::DISABLE_EFFECTS`]) held before the installation, if it
     /// was there. Windows sets that value by itself when an effect fails
@@ -188,54 +231,181 @@ pub struct Undone {
     pub notes: Vec<String>,
     /// What could not be put back.
     pub failures: Vec<String>,
+    /// Why the file could not be told. It then lists more than there is
+    /// left to put back.
+    pub unrecorded: Option<String>,
 }
 
-/// The backup file and what it holds. Every change goes to the file first
-/// and to the registry second, so that the file never knows less than the
-/// registry.
+/// The backup file and what it holds.
 #[derive(Debug)]
 pub struct Journal {
     path: PathBuf,
     pub backup: Backup,
+    /// Whether the file is damaged and this is its copy.
+    pub recovered: bool,
+}
+
+/// Where the copy is.
+fn copy(path: &Path) -> PathBuf {
+    path.with_extension("toml.old")
+}
+
+/// Where the next version is written before it takes a file's place.
+fn newer(path: &Path) -> PathBuf {
+    path.with_extension("toml.new")
+}
+
+/// All files the backup at `path` consists of, now or for a moment.
+pub fn files(path: &Path) -> [PathBuf; 3] {
+    [path.to_owned(), copy(path), newer(path)]
+}
+
+/// Removes what may lie next to the file: its copy, which must not outlive
+/// the installation, because a later one would fall back to it, and a
+/// version that was never finished.
+pub fn remove_spares(path: &Path) -> io::Result<()> {
+    // Nothing ever reads this one, so it is no harm if it stays.
+    let _ = std::fs::remove_file(newer(path));
+    match std::fs::remove_file(copy(path)) {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
+        _ => Ok(()),
+    }
+}
+
+/// Writes a file and waits until it is on the disk: it has to survive the
+/// power failing in the very moment the registry is changed.
+fn write_through(path: &Path, text: &str) -> io::Result<()> {
+    let mut file = File::create(path)?;
+    file.write_all(text.as_bytes())?;
+    if cfg!(test) {
+        // The tests of this crate end installations at every single change,
+        // which is thousands of files, and none of them pulls the plug.
+        // tests/backup.rs does wait.
+        return Ok(());
+    }
+    file.sync_all()
+}
+
+/// Puts `text` in the place of a file: written next to it and renamed, so
+/// that a crash cannot leave half of it behind. Somebody who has either
+/// file open is waited for.
+fn replace(file: &Path, next: &Path, text: &str, mut wait: impl FnMut()) -> io::Result<()> {
+    patiently(TRIES, &mut wait, || write_through(next, text))?;
+    patiently(TRIES, &mut wait, || std::fs::rename(next, file))
+}
+
+fn parse(text: &str) -> io::Result<Backup> {
+    /// All that is certain about the format of another version.
+    #[derive(Deserialize)]
+    struct Head {
+        version: u32,
+    }
+
+    let damaged = |reason: String| io::Error::new(io::ErrorKind::InvalidData, reason);
+    let head: Head = toml::from_str(text).map_err(|error| damaged(error.to_string()))?;
+    if head.version > VERSION {
+        // Not damaged, so no reason to look at the copy.
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            format!(
+                "it was written by a newer version of this program (format version {}, this \
+                 one reads {VERSION}); use that one",
+                head.version
+            ),
+        ));
+    }
+    if head.version < VERSION {
+        return Err(damaged(format!(
+            "there is no format version {}",
+            head.version
+        )));
+    }
+    let backup: Backup = toml::from_str(text).map_err(|error| damaged(error.to_string()))?;
+    if backup.closed && !text.trim_end().ends_with(END) {
+        return Err(damaged("it was cut off".to_owned()));
+    }
+    // Better to find a broken value now than half-way through undoing.
+    let changed = backup
+        .changes
+        .iter()
+        .flat_map(|change| [&change.before, &change.after]);
+    for stored in changed.chain([&backup.enhancements]).flatten() {
+        stored.value()?;
+    }
+    Ok(backup)
 }
 
 impl Journal {
     /// Starts the backup of a new installation. Fails if there is one
     /// already: two installations would overwrite each other's originals.
-    pub fn create(path: &Path, endpoint: &str, endpoint_name: &str) -> io::Result<Self> {
+    /// `enhancements` is for [`Backup::enhancements`].
+    pub fn create(
+        path: &Path,
+        endpoint: &str,
+        endpoint_name: &str,
+        enhancements: Option<&Value>,
+    ) -> io::Result<Self> {
         if path.exists() {
             return Err(io::Error::new(
                 io::ErrorKind::AlreadyExists,
                 format!("{} exists", path.display()),
             ));
         }
-        let journal = Self {
+        remove_spares(path)?;
+        let mut journal = Self {
             path: path.to_owned(),
+            recovered: false,
             backup: Backup {
                 version: VERSION,
+                closed: true,
                 endpoint: endpoint.to_owned(),
                 endpoint_name: endpoint_name.to_owned(),
+                enhancements: enhancements.map(Stored::from),
                 ..Backup::default()
             },
         };
-        journal.save()?;
+        if let Err(error) = journal.save() {
+            // The file itself comes last, so there is none.
+            let _ = remove_spares(path);
+            return Err(error);
+        }
         Ok(journal)
     }
 
-    /// Reads the backup of the current installation, if there is one. A
-    /// file that names anything an installation does not change is
-    /// refused ([`Backup::in_scope`]).
+    /// Reads the backup of the current installation, if there is one. In
+    /// place of a damaged file its copy is read, if that is whole. A file
+    /// that names anything an installation does not change is refused
+    /// ([`Backup::in_scope`]), and one of a newer version too
+    /// ([`io::ErrorKind::Unsupported`]).
     pub fn load(path: &Path) -> io::Result<Option<Self>> {
-        let Some(journal) = Self::read(path)? else {
-            return Ok(None);
-        };
-        journal.backup.in_scope().map_err(|reason| {
+        match Self::read(path) {
+            Ok(None) => Ok(None),
+            Ok(Some(journal)) => journal.checked(path).map(Some),
+            Err(damage) if damage.kind() == io::ErrorKind::InvalidData => {
+                let copy = copy(path);
+                let Ok(Some(journal)) = Self::read(&copy) else {
+                    return Err(damage);
+                };
+                let journal = journal.checked(&copy)?;
+                Ok(Some(Self {
+                    path: path.to_owned(),
+                    recovered: true,
+                    ..journal
+                }))
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Refuses a backup, read from `path`, that names what it should not.
+    fn checked(self, path: &Path) -> io::Result<Self> {
+        self.backup.in_scope().map_err(|reason| {
             io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!("{}: {reason}", path.display()),
             )
         })?;
-        Ok(Some(journal))
+        Ok(self)
     }
 
     /// Reads a backup file as far as its format goes.
@@ -245,44 +415,53 @@ impl Journal {
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(error),
         };
-        let invalid = |reason: String| {
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("{}: {reason}", path.display()),
-            )
-        };
-        let backup: Backup = toml::from_str(&text).map_err(|error| invalid(error.to_string()))?;
-        if backup.version != VERSION {
-            return Err(invalid(format!(
-                "format version {}, this program reads {VERSION}",
-                backup.version
-            )));
-        }
-        // Better to find a broken value now than half-way through undoing.
-        let changed = backup
-            .changes
-            .iter()
-            .flat_map(|change| [&change.before, &change.after]);
-        for stored in changed.chain([&backup.enhancements]).flatten() {
-            stored.value().map_err(|error| invalid(error.to_string()))?;
-        }
+        let backup = parse(&text).map_err(|error| {
+            io::Error::new(error.kind(), format!("{}: {error}", path.display()))
+        })?;
         Ok(Some(Self {
             path: path.to_owned(),
             backup,
+            recovered: false,
         }))
     }
 
-    pub fn save(&self) -> io::Result<()> {
-        let text = toml::to_string_pretty(&self.backup).map_err(io::Error::other)?;
-        // Written next to the target and renamed, so that a crash cannot
-        // leave half a backup behind.
-        let temporary = self.path.with_extension("toml.new");
-        std::fs::write(&temporary, text)?;
-        std::fs::rename(&temporary, &self.path)
+    pub fn save(&mut self) -> io::Result<()> {
+        self.backup.closed = true;
+        let backup = toml::to_string_pretty(&self.backup).map_err(io::Error::other)?;
+        let text = format!("{backup}{END}\n");
+        let next = newer(&self.path);
+        for file in [&copy(&self.path), &self.path] {
+            replace(file, &next, &text, pause(PAUSE))?;
+        }
+        Ok(())
     }
 
-    /// Removes the file: nothing is installed any more.
-    pub fn discard(self) -> io::Result<()> {
+    /// Notes that the installation is whole, in `slot`.
+    pub fn finish(&mut self, registry: &mut dyn Registry, slot: &str) -> io::Result<()> {
+        registry.flush()?;
+        self.backup.slot = Some(slot.to_owned());
+        let saved = self.save();
+        if saved.is_err() {
+            // What follows is taking back, and must not be saved as whole.
+            self.backup.slot = None;
+        }
+        saved
+    }
+
+    /// Notes that the installation is about to be changed and not whole
+    /// from here on. If this fails, nothing may be changed.
+    pub fn reopen(&mut self) -> io::Result<()> {
+        if self.backup.slot.take().is_some() {
+            self.save()?;
+        }
+        Ok(())
+    }
+
+    /// Removes the files: nothing is left to put back. The file itself
+    /// goes last, so that its copy is never left alone.
+    pub fn discard(self, registry: &mut dyn Registry) -> io::Result<()> {
+        registry.flush()?;
+        remove_spares(&self.path)?;
         std::fs::remove_file(&self.path)
     }
 
@@ -348,48 +527,40 @@ impl Journal {
     }
 
     /// Takes back the changes made since `mark`, whatever the values hold
-    /// now, and forgets them.
+    /// now, and forgets them once the originals are on the disk.
     pub fn undo_to(&mut self, registry: &mut dyn Registry, mark: usize) -> io::Result<()> {
-        while self.backup.changes.len() > mark {
-            let change = &self.backup.changes[self.backup.changes.len() - 1];
+        for change in self.backup.changes[mark..].iter().rev() {
             restore(registry, change)?;
-            self.backup.changes.pop();
-            self.save()?;
         }
-        Ok(())
+        registry.flush()?;
+        self.backup.changes.truncate(mark);
+        self.save()
     }
 
     /// Takes back all changes, latest first, and then the keys. What was
-    /// put back is forgotten; what failed stays in the file. The keys only
-    /// go once every value is back: a value that is left may still name
-    /// the processing object, whose registration is two of those keys, and
-    /// a microphone that names an effect Windows cannot find loses its
-    /// effects altogether.
+    /// put back is forgotten once it is on the disk; what failed stays in
+    /// the file. The keys only go once every value is back: a value that is
+    /// left may still name the processing object, whose registration is two
+    /// of those keys, and a microphone that names an effect Windows cannot
+    /// find loses its effects altogether.
     pub fn undo(&mut self, registry: &mut dyn Registry, how: Undo) -> Undone {
         let mut undone = Undone::default();
         let mut remaining = Vec::new();
         for change in std::mem::take(&mut self.backup.changes).into_iter().rev() {
             let label = format!(r"{}\{}", change.key, change.name);
-            let untouched = || -> io::Result<bool> {
-                let current = registry.get(&change.key, &change.name)?;
-                Ok(current.as_ref().map(Stored::from) == change.after)
-            };
             let result = match how {
-                Undo::Everything => restore(registry, &change),
-                Undo::Untouched => match untouched() {
-                    Ok(true) => restore(registry, &change),
-                    Ok(false) => {
-                        undone.notes.push(format!(
-                            "Left {label} as it is: it was changed after the installation."
-                        ));
-                        Ok(())
-                    }
-                    Err(error) => Err(error),
-                },
+                Undo::Everything => restore(registry, &change).map(|()| true),
+                Undo::Untouched => restore_untouched(registry, &change),
             };
-            if let Err(error) = result {
-                undone.failures.push(format!("{label}: {error}"));
-                remaining.push(change);
+            match result {
+                Ok(true) => {}
+                Ok(false) => undone.notes.push(format!(
+                    "Left {label} as it is: it was changed after the installation."
+                )),
+                Err(error) => {
+                    undone.failures.push(format!("{label}: {error}"));
+                    remaining.push(change);
+                }
             }
         }
         remaining.reverse();
@@ -414,11 +585,11 @@ impl Journal {
             self.backup.keys = kept;
         }
 
-        if let Err(error) = self.save() {
-            undone
-                .failures
-                .push(format!("{}: {error}", self.path.display()));
-        }
+        undone.unrecorded = registry
+            .flush()
+            .and_then(|()| self.save())
+            .err()
+            .map(|error| error.to_string());
         undone
     }
 }
@@ -436,6 +607,19 @@ fn restore(registry: &mut dyn Registry, change: &Change) -> io::Result<()> {
         }
         None => registry.delete_value(&change.key, &change.name),
     }
+}
+
+/// The same, unless the value is somebody else's by now; returns whether it
+/// is what it was before the change.
+fn restore_untouched(registry: &mut dyn Registry, change: &Change) -> io::Result<bool> {
+    let now = registry.get(&change.key, &change.name)?;
+    let now = now.as_ref().map(Stored::from);
+    if now == change.after {
+        restore(registry, change)?;
+        return Ok(true);
+    }
+    // Put back already, by a run that was interrupted.
+    Ok(now == change.before)
 }
 
 /// Removes a key that was created; returns whether it is gone.
@@ -519,7 +703,7 @@ pub(crate) mod tests {
         let scratch = Scratch::new();
         let original = registry();
         let mut registry = original.clone();
-        let mut journal = Journal::create(&scratch.file(), "{id}", "Mic").unwrap();
+        let mut journal = Journal::create(&scratch.file(), "{id}", "Mic", None).unwrap();
         journal
             .create_key(&mut registry, r"SOFTWARE\Ours\Below", true)
             .unwrap();
@@ -557,7 +741,7 @@ pub(crate) mod tests {
         let scratch = Scratch::new();
         let mut registry = registry();
         registry.refuse.push("fxproperties".to_owned());
-        let mut journal = Journal::create(&scratch.file(), "{id}", "Mic").unwrap();
+        let mut journal = Journal::create(&scratch.file(), "{id}", "Mic", None).unwrap();
         let refused = journal.set(&mut registry, KEY, "replaced", Some(&Value::string("ours")));
         assert_eq!(refused.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
 
@@ -580,7 +764,7 @@ pub(crate) mod tests {
         let scratch = Scratch::new();
         let mut registry = registry();
         let mut journal =
-            Journal::create(&scratch.file(), "{0.0.1}.{id}", "Mikrofon (Größe)").unwrap();
+            Journal::create(&scratch.file(), "{0.0.1}.{id}", "Mikrofon (Größe)", None).unwrap();
         journal
             .create_key(&mut registry, r"SOFTWARE\Ours", true)
             .unwrap();
@@ -596,7 +780,7 @@ pub(crate) mod tests {
         // The file is the documented one.
         let text = std::fs::read_to_string(scratch.file()).unwrap();
         for expected in [
-            "version = 1",
+            "version = 1\nclosed = true\n",
             "slot = \"efx\"",
             "[[keys]]",
             "ours = true",
@@ -609,14 +793,239 @@ pub(crate) mod tests {
         ] {
             assert!(text.contains(expected), "{expected} is missing in:\n{text}");
         }
+        assert!(text.ends_with(&format!("{END}\n")));
         assert!(!scratch.0.join("backup.toml.new").exists());
+    }
+
+    /// An installation's backup as it is in the end.
+    fn finished(scratch: &Scratch) -> Backup {
+        let mut registry = MemoryRegistry::default().with(
+            &names::fx_key(GUID),
+            &[(&names::fx(7), Value::string("{vendor}"))],
+        );
+        let mut journal = Journal::create(&scratch.file(), ENDPOINT, "Mic", None).unwrap();
+        journal
+            .set(
+                &mut registry,
+                &names::fx_key(GUID),
+                &names::fx(7),
+                Some(&Value::string("{ours}")),
+            )
+            .unwrap();
+        journal.backup.slot = Some("efx".to_owned());
+        journal.backup.build = Some("00000000000000ab".to_owned());
+        journal.backup.reaches = Some(Reaches::default());
+        journal.save().unwrap();
+        journal.backup
+    }
+
+    #[test]
+    fn a_damaged_backup_is_answered_with_its_copy() {
+        let scratch = Scratch::new();
+        let whole = finished(&scratch);
+        assert!(!Journal::load(&scratch.file()).unwrap().unwrap().recovered);
+        let text = std::fs::read_to_string(scratch.file()).unwrap();
+
+        // Empty, as zeros after a power failure, and cut off anywhere: also
+        // where what is left is good TOML.
+        let mut damaged = vec![Vec::new(), vec![0; text.len()]];
+        damaged.extend((1..text.trim_end().len()).map(|end| text.as_bytes()[..end].to_vec()));
+        for damage in damaged {
+            std::fs::write(scratch.file(), &damage).unwrap();
+            let shown = String::from_utf8_lossy(&damage);
+            let journal = Journal::load(&scratch.file()).unwrap().unwrap();
+            assert!(journal.recovered, "{shown}");
+            assert_eq!(journal.backup, whole, "{shown}");
+        }
+
+        // What is saved next replaces the damaged file.
+        let mut journal = Journal::load(&scratch.file()).unwrap().unwrap();
+        journal.save().unwrap();
+        let journal = Journal::load(&scratch.file()).unwrap().unwrap();
+        assert!(!journal.recovered);
+        journal.discard(&mut MemoryRegistry::default()).unwrap();
+        for file in files(&scratch.file()) {
+            assert!(!file.exists(), "{}", file.display());
+        }
+    }
+
+    #[test]
+    fn a_damaged_backup_without_a_good_copy_is_not_followed() {
+        let scratch = Scratch::new();
+        finished(&scratch);
+        std::fs::write(scratch.file(), "").unwrap();
+        for other in [
+            "",
+            // Whole, but not a backup of an installation.
+            "version = 1\nendpoint = 'something'\nendpoint_name = 'Mic'\n",
+        ] {
+            std::fs::write(copy(&scratch.file()), other).unwrap();
+            let error = Journal::load(&scratch.file()).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidData, "{other}");
+        }
+        std::fs::remove_file(copy(&scratch.file())).unwrap();
+        assert!(Journal::load(&scratch.file()).is_err());
+    }
+
+    #[test]
+    fn a_backup_of_a_newer_version_is_neither_followed_nor_replaced_by_its_copy() {
+        let scratch = Scratch::new();
+        finished(&scratch);
+        std::fs::write(scratch.file(), "version = 2\nsomething = 'new'\n").unwrap();
+        let error = Journal::load(&scratch.file()).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::Unsupported);
+        assert!(error.to_string().contains("newer version"), "{error}");
+    }
+
+    #[test]
+    fn a_backup_without_the_last_line_is_followed_if_it_does_not_promise_one() {
+        // What the first setups wrote.
+        let scratch = Scratch::new();
+        let old = format!("version = 1\nendpoint = '{ENDPOINT}'\nendpoint_name = \"Mic\"\n");
+        std::fs::write(scratch.file(), old).unwrap();
+        let journal = Journal::load(&scratch.file()).unwrap().unwrap();
+        assert!(!journal.recovered);
+        assert_eq!(journal.backup.reaches, None);
+    }
+
+    #[test]
+    fn a_copy_does_not_outlive_its_installation() {
+        let scratch = Scratch::new();
+        let file = scratch.file();
+        std::fs::write(copy(&file), "of an earlier installation").unwrap();
+        // Without the file itself nothing is installed.
+        assert!(Journal::load(&file).unwrap().is_none());
+        Journal::create(&file, ENDPOINT, "Mic", None).unwrap();
+        let written = std::fs::read(&file).unwrap();
+        assert_eq!(std::fs::read(copy(&file)).unwrap(), written);
+
+        // If the copy cannot be removed, the file is not either: the copy
+        // alone would be forgotten.
+        std::fs::remove_file(copy(&file)).unwrap();
+        std::fs::create_dir(copy(&file)).unwrap();
+        let journal = Journal::load(&file).unwrap().unwrap();
+        assert!(journal.discard(&mut MemoryRegistry::default()).is_err());
+        assert!(file.exists());
+        // And there is no new one next to it.
+        std::fs::remove_file(&file).unwrap();
+        assert!(Journal::create(&file, ENDPOINT, "Mic", None).is_err());
+        assert!(!file.exists());
+    }
+
+    #[test]
+    fn the_first_backup_is_written_once_and_whole_or_not_at_all() {
+        let scratch = Scratch::new();
+        let file = scratch.file();
+        let off = Value::dword(1);
+        let journal = Journal::create(&file, ENDPOINT, "Mic", Some(&off)).unwrap();
+        assert_eq!(journal.backup.enhancements, Some(Stored::from(&off)));
+        // Already the copy knows all of it.
+        std::fs::write(&file, "").unwrap();
+        let copy = Journal::load(&file).unwrap().unwrap();
+        assert!(copy.recovered);
+        assert_eq!(copy.backup, journal.backup);
+
+        copy.discard(&mut MemoryRegistry::default()).unwrap();
+        std::fs::create_dir(newer(&file)).unwrap();
+        assert!(Journal::create(&file, ENDPOINT, "Mic", Some(&off)).is_err());
+        assert!(Journal::load(&file).unwrap().is_none());
+    }
+
+    #[test]
+    fn the_record_is_only_shortened_or_removed_once_the_registry_is_on_the_disk() {
+        let scratch = Scratch::new();
+        let original = registry();
+        let changed = |file: &Path| {
+            let mut registry = original.clone();
+            let mut journal = Journal::create(file, "{id}", "Mic", None).unwrap();
+            change_three(&mut journal, &mut registry);
+            registry.flush().unwrap();
+            (journal, registry)
+        };
+        let listed = |file: &Path| Journal::read(file).unwrap().unwrap().backup.changes.len();
+
+        // Going back to a mark, and removing the file.
+        let (mut journal, mut registry) = changed(&scratch.file());
+        journal.undo_to(&mut registry, 0).unwrap();
+        registry.lose_power();
+        assert_eq!(registry.contents(), original.contents());
+        registry.set(KEY, "kept", &Value::string("swept")).unwrap();
+        journal.discard(&mut registry).unwrap();
+        registry.lose_power();
+        let kept = registry.get(KEY, "kept").unwrap();
+        assert_eq!(kept, Some(Value::string("swept")));
+
+        // A registry nobody can wait for: the file stays as it is.
+        let (mut journal, mut registry) = changed(&scratch.file());
+        registry.refuse.push(names::HIVE.to_owned());
+        assert!(journal.finish(&mut registry, "efx").is_err());
+        registry.refuse.clear();
+        assert_eq!(listed(&scratch.file()), 3);
+        for file in files(&scratch.file()) {
+            let _ = std::fs::remove_file(file);
+        }
+        let (journal, mut registry) = changed(&scratch.file());
+        registry.refuse.push(names::HIVE.to_owned());
+        assert!(journal.discard(&mut registry).is_err());
+        assert_eq!(listed(&scratch.file()), 3);
+    }
+
+    #[test]
+    fn the_copy_is_written_before_the_file() {
+        let scratch = Scratch::new();
+        let mut journal = Journal::create(&scratch.file(), ENDPOINT, "Mic", None).unwrap();
+        std::fs::remove_file(scratch.file()).unwrap();
+        // In the way of the file, but not of its copy.
+        std::fs::create_dir(scratch.file()).unwrap();
+        journal.backup.build = Some("00000000000000ab".to_owned());
+        assert!(journal.save().is_err());
+        let written = Journal::read(&copy(&scratch.file())).unwrap().unwrap();
+        assert_eq!(written.backup, journal.backup);
+    }
+
+    #[test]
+    fn whoever_has_the_file_open_is_waited_for() {
+        let scratch = Scratch::new();
+        let (file, next) = (scratch.file(), newer(&scratch.file()));
+        // Directories stand in for files that cannot be replaced.
+        std::fs::create_dir(&next).unwrap();
+        std::fs::create_dir(&file).unwrap();
+        assert!(replace(&file, &next, "text", || {}).is_err());
+        // Both let go, one after the other.
+        let mut in_the_way = vec![file.clone(), next.clone()];
+        let wait = || std::fs::remove_dir(in_the_way.pop().unwrap()).unwrap();
+        replace(&file, &next, "text", wait).unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "text");
+    }
+
+    #[test]
+    fn an_installation_is_whole_only_from_its_end_to_the_first_change_after_it() {
+        let scratch = Scratch::new();
+        let mut registry = MemoryRegistry::default();
+        let mut journal = Journal::create(&scratch.file(), ENDPOINT, "Mic", None).unwrap();
+        let slot = || {
+            let journal = Journal::load(&scratch.file()).unwrap().unwrap();
+            journal.backup.slot
+        };
+        assert_eq!(slot(), None);
+        std::fs::create_dir(newer(&scratch.file())).unwrap();
+        assert!(journal.finish(&mut registry, "efx").is_err());
+        assert_eq!(journal.backup.slot, None);
+        std::fs::remove_dir(newer(&scratch.file())).unwrap();
+        journal.finish(&mut registry, "efx").unwrap();
+        assert_eq!(slot().as_deref(), Some("efx"));
+        journal.reopen().unwrap();
+        assert_eq!(slot(), None);
+        // Open already: nothing to write, so nothing that could fail.
+        std::fs::create_dir(newer(&scratch.file())).unwrap();
+        journal.reopen().unwrap();
     }
 
     #[test]
     fn uninstalling_leaves_alone_what_somebody_else_changed() {
         let scratch = Scratch::new();
         let mut registry = registry();
-        let mut journal = Journal::create(&scratch.file(), "{id}", "Mic").unwrap();
+        let mut journal = Journal::create(&scratch.file(), "{id}", "Mic", None).unwrap();
         journal
             .create_key(&mut registry, r"SOFTWARE\Test\New", false)
             .unwrap();
@@ -627,13 +1036,14 @@ pub(crate) mod tests {
         registry
             .set(KEY, "replaced", &Value::string("new vendor effect"))
             .unwrap();
-        registry.set(KEY, "removed", &Value::dword(1)).unwrap();
+        registry.set(KEY, "removed", &Value::dword(2)).unwrap();
         registry
             .set(r"SOFTWARE\Test\New", "theirs", &Value::dword(1))
             .unwrap();
 
         let undone = journal.undo(&mut registry, Undo::Untouched);
         assert!(undone.failures.is_empty());
+        assert_eq!(undone.unrecorded, None);
         assert_eq!(
             undone.notes,
             [
@@ -656,7 +1066,7 @@ pub(crate) mod tests {
         let scratch = Scratch::new();
         let mut registry =
             MemoryRegistry::default().with(r"SOFTWARE\Stale", &[("x", Value::dword(1))]);
-        let mut journal = Journal::create(&scratch.file(), "{id}", "Mic").unwrap();
+        let mut journal = Journal::create(&scratch.file(), "{id}", "Mic", None).unwrap();
         // Ours although it was there already, left over from an earlier try.
         journal
             .create_key(&mut registry, r"SOFTWARE\Stale", true)
@@ -694,7 +1104,7 @@ pub(crate) mod tests {
     fn a_failed_attempt_is_taken_back_to_the_mark() {
         let scratch = Scratch::new();
         let mut registry = registry();
-        let mut journal = Journal::create(&scratch.file(), "{id}", "Mic").unwrap();
+        let mut journal = Journal::create(&scratch.file(), "{id}", "Mic", None).unwrap();
         journal
             .set(&mut registry, KEY, "kept", Some(&Value::string("first")))
             .unwrap();
@@ -718,7 +1128,7 @@ pub(crate) mod tests {
     fn a_value_changed_twice_keeps_its_first_original() {
         let scratch = Scratch::new();
         let mut registry = registry();
-        let mut journal = Journal::create(&scratch.file(), "{id}", "Mic").unwrap();
+        let mut journal = Journal::create(&scratch.file(), "{id}", "Mic", None).unwrap();
         journal
             .set(&mut registry, KEY, "replaced", Some(&Value::string("one")))
             .unwrap();
@@ -740,10 +1150,39 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_value_that_is_back_already_is_not_taken_for_somebody_else_s() {
+        let scratch = Scratch::new();
+        let original = registry();
+        let mut registry = original.clone();
+        let mut journal = Journal::create(&scratch.file(), "{id}", "Mic", None).unwrap();
+        change_three(&mut journal, &mut registry);
+        // The run before put this one back and was ended.
+        let vendor = Value::string("vendor effect");
+        registry.set(KEY, "replaced", &vendor).unwrap();
+        let undone = journal.undo(&mut registry, Undo::Untouched);
+        assert_eq!(undone, Undone::default());
+        assert_eq!(registry.contents(), original.contents());
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_written_is_no_value_that_could_not_be_put_back() {
+        let scratch = Scratch::new();
+        let original = registry();
+        let mut registry = original.clone();
+        let mut journal = Journal::create(&scratch.file(), "{id}", "Mic", None).unwrap();
+        change_three(&mut journal, &mut registry);
+        std::fs::create_dir(newer(&scratch.file())).unwrap();
+        let undone = journal.undo(&mut registry, Undo::Everything);
+        assert!(undone.failures.is_empty());
+        assert!(undone.unrecorded.is_some());
+        assert_eq!(registry.contents(), original.contents());
+    }
+
+    #[test]
     fn what_cannot_be_put_back_stays_in_the_file() {
         let scratch = Scratch::new();
         let mut registry = registry();
-        let mut journal = Journal::create(&scratch.file(), "{id}", "Mic").unwrap();
+        let mut journal = Journal::create(&scratch.file(), "{id}", "Mic", None).unwrap();
         journal
             .create_key(&mut registry, r"SOFTWARE\Ours", true)
             .unwrap();
@@ -786,7 +1225,7 @@ pub(crate) mod tests {
         );
         assert!(!registry.key_exists(r"SOFTWARE\Locked\Key").unwrap());
         assert!(!registry.key_exists(r"SOFTWARE\Ours").unwrap());
-        journal.discard().unwrap();
+        journal.discard(&mut registry).unwrap();
         assert!(Journal::read(&scratch.file()).unwrap().is_none());
     }
 
@@ -795,7 +1234,7 @@ pub(crate) mod tests {
         let scratch = Scratch::new();
         let original = registry();
         let mut registry = original.clone();
-        let mut journal = Journal::create(&scratch.file(), "{id}", "Mic").unwrap();
+        let mut journal = Journal::create(&scratch.file(), "{id}", "Mic", None).unwrap();
         journal
             .create_key(&mut registry, r"SOFTWARE\Locked\Ours", true)
             .unwrap();
@@ -827,7 +1266,7 @@ pub(crate) mod tests {
     fn a_value_whose_key_is_gone_is_not_missed() {
         let scratch = Scratch::new();
         let mut registry = registry();
-        let mut journal = Journal::create(&scratch.file(), "{id}", "Mic").unwrap();
+        let mut journal = Journal::create(&scratch.file(), "{id}", "Mic", None).unwrap();
         change_three(&mut journal, &mut registry);
         // The driver was removed, and the endpoint with it.
         registry.delete_key(KEY).unwrap();
@@ -839,8 +1278,8 @@ pub(crate) mod tests {
     #[test]
     fn a_second_installation_is_refused() {
         let scratch = Scratch::new();
-        let _first = Journal::create(&scratch.file(), "{id}", "Mic").unwrap();
-        let second = Journal::create(&scratch.file(), "{other}", "Other");
+        let _first = Journal::create(&scratch.file(), "{id}", "Mic", None).unwrap();
+        let second = Journal::create(&scratch.file(), "{other}", "Other", None);
         assert_eq!(second.unwrap_err().kind(), io::ErrorKind::AlreadyExists);
     }
 
@@ -856,8 +1295,8 @@ pub(crate) mod tests {
         for (text, reason) in [
             ("not toml at all [", "backup.toml: "),
             (
-                "version = 2\nendpoint = \"\"\nendpoint_name = \"\"\n",
-                "format version 2",
+                "version = 0\nendpoint = \"\"\nendpoint_name = \"\"\n",
+                "format version 0",
             ),
             ("endpoint = \"x\"\n", "version"),
             (
