@@ -74,6 +74,9 @@ pub enum Verdict {
     /// for some other program's stream, so this kind of stream is not
     /// proven.
     Busy,
+    /// The microphone does not offer this kind of stream, so no program can
+    /// open one. Only raw mode can be missing.
+    NotOffered,
     /// The stream could not be opened; the reason is for the user.
     Unavailable(String),
 }
@@ -140,6 +143,8 @@ pub fn loaded(results: &[ModeResult]) -> bool {
 pub enum Reached {
     Ran,
     DidNotRun,
+    /// There is no such stream on this microphone.
+    NotOffered,
     /// The kind of stream could not be tested, or another program kept the
     /// object busy. Also what anything a later version writes is read as.
     #[default]
@@ -164,6 +169,7 @@ impl Reaches {
             match result.map(|result| &result.verdict) {
                 Some(Verdict::Ran) => Reached::Ran,
                 Some(Verdict::DidNotRun) => Reached::DidNotRun,
+                Some(Verdict::NotOffered) => Reached::NotOffered,
                 Some(Verdict::Busy | Verdict::Unavailable(_)) | None => Reached::Unknown,
             }
         };
@@ -176,7 +182,8 @@ impl Reaches {
     }
 
     /// Only what was seen counts: a kind that could not be tested may leave
-    /// a program out.
+    /// a program out. One the microphone does not offer leaves out nobody:
+    /// no program can ask for it.
     pub fn reach(&self) -> Reach {
         let all = [
             self.default,
@@ -184,7 +191,8 @@ impl Reaches {
             self.raw,
             self.communications_raw,
         ];
-        if all == [Reached::Ran; 4] {
+        let missed = |reached| !matches!(reached, Reached::Ran | Reached::NotOffered);
+        if all.contains(&Reached::Ran) && !all.into_iter().any(missed) {
             Reach::Every
         } else {
             Reach::NotEvery
@@ -202,6 +210,9 @@ pub fn table(results: &[ModeResult]) -> Vec<String> {
                 Verdict::DidNotRun => "the effect did NOT run".to_owned(),
                 Verdict::Busy => {
                     "not conclusive: the effect was already running for another program".to_owned()
+                }
+                Verdict::NotOffered => {
+                    "nothing to test: the microphone does not offer it".to_owned()
                 }
                 Verdict::Unavailable(reason) => format!("could not be tested: {reason}"),
             };
@@ -269,6 +280,8 @@ pub(crate) mod tests {
         assert_eq!(judge(&all), Judgement::NotLoaded);
         all[0].verdict = Verdict::Unavailable("in use".to_owned());
         assert_eq!(judge(&all), Judgement::Untestable);
+        all[3].verdict = Verdict::NotOffered;
+        assert_eq!(judge(&all), Judgement::Untestable);
         all[2].verdict = Verdict::Busy;
         assert_eq!(judge(&all), Judgement::Loaded);
     }
@@ -300,6 +313,29 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_microphone_without_raw_mode_leaves_no_program_out() {
+        let mut results = results(&StreamMode::ALL);
+        for result in &mut results {
+            if result.mode.raw() {
+                result.verdict = Verdict::NotOffered;
+            }
+        }
+        let reaches = Reaches::of(&results);
+        assert_eq!(reaches.reach(), Reach::Every);
+        // Kept, and read back as what it is.
+        let text = toml::to_string(&reaches).unwrap();
+        assert!(text.contains("raw = \"not-offered\""), "{text}");
+        assert_eq!(toml::from_str::<Reaches>(&text).unwrap(), reaches);
+        // What there is still has to be reached, and be there at all.
+        results[1].verdict = Verdict::DidNotRun;
+        assert_eq!(Reaches::of(&results).reach(), Reach::NotEvery);
+        for result in &mut results {
+            result.verdict = Verdict::NotOffered;
+        }
+        assert_eq!(Reaches::of(&results).reach(), Reach::NotEvery);
+    }
+
+    #[test]
     fn the_four_kinds_of_stream_are_what_programs_ask_for() {
         let asks: Vec<(bool, bool)> = StreamMode::ALL
             .into_iter()
@@ -315,15 +351,20 @@ pub(crate) mod tests {
     fn the_results_read_as_a_table() {
         let mut all = results(&[StreamMode::Default]);
         all[2].verdict = Verdict::Busy;
-        all[3].verdict = Verdict::Unavailable("the microphone does not offer raw mode".to_owned());
+        all[3].verdict = Verdict::NotOffered;
         assert_eq!(
             table(&all),
             [
                 "  default             the effect ran",
                 "  communications      the effect did NOT run",
                 "  raw                 not conclusive: the effect was already running for another program",
-                "  communications+raw  could not be tested: the microphone does not offer raw mode",
+                "  communications+raw  nothing to test: the microphone does not offer it",
             ]
+        );
+        all[0].verdict = Verdict::Unavailable("in use".to_owned());
+        assert_eq!(
+            table(&all)[0],
+            "  default             could not be tested: in use"
         );
     }
 }

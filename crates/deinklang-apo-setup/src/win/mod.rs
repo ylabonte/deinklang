@@ -226,6 +226,11 @@ impl Registry for Machine<'_> {
         let result = self.registry.delete_key(key);
         self.step(&format!("registry: delete key HKLM\\{key}"), result)
     }
+
+    fn flush(&mut self) -> io::Result<()> {
+        let result = self.registry.flush();
+        self.step("registry: waited until it is on the disk", result)
+    }
 }
 
 impl System for Machine<'_> {
@@ -492,7 +497,7 @@ fn enter(paths: &Paths) -> Result<File, (Outcome, String)> {
         .secure()
         .map_err(|reason| (Outcome::PlaceRefused, reason))?;
     mapping::open_private(&paths.lock)
-        .and_then(|file| lock::take(file, lock::TRIES, lock::PAUSE))
+        .and_then(|file| lock::take(file, lock::TRIES, || std::thread::sleep(lock::PAUSE)))
         .map_err(|error| {
             let path = paths.lock.display();
             (
@@ -514,22 +519,6 @@ fn change(command: &Command, out: &mut dyn Write) -> Outcome {
         Ok(lock) => lock,
         Err((outcome, reason)) => return refuse(out, outcome, reason),
     };
-    if let Err(error) = services::guard_console() {
-        print(
-            out,
-            [format!(
-                "Closing this window while the setup runs cannot be noticed ({error}): leave \
-                 it open until the setup says what came of it."
-            )],
-        );
-    }
-    let outcome = change_guarded(command, out, paths);
-    services::release_console();
-    outcome
-}
-
-/// The part of [`change`] during which the console window is watched.
-fn change_guarded(command: &Command, out: &mut dyn Write, paths: Paths) -> Outcome {
     let backup = paths.backup.clone();
     let Command::Install {
         endpoint,
@@ -607,9 +596,7 @@ fn elevate(out: &mut dyn Write) -> Outcome {
         Ok(code) => {
             // Only passed on as a code, which does not say what is reached.
             let outcome = exit_code::outcome(code, Reach::NotEvery);
-            if outcome == Outcome::Stopped {
-                print(out, [text::STOPPED.to_owned()]);
-            }
+            print(out, [text::came_to(outcome).to_owned()]);
             outcome
         }
         Err(error) if error.raw_os_error() == Some(ERROR_CANCELLED.0 as i32) => refuse(
@@ -653,10 +640,24 @@ pub fn run(invocation: &Invocation, out: &mut dyn Write) -> u8 {
         Command::SelfTest => run_self_test(out),
         Command::Mode { mode, config } => set_mode(out, *mode, config.as_deref()),
         Command::Install { .. } | Command::Uninstall | Command::StartAudio => {
+            // Not in the program that only waits for the one with the
+            // rights: there is nothing to protect in that one.
+            if (invocation.relaunched || elevation::is_elevated())
+                && let Err(error) = services::guard_console()
+            {
+                print(
+                    out,
+                    [format!(
+                        "Closing this window cannot be noticed ({error}): leave it open until \
+                         the setup says what came of it, and close it with Enter."
+                    )],
+                );
+            }
             let code = exit_code::exit_code(with_rights(invocation, out));
+            services::done(code);
             if invocation.relaunched {
                 // The window closes with the program.
-                print(out, ["Press Enter to close this window.".to_owned()]);
+                print(out, [text::PRESS_ENTER.to_owned()]);
                 let _ = out.flush();
                 let _ = io::stdin().read_line(&mut String::new());
             }

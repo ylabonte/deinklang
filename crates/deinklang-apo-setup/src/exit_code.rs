@@ -4,13 +4,17 @@
 //! but its exit code: the setup itself, which asks for the rights and
 //! starts itself anew, and later the window. So these numbers do not
 //! change, and new ones are added at the end.
+//!
+//! 1 is not among them: the Task Manager and `taskkill /F` end a program
+//! with it, and a setup that was ended while the sound was off must not be
+//! taken for one that failed and cleaned up.
 
 use deinklang_service::attach::{Outcome, Reach};
 
 pub const DONE: u8 = 0;
-pub const FAILED: u8 = 1;
 /// The arguments were not understood; nothing was begun.
 pub const MISUSED: u8 = 2;
+pub const FAILED: u8 = 20;
 
 /// The exit code for an outcome. [`Reach`] is not in it: that is recorded
 /// in the backup, which everybody may read.
@@ -46,8 +50,6 @@ pub fn outcome(code: u32, reach: Reach) -> Outcome {
             reach,
             tested: true,
         },
-        // Misuse is a mistake in whoever put the arguments together.
-        1 | 2 => Outcome::Failed,
         3 => Outcome::AlreadyThere,
         4 => Outcome::NothingLoaded { consent: false },
         5 => Outcome::NothingLoaded { consent: true },
@@ -67,6 +69,8 @@ pub fn outcome(code: u32, reach: Reach) -> Outcome {
             tested: false,
         },
         18 => Outcome::Declined,
+        // Misuse is a mistake in whoever put the arguments together.
+        2 | 20 => Outcome::Failed,
         _ => Outcome::Stopped,
     }
 }
@@ -77,7 +81,7 @@ mod tests {
 
     #[test]
     fn every_code_stands_for_one_outcome_and_back() {
-        for code in (0..=19).filter(|code| *code != MISUSED) {
+        for code in (0..=20).filter(|code| ![1, MISUSED].contains(code)) {
             for reach in [Reach::Every, Reach::NotEvery] {
                 assert_eq!(exit_code(outcome(code.into(), reach)), code);
             }
@@ -86,10 +90,10 @@ mod tests {
 
     #[test]
     fn a_program_that_was_ended_did_not_say_what_came_of_it() {
-        // Misused, unknown, a crash (access violation), a closed console,
-        // a panic.
-        assert_eq!(outcome(2, Reach::Every), Outcome::Failed);
-        for code in [20, 0xC000_0005, 0xC000_013A, 101, u32::MAX] {
+        assert_eq!(outcome(MISUSED.into(), Reach::Every), Outcome::Failed);
+        // By force, unknown, a crash (access violation), a console that was
+        // closed, a panic.
+        for code in [1, 21, 0xC000_0005, 0xC000_013A, 101, u32::MAX] {
             assert_eq!(outcome(code, Reach::Every), Outcome::Stopped, "{code}");
         }
     }

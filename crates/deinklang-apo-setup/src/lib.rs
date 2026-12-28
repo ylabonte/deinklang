@@ -150,7 +150,7 @@ mod tests {
     fn elsewhere_the_tool_says_what_it_is_for() {
         for line in ["list", "uninstall", "install --endpoint 1"] {
             let (code, printed) = run_line(line);
-            assert_eq!(code, 1);
+            assert_eq!(code, exit_code::FAILED);
             assert!(printed.contains("Windows"), "{printed}");
         }
     }

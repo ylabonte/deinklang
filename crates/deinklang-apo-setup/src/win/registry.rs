@@ -27,11 +27,12 @@ use windows::Win32::System::Registry::{
     HKEY, HKEY_LOCAL_MACHINE, KEY_ENUMERATE_SUB_KEYS, KEY_QUERY_VALUE, KEY_READ, KEY_SET_VALUE,
     KEY_WOW64_64KEY, REG_CREATE_KEY_DISPOSITION, REG_CREATED_NEW_KEY, REG_OPEN_CREATE_OPTIONS,
     REG_OPTION_BACKUP_RESTORE, REG_OPTION_NON_VOLATILE, REG_SAM_FLAGS, REG_VALUE_TYPE, RegCloseKey,
-    RegCreateKeyExW, RegDeleteValueW, RegEnumKeyExW, RegEnumValueW, RegOpenKeyExW,
+    RegCreateKeyExW, RegDeleteValueW, RegEnumKeyExW, RegEnumValueW, RegFlushKey, RegOpenKeyExW,
     RegQueryValueExW, RegSetValueExW,
 };
 use windows::core::{HSTRING, PCWSTR, PWSTR};
 
+use crate::names;
 use crate::registry::{Registry, Value};
 
 /// `DELETE` of `winnt.h`: the right to delete the object.
@@ -331,6 +332,21 @@ impl Registry for WindowsRegistry {
         }
         delete(&open_key)
     }
+
+    /// Learn, "RegFlushKey": the hive the key is in is written to the disk
+    /// before the call returns. That is slow, and meant for a program that
+    /// has to know that a change is there before it goes on, as this one.
+    fn flush(&mut self) -> io::Result<()> {
+        let hive =
+            open(self.0, names::HIVE, KEY_QUERY_VALUE)?.ok_or_else(|| no_such_key(names::HIVE))?;
+        // SAFETY: the handle is open and may query values, as is asked for.
+        let code = unsafe { RegFlushKey(hive.0) };
+        if code == ERROR_SUCCESS {
+            Ok(())
+        } else {
+            Err(failed(code))
+        }
+    }
 }
 
 #[cfg(test)]
@@ -397,6 +413,7 @@ mod tests {
         for (name, value) in &written {
             registry.set(key, name, value).unwrap();
         }
+        registry.flush().unwrap();
         for (name, value) in &written {
             assert_eq!(
                 registry.get(key, name).unwrap().as_ref(),
@@ -465,9 +482,7 @@ mod tests {
         // Whatever the machine has: the key every endpoint lives under
         // can be asked for, and the answer is not an error.
         let registry = WindowsRegistry::machine();
-        registry.subkeys(crate::names::CAPTURE).unwrap();
-        registry
-            .get(crate::names::AUDIO, crate::names::SWITCH)
-            .unwrap();
+        registry.subkeys(names::CAPTURE).unwrap();
+        registry.get(names::AUDIO, names::SWITCH).unwrap();
     }
 }

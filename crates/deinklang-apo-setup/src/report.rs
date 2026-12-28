@@ -74,12 +74,22 @@ pub fn status(registry: &dyn Registry, snapshot: &Snapshot) -> io::Result<Vec<St
     match &snapshot.backup {
         Ok(Some(journal)) => {
             let backup = &journal.backup;
-            let slot = backup
-                .slot
-                .as_deref()
-                .and_then(Slot::from_name)
-                .map_or("in no slot (the installation did not finish)", Slot::title);
-            lines.push(format!("Installed on {}: {slot}.", backup.endpoint_name));
+            lines.push(match &backup.slot {
+                Some(slot) => {
+                    // A slot this program does not know is shown as it is.
+                    let known = Slot::from_name(slot).map(Slot::title);
+                    format!(
+                        "Installed on {}: {}.",
+                        backup.endpoint_name,
+                        known.unwrap_or(slot)
+                    )
+                }
+                None => format!(
+                    "NOT properly installed on {}. {}",
+                    backup.endpoint_name,
+                    text::UNFINISHED
+                ),
+            });
             if journal.recovered {
                 lines.push(format!("  {}", text::BACKUP_RECOVERED));
             }
@@ -379,7 +389,7 @@ mod tests {
         );
         assert_eq!(lines[5], format!("  {}", text::ENHANCEMENTS_OFF));
 
-        // The version before the last, in place of a damaged backup.
+        // The copy, in place of a damaged backup.
         std::fs::write(scratch.file(), "").unwrap();
         let journal = Journal::load(&scratch.file()).unwrap().unwrap();
         snapshot.backup = Ok(Some(&journal));
@@ -475,7 +485,7 @@ mod tests {
         let registry = bare_machine().with(names::AUDIO, &[(names::SWITCH, Value::dword(0))]);
         let scratch = Scratch::new();
         // An installation that was interrupted before a slot was found.
-        let journal = Journal::create(&scratch.file(), &microphone().id, "Mic").unwrap();
+        let journal = Journal::create(&scratch.file(), &microphone().id, "Mic", None).unwrap();
         let snapshot = Snapshot {
             backup: Ok(Some(&journal)),
             carried: None,
@@ -485,7 +495,19 @@ mod tests {
         let lines = status(&registry, &snapshot).unwrap();
         assert_eq!(
             lines[0],
-            "Installed on Mic: in no slot (the installation did not finish)."
+            format!("NOT properly installed on Mic. {}", text::UNFINISHED)
+        );
+        // A slot of some later version.
+        let mut later = Journal::load(&scratch.file()).unwrap().unwrap();
+        later.backup.slot = Some("xfx".to_owned());
+        let of_later = Snapshot {
+            backup: Ok(Some(&later)),
+            block: Err(String::new()),
+            ..snapshot
+        };
+        assert_eq!(
+            status(&registry, &of_later).unwrap()[0],
+            "Installed on Mic: xfx."
         );
         assert!(lines.contains(
             &"DisableProtectedAudioDG: 0 (Windows may refuse unsigned effects)".to_owned()

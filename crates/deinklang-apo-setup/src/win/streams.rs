@@ -153,9 +153,7 @@ fn watch(endpoint: &HSTRING, mode: StreamMode, block: Block) -> windows::core::R
 }
 
 fn reason(error: &windows::core::Error) -> String {
-    if error.code() == AUDCLNT_E_RAW_MODE_UNSUPPORTED {
-        "the microphone offers no raw mode".to_owned()
-    } else if error.code() == E_ACCESSDENIED {
+    if error.code() == E_ACCESSDENIED {
         format!(
             "Windows denies access to the microphone ({}); see Settings > Privacy & security > \
              Microphone > Let desktop apps access your microphone",
@@ -169,7 +167,7 @@ fn reason(error: &windows::core::Error) -> String {
 /// Opens the endpoint in each of the four ways and judges each.
 pub fn test(endpoint: &str, block: Block) -> Vec<ModeResult> {
     let endpoint = HSTRING::from(endpoint);
-    let ready = wait_until_active(&endpoint);
+    let ready = wait_until_active(&endpoint).map_err(Verdict::Unavailable);
     StreamMode::ALL
         .into_iter()
         .map(|mode| {
@@ -187,15 +185,18 @@ pub fn test(endpoint: &str, block: Block) -> Vec<ModeResult> {
                     }
                 }
                 watch(&endpoint, mode, block)
-                    .map(|during| (idle, during))
-                    .map_err(|error| reason(&error))
+                    .map(|during| verdict(idle, during))
+                    .map_err(|error| {
+                        if error.code() == AUDCLNT_E_RAW_MODE_UNSUPPORTED {
+                            Verdict::NotOffered
+                        } else {
+                            Verdict::Unavailable(reason(&error))
+                        }
+                    })
             });
             ModeResult {
                 mode,
-                verdict: match result {
-                    Ok((idle, during)) => verdict(idle, during),
-                    Err(reason) => Verdict::Unavailable(reason),
-                },
+                verdict: result.unwrap_or_else(|verdict| verdict),
             }
         })
         .collect()

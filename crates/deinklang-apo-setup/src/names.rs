@@ -4,6 +4,10 @@
 
 use deinklang_windows::identity::{CLSID, guid_string};
 
+/// Everything the setup changes is below this key. Windows keeps that part
+/// of the registry in one file (a "hive"), which is what gets flushed.
+pub const HIVE: &str = "SOFTWARE";
+
 /// The capture endpoints, one key per endpoint named by its GUID in
 /// braces. Source: Equalizer APO's developer documentation and every
 /// installer read for this (Equalizer APO, EqualizerAPO-XT, Somike).

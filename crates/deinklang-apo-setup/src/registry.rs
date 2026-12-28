@@ -121,6 +121,11 @@ pub trait Registry {
     /// Removes a key with everything in and below it; one that is not there
     /// is not an error.
     fn delete_key(&mut self, key: &str) -> io::Result<()>;
+
+    /// Waits until every change made so far is on the disk. Windows writes
+    /// them there some time later on its own; if the power fails before
+    /// that, they never were.
+    fn flush(&mut self) -> io::Result<()>;
 }
 
 /// Whether two names of keys or values are the same to Windows.
@@ -146,6 +151,8 @@ pub(crate) mod memory {
         pub refuse: Vec<String>,
         /// Every write that went through, in order.
         pub writes: Vec<String>,
+        /// What is on the disk, once anything was flushed.
+        disk: Option<BTreeMap<String, Vec<(String, Value)>>>,
     }
 
     impl MemoryRegistry {
@@ -185,6 +192,11 @@ pub(crate) mod memory {
                 keys,
                 ..Self::default()
             }
+        }
+
+        /// The power fails: what was not flushed never was.
+        pub fn lose_power(&mut self) {
+            self.keys = self.disk.clone().expect("flushed at least once");
         }
 
         fn check(&self, what: &str, key: &str) -> io::Result<()> {
@@ -276,6 +288,12 @@ pub(crate) mod memory {
             self.keys
                 .retain(|existing, _| *existing != path && !existing.starts_with(&below));
             self.writes.push(format!("delete {key}"));
+            Ok(())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            self.check("flush", crate::names::HIVE)?;
+            self.disk = Some(self.keys.clone());
             Ok(())
         }
     }
@@ -381,6 +399,19 @@ mod tests {
         assert!(registry.key_exists(r"SOFTWARE\Something").unwrap());
         assert!(registry.subkeys(r"SOFTWARE\Missing").unwrap().is_empty());
         assert!(registry.values(r"SOFTWARE\Missing").unwrap().is_empty());
+    }
+
+    #[test]
+    fn the_registry_in_memory_forgets_what_was_not_flushed() {
+        let mut registry = MemoryRegistry::default().with("A", &[("x", Value::dword(1))]);
+        registry.flush().unwrap();
+        registry.set("A", "x", &Value::dword(2)).unwrap();
+        registry.lose_power();
+        assert_eq!(registry.get("A", "x").unwrap(), Some(Value::dword(1)));
+        registry.set("A", "x", &Value::dword(2)).unwrap();
+        registry.flush().unwrap();
+        registry.lose_power();
+        assert_eq!(registry.get("A", "x").unwrap(), Some(Value::dword(2)));
     }
 
     #[test]

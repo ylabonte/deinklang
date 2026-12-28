@@ -20,7 +20,7 @@ use windows::Win32::System::Services::{
 };
 use windows::core::{BOOL, HSTRING, PCWSTR};
 
-use crate::services::{AUDIO, BUILDER, ConsoleEvent, Manager, console_event};
+use crate::services::{AUDIO, Answer, BUILDER, Manager, Work, console_event};
 
 /// How long a service gets to stop or start.
 const PATIENCE: Duration = Duration::from_secs(30);
@@ -163,6 +163,9 @@ impl Manager for ServiceManager {
     }
 }
 
+/// What the handler goes by.
+static WORK: Work = Work::new();
+
 /// Set when the console window is closing: nothing may stop the audio
 /// services any more.
 static CLOSING: AtomicBool = AtomicBool::new(false);
@@ -203,7 +206,7 @@ fn start_audio_at_once() {
 }
 
 /// Called by Windows, on a thread of its own, when something happens to
-/// the console window (see [`console_event`]).
+/// the console window. What to do about it is [`Work::answer`]'s to say.
 ///
 /// The work on the main thread goes on meanwhile. It asks [`closing`]
 /// before it stops a service; a stop that was asked for a moment before
@@ -216,8 +219,17 @@ fn start_audio_at_once() {
 /// restart or `net start audiosrv`, which is what the setup says before
 /// it begins.
 unsafe extern "system" fn on_console_event(code: u32) -> BOOL {
-    match console_event(code) {
-        Some(ConsoleEvent::Interrupt) => {
+    let Some(event) = console_event(code) else {
+        return false.into();
+    };
+    let answer = WORK.answer(event, || {
+        CLOSING.store(true, Ordering::SeqCst);
+        if STOPPED_SOMETHING.load(Ordering::SeqCst) {
+            start_audio_at_once();
+        }
+    });
+    match answer {
+        Answer::GoOn => {
             // A console that is gone cannot be told.
             let _ = writeln!(
                 io::stderr(),
@@ -227,29 +239,24 @@ unsafe extern "system" fn on_console_event(code: u32) -> BOOL {
             // Handled: the program goes on.
             true.into()
         }
-        Some(ConsoleEvent::Closing) => {
-            CLOSING.store(true, Ordering::SeqCst);
-            if STOPPED_SOMETHING.load(Ordering::SeqCst) {
-                start_audio_at_once();
-            }
-            // Not handled: Windows ends the program.
-            false.into()
-        }
-        None => false.into(),
+        // Left to Windows, the exit code would be Windows' own.
+        Answer::End(code) => std::process::exit(code.into()),
+        // Not handled: Windows ends the program.
+        Answer::LetGo => false.into(),
     }
 }
 
 /// From here on Ctrl-C does not end the program, and closing its window
-/// starts the audio services first.
+/// starts the audio services first. Until [`done`] is called: then either
+/// ends it at once.
 pub fn guard_console() -> io::Result<()> {
     // SAFETY: the handler is a function that lives as long as the program.
     unsafe { SetConsoleCtrlHandler(Some(on_console_event), true) }?;
     Ok(())
 }
 
-/// The work is done: Ctrl-C ends the program again.
-pub fn release_console() {
-    // SAFETY: as in `guard_console`. If the handler cannot be taken out,
-    // Ctrl-C stays without effect, which is no harm.
-    let _ = unsafe { SetConsoleCtrlHandler(Some(on_console_event), false) };
+/// The work is done. However the program ends from here on, it ends with
+/// this exit code.
+pub fn done(code: u8) {
+    WORK.done(code);
 }

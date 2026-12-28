@@ -87,7 +87,8 @@ kinds of stream apart while another program uses the microphone.
 Instead of `1`, take the number that `list` gave your microphone. Windows
 asks for administrator rights, and the work goes on in a second window. It
 takes one or two minutes. **Leave that window open** until it says
-`Press Enter to close this window.`
+`Press Enter to close this window.` Then it is done and can be closed in any
+way; the first window says in short what came of it.
 
 What happens:
 
@@ -114,9 +115,10 @@ Installed as endpoint effect (EFX).
 ```
 
 Other answers for a kind of stream are `the effect did NOT run`, `not
-conclusive: the effect was already running for another program` and `could
-not be tested`, with the reason. Many microphones offer no raw mode; that is
-no fault. If the microphone cannot be opened in any of the four ways, no
+conclusive: the effect was already running for another program`, `nothing to
+test: the microphone does not offer it` and `could not be tested`, with the
+reason. Many microphones offer no raw mode; that is no fault, and no program
+misses the effect because of it. If the microphone cannot be opened in any of the four ways, no
 further place is tried and everything is taken back.
 
 Installed? Go on with section 6.
@@ -245,7 +247,7 @@ What the installation changes, and what `uninstall` does with it:
 | --- | --- |
 | `%ProgramFiles%\Deinklang\deinklang_apo-….dll` (the effect; the name says which build) | removed |
 | `%ProgramData%\Deinklang\shared.bin` (mode, settings, levels) | removed |
-| `%ProgramData%\Deinklang\backup.toml`, `backup.toml.old` (the values before) | removed |
+| `%ProgramData%\Deinklang\backup.toml`, `backup.toml.old` (the values before, and a copy of them) | removed |
 | `%ProgramData%\Deinklang\setup.log` | **stays**, see below |
 | `%ProgramData%\Deinklang\setup.lock` (empty) | **stays** |
 | Registry: the effects of this one microphone (`FxProperties`) | as before |
@@ -278,8 +280,12 @@ trial, switch it on again.
 * **The microphone is silent or sounds wrong.** `mode bypass` takes the
   processing out at once, `uninstall` the whole effect.
 * **`Deinklang is installed already`.** Run `uninstall` first.
-* **`An installation or a removal of Deinklang was interrupted`.** Run
-  `uninstall` first; it puts back what was changed.
+* **`The setup ended before it was done`.** The second window was closed too
+  early or ended by force. Run `uninstall`, and `start-audio` if there is no
+  sound.
+* **`An installation or a removal of Deinklang did not finish`.** If no other
+  window of the setup is open, run `uninstall`; it puts back what was
+  changed. If there is no sound, run `start-audio`.
 * **`Another setup of Deinklang is at work`.** Another window of the setup
   is still open and working. Wait for it.
 * **The microphone `cannot be recorded from`.** Windows does not let desktop

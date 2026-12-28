@@ -15,13 +15,14 @@ use std::time::Duration;
 pub const TRIES: u32 = 20;
 pub const PAUSE: Duration = Duration::from_millis(250);
 
-/// Locks the file, trying `tries` times, `pause` apart. The lock lasts as
-/// long as the file that is returned; none if somebody else holds it.
-pub fn take(file: File, tries: u32, pause: Duration) -> io::Result<Option<File>> {
+/// Locks the file, trying `tries` times and calling `wait` in between. The
+/// lock lasts as long as the file that is returned; none if somebody else
+/// holds it.
+pub fn take(file: File, tries: u32, mut wait: impl FnMut()) -> io::Result<Option<File>> {
     for attempt in 1..=tries {
         match file.try_lock() {
             Ok(()) => return Ok(Some(file)),
-            Err(TryLockError::WouldBlock) if attempt < tries => std::thread::sleep(pause),
+            Err(TryLockError::WouldBlock) if attempt < tries => wait(),
             Err(TryLockError::WouldBlock) => {}
             Err(TryLockError::Error(error)) => return Err(error),
         }
@@ -46,11 +47,13 @@ mod tests {
                 .open(&path)
                 .unwrap()
         };
-        let first = take(open(), 1, Duration::ZERO).unwrap();
+        let mut first = take(open(), 1, || panic!("free")).unwrap();
         assert!(first.is_some());
-        assert!(take(open(), 3, Duration::ZERO).unwrap().is_none());
-        // Nothing has to be cleaned up behind the first one.
-        drop(first);
-        assert!(take(open(), 1, Duration::ZERO).unwrap().is_some());
+        let mut waits = 0;
+        assert!(take(open(), 3, || waits += 1).unwrap().is_none());
+        assert_eq!(waits, 2);
+        // The first one ends while the second waits. Nothing has to be
+        // cleaned up behind it.
+        assert!(take(open(), 2, || first = None).unwrap().is_some());
     }
 }

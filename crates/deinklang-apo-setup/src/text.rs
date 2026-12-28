@@ -1,5 +1,8 @@
 //! What the setup tells the user in more than a line.
 
+use std::io;
+
+use deinklang_service::attach::Outcome;
 use deinklang_windows::Mode;
 
 pub const USAGE: &str = "\
@@ -93,17 +96,86 @@ The microphone could not be opened in any of the four ways, so nothing can \
 be said about the effect: it may have been unplugged, or another program \
 keeps it to itself. The installation does not stay without a test.";
 
-/// Said when the version before the last of the backup is followed.
+/// Said when the copy of the backup is followed.
 pub const BACKUP_RECOVERED: &str = "\
-The backup file is damaged. The version before it (backup.toml.old) is used \
-instead; it may lack the last change that was made. Have a look at the \
-microphone's settings in Windows afterwards.";
+The backup file is damaged. Its copy (backup.toml.old) is used instead: both \
+are written before every change.";
+
+/// Said by `install` and `status` where a backup does not name an
+/// installation that is whole. `status` cannot tell whether another setup
+/// is at work: that takes administrator rights.
+pub const UNFINISHED: &str = "\
+An installation or a removal of Deinklang did not finish: it was interrupted, \
+or something could not be put back, or another window of the setup is still \
+at work. Run `uninstall`: it puts back what was changed. If this computer has \
+no sound, `start-audio` starts the audio services.";
 
 /// Said by the program the user started when the one with administrator
 /// rights is gone without a word.
 pub const STOPPED: &str = "\
 The setup ended before it was done. `uninstall` puts back what was changed. \
 If there is no sound: `start-audio`, or a restart of the computer.";
+
+/// Said in a window that closes with the program.
+pub const PRESS_ENTER: &str = "Press Enter to close this window.";
+
+/// Said when everything is done but the backup file cannot be removed.
+pub fn backup_stays(error: &io::Error) -> String {
+    format!(
+        "The backup file could not be removed: {error}. Nothing is left to put back, but the \
+         next `install` will ask for an `uninstall` first."
+    )
+}
+
+/// What the setup with administrator rights came to, for the terminal it
+/// was started from: its own window, which said more, may be closed by now.
+pub fn came_to(outcome: Outcome) -> &'static str {
+    match outcome {
+        Outcome::Done { tested: true, .. } => "Done.",
+        Outcome::Done { tested: false, .. } => {
+            "Installed, but not tested. `selftest` tells whether the effect runs."
+        }
+        Outcome::AlreadyThere => {
+            "Deinklang is installed already. Run `uninstall` first. Nothing was changed."
+        }
+        Outcome::Declined => "Administrator rights were not granted. Nothing was changed.",
+        Outcome::NothingLoaded { consent: false } => {
+            "The audio engine did not run the effect, and it was taken back. The likely reason \
+             is that Windows refuses unsigned effects (--allow-unsigned)."
+        }
+        Outcome::NothingLoaded { consent: true } => {
+            "The audio engine did not run the effect, although unsigned effects can load. It \
+             was taken back."
+        }
+        Outcome::WentBack => "The new effect did not run. The one before it is back in place.",
+        Outcome::UndoIncomplete => {
+            "Not everything could be put back. The effect stays registered. Run `uninstall` to \
+             try again."
+        }
+        Outcome::SoundNotStarted => AUDIO_NOT_STARTED,
+        Outcome::NoSuchMicrophone => {
+            "There is no such microphone; `list` names them. Nothing was changed."
+        }
+        Outcome::MicrophoneDenied => {
+            "Windows does not let this program use the microphone. Nothing was changed."
+        }
+        Outcome::MicrophoneUnavailable => {
+            "The microphone cannot be tested, so nothing was installed on it."
+        }
+        Outcome::PlaceRefused => "The directory of the setup cannot be used. Nothing was changed.",
+        Outcome::NewerInstalled => "A newer Deinklang is installed. Nothing was changed.",
+        Outcome::PartMissing => NO_LIBRARY,
+        Outcome::AlreadyWorking => ALREADY_WORKING,
+        Outcome::Unreadable => {
+            "The backup of the installation cannot be read. Nothing was changed."
+        }
+        Outcome::Stopped => STOPPED,
+        Outcome::Failed => {
+            "The setup failed. `status` shows what is there now, and the end of \
+             %ProgramData%\\Deinklang\\setup.log says why."
+        }
+    }
+}
 
 pub const ALREADY_WORKING: &str = "\
 Another setup of Deinklang is at work on this computer. Wait until it is \
@@ -182,6 +254,8 @@ The effect is in bypass mode and leaves the signal alone. \
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::exit_code;
+    use deinklang_service::attach::Reach;
 
     #[test]
     fn the_switch_is_explained_with_its_price() {
@@ -216,15 +290,34 @@ mod tests {
             assert!(KEEP_OPEN.contains(way_out), "{way_out}");
         }
         assert!(AUDIO_NOT_STARTED.contains("net start audiosrv"));
-        for without_sound in [AUDIO_NOT_STARTED, WITHOUT_SOUND, STOPPED] {
+        for without_sound in [AUDIO_NOT_STARTED, WITHOUT_SOUND, STOPPED, UNFINISHED] {
             assert!(without_sound.contains("start-audio"), "{without_sound}");
         }
         assert!(STOPPED.contains("`uninstall`"));
+        assert!(UNFINISHED.contains("`uninstall`"));
+        assert!(backup_stays(&io::Error::other("in use")).contains("removed: in use."));
         assert!(BACKUP_RECOVERED.contains("backup.toml.old"));
         assert!(NO_LIBRARY.contains("--library"));
         assert!(ENHANCEMENTS_OFF.contains("Disable_SysFx"));
         assert!(ENHANCEMENTS_OFF.contains("`uninstall`"));
         assert!(ENHANCEMENTS_RESTORED.contains("on again"));
+    }
+
+    #[test]
+    fn the_first_terminal_hears_what_came_of_the_setup() {
+        // Every exit code the setup with administrator rights can leave.
+        let says = |code: u32| came_to(exit_code::outcome(code, Reach::NotEvery));
+        let known: Vec<_> = (0..=20).filter(|code| ![1, 2].contains(code)).collect();
+        for code in &known {
+            let same = known.iter().filter(|other| says(**other) == says(*code));
+            assert_eq!(same.count(), 1, "{code}: {}", says(*code));
+        }
+        assert_eq!(says(0), "Done.");
+        assert!(says(7).contains("`deinklang-apo-setup start-audio`"));
+        // Ended by force, or its window closed in the middle.
+        for code in [1, 0xC000_013A] {
+            assert_eq!(says(code), STOPPED);
+        }
     }
 
     #[test]

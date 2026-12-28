@@ -42,7 +42,8 @@ pub enum Stage {
 /// Which programs get the processed voice.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Reach {
-    /// Every kind of recording was seen to go through the processing.
+    /// Every kind of recording the microphone offers was seen to go through
+    /// the processing.
     Every,
     /// At least one kind was not, or could not be tested.
     NotEvery,

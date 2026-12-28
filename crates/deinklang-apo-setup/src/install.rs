@@ -22,7 +22,10 @@
 //!    back.
 //!
 //! Every registry change goes through the [`Journal`], which writes it to
-//! the backup file first.
+//! the backup file first. The file is there before the sound stops for the
+//! first time and goes after everything else is done, and it says that an
+//! installation is whole only while nothing is being done to it. So
+//! whatever ends the program half-way, the next one knows that it did.
 //!
 //! Taking back has one rule above the others: the effect is removed whole
 //! or not at all. If a value cannot be put back, the microphone may still
@@ -45,7 +48,7 @@ use deinklang_windows::identity::{
 };
 
 use crate::endpoint::{self, Endpoint, FxState, Unselected, is_ours, is_registered};
-use crate::journal::{self, Journal, Stored, Undo, Undone};
+use crate::journal::{self, Journal, Undo, Undone};
 use crate::names;
 use crate::plan::{self, Slot};
 use crate::registry::{Registry, Value};
@@ -167,6 +170,8 @@ pub fn sweep(registry: &mut dyn Registry) -> io::Result<Vec<String>> {
             notes.push(format!("Removed a leftover of Deinklang: {key}"));
         }
     }
+    // The library may go next, and nothing on the disk may still name it.
+    registry.flush()?;
     Ok(notes)
 }
 
@@ -189,21 +194,18 @@ fn prepare(system: &mut dyn System, backup: &Path, request: &Request) -> Result<
     match Journal::load(backup) {
         Ok(None) => {}
         Ok(Some(journal)) => {
-            let place = backup.display();
             // Replacing an installation would begin here.
             return Err(if journal.backup.slot.is_some() {
                 (
                     Outcome::AlreadyThere,
                     format!(
-                        "Deinklang is installed already (there is a backup at {place}). Run \
-                         `uninstall` first."
+                        "Deinklang is installed already (there is a backup at {}). Run \
+                         `uninstall` first.",
+                        backup.display()
                     ),
                 )
             } else {
-                failed(format!(
-                    "An installation or a removal of Deinklang was interrupted (there is a \
-                     backup at {place}). Run `uninstall` first: it puts back what was changed."
-                ))
+                failed(text::UNFINISHED.to_owned())
             });
         }
         Err(error) => {
@@ -256,12 +258,9 @@ fn prepare(system: &mut dyn System, backup: &Path, request: &Request) -> Result<
             })?;
     }
 
-    let journal = Journal::create(backup, &endpoint.id, &endpoint.name)
-        .and_then(|mut journal| {
-            journal.backup.enhancements = original.get(names::DISABLE_EFFECTS).map(Stored::from);
-            journal.save().map(|()| journal)
-        })
-        .map_err(|error| {
+    let enhancements = original.get(names::DISABLE_EFFECTS);
+    let journal =
+        Journal::create(backup, &endpoint.id, &endpoint.name, enhancements).map_err(|error| {
             failed(format!(
                 "Cannot write the backup to {}: {error}.",
                 backup.display()
@@ -447,8 +446,7 @@ fn attach(
         };
         match judgement {
             Judgement::Loaded => {
-                journal.backup.slot = Some(slot.name().to_owned());
-                journal.save()?;
+                journal.finish(system, slot.name())?;
                 return Ok(Attempt::Installed(slot));
             }
             Judgement::Untestable => return Ok(Attempt::Untestable),
@@ -504,9 +502,7 @@ fn roll_back(system: &mut dyn System, mut journal: Journal, original: &FxState) 
     let started = start_audio(system);
 
     let guid = journal.backup.endpoint_guid().to_owned();
-    if let Err(error) = journal.discard() {
-        system.say(&format!("Could not remove the backup file: {error}"));
-    }
+    discard(system, journal);
     // Windows may have written to the key while the effect was tried.
     let differences = match FxState::read(system, &guid) {
         Ok(now) => original.differences(&now),
@@ -538,6 +534,13 @@ fn left_incomplete(system: &mut dyn System) -> Outcome {
     }
 }
 
+/// Removes the backup, as the last thing that is done.
+fn discard(system: &mut dyn System, journal: Journal) {
+    if let Err(error) = journal.discard(system) {
+        system.say(&text::backup_stays(&error));
+    }
+}
+
 /// Says what went wrong with a step that the sequence carries on without.
 fn report(system: &mut dyn System, step: &str, result: io::Result<()>) {
     if let Err(error) = result {
@@ -566,6 +569,12 @@ fn tell(system: &mut dyn System, undone: &Undone) -> bool {
     for failure in &undone.failures {
         system.say(&format!("Could not put back {failure}"));
     }
+    if let Some(reason) = &undone.unrecorded {
+        system.say(&format!(
+            "The backup file could not be updated ({reason}). It still lists what is put back, \
+             which is no harm."
+        ));
+    }
     undone.failures.is_empty()
 }
 
@@ -583,7 +592,7 @@ pub fn start_sound(system: &mut dyn System) -> Outcome {
 /// Detaches the object and restores what the backup recorded.
 pub fn uninstall(system: &mut dyn System, backup: &Path) -> Outcome {
     system.stage(Stage::Preparing);
-    let journal = match Journal::load(backup) {
+    let mut journal = match Journal::load(backup) {
         Ok(journal) => journal,
         Err(error) => {
             let way_out = if error.kind() == io::ErrorKind::Unsupported {
@@ -599,13 +608,22 @@ pub fn uninstall(system: &mut dyn System, backup: &Path) -> Outcome {
             return Outcome::Unreadable;
         }
     };
+    if let Some(journal) = &mut journal
+        && let Err(error) = journal.reopen()
+    {
+        system.say(&format!(
+            "The backup cannot be updated: {error}. Nothing was changed. Run `uninstall` to try \
+             again."
+        ));
+        return Outcome::Failed;
+    }
     system.say(text::KEEP_OPEN);
     system.stage(Stage::PuttingBack);
     let stopped = system.stop_audio();
     report(system, "Stopping the audio services", stopped);
 
-    match journal {
-        Some(mut journal) => {
+    match &mut journal {
+        Some(journal) => {
             system.say(&format!(
                 "Restoring what the installation on {} changed.",
                 journal.backup.endpoint_name
@@ -618,21 +636,15 @@ pub fn uninstall(system: &mut dyn System, backup: &Path) -> Outcome {
                 .changes
                 .iter()
                 .any(|change| change.name == names::SWITCH);
-            if !take_back(system, &mut journal, Undo::Untouched) {
+            if !take_back(system, journal, Undo::Untouched) {
                 // The effect stays whole: no sweeping, no removing.
                 return left_incomplete(system);
             }
             if switch_restored {
                 system.say(text::SWITCH_RESTORED);
             }
-            let discarded = journal.discard();
-            report(system, "Removing the backup file", discarded);
         }
-        None => {
-            system.say("There is no backup: nothing is recorded as changed.");
-            let removed = journal::remove_older(backup);
-            report(system, "Removing an old backup file", removed);
-        }
+        None => system.say("There is no backup: nothing is recorded as changed."),
     }
 
     let swept = sweep(system);
@@ -659,6 +671,13 @@ pub fn uninstall(system: &mut dyn System, backup: &Path) -> Outcome {
     };
     let started = start_audio(system);
     if complete {
+        match journal {
+            Some(journal) => discard(system, journal),
+            None => {
+                let removed = journal::remove_spares(backup);
+                report(system, "Removing an old backup file", removed);
+            }
+        }
         system.say("Deinklang's effect is removed.");
     }
     match (started, complete) {
@@ -676,12 +695,14 @@ pub(crate) mod tests {
     use crate::journal::tests::Scratch;
     use crate::names::pid;
     use crate::registry::memory::MemoryRegistry;
+    use crate::report::{Snapshot, status};
     use crate::selftest::tests::results;
     use crate::selftest::{StreamMode, Verdict};
+    use std::path::PathBuf;
 
     /// A machine that records what is done to it, and in which the audio
     /// engine runs the object only in the slots named.
-    #[derive(Default)]
+    #[derive(Clone, Default)]
     pub struct FakeSystem {
         pub registry: MemoryRegistry,
         /// Slots in which the self-test finds the object running, with the
@@ -721,6 +742,9 @@ pub(crate) mod tests {
         /// program is ended, counted from 1.
         pub fail_at: Option<usize>,
         pub end_at: Option<usize>,
+        /// Before this change a directory comes to be at this path, where
+        /// the setup wants to write a file.
+        pub obstacle: Option<(usize, PathBuf)>,
     }
 
     /// What a program that was ended leaves in place of an outcome.
@@ -745,6 +769,9 @@ pub(crate) mod tests {
         /// program if it is its turn.
         fn change(&mut self) -> io::Result<()> {
             self.changes += 1;
+            if let Some((_, path)) = self.obstacle.take_if(|(at, _)| *at == self.changes) {
+                std::fs::create_dir(path).unwrap();
+            }
             if self.end_at == Some(self.changes) {
                 // Unwinds without the noise of a panic.
                 std::panic::resume_unwind(Box::new(Ended));
@@ -866,6 +893,11 @@ pub(crate) mod tests {
         fn delete_key(&mut self, key: &str) -> io::Result<()> {
             self.change()?;
             self.registry.delete_key(key)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            self.change()?;
+            self.registry.flush()
         }
     }
 
@@ -1872,6 +1904,8 @@ pub(crate) mod tests {
             .filter(|line| line.contains("leftover"))
             .count();
         assert_eq!(leftovers, 4);
+        // On the disk too, before the library went.
+        system.registry.lose_power();
         // The key the object's value was in stays, empty.
         let expected = clean.with(&names::fx_key(GUID), &[]);
         assert_eq!(system.registry.contents(), expected.contents());
@@ -2111,7 +2145,48 @@ pub(crate) mod tests {
             install(&mut system, &scratch.file(), &request),
             Outcome::Failed
         );
-        assert!(system.said("was interrupted"));
+        assert!(system.said(text::UNFINISHED));
+    }
+
+    #[test]
+    fn a_removal_that_cannot_be_recorded_does_not_begin() {
+        let scratch = Scratch::new();
+        let mut system = FakeSystem::new(vendor_machine(), &[(Slot::Endpoint, EVERY_STREAM)]);
+        assert!(install_all(&mut system, &scratch.file(), None) == Outcome::FINISHED);
+        let there = system.registry.contents();
+        let in_the_way = journal::files(&scratch.file())[2].clone();
+        std::fs::create_dir(&in_the_way).unwrap();
+        system.fresh();
+        assert_eq!(uninstall(&mut system, &scratch.file()), Outcome::Failed);
+        assert!(system.said("Nothing was changed."));
+        assert!(system.steps.is_empty());
+        assert_eq!(system.registry.contents(), there);
+        // It is whole, and said to be.
+        assert_eq!(
+            install_all(&mut system, &scratch.file(), None),
+            Outcome::AlreadyThere
+        );
+        std::fs::remove_dir(in_the_way).unwrap();
+        assert!(removed(&mut system, &scratch.file()));
+    }
+
+    #[test]
+    fn a_copy_that_was_left_alone_goes_with_the_leftovers() {
+        let scratch = Scratch::new();
+        let [_, copy, _] = journal::files(&scratch.file());
+        std::fs::write(&copy, "of an earlier installation").unwrap();
+        let mut system = FakeSystem::new(bare_machine(), &[]);
+        assert!(removed(&mut system, &scratch.file()));
+        assert!(!copy.exists());
+    }
+
+    #[test]
+    fn everything_the_setup_changes_is_in_the_part_that_is_flushed() {
+        let hive = format!(r"{}\", names::HIVE);
+        let registered = registration(LIBRARY).into_iter().map(|(key, _, _)| key);
+        for key in registered.chain([names::fx_key(GUID), names::AUDIO.to_owned()]) {
+            assert!(key.starts_with(&hive), "{key}");
+        }
     }
 
     #[test]
@@ -2138,7 +2213,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_damaged_backup_is_made_good_by_the_one_before() {
+    fn a_damaged_backup_is_made_good_by_its_copy() {
         for damage in ["", "version = 1\nclosed = true\nendp"] {
             let scratch = Scratch::new();
             let mut system = FakeSystem::new(vendor_machine(), &[(Slot::Endpoint, EVERY_STREAM)]);
@@ -2275,20 +2350,183 @@ pub(crate) mod tests {
         }
     }
 
+    /// Runs `act` until the program is ended before the change that is `at`
+    /// changes away, or to its end if it makes fewer. Returns whether it was
+    /// ended.
+    fn ended(system: &mut FakeSystem, at: usize, act: impl FnOnce(&mut FakeSystem)) -> bool {
+        system.end_at = Some(system.changes + at);
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| act(system))).is_err()
+    }
+
+    /// Machines to do one thing to over and over: untouched, or with the
+    /// effect installed, which is done once and copied.
+    struct Machines(FakeSystem, Scratch);
+
+    impl Machines {
+        fn new(installed: bool) -> Self {
+            let scratch = Scratch::new();
+            let working: &[(Slot, &[StreamMode])] = &[(Slot::Stream, EVERY_STREAM)];
+            let mut system = FakeSystem::new(vendor_machine(), working);
+            system.registry.flush().unwrap();
+            if installed {
+                let outcome = install_all(&mut system, &scratch.file(), None);
+                assert_eq!(outcome, Outcome::FINISHED);
+            }
+            Self(system, scratch)
+        }
+
+        fn another(&self) -> (FakeSystem, Scratch) {
+            let scratch = Scratch::new();
+            let (from, to) = (self.1.file(), scratch.file());
+            for (from, to) in journal::files(&from).iter().zip(journal::files(&to)) {
+                if from.exists() {
+                    std::fs::copy(from, to).unwrap();
+                }
+            }
+            (self.0.clone(), scratch)
+        }
+    }
+
+    /// Installs, or removes what is installed, on a machine that is ended
+    /// on the way; calls `check` with it for every change before which that
+    /// can be.
+    fn wherever_it_ends(removing: bool, check: impl Fn(FakeSystem, &Path, &str)) {
+        let machines = Machines::new(removing);
+        for at in 1.. {
+            let (mut system, scratch) = machines.another();
+            let ended = ended(&mut system, at, |system| {
+                if removing {
+                    uninstall(system, &scratch.file());
+                } else {
+                    install_all(system, &scratch.file(), Some(Slot::Stream));
+                }
+            });
+            if !ended {
+                assert!(at > 8, "{at}");
+                return;
+            }
+            let when = format!("removing: {removing}, ended before change {at}");
+            check(system, &scratch.file(), &when);
+        }
+    }
+
+    /// Asserts that a removal succeeds and leaves nothing of Deinklang.
+    fn assert_put_right(system: &mut FakeSystem, backup: &Path, when: &str) {
+        assert_eq!(uninstall(system, backup), Outcome::FINISHED, "{when}");
+        assert!(system.audio_running, "{when}");
+        let original = vendor_machine();
+        assert_eq!(system.registry.contents(), original.contents(), "{when}");
+        for file in journal::files(backup) {
+            assert!(!file.exists(), "{when}: {}", file.display());
+        }
+    }
+
+    #[test]
+    fn what_was_interrupted_is_never_called_installed_and_the_sound_is_mentioned() {
+        for removing in [false, true] {
+            wherever_it_ends(removing, |mut system, backup, when| {
+                let journal = Journal::load(backup).unwrap().expect(when);
+                let snapshot = Snapshot {
+                    backup: Ok(Some(&journal)),
+                    carried: None,
+                    library_present: false,
+                    block: Err(String::new()),
+                };
+                let shown = status(&system, &snapshot).unwrap();
+                assert!(shown[0].contains(text::UNFINISHED), "{when}: {}", shown[0]);
+
+                system.fresh();
+                let outcome = install_all(&mut system, backup, None);
+                assert_eq!(outcome, Outcome::Failed, "{when}");
+                assert!(system.said(text::UNFINISHED), "{when}");
+                assert!(system.steps.is_empty(), "{when}");
+                assert_put_right(&mut system, backup, when);
+            });
+        }
+    }
+
+    #[test]
+    fn wherever_the_power_fails_the_originals_are_on_record_until_they_are_back() {
+        for removing in [false, true] {
+            wherever_it_ends(removing, |mut system, backup, when| {
+                // The files were waited for, the registry only where it was
+                // asked for. The sound comes back with the machine.
+                system.registry.lose_power();
+                system.audio_running = true;
+                assert_put_right(&mut system, backup, when);
+            });
+        }
+    }
+
+    #[test]
+    fn the_power_can_fail_right_after_a_success() {
+        let scratch = Scratch::new();
+        let mut system = FakeSystem::new(vendor_machine(), &[(Slot::Endpoint, EVERY_STREAM)]);
+        assert_eq!(
+            install_all(&mut system, &scratch.file(), None),
+            Outcome::FINISHED
+        );
+        let there = system.registry.contents();
+        system.registry.lose_power();
+        assert_eq!(system.registry.contents(), there);
+        assert!(removed(&mut system, &scratch.file()));
+        system.registry.lose_power();
+        assert_eq!(system.registry.contents(), vendor_machine().contents());
+    }
+
+    #[test]
+    fn a_backup_damaged_at_the_worst_moment_loses_nothing() {
+        for removing in [false, true] {
+            wherever_it_ends(removing, |mut system, backup, when| {
+                std::fs::write(backup, "").unwrap();
+                assert_put_right(&mut system, backup, when);
+                // The switch for the whole machine is among what was put
+                // back; the comparison above has it.
+                assert!(system.said("The backup file is damaged."), "{when}");
+            });
+        }
+    }
+
+    #[test]
+    fn a_backup_that_cannot_be_written_any_more_does_not_contradict_the_machine() {
+        for removing in [false, true] {
+            let machines = Machines::new(removing);
+            for at in 1.. {
+                let (mut system, scratch) = machines.another();
+                let backup = scratch.file();
+                let in_the_way = journal::files(&backup)[2].clone();
+                let next = system.changes + at;
+                system.obstacle = Some((next, in_the_way.clone()));
+                let outcome = if removing {
+                    uninstall(&mut system, &backup)
+                } else {
+                    install_all(&mut system, &backup, Some(Slot::Stream))
+                };
+                if system.changes < next {
+                    break;
+                }
+                let when = format!("removing: {removing}, from change {at}: {outcome:?}");
+                assert!(system.audio_running, "{when}");
+                let back = system.registry.contents() == vendor_machine().contents();
+                let whole = matches!(outcome, Outcome::Done { .. }) && !removing;
+                assert_eq!(back, !whole, "{when}");
+                assert_eq!(system.library, whole, "{when}");
+                assert_ne!(outcome, Outcome::UndoIncomplete, "{when}");
+                assert!(!system.said("stays registered"), "{when}");
+
+                let _ = std::fs::remove_dir(in_the_way);
+                assert_put_right(&mut system, &backup, &when);
+            }
+        }
+    }
+
     #[test]
     fn a_removal_can_be_broken_off_at_any_change_and_done_again() {
+        let machines = Machines::new(true);
         for ends in [false, true] {
             // Until a removal is done before its turn comes.
             for at in 1.. {
-                let scratch = Scratch::new();
-                let working = Slot::Endpoint;
-                let mut system = FakeSystem::new(vendor_machine(), &[(working, EVERY_STREAM)]);
-                let microphone = microphone();
-                assert!(installed(
-                    &mut system,
-                    &scratch.file(),
-                    &request(&microphone)
-                ));
+                let (mut system, scratch) = machines.another();
                 let next = system.changes + at;
                 if ends {
                     system.end_at = Some(next);

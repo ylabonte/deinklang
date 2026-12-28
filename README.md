@@ -514,13 +514,17 @@ If something goes wrong on the way:
   off does not. `uninstall` puts back whatever was changed up to then,
   `start-audio` starts the sound (as does `net start audiosrv` at an
   administrator's command prompt), and a restart of the computer brings
-  the sound back in any case. Ctrl-C is ignored while the machine is being
-  changed.
-* **The backup is damaged.** Every version of it is on the disk before the
-  registry is changed, and the version before the last stays next to it
-  as `backup.toml.old`. If the file is empty or was cut off, the setup
-  follows that one and says so. If both are damaged, or a newer Deinklang
-  wrote the file, nothing is changed.
+  the sound back in any case. Until then `install` and `status` say that
+  something did not finish, and not that Deinklang is installed. Ctrl-C is
+  ignored while the machine is being changed. Once the setup asks for
+  Enter it is done, and its window can be closed in any way: the terminal
+  it was started from still says what came of it, and the exit code does.
+* **The backup is damaged.** The file and a copy of it, `backup.toml.old`,
+  are on the disk before the registry is changed, and they are only
+  shortened or removed once the registry with the original values is on
+  the disk too. If the file is empty or was cut off, the setup follows the
+  copy and says so. If both are damaged, or a newer Deinklang wrote the
+  file, nothing is changed.
 * **A value cannot be put back.** Then nothing else is removed either:
   the effect stays registered and its library stays in place, because a
   microphone that names an effect Windows cannot find loses all its

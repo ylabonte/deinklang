@@ -19,6 +19,10 @@ include!(concat!(env!("OUT_DIR"), "/library.rs"));
 const TRIES: u32 = 20;
 const PAUSE: Duration = Duration::from_millis(250);
 
+fn pause() {
+    std::thread::sleep(PAUSE);
+}
+
 /// A library to install.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Library {
@@ -52,7 +56,7 @@ impl Library {
         if std::fs::read(&path).is_ok_and(|there| there == *self.bytes) {
             return Ok(path);
         }
-        patiently(TRIES, PAUSE, || {
+        patiently(TRIES, pause, || {
             let mut file = File::create(&path)?;
             file.write_all(&self.bytes)?;
             // It is registered next, and must not be half there after a
@@ -67,10 +71,10 @@ impl Library {
 /// directory if nothing else is in it. Goes on past one that cannot be
 /// removed, and names it.
 pub fn remove_all(directory: &Path) -> io::Result<()> {
-    remove_all_with(directory, PAUSE)
+    remove_all_with(directory, pause)
 }
 
-fn remove_all_with(directory: &Path, pause: Duration) -> io::Result<()> {
+fn remove_all_with(directory: &Path, mut wait: impl FnMut()) -> io::Result<()> {
     let entries = match std::fs::read_dir(directory) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
         entries => entries?,
@@ -82,7 +86,7 @@ fn remove_all_with(directory: &Path, pause: Duration) -> io::Result<()> {
             continue;
         }
         let path = entry.path();
-        match patiently(TRIES, pause, || std::fs::remove_file(&path)) {
+        match patiently(TRIES, &mut wait, || std::fs::remove_file(&path)) {
             Err(error) if error.kind() != io::ErrorKind::NotFound => {
                 result = Err(io::Error::new(
                     error.kind(),
@@ -145,15 +149,21 @@ mod tests {
 
         // The first installations had no build in the name.
         std::fs::write(directory.join(DLL_NAME), "old").unwrap();
-        std::fs::write(directory.join("notes.txt"), "somebody's").unwrap();
+        // Whatever else is there is somebody else's, a library too.
+        for other in ["notes.txt", "other.dll", "deinklang_apo-old.dll"] {
+            std::fs::write(directory.join(other), "somebody's").unwrap();
+        }
         remove_all(&directory).unwrap();
-        let left: Vec<_> = std::fs::read_dir(&directory)
+        let mut left: Vec<_> = std::fs::read_dir(&directory)
             .unwrap()
             .map(|entry| entry.unwrap().file_name())
             .collect();
-        assert_eq!(left, ["notes.txt"]);
+        left.sort();
+        assert_eq!(left, ["deinklang_apo-old.dll", "notes.txt", "other.dll"]);
 
-        std::fs::remove_file(directory.join("notes.txt")).unwrap();
+        for other in left {
+            std::fs::remove_file(directory.join(other)).unwrap();
+        }
         remove_all(&directory).unwrap();
         assert!(!directory.exists());
         // Nothing there is nothing to do.
@@ -168,7 +178,7 @@ mod tests {
         std::fs::create_dir(&stuck).unwrap();
         let free = scratch.0.join(library_name(2));
         std::fs::write(&free, "x").unwrap();
-        let error = remove_all_with(&scratch.0, Duration::ZERO).unwrap_err();
+        let error = remove_all_with(&scratch.0, || {}).unwrap_err();
         assert!(error.to_string().contains(&library_name(1)), "{error}");
         assert!(!free.exists());
     }

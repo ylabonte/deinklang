@@ -73,6 +73,13 @@ for import in $imports; do
             ;;
     esac
 done
+# What is loaded later is taken from Windows' own directory only because
+# the program asks for that first thing (its main.rs). No test elsewhere
+# would miss the call, and without it nothing imports this function.
+llvm-readobj --coff-imports "$setup" | grep -q 'SetDefaultDllDirectories' || {
+    echo "$setup does not restrict where Windows loads libraries from." >&2
+    exit 1
+}
 
 cp LICENSE "$out/LICENSE.txt"
 ci/licences.py "$target" "$llvm_mingw" deinklang-apo deinklang-apo-setup \
