@@ -5,18 +5,23 @@
 //! print.
 
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use deinklang_dsp::{SAMPLE_RATES, VoiceChain};
 use deinklang_engine::{InputDevice, Names, SAMPLE_RATE};
 use deinklang_service::audio::{Audio, System};
+use deinklang_service::client::{self, Order, Patience, Quit, establish, nobody};
 use deinklang_service::config::Config;
-use deinklang_service::core::Core;
-use deinklang_service::proto::{AudioState, Event, Live, Request, Status};
+use deinklang_service::core::{Core, Report};
+use deinklang_service::host::{Fault, Host};
+use deinklang_service::hub::Hub;
+use deinklang_service::link::Outage;
+use deinklang_service::proto::{AudioState, Lifetime, Live, Notice, Role};
+use deinklang_service::server::{Ended, Limits, Note, Stop, serve};
 use deinklang_text::{Column, Message, OrList, Texts};
 
-use crate::explain;
+use crate::{explain, line};
 
 /// How often `headless` prints the meters.
 const REPORT_INTERVAL: Duration = Duration::from_secs(1);
@@ -80,8 +85,7 @@ fn headless_on(
 ) -> Result<(), String> {
     // Without a place to write to: this command only reads the configuration.
     let mut core = Core::new(audio, config.clone(), None);
-    core.attach();
-    core.handle(Request::Watch(true));
+    core.watch(true);
 
     let rate = SAMPLE_RATE as f32;
     let delay_ms = config.effective_settings().latency_samples(rate) as f32 * 1000.0 / rate;
@@ -95,13 +99,12 @@ fn headless_on(
     let mut announced = false;
     let mut ticked = false;
     loop {
-        while let Some(event) = core.next_event() {
-            let heard = match event {
-                Event::Status(Status {
-                    audio: AudioState::Failed(error),
-                    ..
-                }) => return Err(explain::audio(texts, &error)),
-                Event::Live(Live {
+        if let AudioState::Failed(error) = core.status().audio {
+            return Err(explain::audio(texts, &error));
+        }
+        while let Some(report) = core.next_report() {
+            let heard = match report {
+                Report::Live(Live {
                     meters: Some(m), ..
                 }) => say(
                     out,
@@ -120,7 +123,7 @@ fn headless_on(
                         voice: column(m.voice * 100.0, 3, 0),
                     }),
                 ),
-                Event::Live(Live { meters: None, .. }) => {
+                Report::Live(Live { meters: None, .. }) => {
                     say(out, &texts.say(Message::WaitingForAudio))
                 }
                 _ => true,
@@ -146,6 +149,191 @@ fn headless_on(
         core.tick(started.elapsed().as_secs_f64());
         ticked = true;
     }
+}
+
+/// What a service is started with.
+pub struct ServiceStart {
+    /// What other programs are to call the virtual microphone.
+    pub microphone: String,
+    pub config: Config,
+    /// Where the configuration is kept.
+    pub path: Option<PathBuf>,
+    pub lifetime: Lifetime,
+}
+
+/// Does the processing for the windows of this user until it is told to
+/// end: by `quit`, by the system, or, if a window started it for itself,
+/// by its last window going. What it has to say for itself goes to `log`.
+pub fn service<H: Host, A: Audio>(
+    texts: Texts,
+    host: &H,
+    audio: impl FnOnce() -> A,
+    start: ServiceStart,
+    log: &mut dyn Write,
+) -> Result<(), String> {
+    let place = |fault: Fault| explain::place(texts, &fault);
+    // First of all, so that being told to end while starting is ending in
+    // order, like at any other time.
+    let stop = Stop::new();
+    let ask = stop.clone();
+    host.on_stop(Box::new(move || ask.ask())).map_err(place)?;
+    let claim = match host.claim() {
+        Ok(claim) => claim,
+        Err(Fault::Taken) => return taken(texts, host, start.lifetime),
+        Err(fault) => return Err(place(fault)),
+    };
+    let listener = host.listen(&claim).map_err(place)?;
+    if start.lifetime == Lifetime::WithWindows {
+        // It is the window's, not the terminal's the window was started
+        // from: what ends it is the window going.
+        host.detach();
+    }
+    let file = start.path.as_ref().map(|path| path.display().to_string());
+    // The service before this one may have gone a moment ago, and the
+    // sound system not have noticed yet.
+    let core = Core::new(audio(), start.config, start.path).expecting_a_predecessor();
+    let hub = Hub::new(core, start.microphone, file, start.lifetime);
+    let mut note = |note: Note| {
+        let line = match note {
+            Note::Started => Message::ServiceStarted {
+                process: std::process::id(),
+            },
+            Note::Notice(Some(Notice::NotSaved(error))) => {
+                let reason = explain::configuration(texts, &error);
+                say(log, &texts.say(Message::NotSaved { reason: &reason }));
+                return;
+            }
+            Note::Notice(None) => return,
+            Note::Ending(Ended::Asked) => Message::ServiceEndsAsked,
+            Note::Ending(Ended::Signal) => Message::ServiceEndsSignal,
+            Note::Ending(Ended::Unused) => Message::ServiceEndsUnused,
+        };
+        say(log, &texts.say(line));
+    };
+    let ended = serve(hub, listener, claim, &stop, Limits::default(), &mut note);
+    ended.map(drop).map_err(|error| refused(texts, &error))
+}
+
+/// What was found at the place of the service, or what to tell the user
+/// about a place that cannot be used.
+fn at_its_place<T>(texts: Texts, found: Result<T, Fault>) -> Result<T, String> {
+    found.map_err(|fault| explain::place(texts, &fault))
+}
+
+/// What the system said when it would not let the service start.
+fn refused(texts: Texts, error: &std::io::Error) -> String {
+    let detail = &error.to_string();
+    texts.say(Message::ServiceNotStartedBecause { detail })
+}
+
+/// What becomes of a service that finds another one running.
+fn taken<H: Host>(texts: Texts, host: &H, lifetime: Lifetime) -> Result<(), String> {
+    // Two windows that open at the same moment both find no service and
+    // both start one. The second has nothing to do, and nothing to
+    // complain about.
+    if lifetime == Lifetime::WithWindows {
+        return Ok(());
+    }
+    let theirs = host.dialer().ok().and_then(|dialer| {
+        let tool = line::hello(Role::Tool);
+        let order = Order::lasting(lifetime);
+        establish(
+            &dialer,
+            None,
+            &tool,
+            &order,
+            &Patience::default(),
+            &nobody(),
+        )
+        .ok()
+    });
+    Err(texts.say(match theirs {
+        Some((_, welcome)) if welcome.service.lifetime == Lifetime::WithWindows => {
+            Message::ServiceOfAWindowRuns
+        }
+        _ => Message::ServiceAlreadyRuns,
+    }))
+}
+
+/// Says whether a service is running, and how it is doing. Whether one
+/// is.
+pub fn status<H: Host>(texts: Texts, host: &H, out: &mut dyn Write) -> Result<bool, String> {
+    let dialer = at_its_place(texts, host.dialer())?;
+    let tool = line::hello(Role::Tool);
+    let patience = Patience::default();
+    // Nothing is started by asking, so nothing is ordered.
+    let order = Order::lasting(Lifetime::Stays);
+    let welcome = match establish(&dialer, None, &tool, &order, &patience, &nobody()) {
+        Ok((_connection, welcome)) => welcome,
+        Err(Outage::NoService) => {
+            say(out, &texts.say(Message::NoService));
+            return Ok(false);
+        }
+        Err(Outage::OtherVersion {
+            program, process, ..
+        }) => {
+            let program = &program;
+            say(
+                out,
+                &texts.say(Message::StatusOtherVersion { process, program }),
+            );
+            return Ok(true);
+        }
+        Err(outage) => return Err(explain::outage(texts, &outage)),
+    };
+    let service = &welcome.service;
+    let failed;
+    let lines = [
+        Message::StatusService {
+            process: service.process,
+            program: &service.program,
+        },
+        Message::StatusWindows {
+            windows: service.windows,
+        },
+        match &welcome.status.audio {
+            AudioState::Running => Message::StatusSoundRunning {
+                microphone: &welcome.microphone,
+            },
+            AudioState::Connecting => Message::StatusSoundConnecting,
+            AudioState::Failed(error) => {
+                failed = explain::audio(texts, error);
+                Message::StatusSoundFailed { reason: &failed }
+            }
+        },
+        if welcome.status.bypass {
+            Message::StatusProcessingOff
+        } else {
+            Message::StatusProcessingOn
+        },
+        match service.lifetime {
+            Lifetime::WithWindows => Message::StatusEndsWithWindows,
+            Lifetime::Stays => Message::StatusEndsWhenAsked,
+        },
+        match &service.config_file {
+            Some(file) => Message::StatusConfiguration { file },
+            None => Message::StatusNoConfiguration,
+        },
+    ];
+    for line in lines {
+        if !say(out, &texts.say(line)) {
+            break;
+        }
+    }
+    Ok(true)
+}
+
+/// Asks the service to end and waits until it has.
+pub fn quit<H: Host>(texts: Texts, host: &H, out: &mut dyn Write) -> Result<(), String> {
+    let dialer = at_its_place(texts, host.dialer())?;
+    let tool = line::hello(Role::Tool);
+    let said = match client::quit(&dialer, &tool, &Patience::default()) {
+        Ok(Quit::Ended) => Message::ServiceHasEnded,
+        Ok(Quit::Nobody) => Message::NoService,
+        Err(outage) => return Err(explain::outage(texts, &outage)),
+    };
+    say(out, &texts.say(said));
+    Ok(())
 }
 
 /// Runs a recording through the chain, for comparing settings on the same
@@ -213,12 +401,146 @@ pub fn process(texts: Texts, config: &Config, input: &Path, output: &Path) -> Re
     writer.finalize().map_err(|e| problem(output, &e))
 }
 
+/// What the tests of the commands and of the window have in common: a
+/// service on a thread, on a host in memory, with a scripted audio side.
+#[cfg(test)]
+pub mod testing {
+    use std::thread::JoinHandle;
+
+    use deinklang_service::audio::Scripted;
+    use deinklang_service::client::Remote;
+    use deinklang_service::host::memory::Memory;
+    use deinklang_service::host::{Dial, Dialer};
+    use deinklang_service::link::Link;
+
+    use super::*;
+
+    /// What the tests say other programs call the virtual microphone.
+    pub const MICROPHONE: &str = "Microphone of a test";
+
+    /// An audio side that nothing plays to and nobody listens to: for
+    /// where one has to be named and none is used.
+    pub fn unheard() -> Scripted {
+        Scripted::new(AudioState::Connecting)
+    }
+
+    /// How long anything may take before a test gives up. Nothing waits
+    /// this long unless something is broken.
+    pub const PATIENCE: Duration = Duration::from_secs(30);
+
+    #[track_caller]
+    pub fn eventually<T>(what: &str, mut look: impl FnMut() -> Option<T>) -> T {
+        let give_up = Instant::now() + PATIENCE;
+        loop {
+            if let Some(found) = look() {
+                return found;
+            }
+            assert!(Instant::now() < give_up, "gave up waiting for {what}");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    /// A service on a thread of its own, with a scripted audio side.
+    pub struct Serving {
+        host: Memory,
+        pub audio: Scripted,
+        thread: Option<JoinHandle<(Result<(), String>, String)>>,
+    }
+
+    impl Serving {
+        pub fn start(host: &Memory, texts: Texts, lifetime: Lifetime) -> Self {
+            Self::start_with(host, texts, lifetime, None, AudioState::Running)
+        }
+
+        pub fn start_with(
+            host: &Memory,
+            texts: Texts,
+            lifetime: Lifetime,
+            path: Option<PathBuf>,
+            state: AudioState,
+        ) -> Self {
+            let start = ServiceStart {
+                microphone: MICROPHONE.into(),
+                config: Config::default(),
+                path,
+                lifetime,
+            };
+            Self::start_from(host, texts, start, state)
+        }
+
+        pub fn start_from(
+            host: &Memory,
+            texts: Texts,
+            start: ServiceStart,
+            state: AudioState,
+        ) -> Self {
+            let audio = Scripted::new(state);
+            let thread = {
+                let (host, audio) = (host.clone(), audio.clone());
+                std::thread::spawn(move || {
+                    let mut log = Vec::new();
+                    let ended = service(texts, &host, || audio, start, &mut log);
+                    (ended, String::from_utf8(log).unwrap())
+                })
+            };
+            eventually("the service to listen", || {
+                (!matches!(host.dial(), Err(Dial::Nobody))).then_some(())
+            });
+            Self {
+                host: host.clone(),
+                audio,
+                thread: Some(thread),
+            }
+        }
+
+        /// Waits for the service to end by itself: how it ended, and
+        /// what it had to say for itself.
+        pub fn ended(mut self) -> (Result<(), String>, String) {
+            let thread = self.thread.take().unwrap();
+            eventually("the service to end", || thread.is_finished().then_some(()));
+            thread.join().unwrap()
+        }
+    }
+
+    impl Drop for Serving {
+        fn drop(&mut self) {
+            self.host.stop();
+            if let Some(thread) = self.thread.take() {
+                let _ = thread.join();
+            }
+        }
+    }
+
+    /// A window's line to the service on `host`, once it is up.
+    pub fn window(host: &Memory) -> Remote {
+        let hello = line::hello(Role::Window);
+        let mut link = Remote::new(
+            host.clone(),
+            None,
+            hello,
+            None,
+            Patience::default(),
+            nobody(),
+        );
+        eventually("the line of a window", || link.next_event());
+        link
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use std::io::Read;
+
     use deinklang_engine::MeterSnapshot;
     use deinklang_service::audio::Scripted;
+    use deinklang_service::host::memory::Memory;
+    use deinklang_service::host::{Listener as _, Stream};
+    use deinklang_service::link::Link;
+    use deinklang_service::proto::{Event, Request};
+    use deinklang_service::wire::{self, FromService, PROTOCOL, Refusal, Refused};
     use deinklang_text::{Language, proof};
 
+    use super::testing::{MICROPHONE, Serving, eventually, unheard, window};
     use super::*;
 
     const SHORT: Duration = Duration::from_millis(1);
@@ -279,9 +601,6 @@ mod tests {
             Ok(())
         }
     }
-
-    /// What the tests say other programs call the virtual microphone.
-    const MICROPHONE: &str = "Microphone of a test";
 
     /// What `headless` prints when it is given no time, and how it ends.
     /// Somebody speaks, if anybody is to.
@@ -473,6 +792,409 @@ mod tests {
         assert_eq!(audio.script().meter_readings, 1);
     }
 
+    fn asked(texts: Texts, host: &Memory) -> (Result<bool, String>, String) {
+        let mut out = Vec::new();
+        let running = status(texts, host, &mut out);
+        (running, String::from_utf8(out).unwrap())
+    }
+
+    fn told_to_end(texts: Texts, host: &Memory) -> (Result<(), String>, String) {
+        let mut out = Vec::new();
+        let ended = quit(texts, host, &mut out);
+        (ended, String::from_utf8(out).unwrap())
+    }
+
+    #[test]
+    fn the_service_runs_until_it_is_asked_to_end_and_says_how_it_is_doing() {
+        let process = std::process::id();
+        let version = env!("CARGO_PKG_VERSION");
+        let english = Texts::new(Language::En);
+        let german = Texts::new(Language::De);
+        let host = Memory::new();
+
+        // Without a service there is nothing to say, and nothing to end.
+        assert_eq!(
+            asked(english, &host),
+            (Ok(false), "No service is running.\n".into())
+        );
+        assert_eq!(
+            asked(german, &host),
+            (Ok(false), "Es läuft kein Dienst.\n".into())
+        );
+        assert_eq!(
+            told_to_end(german, &host),
+            (Ok(()), "Es läuft kein Dienst.\n".into())
+        );
+
+        let serving = Serving::start(&host, english, Lifetime::Stays);
+        let (running, said) = asked(english, &host);
+        assert_eq!(running, Ok(true));
+        // A service that answers has opened the microphone, once.
+        assert_eq!(serving.audio.script().starts, [None]);
+        assert_eq!(
+            said,
+            format!(
+                "Service: running (process {process}, version {version})\n\
+                 Windows: 0\n\
+                 Sound: running, as \"Microphone of a test\"\n\
+                 Processing: on\n\
+                 Ends: when it is told to (`quit`)\n\
+                 Configuration: kept in no file\n"
+            )
+        );
+        assert!(said.is_ascii());
+
+        // A window comes and lets the microphone through as it is.
+        let mut window = window(&host);
+        window.send(Request::SetBypass(true));
+        eventually("the service to hear of it", || {
+            serving.audio.script().bypass.then_some(())
+        });
+        let (running, said) = asked(german, &host);
+        assert_eq!(running, Ok(true));
+        assert_eq!(
+            said,
+            format!(
+                "Dienst: läuft (Prozess {process}, Version {version})\n\
+                 Fenster: 1\n\
+                 Ton: läuft, als „Microphone of a test“\n\
+                 Bearbeitung: aus, das Mikrofon wird unverändert weitergegeben\n\
+                 Endet: wenn er beendet wird (`quit`)\n\
+                 Konfiguration: in keiner Datei\n"
+            )
+        );
+
+        // A second one has no place next to it.
+        let start = |lifetime| ServiceStart {
+            microphone: MICROPHONE.into(),
+            config: Config::default(),
+            path: None,
+            lifetime,
+        };
+        let another = |texts, lifetime| {
+            let mut log = Vec::new();
+            let ended = service(texts, &host, unheard, start(lifetime), &mut log);
+            assert_eq!(log, b"");
+            ended
+        };
+        assert_eq!(
+            another(english, Lifetime::Stays),
+            Err("the service is already running".into())
+        );
+        assert_eq!(
+            another(german, Lifetime::Stays),
+            Err("der Dienst läuft schon".into())
+        );
+        // One that a window started for itself has nothing to complain
+        // about: the window has what it wanted.
+        assert_eq!(another(english, Lifetime::WithWindows), Ok(()));
+
+        assert_eq!(
+            told_to_end(english, &host),
+            (Ok(()), "The service has ended.\n".into())
+        );
+        assert_eq!(
+            serving.ended(),
+            (
+                Ok(()),
+                format!(
+                    "The service is running (process {process}).\n\
+                     The service ends: it was asked to.\n"
+                )
+            )
+        );
+        assert_eq!(asked(english, &host).0, Ok(false));
+    }
+
+    /// The host of the tests, which notes how often a service on it has
+    /// cut itself loose from whoever started it.
+    struct Noting {
+        host: Memory,
+        cut_loose: std::sync::atomic::AtomicUsize,
+    }
+
+    impl Host for Noting {
+        type Claim = <Memory as Host>::Claim;
+        type Listener = <Memory as Host>::Listener;
+        type Dialer = Memory;
+
+        fn claim(&self) -> Result<Self::Claim, Fault> {
+            self.host.claim()
+        }
+
+        fn listen(&self, claim: &Self::Claim) -> Result<Self::Listener, Fault> {
+            self.host.listen(claim)
+        }
+
+        fn dialer(&self) -> Result<Memory, Fault> {
+            self.host.dialer()
+        }
+
+        fn on_stop(&self, tell: Box<dyn Fn() + Send + Sync>) -> Result<(), Fault> {
+            self.host.on_stop(tell)
+        }
+
+        fn detach(&self) {
+            self.cut_loose
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    #[test]
+    fn only_the_service_of_a_window_cuts_itself_loose_from_whoever_started_it() {
+        // A window's service must not end with the terminal the window
+        // was started from; one that was started in a terminal is that
+        // terminal's to end, with Ctrl+C.
+        for (lifetime, times) in [(Lifetime::WithWindows, 1), (Lifetime::Stays, 0)] {
+            let host = Noting {
+                host: Memory::new(),
+                cut_loose: std::sync::atomic::AtomicUsize::new(0),
+            };
+            let start = ServiceStart {
+                microphone: MICROPHONE.into(),
+                config: Config::default(),
+                path: None,
+                lifetime,
+            };
+            // Asked to end before it starts: it listens, and ends in
+            // order at once.
+            let stopping = host.host.clone();
+            let audio = || {
+                stopping.stop();
+                unheard()
+            };
+            let mut log = Vec::new();
+            let texts = Texts::new(Language::En);
+            assert_eq!(service(texts, &host, audio, start, &mut log), Ok(()));
+            let cut_loose = host.cut_loose.load(std::sync::atomic::Ordering::SeqCst);
+            assert_eq!(cut_loose, times, "{lifetime:?}");
+            // One that finds another in its place cuts nothing loose.
+            let _other = host.claim().unwrap();
+            let start = ServiceStart {
+                microphone: MICROPHONE.into(),
+                config: Config::default(),
+                path: None,
+                lifetime,
+            };
+            let _ = service(texts, &host, unheard, start, &mut log);
+            let cut_loose = host.cut_loose.load(std::sync::atomic::Ordering::SeqCst);
+            assert_eq!(cut_loose, times, "{lifetime:?}");
+        }
+    }
+
+    #[test]
+    fn the_service_of_a_window_says_so_and_ends_with_its_last_window() {
+        let process = std::process::id();
+        let german = Texts::new(Language::De);
+        let english = Texts::new(Language::En);
+        let host = Memory::new();
+        let path = PathBuf::from("/somewhere/config.toml");
+        let gone = deinklang_engine::Error::Backend("PipeWire: refused".into());
+        let serving = Serving::start_with(
+            &host,
+            german,
+            Lifetime::WithWindows,
+            Some(path),
+            AudioState::Failed(gone),
+        );
+        let window = window(&host);
+        let (running, said) = asked(english, &host);
+        assert_eq!(running, Ok(true));
+        let said: Vec<&str> = said.lines().collect();
+        assert_eq!(
+            said[1..],
+            [
+                "Windows: 1",
+                "Sound: none (PipeWire: refused)",
+                "Processing: on",
+                "Ends: with its last window",
+                "Configuration: /somewhere/config.toml",
+            ]
+        );
+        let (_, said) = asked(german, &host);
+        assert_eq!(said.lines().nth(2), Some("Ton: keiner (PipeWire: refused)"));
+        assert_eq!(said.lines().nth(4), Some("Endet: mit dem letzten Fenster"));
+
+        // Somebody who starts a service by hand is told whose this is.
+        let start = ServiceStart {
+            microphone: MICROPHONE.into(),
+            config: Config::default(),
+            path: None,
+            lifetime: Lifetime::Stays,
+        };
+        let refused = service(english, &host, unheard, start, &mut Vec::new());
+        assert_eq!(
+            refused,
+            Err(
+                "the service is already running; a window started it, and it ends with \
+                 its last window (`quit` ends it now)"
+                    .into()
+            )
+        );
+
+        drop(window);
+        assert_eq!(
+            serving.ended(),
+            (
+                Ok(()),
+                format!(
+                    "Der Dienst läuft (Prozess {process}).\n\
+                     Der Dienst endet: Sein letztes Fenster ist zu.\n"
+                )
+            )
+        );
+    }
+
+    #[test]
+    fn a_service_that_is_told_to_end_by_the_system_says_so_and_what_went_wrong_before() {
+        let english = Texts::new(Language::En);
+        let host = Memory::new();
+        // A file where the directory of the configuration should be.
+        let id = deinklang_engine::identity::ID;
+        let blocker = std::env::temp_dir().join(format!("{id}-cli-{}-blocker", std::process::id()));
+        std::fs::write(&blocker, "").unwrap();
+        let path = blocker.join("config.toml");
+        let state = AudioState::Connecting;
+        let serving =
+            Serving::start_with(&host, english, Lifetime::Stays, Some(path.clone()), state);
+        let (_, said) = asked(english, &host);
+        assert_eq!(
+            said.lines().nth(2),
+            Some("Sound: connecting to the audio system")
+        );
+        assert_eq!(
+            asked(Texts::new(Language::De), &host).1.lines().nth(2),
+            Some("Ton: verbindet sich mit dem Audiosystem")
+        );
+
+        let mut window = window(&host);
+        let mut config = Config::default();
+        config.macros.warmth = 0.7;
+        window.send(Request::SetConfig(Box::new(config)));
+        eventually("the problem with saving", || {
+            matches!(window.next_event()?, Event::Notice(Some(_))).then_some(())
+        });
+        // The way is clear again: at its end the service writes what it
+        // could not, and has nothing more to say about it.
+        std::fs::remove_file(&blocker).unwrap();
+        host.stop();
+        let (ended, log) = serving.ended();
+        assert_eq!(ended, Ok(()));
+        let log: Vec<&str> = log.lines().collect();
+        assert_eq!(log.len(), 3, "{log:?}");
+        let reason = format!("Could not save the settings: {}: ", blocker.display());
+        assert!(log[1].starts_with(&reason), "{log:?}");
+        assert_eq!(log[2], "The service ends: it received a signal.");
+        assert!(path.exists());
+        std::fs::remove_dir_all(&blocker).unwrap();
+
+        // What a system says when it has no thread for the service.
+        let none = std::io::Error::other("Resource temporarily unavailable");
+        assert_eq!(
+            refused(english, &none),
+            "the service could not be started: Resource temporarily unavailable"
+        );
+        assert_eq!(
+            refused(Texts::new(Language::De), &none),
+            "der Dienst ließ sich nicht starten: Resource temporarily unavailable"
+        );
+    }
+
+    #[test]
+    fn status_stops_when_nobody_reads() {
+        let host = Memory::new();
+        let _serving = Serving::start(&host, Texts::new(Language::En), Lifetime::Stays);
+        // An output whose other end is closed.
+        let (reader, mut closed) = std::io::pipe().unwrap();
+        drop(reader);
+        let running = status(Texts::new(Language::En), &host, &mut closed);
+        assert_eq!(running, Ok(true));
+    }
+
+    /// A place that cannot be looked at is said to be that, by whoever
+    /// asks about the service in it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_place_that_cannot_be_looked_at_is_named() {
+        use deinklang_service::host::linux::Linux;
+
+        let id = deinklang_engine::identity::ID;
+        let missing = std::env::temp_dir().join(format!("{id}-cli-{}-missing", std::process::id()));
+        let host = Linux::at(missing.join(id));
+        for language in Language::ALL {
+            let texts = Texts::new(language);
+            let mut said = Vec::new();
+            let complaint = status(texts, &host, &mut said).unwrap_err();
+            assert!(
+                complaint.starts_with(&format!("{}: ", missing.display())),
+                "{complaint}"
+            );
+            assert_eq!(quit(texts, &host, &mut said), Err(complaint));
+            assert!(said.is_empty());
+        }
+        assert!(!missing.exists());
+    }
+
+    #[test]
+    fn what_cannot_be_talked_to_is_said_to_be_there() {
+        let english = Texts::new(Language::En);
+        let german = Texts::new(Language::De);
+
+        // Something of another version: it is there, and that is all
+        // that can be said of it.
+        let other = |host: &Memory| {
+            let claim = host.claim().unwrap();
+            let listener = host.listen(&claim).unwrap();
+            std::thread::spawn(move || {
+                let mut client = listener.accept().unwrap().split().unwrap();
+                let refused = FromService::Refused(Refused {
+                    reason: Refusal::Protocol,
+                    protocol: PROTOCOL + 1,
+                    program: "9.9.9".into(),
+                    process: 4711,
+                    lifetime: Lifetime::Stays,
+                });
+                client
+                    .writer
+                    .write_all(&wire::encode_service(&refused))
+                    .unwrap();
+                // Until the client has made up its mind and gone.
+                let _ = client.reader.read(&mut [0; 1024]);
+                drop((listener, claim));
+            })
+        };
+        for (texts, line) in [
+            (
+                english,
+                "Service: running in another version (process 4711, version 9.9.9)\n",
+            ),
+            (
+                german,
+                "Dienst: läuft in einer anderen Version (Prozess 4711, Version 9.9.9)\n",
+            ),
+        ] {
+            let host = Memory::new();
+            let service = other(&host);
+            assert_eq!(asked(texts, &host), (Ok(true), line.into()));
+            service.join().unwrap();
+        }
+
+        // Something that is not the user's.
+        let host = Memory::new();
+        host.listen_as_a_stranger();
+        let _serving = Serving::start(&host, english, Lifetime::Stays);
+        let strange = "what listens in the place of the service is not yours";
+        assert_eq!(asked(english, &host), (Err(strange.into()), String::new()));
+        assert_eq!(
+            told_to_end(english, &host),
+            (Err(strange.into()), String::new())
+        );
+        assert_eq!(
+            told_to_end(german, &host).0,
+            Err("an der Stelle des Dienstes lauscht etwas, das nicht dir gehört".into())
+        );
+    }
+
     #[test]
     fn everything_the_commands_print_comes_from_the_message_tables() {
         for language in Language::ALL {
@@ -480,6 +1202,33 @@ mod tests {
             // Names and identifiers of microphones are theirs, not ours.
             let listed = printed(|out| list(texts, &[], out));
             assert_eq!(proof::stray(&listed), None, "{listed}");
+
+            // What the service and those who ask about it say. The
+            // name of the virtual microphone, the version and the file
+            // are handed in.
+            let host = Memory::new();
+            let path = PathBuf::from("/somewhere/config.toml");
+            let state = AudioState::Running;
+            let serving = Serving::start_with(&host, texts, Lifetime::Stays, Some(path), state);
+            let theirs = [
+                MICROPHONE,
+                env!("CARGO_PKG_VERSION"),
+                "/somewhere/config.toml",
+            ];
+            let (_, said) = asked(texts, &host);
+            assert_eq!(said.lines().count(), 6);
+            for line in said.lines() {
+                assert_eq!(proof::stray_besides(line, &theirs), None, "{line}");
+            }
+            assert!(proof::stray(&said).is_some(), "{said}");
+            let (_, said) = told_to_end(texts, &host);
+            assert_eq!(proof::stray(&said), None, "{said}");
+            let (_, log) = serving.ended();
+            assert_eq!(log.lines().count(), 2);
+            assert_eq!(proof::stray(&log), None, "{log}");
+            for said in [asked(texts, &host).1, told_to_end(texts, &host).1] {
+                assert_eq!(proof::stray(&said), None, "{said}");
+            }
 
             let (speaking, _) = headless_with(texts, AudioState::Running, true);
             let (waiting, _) = headless_with(texts, AudioState::Running, false);

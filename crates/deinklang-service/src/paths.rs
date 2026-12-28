@@ -51,6 +51,27 @@ impl Platform {
                 .map(|base| base.join(ID)),
         }
     }
+
+    /// The directory in which the background service keeps what exists
+    /// only while it runs, from the content of [`RUNTIME_VARIABLE`]. Only
+    /// where the system has a directory that is the user's alone and gone
+    /// with the session: nothing is made up in a place that others share.
+    fn runtime_dir(self, named: Option<OsString>) -> Option<PathBuf> {
+        match self {
+            Self::Xdg => absolute(named).map(|runtime| runtime.join(ID)),
+            // Their services will not live in a directory.
+            Self::Windows | Self::MacOs => None,
+        }
+    }
+}
+
+/// The environment variable that names the user's runtime directory.
+pub const RUNTIME_VARIABLE: &str = "XDG_RUNTIME_DIR";
+
+/// The directory of the background service, if the platform and the
+/// environment have a place for it.
+pub fn runtime_dir() -> Option<PathBuf> {
+    Platform::CURRENT.runtime_dir(std::env::var_os(RUNTIME_VARIABLE))
 }
 
 /// The directory for the configuration file, if the platform has a place
@@ -112,6 +133,25 @@ mod tests {
             Some(PathBuf::from("/Users/someone/Library/Application Support").join(ID))
         );
         assert_eq!(Platform::MacOs.config_dir(None, None), None);
+    }
+
+    #[test]
+    fn the_service_lives_in_the_runtime_directory_and_nowhere_else() {
+        assert_eq!(
+            Platform::Xdg.runtime_dir(Some("/run/user/1000".into())),
+            Some(PathBuf::from("/run/user/1000").join(ID))
+        );
+        // No variable, or one that does not name a place: no directory.
+        // There is no second place to try.
+        for named in [None, Some(OsString::from("run")), Some(OsString::new())] {
+            assert_eq!(Platform::Xdg.runtime_dir(named), None);
+        }
+        for other in [Platform::Windows, Platform::MacOs] {
+            assert_eq!(other.runtime_dir(Some("/run/user/1000".into())), None);
+        }
+        // Here it is what the environment of the tests says.
+        let named = std::env::var_os(RUNTIME_VARIABLE);
+        assert_eq!(runtime_dir(), Platform::Xdg.runtime_dir(named));
     }
 
     #[test]

@@ -231,6 +231,157 @@ messages! {
         en: "{file}: {key} is not a number that can be used",
         de: "{file}: {key} ist keine Zahl, mit der sich arbeiten lässt",
     }
+    /// A text of the configuration is longer than anything it could
+    /// name; `key` is where.
+    TextTooLong { file: &'a str, key: &'a str } => {
+        en: "{file}: {key} is too long",
+        de: "{file}: {key} ist zu lang",
+    }
+    /// A text of the configuration holds a character that no name has.
+    ControlCharacter { file: &'a str, key: &'a str } => {
+        en: "{file}: {key} contains a control character",
+        de: "{file}: {key} enthält ein Steuerzeichen",
+    }
+
+    // --- The service -----------------------------------------------------
+    //
+    // The reasons are said in the window and on the command line alike, so
+    // they keep to ASCII in English, like everything there.
+
+    /// The window has no line to the service that does the processing.
+    /// `reason` is one of the reasons below.
+    NoConnection { reason: &'a str } => {
+        en: "No connection to the background service: {reason}",
+        de: "Keine Verbindung zum Hintergrunddienst: {reason}",
+    }
+    /// The button next to [`Self::NoConnection`] when the service that is
+    /// running is of an older version: it ends that one and starts its own.
+    RestartService => {
+        en: "Restart it",
+        de: "Neu starten",
+    }
+    ServiceEnded => {
+        en: "the service was ended",
+        de: "der Dienst wurde beendet",
+    }
+    ServiceLost => {
+        en: "the service ended unexpectedly",
+        de: "der Dienst hat sich unerwartet beendet",
+    }
+    ServiceNotStarted => {
+        en: "the service could not be started",
+        de: "der Dienst ließ sich nicht starten",
+    }
+    /// `detail` is what the operating system said.
+    ServiceNotStartedBecause { detail: &'a str } => {
+        en: "the service could not be started: {detail}",
+        de: "der Dienst ließ sich nicht starten: {detail}",
+    }
+    /// `program` is the version of the service that is running.
+    OlderService { program: &'a str, process: u32 } => {
+        en: "a service of an older version is running (version {program}, \
+             process {process})",
+        de: "es läuft ein Dienst einer älteren Version (Version {program}, \
+             Prozess {process})",
+    }
+    /// A newer service is left alone by an older window. What helps is
+    /// said, because the button next to this only asks again; and said
+    /// before the details, which are what a narrow window cuts off.
+    NewerService { program: &'a str, process: u32 } => {
+        en: "a service of a newer version is running; `deinklang quit` \
+             ends it (version {program}, process {process})",
+        de: "es läuft ein Dienst einer neueren Version; `deinklang quit` \
+             beendet ihn (Version {program}, Prozess {process})",
+    }
+    /// The window was told which configuration file to use, and the
+    /// service that is running keeps `file`. What helps comes before the
+    /// name of the file, which can be long.
+    OtherConfiguration { file: &'a str } => {
+        en: "the service that is running keeps another configuration \
+             file; `deinklang quit` ends it ({file})",
+        de: "der laufende Dienst nutzt eine andere Konfigurationsdatei; \
+             `deinklang quit` beendet ihn ({file})",
+    }
+    ServiceDropped => {
+        en: "the service has closed the connection",
+        de: "der Dienst hat die Verbindung geschlossen",
+    }
+    ServiceFull => {
+        en: "the service takes no more connections",
+        de: "der Dienst nimmt keine weitere Verbindung an",
+    }
+    /// Something listens where the service does, and it runs as another
+    /// user.
+    ServiceStranger => {
+        en: "what listens in the place of the service is not yours",
+        de: "an der Stelle des Dienstes lauscht etwas, das nicht dir gehört",
+    }
+    NoServiceRunning => {
+        en: "no service is running",
+        de: "es läuft kein Dienst",
+    }
+    ServiceSilent => {
+        en: "the service does not answer",
+        de: "der Dienst antwortet nicht",
+    }
+    ServiceNotEnded => {
+        en: "the service did not end in time",
+        de: "der Dienst hat sich nicht rechtzeitig beendet",
+    }
+    ServiceAlreadyRuns => {
+        en: "the service is already running",
+        de: "der Dienst läuft schon",
+    }
+    /// The service that is already running was started by a window.
+    ServiceOfAWindowRuns => {
+        en: "the service is already running; a window started it, and it \
+             ends with its last window (`quit` ends it now)",
+        de: "der Dienst läuft schon; ein Fenster hat ihn gestartet, und er \
+             endet mit dem letzten Fenster (`quit` beendet ihn sofort)",
+    }
+    ServiceUnsupported => {
+        en: "the service is not supported on this platform yet",
+        de: "auf diesem System wird der Dienst noch nicht unterstützt",
+    }
+    /// `variable` is the variable of the environment that says where the
+    /// files of a session are kept.
+    NoPlaceForService { variable: &'a str } => {
+        en: "{variable} is not set, so there is no place for the service",
+        de: "{variable} ist nicht gesetzt, also gibt es keinen Ort für den \
+             Dienst",
+    }
+    /// `directory` can be read or changed by other users.
+    PlaceNotPrivate { directory: &'a str } => {
+        en: "{directory} is not yours alone, so the service could not be \
+             kept to yourself there",
+        de: "{directory} gehört nicht dir allein, also ließe sich der \
+             Dienst dort nicht vor anderen schützen",
+    }
+    /// Said when a window is closed that could not tell the service what
+    /// was set in it last, because the service was gone at that moment.
+    NotHandedOver => {
+        en: "what was set last in the window did not reach the service \
+             and is not kept",
+        de: "was zuletzt im Fenster eingestellt wurde, hat den Dienst \
+             nicht erreicht und bleibt nicht erhalten",
+    }
+    /// Shown in a window that has come to a service on another
+    /// configuration file than the one it was on, with something set in
+    /// it that the service before was not told any more. A click puts it
+    /// away.
+    LeftBehind => {
+        en: "What was set last in the window is not kept: the service \
+             that is running now keeps another configuration file",
+        de: "Was zuletzt im Fenster eingestellt wurde, bleibt nicht \
+             erhalten: Der Dienst, der jetzt läuft, nutzt eine andere \
+             Konfigurationsdatei",
+    }
+    /// Said when the window opens and cannot use a service. `reason` is
+    /// one of the reasons above.
+    WithoutService { reason: &'a str } => {
+        en: "the window does the processing itself: {reason}",
+        de: "das Fenster übernimmt die Bearbeitung selbst: {reason}",
+    }
 
     // --- Levels ----------------------------------------------------------
 
@@ -721,9 +872,13 @@ messages! {
         en: "\
 Usage: {program} [COMMAND]
 
-Without a command the window opens.
+Without a command the window opens. The processing is done by a service
+in the background, which the window starts if none is running.
 
 Commands:
+  service                     Run the service until it is told to end
+  status                      Say whether the service is running, and how
+  quit                        End the service
   devices                     List the microphones that can be used
   headless [--seconds N]      Run without a window and print the meters
   process IN.wav OUT.wav      Run a recording through the chain
@@ -731,14 +886,19 @@ Commands:
 Options:
   --input ID                  Use this microphone (see `devices`)
   --config FILE               Use this configuration file
+  --for-window                With `service`: end with the last window
   -h, --help                  Show this help
 ",
         de: "\
 Aufruf: {program} [BEFEHL]
 
-Ohne Befehl öffnet sich das Fenster.
+Ohne Befehl öffnet sich das Fenster. Die Bearbeitung übernimmt ein Dienst
+im Hintergrund, den das Fenster startet, wenn keiner läuft.
 
 Befehle:
+  service                     Den Dienst laufen lassen, bis er beendet wird
+  status                      Sagen, ob der Dienst läuft und wie
+  quit                        Den Dienst beenden
   devices                     Die Mikrofone auflisten, die sich nutzen lassen
   headless [--seconds N]      Ohne Fenster laufen und die Pegel ausgeben
   process EIN.wav AUS.wav     Eine Aufnahme durch die Kette schicken
@@ -746,6 +906,7 @@ Befehle:
 Optionen:
   --input ID                  Dieses Mikrofon nutzen (siehe `devices`)
   --config DATEI              Diese Konfigurationsdatei nutzen
+  --for-window                Mit `service`: mit dem letzten Fenster enden
   -h, --help                  Diese Hilfe anzeigen
 ",
     }
@@ -829,6 +990,92 @@ Optionen:
              Gate {gate} | Komp. {compressor} | De-Esser {deesser} | \
              Limiter {limiter} | Stimme {voice} %",
     }
+    /// What `service` says when it has started, on the error output like
+    /// everything it says: nothing reads its output.
+    ServiceStarted { process: u32 } => {
+        en: "The service is running (process {process}).",
+        de: "Der Dienst läuft (Prozess {process}).",
+    }
+    /// What `service` says when it ends, and why.
+    ServiceEndsAsked => {
+        en: "The service ends: it was asked to.",
+        de: "Der Dienst endet: Er wurde darum gebeten.",
+    }
+    ServiceEndsSignal => {
+        en: "The service ends: it received a signal.",
+        de: "Der Dienst endet: Er hat ein Signal erhalten.",
+    }
+    ServiceEndsUnused => {
+        en: "The service ends: its last window has gone.",
+        de: "Der Dienst endet: Sein letztes Fenster ist zu.",
+    }
+    /// What `quit` says when the service has ended.
+    ServiceHasEnded => {
+        en: "The service has ended.",
+        de: "Der Dienst ist beendet.",
+    }
+    /// What `status` and `quit` say when there is no service.
+    NoService => {
+        en: "No service is running.",
+        de: "Es läuft kein Dienst.",
+    }
+    /// The lines of `status`: what is asked about, a colon, the answer.
+    /// `program` is the version of the service.
+    StatusService { process: u32, program: &'a str } => {
+        en: "Service: running (process {process}, version {program})",
+        de: "Dienst: läuft (Prozess {process}, Version {program})",
+    }
+    /// The service that is running does not speak with this program.
+    StatusOtherVersion { process: u32, program: &'a str } => {
+        en: "Service: running in another version (process {process}, \
+             version {program})",
+        de: "Dienst: läuft in einer anderen Version (Prozess {process}, \
+             Version {program})",
+    }
+    /// How many windows are connected.
+    StatusWindows { windows: u32 } => {
+        en: "Windows: {windows}",
+        de: "Fenster: {windows}",
+    }
+    /// `microphone` is the name under which other programs list the
+    /// virtual microphone.
+    StatusSoundRunning { microphone: &'a str } => {
+        en: "Sound: running, as \"{microphone}\"",
+        de: "Ton: läuft, als „{microphone}“",
+    }
+    StatusSoundConnecting => {
+        en: "Sound: connecting to the audio system",
+        de: "Ton: verbindet sich mit dem Audiosystem",
+    }
+    /// `reason` is why there is no audio.
+    StatusSoundFailed { reason: &'a str } => {
+        en: "Sound: none ({reason})",
+        de: "Ton: keiner ({reason})",
+    }
+    StatusProcessingOn => {
+        en: "Processing: on",
+        de: "Bearbeitung: an",
+    }
+    StatusProcessingOff => {
+        en: "Processing: off, the microphone is passed on as it is",
+        de: "Bearbeitung: aus, das Mikrofon wird unverändert weitergegeben",
+    }
+    StatusEndsWithWindows => {
+        en: "Ends: with its last window",
+        de: "Endet: mit dem letzten Fenster",
+    }
+    StatusEndsWhenAsked => {
+        en: "Ends: when it is told to (`quit`)",
+        de: "Endet: wenn er beendet wird (`quit`)",
+    }
+    StatusConfiguration { file: &'a str } => {
+        en: "Configuration: {file}",
+        de: "Konfiguration: {file}",
+    }
+    StatusNoConfiguration => {
+        en: "Configuration: kept in no file",
+        de: "Konfiguration: in keiner Datei",
+    }
     /// A recording has a sample rate the chain cannot run at.
     RateNotSupported { file: &'a str, rate: u32, rates: OrList<'a> } => {
         en: "{file}: the recording is at {rate} Hz, but the chain works at \
@@ -904,7 +1151,7 @@ mod tests {
         for language in Language::ALL {
             let help = Message::Usage { program: "x" }.text(language, false);
             let explained: Vec<&str> = help.lines().filter(|line| line.starts_with("  ")).collect();
-            assert_eq!(explained.len(), 6);
+            assert_eq!(explained.len(), 10);
             for line in explained {
                 // What a line explains begins in the same column, and the
                 // line fits a terminal.

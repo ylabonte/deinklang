@@ -7,6 +7,9 @@
 use deinklang_engine::Error as AudioError;
 use deinklang_engine::identity::NAME;
 use deinklang_service::config::{Error as ConfigError, Fault};
+use deinklang_service::host::{Fault as HostFault, NoPlace};
+use deinklang_service::link::Outage;
+use deinklang_service::wire::PROTOCOL;
 use deinklang_text::{Message, Texts};
 
 /// Why there is no audio.
@@ -34,6 +37,63 @@ pub fn configuration(texts: Texts, error: &ConfigError) -> String {
             detail,
         }),
         Fault::UnusableNumber(key) => texts.say(Message::UnusableNumber { file: &file, key }),
+        Fault::TooLong(key) => texts.say(Message::TextTooLong { file: &file, key }),
+        Fault::ControlCharacter(key) => texts.say(Message::ControlCharacter { file: &file, key }),
+    }
+}
+
+/// Why the platform's part of the service did not work.
+pub fn place(texts: Texts, fault: &HostFault) -> String {
+    match fault {
+        HostFault::Taken => texts.say(Message::ServiceAlreadyRuns),
+        HostFault::NoPlace(NoPlace::Unsupported) => texts.say(Message::ServiceUnsupported),
+        HostFault::NoPlace(NoPlace::NotSet(variable)) => {
+            texts.say(Message::NoPlaceForService { variable })
+        }
+        HostFault::NoPlace(NoPlace::NotPrivate(directory)) => texts.say(Message::PlaceNotPrivate {
+            directory: &directory.display().to_string(),
+        }),
+        // What the system refused that is about no file: its words are
+        // all there is to say.
+        HostFault::System { path, words } if path.as_os_str().is_empty() => words.clone(),
+        HostFault::System { path, words } => texts.say(Message::FileProblem {
+            file: &path.display().to_string(),
+            detail: words,
+        }),
+    }
+}
+
+/// Whether the service an outage is about is older than this program, so
+/// that it can be ended and replaced by this program's own.
+pub fn replaceable(outage: &Outage) -> bool {
+    matches!(outage, Outage::OtherVersion { protocol, .. } if *protocol < PROTOCOL)
+}
+
+/// Why there is no line to the service.
+pub fn outage(texts: Texts, outage: &Outage) -> String {
+    match outage {
+        Outage::Ended => texts.say(Message::ServiceEnded),
+        Outage::Lost => texts.say(Message::ServiceLost),
+        Outage::NotStarted(None) => texts.say(Message::ServiceNotStarted),
+        Outage::NotStarted(Some(detail)) => texts.say(Message::ServiceNotStartedBecause { detail }),
+        Outage::OtherVersion {
+            program, process, ..
+        } => {
+            let (program, process) = (program.as_str(), *process);
+            texts.say(if replaceable(outage) {
+                Message::OlderService { program, process }
+            } else {
+                Message::NewerService { program, process }
+            })
+        }
+        Outage::OtherConfiguration(file) => texts.say(Message::OtherConfiguration { file }),
+        Outage::Dropped => texts.say(Message::ServiceDropped),
+        Outage::Full => texts.say(Message::ServiceFull),
+        Outage::Stranger => texts.say(Message::ServiceStranger),
+        Outage::NoService => texts.say(Message::NoServiceRunning),
+        Outage::Silent => texts.say(Message::ServiceSilent),
+        Outage::NotEnded => texts.say(Message::ServiceNotEnded),
+        Outage::Fault(fault) => place(texts, fault),
     }
 }
 
@@ -55,9 +115,90 @@ pub fn words_of_the_system(error: &AudioError) -> Option<&str> {
 /// file, and what a system or a library said or the key it is about.
 #[cfg(test)]
 pub fn names_in(error: &ConfigError) -> [String; 2] {
-    let (Fault::System(detail) | Fault::Toml(detail) | Fault::UnusableNumber(detail)) =
-        &error.fault;
+    let (Fault::System(detail)
+    | Fault::Toml(detail)
+    | Fault::UnusableNumber(detail)
+    | Fault::TooLong(detail)
+    | Fault::ControlCharacter(detail)) = &error.fault;
     [error.path.display().to_string(), detail.clone()]
+}
+
+/// What of a reason for there being no line to the service is not in our
+/// words: versions and numbers of processes, files, what a system said.
+#[cfg(test)]
+pub fn names_in_outage(outage: &Outage) -> Vec<String> {
+    match outage {
+        Outage::NotStarted(Some(words)) => vec![words.clone()],
+        Outage::OtherVersion {
+            program, process, ..
+        } => vec![program.clone(), process.to_string()],
+        Outage::OtherConfiguration(file) => vec![file.clone()],
+        Outage::Fault(HostFault::NoPlace(NoPlace::NotSet(variable))) => {
+            vec![(*variable).to_owned()]
+        }
+        Outage::Fault(HostFault::NoPlace(NoPlace::NotPrivate(directory))) => {
+            vec![directory.display().to_string()]
+        }
+        Outage::Fault(HostFault::System { path, words }) => {
+            vec![path.display().to_string(), words.clone()]
+        }
+        Outage::Ended
+        | Outage::Lost
+        | Outage::NotStarted(None)
+        | Outage::Dropped
+        | Outage::Full
+        | Outage::Stranger
+        | Outage::NoService
+        | Outage::Silent
+        | Outage::NotEnded
+        | Outage::Fault(HostFault::Taken | HostFault::NoPlace(NoPlace::Unsupported)) => Vec::new(),
+    }
+}
+
+/// One of every reason for there being no line to the service. A new
+/// reason does not build in [`names_in_outage`] until it is listed there,
+/// and belongs here then.
+#[cfg(test)]
+pub fn outages() -> Vec<Outage> {
+    use deinklang_service::proto::Lifetime;
+
+    let version = |protocol| Outage::OtherVersion {
+        protocol,
+        program: "0.0.9".into(),
+        process: 4711,
+        lifetime: Lifetime::Stays,
+    };
+    let fault = Outage::Fault;
+    vec![
+        Outage::Ended,
+        Outage::Lost,
+        Outage::NotStarted(None),
+        Outage::NotStarted(Some("No such file or directory".into())),
+        version(PROTOCOL - 1),
+        version(PROTOCOL + 1),
+        Outage::OtherConfiguration("/elsewhere/config.toml".into()),
+        Outage::Dropped,
+        Outage::Full,
+        Outage::Stranger,
+        Outage::NoService,
+        Outage::Silent,
+        Outage::NotEnded,
+        fault(HostFault::Taken),
+        fault(HostFault::NoPlace(NoPlace::Unsupported)),
+        fault(HostFault::NoPlace(NoPlace::NotSet("XDG_RUNTIME_DIR"))),
+        fault(HostFault::NoPlace(NoPlace::NotPrivate(
+            "/run/shared".into(),
+        ))),
+        fault(HostFault::System {
+            path: "/run/user/1000/deinklang/service.sock".into(),
+            words: "Permission denied".into(),
+        }),
+        // What the system refused that is about no file: a thread.
+        fault(HostFault::System {
+            path: std::path::PathBuf::new(),
+            words: "Resource temporarily unavailable".into(),
+        }),
+    ]
 }
 
 #[cfg(test)]
@@ -97,12 +238,18 @@ mod tests {
 
     fn config_errors() -> Vec<ConfigError> {
         let listed = |fault: &Fault| match fault {
-            Fault::System(_) | Fault::Toml(_) | Fault::UnusableNumber(_) => (),
+            Fault::System(_)
+            | Fault::Toml(_)
+            | Fault::UnusableNumber(_)
+            | Fault::TooLong(_)
+            | Fault::ControlCharacter(_) => (),
         };
         let faults = vec![
             Fault::System("permission denied".into()),
             Fault::Toml("invalid type".into()),
             Fault::UnusableNumber("macros.warmth".into()),
+            Fault::TooLong("input".into()),
+            Fault::ControlCharacter("input".into()),
         ];
         faults.iter().for_each(listed);
         faults
@@ -139,6 +286,80 @@ mod tests {
             configuration(german, &errors[2]),
             "/somewhere/config.toml: macros.warmth ist keine Zahl, mit der sich arbeiten lässt"
         );
+        assert_eq!(
+            configuration(english, &errors[3]),
+            "/somewhere/config.toml: input is too long"
+        );
+        assert_eq!(
+            configuration(german, &errors[4]),
+            "/somewhere/config.toml: input enthält ein Steuerzeichen"
+        );
+
+        let all = outages();
+        let said = |texts| -> Vec<String> {
+            let words = all.iter().map(|reason| outage(texts, reason));
+            words.collect()
+        };
+        assert_eq!(
+            said(english),
+            [
+                "the service was ended",
+                "the service ended unexpectedly",
+                "the service could not be started",
+                "the service could not be started: No such file or directory",
+                "a service of an older version is running (version 0.0.9, process 4711)",
+                "a service of a newer version is running; `deinklang quit` ends it \
+                 (version 0.0.9, process 4711)",
+                "the service that is running keeps another configuration file; \
+                 `deinklang quit` ends it (/elsewhere/config.toml)",
+                "the service has closed the connection",
+                "the service takes no more connections",
+                "what listens in the place of the service is not yours",
+                "no service is running",
+                "the service does not answer",
+                "the service did not end in time",
+                "the service is already running",
+                "the service is not supported on this platform yet",
+                "XDG_RUNTIME_DIR is not set, so there is no place for the service",
+                "/run/shared is not yours alone, so the service could not be kept to \
+                 yourself there",
+                "/run/user/1000/deinklang/service.sock: Permission denied",
+                "Resource temporarily unavailable",
+            ]
+        );
+        // What a terminal gets that says nothing about itself.
+        assert!(said(english).iter().all(|words| words.is_ascii()));
+        assert_eq!(
+            said(german),
+            [
+                "der Dienst wurde beendet",
+                "der Dienst hat sich unerwartet beendet",
+                "der Dienst ließ sich nicht starten",
+                "der Dienst ließ sich nicht starten: No such file or directory",
+                "es läuft ein Dienst einer älteren Version (Version 0.0.9, Prozess 4711)",
+                "es läuft ein Dienst einer neueren Version; `deinklang quit` beendet ihn \
+                 (Version 0.0.9, Prozess 4711)",
+                "der laufende Dienst nutzt eine andere Konfigurationsdatei; \
+                 `deinklang quit` beendet ihn (/elsewhere/config.toml)",
+                "der Dienst hat die Verbindung geschlossen",
+                "der Dienst nimmt keine weitere Verbindung an",
+                "an der Stelle des Dienstes lauscht etwas, das nicht dir gehört",
+                "es läuft kein Dienst",
+                "der Dienst antwortet nicht",
+                "der Dienst hat sich nicht rechtzeitig beendet",
+                "der Dienst läuft schon",
+                "auf diesem System wird der Dienst noch nicht unterstützt",
+                "XDG_RUNTIME_DIR ist nicht gesetzt, also gibt es keinen Ort für den Dienst",
+                "/run/shared gehört nicht dir allein, also ließe sich der Dienst dort nicht \
+                 vor anderen schützen",
+                "/run/user/1000/deinklang/service.sock: Permission denied",
+                "Resource temporarily unavailable",
+            ]
+        );
+        // Only a service that is older is one to end and replace.
+        let replaceable: Vec<bool> = all.iter().map(replaceable).collect();
+        assert_eq!(replaceable.iter().filter(|&&is| is).count(), 1);
+        assert!(replaceable[4]);
     }
 
     #[test]
@@ -184,6 +405,15 @@ mod tests {
                 let stray = proof::stray_besides(&words, &names_in(&error));
                 assert_eq!(stray, None, "{error:?}: {words}");
                 assert!(proof::stray(&words).is_some(), "{error:?}: {words}");
+            }
+            for reason in outages() {
+                let theirs = names_in_outage(&reason);
+                let words = outage(texts, &reason);
+                let stray = proof::stray_besides(&words, &theirs);
+                assert_eq!(stray, None, "{reason:?}: {words}");
+                // What is theirs is not taken for ours.
+                let noticed = proof::stray(&words).is_some();
+                assert_eq!(noticed, !theirs.is_empty(), "{reason:?}: {words}");
             }
         }
     }

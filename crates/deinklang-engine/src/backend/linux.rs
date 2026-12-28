@@ -321,7 +321,11 @@ fn write_realtime_override(runtime_dir: Option<std::ffi::OsString>) -> Option<Pa
         return None;
     }
     let directory = runtime_dir.join(ID);
-    std::fs::create_dir_all(&directory).ok()?;
+    // For the user alone, like what it stands in: the service keeps its
+    // socket here too.
+    let mut private = std::fs::DirBuilder::new();
+    std::os::unix::fs::DirBuilderExt::mode(&mut private, 0o700);
+    private.recursive(true).create(&directory).ok()?;
     std::fs::write(directory.join(REALTIME_OVERRIDE_NAME), REALTIME_OVERRIDE).ok()?;
     Some(directory)
 }
@@ -640,6 +644,9 @@ mod tests {
         assert_eq!(directory, runtime.join(ID));
         let written = std::fs::read_to_string(directory.join(REALTIME_OVERRIDE_NAME)).unwrap();
         assert_eq!(written, REALTIME_OVERRIDE);
+        // Nobody else gets into the directory.
+        let mode = std::os::unix::fs::MetadataExt::mode(&directory.metadata().unwrap());
+        assert_eq!(mode & 0o777, 0o700);
         // Writing again (the next start) is fine.
         assert!(write_realtime_override(Some(runtime.clone().into())).is_some());
         std::fs::remove_dir_all(&runtime).unwrap();

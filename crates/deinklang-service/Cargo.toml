@@ -12,7 +12,16 @@ serde = { version = "1.0.230", features = ["derive"] }
 deinklang-dsp = { version = "0.1.0", path = "../deinklang-dsp" }
 deinklang-engine = { version = "0.1.0", path = "../deinklang-engine" }
 deinklang-text = { version = "0.1.0", path = "../deinklang-text" }
+serde_json = "1.0.157"
 toml = "1.2.3"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# What the service needs of Linux that the standard library does not offer,
+# without a line of `unsafe` here: who is at the other end of a socket and
+# whose a file is, and waiting for a client and for the request to close
+# at once (rustix), and being told to end (signal-hook).
+rustix = { version = "1.1.7", features = ["event", "fs", "net", "process"] }
+signal-hook = { version = "0.4.6", default-features = false, features = ["iterator"] }
 
 [lints]
 workspace = true

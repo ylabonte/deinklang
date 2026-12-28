@@ -1,8 +1,8 @@
 //! The audio side as the service sees it, so that everything above it can
 //! run without a sound system.
 
-use std::cell::{RefCell, RefMut};
-use std::rc::Rc;
+use std::sync::mpsc::Receiver;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use deinklang_dsp::Settings;
 use deinklang_engine::{Engine, EngineConfig, InputDevice, MeterSnapshot, Names, StreamState};
@@ -136,16 +136,29 @@ pub struct Script {
     pub bypass: bool,
     pub meter_readings: usize,
     pub signal_readings: usize,
+    /// Taken by the next opening of the microphone, which then waits
+    /// until the other end says something or is let go of: a sound
+    /// system that is slow to answer, for exactly as long as a test
+    /// needs it to be. That it was taken says that the opening has begun.
+    pub start_waits_for: Option<Receiver<()>>,
 }
 
 /// Stands in for the sound system where there is none: in tests, and for
-/// looking at the interface with canned content. Copies share one script.
+/// looking at the interface with canned content. Copies share one script,
+/// also across threads: a test keeps one while a service on a thread of
+/// its own runs on the other.
 #[derive(Clone)]
-pub struct Scripted(Rc<RefCell<Script>>);
+pub struct Scripted(Arc<Mutex<Script>>);
 
 impl Scripted {
+    /// How many copies share the script. A test that holds one tells
+    /// from this whether whoever it gave another has let go of it.
+    pub fn shared_by(&self) -> usize {
+        Arc::strong_count(&self.0)
+    }
+
     pub fn new(state: AudioState) -> Self {
-        Self(Rc::new(RefCell::new(Script {
+        Self(Arc::new(Mutex::new(Script {
             state,
             meters: None,
             input: Vec::new(),
@@ -157,17 +170,26 @@ impl Scripted {
             bypass: false,
             meter_readings: 0,
             signal_readings: 0,
+            start_waits_for: None,
         })))
     }
 
     /// For setting up what is reported and for looking at what was asked.
-    pub fn script(&self) -> RefMut<'_, Script> {
-        self.0.borrow_mut()
+    /// Let go of it before the service is asked for anything: it waits
+    /// for the script.
+    pub fn script(&self) -> MutexGuard<'_, Script> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
 impl Audio for Scripted {
     fn start(&mut self, input: Option<&str>, settings: &Settings) {
+        // Not waited for with the script in hand: whoever lets it go on
+        // may want to look at the script first.
+        let held = self.script().start_waits_for.take();
+        if let Some(held) = held {
+            let _ = held.recv();
+        }
         let mut script = self.script();
         script.starts.push(input.map(str::to_owned));
         script.settings = *settings;

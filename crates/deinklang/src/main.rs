@@ -7,6 +7,7 @@
 mod app;
 mod cli;
 mod explain;
+mod line;
 mod names;
 mod panels;
 #[cfg(test)]
@@ -22,9 +23,16 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use deinklang_engine::identity::ID;
+use deinklang_service::audio::System;
 use deinklang_service::config;
 use deinklang_service::config::Config;
+use deinklang_service::host::{Host, Native, NativeLauncher, this_program};
+use deinklang_service::proto::Lifetime;
 use deinklang_text::{Message, Preference, Texts, locale};
+
+/// What `status` ends with when no service is running, for scripts that
+/// ask. A failure ends with 1, like everywhere.
+const NO_SERVICE: u8 = 3;
 
 /// The help text.
 fn usage(texts: Texts) -> String {
@@ -38,6 +46,8 @@ struct Arguments {
     input: Option<String>,
     config: Option<PathBuf>,
     seconds: Option<u64>,
+    /// The service is a window's own and ends with its last window.
+    for_window: bool,
 }
 
 /// What is wrong with the arguments.
@@ -96,6 +106,7 @@ fn parse(args: impl Iterator<Item = OsString>) -> Result<Option<Arguments>, Mist
         input: None,
         config: None,
         seconds: None,
+        for_window: false,
     };
     let mut args = args.skip(1);
     while let Some(arg) = args.next() {
@@ -107,6 +118,7 @@ fn parse(args: impl Iterator<Item = OsString>) -> Result<Option<Arguments>, Mist
                 parsed.input = Some(value("--input")?.to_string_lossy().into_owned());
             }
             "--config" => parsed.config = Some(value("--config")?.into()),
+            "--for-window" => parsed.for_window = true,
             "--seconds" => {
                 parsed.seconds = Some(
                     value("--seconds")?
@@ -133,9 +145,37 @@ fn language_so_far(wanted: &[String]) -> Texts {
     Texts::new(setting.resolve(wanted))
 }
 
-/// Does what the arguments ask for. A failure comes back as what to tell
-/// the user about it.
-fn run(arguments: Arguments, wanted: Vec<String>) -> Result<(), String> {
+/// The same file under one name, however it was named: the service says
+/// which file it keeps, and a window that was told which one to use
+/// compares.
+fn settled(path: PathBuf) -> PathBuf {
+    let full = std::path::absolute(&path).unwrap_or(path);
+    let directory = full.parent().and_then(|parent| parent.canonicalize().ok());
+    match (directory, full.file_name()) {
+        (Some(directory), Some(name)) => directory.join(name),
+        _ => full,
+    }
+}
+
+/// Opens the window, on a line to the service of this user.
+fn window(start: line::Start, input: Option<String>) -> Result<(), String> {
+    let texts = start.texts;
+    let (config, wanted) = (start.config.clone(), start.wanted.clone());
+    let place = Native::for_this_user().and_then(|host| host.dialer());
+    // The file the window has read, by the name a service would give it.
+    let read = start.path.as_ref().map(|path| path.display().to_string());
+    let launcher = NativeLauncher::new(line::starting(this_program, &start));
+    let launcher = Box::new(launcher);
+    // What the line has to say goes where complaints go.
+    let line = line::maker(place, launcher, System::new, start, std::io::stderr());
+    app::run(line, config, read, input, wanted)
+        .map_err(|detail| texts.say(Message::NoWindow { detail: &detail }))
+}
+
+/// Does what the arguments ask for, and says what the program ends with.
+/// A failure comes back as what to tell the user about it.
+fn run(arguments: Arguments, wanted: Vec<String>) -> Result<ExitCode, String> {
+    let told = arguments.config.is_some();
     let path = arguments.config.or_else(Config::path);
     let mut config = match &path {
         Some(path) => Config::load(path).map_err(|error| {
@@ -147,20 +187,75 @@ fn run(arguments: Arguments, wanted: Vec<String>) -> Result<(), String> {
         })?,
         None => Config::default(),
     };
+    // What went wrong with the file was said under the name the user
+    // gave it. From here on it goes by one name.
+    let path = path.map(settled);
+    let texts = Texts::new(config.language.resolve(&wanted));
+    let failed = |problem: String| complaint(texts, &Failure::Failed(problem));
+    if let Some(input) = &arguments.input {
+        // Nothing that could not name a microphone gets as far as the
+        // audio system.
+        config::usable_input(input).map_err(|fault| {
+            let path = PathBuf::from("--input");
+            failed(explain::configuration(
+                texts,
+                &config::Error { path, fault },
+            ))
+        })?;
+    }
+    let out = &mut std::io::stdout();
+    let native = || Native::for_this_user().map_err(|fault| explain::place(texts, &fault));
+    let command = arguments.command.as_deref();
+    if arguments.for_window && command != Some("service") {
+        let mistake = Mistake::UnexpectedArgument("--for-window".into());
+        return Err(complaint(texts, &Failure::Misused(mistake)));
+    }
+    if command.is_none() {
+        // Whatever comes first that is no option is the command, so
+        // without a command there is nothing else either. The microphone
+        // that was asked for is the service's to switch to.
+        let start = line::Start {
+            texts,
+            config,
+            path,
+            told,
+            wanted,
+        };
+        return window(start, arguments.input)
+            .map(|()| ExitCode::SUCCESS)
+            .map_err(failed);
+    }
     if arguments.input.is_some() {
         config.input = arguments.input;
     }
-    let texts = Texts::new(config.language.resolve(&wanted));
-    let out = &mut std::io::stdout();
 
-    let outcome = match (
-        arguments.command.as_deref(),
-        arguments.positional.as_slice(),
-    ) {
-        // Whatever comes first that is no option is the command, so
-        // without a command there is nothing else either.
-        (None, _) => app::run(config, path, wanted)
-            .map_err(|detail| texts.say(Message::NoWindow { detail: &detail })),
+    let outcome = match (command, arguments.positional.as_slice()) {
+        (Some("service"), []) => {
+            let names = names::in_the_language_of_the_system(&wanted);
+            let start = cli::ServiceStart {
+                microphone: names.microphone.clone(),
+                config,
+                path,
+                lifetime: if arguments.for_window {
+                    Lifetime::WithWindows
+                } else {
+                    Lifetime::Stays
+                },
+            };
+            // What a service has to say goes where its complaints go:
+            // nothing reads what it prints.
+            let log = &mut std::io::stderr();
+            native().and_then(|host| cli::service(texts, &host, || System::new(names), start, log))
+        }
+        (Some("status"), []) => {
+            let running = native().and_then(|host| cli::status(texts, &host, out));
+            return match running {
+                Ok(true) => Ok(ExitCode::SUCCESS),
+                Ok(false) => Ok(ExitCode::from(NO_SERVICE)),
+                Err(problem) => Err(failed(problem)),
+            };
+        }
+        (Some("quit"), []) => native().and_then(|host| cli::quit(texts, &host, out)),
         (Some("devices"), []) => cli::devices(texts, out),
         (Some("headless"), []) => {
             let names = names::in_the_language_of_the_system(&wanted);
@@ -169,10 +264,11 @@ fn run(arguments: Arguments, wanted: Vec<String>) -> Result<(), String> {
         (Some("process"), [input, output]) => {
             cli::process(texts, &config, input.as_ref(), output.as_ref())
         }
-        (Some(command), others) => {
+        (command, others) => {
+            let command = command.unwrap_or_default();
             let mistake = match (command, others) {
                 ("process", _) => Mistake::ProcessNeedsTwoFiles,
-                ("devices" | "headless", [argument, ..]) => {
+                ("devices" | "headless" | "service" | "status" | "quit", [argument, ..]) => {
                     Mistake::UnexpectedArgument(argument.to_string_lossy().into_owned())
                 }
                 _ => Mistake::UnknownCommand(command.to_owned()),
@@ -180,7 +276,7 @@ fn run(arguments: Arguments, wanted: Vec<String>) -> Result<(), String> {
             return Err(complaint(texts, &Failure::Misused(mistake)));
         }
     };
-    outcome.map_err(|problem| complaint(texts, &Failure::Failed(problem)))
+    outcome.map(|()| ExitCode::SUCCESS).map_err(failed)
 }
 
 /// What the program says when it fails: who is speaking and what is
@@ -208,7 +304,7 @@ fn main() -> ExitCode {
             let help = usage(language_so_far(&wanted));
             // If nobody reads the help there is nothing to do about it.
             let _ = std::io::stdout().write_all(help.as_bytes());
-            Ok(())
+            Ok(ExitCode::SUCCESS)
         }
         Err(mistake) => Err(complaint(
             language_so_far(&wanted),
@@ -216,7 +312,7 @@ fn main() -> ExitCode {
         )),
     };
     match outcome {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(code) => code,
         Err(complaint) => {
             // Nor about a complaint that nobody reads.
             let _ = writeln!(std::io::stderr(), "{complaint}");
@@ -289,6 +385,28 @@ mod tests {
         assert_eq!(parsed.input.as_deref(), Some("usb"));
         assert_eq!(parsed.seconds, Some(3));
         assert_eq!(parsed.config, None);
+        assert!(!parsed.for_window);
+        let parsed = parse(arguments("service --for-window")).ok().flatten();
+        assert!(parsed.is_some_and(|parsed| parsed.for_window));
+    }
+
+    #[test]
+    fn a_configuration_file_goes_by_one_name_however_it_is_named() {
+        let directory = std::env::temp_dir().join(format!("{ID}-main-{}", std::process::id()));
+        std::fs::create_dir_all(directory.join("inner")).unwrap();
+        let direct = settled(directory.join("config.toml"));
+        // The file need not be there, and the way to it may wander.
+        let wandering = directory.join("inner").join("..").join("config.toml");
+        assert_eq!(settled(wandering), direct);
+        assert!(direct.is_absolute() && direct.ends_with("config.toml"));
+        // A name without a directory is one in the directory at hand.
+        let here = std::env::current_dir().unwrap().canonicalize().unwrap();
+        assert_eq!(settled("config.toml".into()), here.join("config.toml"));
+        // Where there is nothing to look up, the name stays as it is.
+        let nowhere = directory.join("missing").join("config.toml");
+        assert_eq!(settled(nowhere.clone()), nowhere);
+        assert_eq!(settled("/".into()), PathBuf::from("/"));
+        std::fs::remove_dir_all(&directory).unwrap();
     }
 
     #[test]

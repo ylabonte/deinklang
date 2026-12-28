@@ -1,20 +1,43 @@
-//! What the service knows and what it does with a request. No threads, no
-//! sockets and no clock of its own: whoever runs it says what time it is.
+//! What the service knows and what it can do. No threads, no sockets, no
+//! clock of its own and no notion of who is asking: whoever runs it says
+//! what time it is, and [`crate::hub`] knows who is connected.
 
 use std::collections::VecDeque;
 use std::path::PathBuf;
 
 use deinklang_dsp::Settings;
-use deinklang_engine::SAMPLE_RATE;
+use deinklang_engine::{Error as AudioError, InputDevice, SAMPLE_RATE};
 
 use crate::analysis::Analyzer;
 use crate::audio::Audio;
 use crate::config::Config;
-use crate::proto::{Event, Live, Notice, Request, Status};
+use crate::proto::{AudioState, Live, Notice, Status};
 use crate::wizard::{Phase, Wizard};
 
 /// A change is on disk no later than this long after it was made.
 pub const SAVE_DELAY_S: f64 = 0.8;
+
+/// How long a core that expects a predecessor goes on trying when the
+/// virtual microphone seems to belong to another instance, and how long
+/// it waits between two tries. A service that has just ended, or was
+/// killed, is still listed by the sound system for a moment.
+pub const PREDECESSOR_PATIENCE_S: f64 = 2.0;
+const PREDECESSOR_RETRY_S: f64 = 0.15;
+
+/// Something that has changed, for whoever it concerns.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Report {
+    Status(Status),
+    /// A problem that came up, or the news that it is gone.
+    Notice(Option<Notice>),
+    /// One moment of the displays, at every tick while watched.
+    Live(Live),
+    /// Where the calibration stands.
+    Calibration {
+        phase: Phase,
+        progress: f32,
+    },
+}
 
 pub struct Core<A: Audio> {
     audio: A,
@@ -25,8 +48,6 @@ pub struct Core<A: Audio> {
     saved: Config,
     changed_at: Option<f64>,
     notice: Option<Notice>,
-    /// How many changes the window that is attached has made.
-    answered: u64,
     /// The parameters the audio side currently runs with.
     applied: Settings,
     bypass: bool,
@@ -34,11 +55,19 @@ pub struct Core<A: Audio> {
     watched: bool,
     analyzer: Analyzer,
     wizard: Option<Wizard>,
+    /// Whether another instance in the way of the virtual microphone is
+    /// taken for one that is on its way out, and until when: set at the
+    /// first tick after the microphone was opened.
+    patient: bool,
+    patient_until: Option<f64>,
+    tried_at: f64,
+    /// The time of the last tick.
+    now: f64,
     /// What was reported last, to report changes only.
     reported_status: Option<Status>,
     reported_calibration: Option<(Phase, f32)>,
     scratch: Vec<f32>,
-    events: VecDeque<Event>,
+    reports: VecDeque<Report>,
 }
 
 impl<A: Audio> Core<A> {
@@ -52,83 +81,139 @@ impl<A: Audio> Core<A> {
             path,
             changed_at: None,
             notice: None,
-            answered: 0,
             bypass: false,
             watched: false,
             analyzer: Analyzer::new(SAMPLE_RATE as f32),
             wizard: None,
+            patient: false,
+            patient_until: None,
+            tried_at: 0.0,
+            now: 0.0,
             reported_status: None,
             reported_calibration: None,
             scratch: Vec::new(),
-            events: VecDeque::new(),
+            reports: VecDeque::new(),
         };
         core.start_audio();
+        // Nobody is there to be told yet: whoever arrives asks how things
+        // stand, and is told of what changes from then on.
+        core.reported_status = Some(core.status());
         core
+    }
+
+    /// For the one instance that may run: if the virtual microphone seems
+    /// to belong to another one, that is a predecessor the sound system
+    /// has not forgotten yet. Such a core keeps trying for
+    /// [`PREDECESSOR_PATIENCE_S`] before it reports the failure, and says
+    /// that it is connecting meanwhile.
+    #[must_use]
+    pub fn expecting_a_predecessor(mut self) -> Self {
+        self.patient = true;
+        self.reported_status = Some(self.status());
+        self
     }
 
     pub fn config(&self) -> &Config {
         &self.config
     }
 
-    /// Reports everything a window that has just arrived needs to know.
-    pub fn attach(&mut self) {
-        self.answered = 0;
-        self.events.push_back(Event::Config {
-            config: Box::new(self.config.clone()),
-            answered: 0,
-        });
-        self.reported_status = None;
-        self.reported_calibration = None;
-        if self.notice.is_some() {
-            self.events.push_back(Event::Notice(self.notice.clone()));
+    /// How the audio side is doing, and whether the original is passed on.
+    pub fn status(&self) -> Status {
+        let audio = match self.audio.state() {
+            AudioState::Failed(AudioError::AlreadyRunning) if self.still_patient() => {
+                AudioState::Connecting
+            }
+            state => state,
+        };
+        Status {
+            audio,
+            bypass: self.bypass,
+        }
+    }
+
+    /// The problem with saving that is still there, if there is one.
+    pub fn notice(&self) -> Option<&Notice> {
+        self.notice.as_ref()
+    }
+
+    /// Whether a change is waiting to be written.
+    pub fn unsaved(&self) -> bool {
+        self.config != self.saved
+    }
+
+    /// Whether a calibration is recording.
+    pub fn measuring(&self) -> bool {
+        self.wizard
+            .as_ref()
+            .is_some_and(|wizard| matches!(wizard.phase(), Phase::Silence | Phase::Speech))
+    }
+
+    /// Whether the microphone is being tried again and again, which wants
+    /// ticks in quick succession.
+    pub fn retrying(&self) -> bool {
+        self.still_patient() && self.audio.state() == AudioState::Failed(AudioError::AlreadyRunning)
+    }
+
+    /// Uses this configuration from now on, and remembers it.
+    pub fn set_config(&mut self, config: Config) {
+        let other_microphone = config.input != self.config.input;
+        self.config = config;
+        if other_microphone {
+            self.start_audio();
+        } else {
+            self.apply_settings();
         }
         self.report();
     }
 
-    pub fn handle(&mut self, request: Request) {
-        match request {
-            Request::SetConfig(config) => {
-                let other_microphone = config.input != self.config.input;
-                self.config = *config;
-                self.answered += 1;
-                if other_microphone {
-                    self.start_audio();
-                } else {
-                    self.apply_settings();
-                }
-            }
-            Request::SetBypass(bypass) => {
-                self.bypass = bypass;
-                self.audio.set_bypass(bypass);
-            }
-            Request::Watch(watch) => {
-                if watch && !self.watched {
-                    // A measurement that runs meanwhile has kept reading
-                    // the microphone and must not lose a piece of it.
-                    let measuring = self.wizard.is_some();
-                    self.forget_what_piled_up(!measuring);
-                    self.analyzer = Analyzer::new(SAMPLE_RATE as f32);
-                }
-                self.watched = watch;
-            }
-            Request::RestartAudio => self.start_audio(),
-            Request::ListInputs => {
-                // If they cannot be listed, the status already says what is
-                // wrong, and the window keeps the list it has.
-                if let Some(inputs) = self.audio.inputs() {
-                    self.events.push_back(Event::Inputs(inputs));
-                }
-            }
-            Request::StartCalibration => {
-                if !self.watched {
-                    self.forget_what_piled_up(true);
-                }
-                let mut wizard = Wizard::new(SAMPLE_RATE as f32);
-                wizard.start();
-                self.wizard = Some(wizard);
-            }
-            Request::EndCalibration => self.wizard = None,
+    /// Passes the microphone on untouched, or processes it again.
+    pub fn set_bypass(&mut self, bypass: bool) {
+        self.bypass = bypass;
+        self.audio.set_bypass(bypass);
+        self.report();
+    }
+
+    /// Starts or stops reporting what the displays show.
+    pub fn watch(&mut self, watch: bool) {
+        if watch && !self.watched {
+            // A measurement that runs meanwhile has kept reading
+            // the microphone and must not lose a piece of it.
+            let measuring = self.wizard.is_some();
+            self.forget_what_piled_up(!measuring);
+            self.analyzer = Analyzer::new(SAMPLE_RATE as f32);
         }
+        self.watched = watch;
+    }
+
+    /// Opens the microphone again.
+    pub fn restart_audio(&mut self) {
+        self.start_audio();
+        self.report();
+    }
+
+    /// The microphones that can be used, if they can be listed right now.
+    /// If not, the status already says what is wrong.
+    pub fn inputs(&self) -> Option<Vec<InputDevice>> {
+        self.audio.inputs()
+    }
+
+    /// Records the room and then the voice, and works out the calibration.
+    pub fn start_calibration(&mut self) {
+        if !self.watched {
+            self.forget_what_piled_up(true);
+        }
+        let mut wizard = Wizard::new(SAMPLE_RATE as f32);
+        wizard.start();
+        self.wizard = Some(wizard);
+        // Also if the one before stood exactly where this one starts:
+        // whoever started it is told that it runs.
+        self.reported_calibration = None;
+        self.report();
+    }
+
+    /// Drops the calibration, running or finished.
+    pub fn end_calibration(&mut self) {
+        self.wizard = None;
         self.report();
     }
 
@@ -136,7 +221,9 @@ impl<A: Audio> Core<A> {
     /// the rate of the displays while watched; once a second is enough
     /// otherwise.
     pub fn tick(&mut self, now: f64) {
+        self.now = now;
         self.audio.poll();
+        self.try_again_after_a_predecessor();
         // First, so that whoever listens learns that audio has stopped
         // before it gets displays without audio.
         self.report();
@@ -147,7 +234,7 @@ impl<A: Audio> Core<A> {
             self.audio.read_output(&mut self.scratch);
             self.analyzer.push(&self.scratch);
             let bands = self.analyzer.bands().map(Box::new);
-            self.events.push_back(Event::Live(Live { meters, bands }));
+            self.reports.push_back(Report::Live(Live { meters, bands }));
         }
         if self.watched || self.wizard.is_some() {
             self.scratch.clear();
@@ -167,8 +254,8 @@ impl<A: Audio> Core<A> {
     }
 
     /// The next report, oldest first.
-    pub fn next_event(&mut self) -> Option<Event> {
-        self.events.pop_front()
+    pub fn next_report(&mut self) -> Option<Report> {
+        self.reports.pop_front()
     }
 
     /// Writes the configuration to disk if it has changed, or if the last
@@ -184,7 +271,7 @@ impl<A: Audio> Core<A> {
             // Every failure is reported, also one like the last: whoever
             // put the message away has to learn that it still holds.
             if notice.is_some() || self.notice.is_some() {
-                self.events.push_back(Event::Notice(notice.clone()));
+                self.reports.push_back(Report::Notice(notice.clone()));
             }
             self.notice = notice;
         }
@@ -195,11 +282,37 @@ impl<A: Audio> Core<A> {
         self.audio.start(self.config.input.as_deref(), &settings);
         self.audio.set_bypass(self.bypass);
         self.applied = settings;
+        // Patience starts over with every opening that was asked for.
+        self.patient_until = None;
+        self.tried_at = self.now;
         // A measurement must not mix what two streams delivered.
         if let Some(wizard) = &mut self.wizard
             && matches!(wizard.phase(), Phase::Silence | Phase::Speech)
         {
             wizard.start();
+        }
+    }
+
+    /// Whether another instance in the way would still be taken for a
+    /// predecessor on its way out.
+    fn still_patient(&self) -> bool {
+        self.patient && self.patient_until.is_none_or(|until| self.now < until)
+    }
+
+    /// Opens the microphone once more if the last try found a predecessor
+    /// in the way and the time for that is not over.
+    fn try_again_after_a_predecessor(&mut self) {
+        if !self.patient || self.audio.state() != AudioState::Failed(AudioError::AlreadyRunning) {
+            return;
+        }
+        let until = *self
+            .patient_until
+            .get_or_insert(self.now + PREDECESSOR_PATIENCE_S);
+        if self.now < until && self.now - self.tried_at >= PREDECESSOR_RETRY_S {
+            let settings = self.applied;
+            self.audio.start(self.config.input.as_deref(), &settings);
+            self.audio.set_bypass(self.bypass);
+            self.tried_at = self.now;
         }
     }
 
@@ -226,12 +339,9 @@ impl<A: Audio> Core<A> {
 
     /// Reports what has changed since the last report.
     fn report(&mut self) {
-        let status = Status {
-            audio: self.audio.state(),
-            bypass: self.bypass,
-        };
+        let status = self.status();
         if self.reported_status.as_ref() != Some(&status) {
-            self.events.push_back(Event::Status(status.clone()));
+            self.reports.push_back(Report::Status(status.clone()));
             self.reported_status = Some(status);
         }
 
@@ -241,8 +351,8 @@ impl<A: Audio> Core<A> {
             .map(|wizard| (wizard.phase().clone(), wizard.progress()));
         if calibration != self.reported_calibration {
             if let Some((phase, progress)) = calibration.clone() {
-                self.events
-                    .push_back(Event::Calibration { phase, progress });
+                self.reports
+                    .push_back(Report::Calibration { phase, progress });
             }
             self.reported_calibration = calibration;
         }
@@ -267,6 +377,9 @@ mod tests {
     use crate::config::Fault;
     use crate::proto::AudioState;
 
+    /// What the tests below call a report.
+    use Report as Event;
+
     const FS: f32 = SAMPLE_RATE as f32;
 
     fn core(config: Config, path: Option<PathBuf>) -> (Core<Scripted>, Scripted) {
@@ -275,7 +388,7 @@ mod tests {
     }
 
     fn events(core: &mut Core<Scripted>) -> Vec<Event> {
-        std::iter::from_fn(|| core.next_event()).collect()
+        std::iter::from_fn(|| core.next_report()).collect()
     }
 
     fn tone(hz: f32, amplitude: f32, len: usize) -> Vec<f32> {
@@ -338,27 +451,20 @@ mod tests {
     }
 
     #[test]
-    fn a_window_that_arrives_learns_what_is_in_force() {
+    fn what_is_in_force_can_be_asked_for_and_is_reported_when_it_changes() {
         let mut config = Config::default();
         config.macros.warmth = 0.4;
         let (mut core, _audio) = core(config.clone(), None);
-        core.handle(Request::SetBypass(true));
-        events(&mut core);
-
-        core.attach();
-        assert_eq!(
-            events(&mut core),
-            [
-                Event::Config {
-                    config: Box::new(config),
-                    answered: 0
-                },
-                Event::Status(Status {
-                    audio: AudioState::Running,
-                    bypass: true
-                }),
-            ]
-        );
+        core.set_bypass(true);
+        let status = Status {
+            audio: AudioState::Running,
+            bypass: true,
+        };
+        assert_eq!(events(&mut core), [Event::Status(status.clone())]);
+        assert_eq!(*core.config(), config);
+        assert_eq!(core.status(), status);
+        assert_eq!(core.notice(), None);
+        assert!(!core.unsaved() && !core.measuring() && !core.retrying());
         // Nothing is repeated while nothing changes.
         core.tick(1.0);
         assert_eq!(events(&mut core), []);
@@ -369,15 +475,15 @@ mod tests {
         let (mut core, audio) = core(Config::default(), None);
         let mut config = Config::default();
         config.macros.density = 0.9;
-        core.handle(Request::SetConfig(Box::new(config.clone())));
+        core.set_config(config.clone());
         assert_eq!(audio.script().settings, config.effective_settings());
         assert_eq!(audio.script().settings_changes, 1);
 
         // The same again, and a change that leaves the parameters alone
         // (the expert parameters are not in charge), cost nothing.
-        core.handle(Request::SetConfig(Box::new(config.clone())));
+        core.set_config(config.clone());
         config.settings.compressor.ratio = 9.0;
-        core.handle(Request::SetConfig(Box::new(config.clone())));
+        core.set_config(config.clone());
         assert_eq!(audio.script().settings_changes, 1);
         assert_eq!(audio.script().starts.len(), 1);
         assert_eq!(*core.config(), config);
@@ -386,7 +492,7 @@ mod tests {
     #[test]
     fn another_microphone_opens_the_audio_side_again() {
         let (mut core, audio) = core(Config::default(), None);
-        core.handle(Request::SetBypass(true));
+        core.set_bypass(true);
         audio.script().bypass = false;
 
         let mut config = Config {
@@ -394,7 +500,7 @@ mod tests {
             ..Config::default()
         };
         config.macros.density = 0.2;
-        core.handle(Request::SetConfig(Box::new(config.clone())));
+        core.set_config(config.clone());
         let script = audio.script();
         assert_eq!(script.starts, [None, Some("usb-mic".to_owned())]);
         // The new stream starts with the new parameters, and still passes
@@ -407,7 +513,7 @@ mod tests {
     #[test]
     fn a_failure_is_reported_once_and_the_microphone_can_be_opened_again() {
         let (mut core, audio) = core(Config::default(), None);
-        core.attach();
+        core.tick(0.0);
         events(&mut core);
 
         audio.script().state = AudioState::Failed(gone());
@@ -423,7 +529,7 @@ mod tests {
         assert_eq!(events(&mut core), []);
 
         audio.script().state = AudioState::Running;
-        core.handle(Request::RestartAudio);
+        core.restart_audio();
         assert_eq!(audio.script().starts.len(), 2);
         assert_eq!(
             events(&mut core),
@@ -436,21 +542,16 @@ mod tests {
 
     #[test]
     fn the_microphones_are_listed_on_request() {
-        let (mut core, audio) = core(Config::default(), None);
-        core.attach();
-        events(&mut core);
+        let (core, audio) = core(Config::default(), None);
         let devices = vec![InputDevice {
             id: "usb-mic".into(),
             name: "USB microphone".into(),
         }];
         audio.script().inputs = Some(devices.clone());
-        core.handle(Request::ListInputs);
-        assert_eq!(events(&mut core), [Event::Inputs(devices)]);
-
-        // If they cannot be listed, nothing is said: the list stays.
+        assert_eq!(core.inputs(), Some(devices));
+        // If they cannot be listed, there is no list.
         audio.script().inputs = None;
-        core.handle(Request::ListInputs);
-        assert_eq!(events(&mut core), []);
+        assert_eq!(core.inputs(), None);
     }
 
     #[test]
@@ -474,7 +575,7 @@ mod tests {
             ..speaking()
         });
         audio.script().output = tone(5_000.0, 0.9, 8_192);
-        core.handle(Request::Watch(true));
+        core.watch(true);
         events(&mut core);
 
         // ... is not shown: with nothing new, the displays get nothing.
@@ -515,7 +616,7 @@ mod tests {
             })]
         );
 
-        core.handle(Request::Watch(false));
+        core.watch(false);
         let readings = audio.script().signal_readings;
         core.tick(0.1);
         assert_eq!(events(&mut core), []);
@@ -525,7 +626,7 @@ mod tests {
     #[test]
     fn calibration_measures_what_the_microphone_delivers() {
         let (mut core, audio) = core(Config::default(), None);
-        core.handle(Request::Watch(true));
+        core.watch(true);
         events(&mut core);
         let silence = noise(0.001, 3 * 48_000);
         let speech = tone(220.0, 0.05, 8 * 48_000);
@@ -534,7 +635,7 @@ mod tests {
         // Sound from before the start does not count.
         audio.script().input = tone(220.0, 0.9, 48_000);
         core.tick(0.0);
-        core.handle(Request::StartCalibration);
+        core.start_calibration();
         let mut seen = Vec::new();
         let mut now = 0.0;
         for block in silence.chunks(1_600).chain(speech.chunks(1_600)) {
@@ -567,8 +668,8 @@ mod tests {
                 .iter()
                 .any(|event| matches!(event, Event::Calibration { .. }))
         );
-        core.handle(Request::EndCalibration);
-        core.handle(Request::StartCalibration);
+        core.end_calibration();
+        core.start_calibration();
         assert!(events(&mut core).contains(&Event::Calibration {
             phase: Phase::Silence,
             progress: 0.0
@@ -579,11 +680,12 @@ mod tests {
     fn changes_are_written_after_a_moment_and_at_the_end() {
         let path = temporary_file("saved.toml");
         let (mut core, _audio) = core(Config::default(), Some(path.clone()));
-        core.attach();
+        core.tick(0.0);
         events(&mut core);
         let mut config = Config::default();
         config.macros.presence = 0.5;
-        core.handle(Request::SetConfig(Box::new(config.clone())));
+        core.set_config(config.clone());
+        assert!(core.unsaved());
 
         core.tick(10.0);
         core.tick(10.0 + SAVE_DELAY_S - 0.01);
@@ -595,7 +697,7 @@ mod tests {
 
         // A change that is still waiting when the service ends is kept.
         config.macros.presence = -0.5;
-        core.handle(Request::SetConfig(Box::new(config.clone())));
+        core.set_config(config.clone());
         core.tick(20.0);
         drop(core);
         assert_eq!(Config::load(&path).unwrap(), config);
@@ -613,7 +715,7 @@ mod tests {
         let mut config = Config::default();
         for (step, warmth) in [0.1, 0.2].into_iter().enumerate() {
             config.macros.warmth = warmth;
-            core.handle(Request::SetConfig(Box::new(config.clone())));
+            core.set_config(config.clone());
             core.tick(step as f64 * 10.0);
             core.tick(step as f64 * 10.0 + SAVE_DELAY_S);
         }
@@ -634,9 +736,8 @@ mod tests {
         assert!(matches!(reason.fault, Fault::System(_)), "{reason:?}");
         assert_eq!(reason, again);
 
-        // A window that arrives later is told as well.
-        core.attach();
-        assert!(events(&mut core).contains(&Event::Notice(Some(Notice::NotSaved(reason.clone())))));
+        // Whoever arrives later can ask.
+        assert_eq!(core.notice(), Some(&Notice::NotSaved(reason.clone())));
         drop(core);
         std::fs::remove_file(&blocker).unwrap();
     }
@@ -647,7 +748,7 @@ mod tests {
         let (mut core, _audio) = core(Config::default(), Some(path.clone()));
         let mut config = Config::default();
         config.macros.air = 0.9;
-        core.handle(Request::SetConfig(Box::new(config.clone())));
+        core.set_config(config.clone());
         // In the way at first: a file where the directory belongs.
         std::fs::write(&directory, "").unwrap();
         core.tick(0.0);
@@ -671,12 +772,12 @@ mod tests {
     #[test]
     fn a_measurement_survives_a_pause_of_the_displays_in_one_piece() {
         let (mut core, audio) = core(Config::default(), None);
-        core.handle(Request::Watch(true));
-        core.handle(Request::StartCalibration);
+        core.watch(true);
+        core.start_calibration();
         // On display before the pause: a high tone.
         audio.script().output = tone(5_000.0, 0.9, 8_192);
         core.tick(0.0);
-        core.handle(Request::Watch(false));
+        core.watch(false);
         let silence = noise(0.001, 3 * 48_000);
         let speech = tone(220.0, 0.05, 8 * 48_000);
         let expected = calibration::analyze(FS, &silence, &speech).unwrap();
@@ -687,7 +788,7 @@ mod tests {
         core.tick(1.0);
         // What arrives before the displays come back belongs to it too.
         audio.script().input = rest[..20_000].to_vec();
-        core.handle(Request::Watch(true));
+        core.watch(true);
         audio.script().input.extend_from_slice(&rest[20_000..]);
         audio.script().output = tone(1_000.0, 0.5, 1_024);
         events(&mut core);
@@ -717,16 +818,16 @@ mod tests {
     #[test]
     fn a_measurement_starts_over_with_another_microphone() {
         let (mut core, audio) = core(Config::default(), None);
-        core.handle(Request::Watch(true));
-        core.handle(Request::StartCalibration);
+        core.watch(true);
+        core.start_calibration();
         audio.script().input = tone(220.0, 0.5, 2 * 48_000);
         core.tick(0.0);
         events(&mut core);
 
-        core.handle(Request::SetConfig(Box::new(Config {
+        core.set_config(Config {
             input: Some("usb-mic".into()),
             ..Config::default()
-        })));
+        });
         assert_eq!(
             events(&mut core),
             [Event::Calibration {
@@ -739,7 +840,7 @@ mod tests {
     #[test]
     fn a_stream_that_ends_is_reported_before_the_displays() {
         let (mut core, audio) = core(Config::default(), None);
-        core.handle(Request::Watch(true));
+        core.watch(true);
         events(&mut core);
         audio.script().state = AudioState::Failed(gone());
         core.tick(1.0);
@@ -751,7 +852,7 @@ mod tests {
         let (mut core, audio) = core(Config::default(), None);
         // Piled up while nobody was reading.
         audio.script().input = tone(220.0, 0.9, 48_000);
-        core.handle(Request::StartCalibration);
+        core.start_calibration();
         assert!(audio.script().input.is_empty());
         events(&mut core);
         core.tick(0.0);
@@ -769,5 +870,102 @@ mod tests {
             ),
             "{reported:?}"
         );
+    }
+
+    #[test]
+    fn a_calibration_that_starts_where_the_last_one_stood_is_reported_too() {
+        let (mut core, _audio) = core(Config::default(), None);
+        core.start_calibration();
+        assert!(core.measuring());
+        events(&mut core);
+        core.start_calibration();
+        assert_eq!(
+            events(&mut core),
+            [Event::Calibration {
+                phase: Phase::Silence,
+                progress: 0.0
+            }]
+        );
+        core.end_calibration();
+        assert!(!core.measuring());
+        assert_eq!(events(&mut core), []);
+    }
+
+    /// The one instance that may run takes another one in the way of the
+    /// virtual microphone for its predecessor, which the sound system
+    /// forgets within moments.
+    #[test]
+    fn a_predecessor_in_the_way_is_waited_for_before_it_counts_as_a_failure() {
+        let another = AudioState::Failed(AudioError::AlreadyRunning);
+        let failed = |bypass| Status {
+            audio: another.clone(),
+            bypass,
+        };
+        let connecting = Status {
+            audio: AudioState::Connecting,
+            bypass: false,
+        };
+        assert_ne!(connecting, failed(false));
+
+        // Without a predecessor to expect, it is what it looks like.
+        let audio = Scripted::new(another.clone());
+        let mut core = Core::new(audio.clone(), Config::default(), None);
+        assert_eq!(core.status(), failed(false));
+        assert!(!core.retrying());
+        core.tick(0.0);
+        core.tick(1.0);
+        assert_eq!(audio.script().starts.len(), 1);
+        assert_eq!(events(&mut core), []);
+
+        // With one, the microphone is tried again and again, and the
+        // status says that it is on its way.
+        let audio = Scripted::new(another.clone());
+        let core = Core::new(audio.clone(), Config::default(), None);
+        let mut core = core.expecting_a_predecessor();
+        assert_eq!(core.status(), connecting);
+        assert!(core.retrying());
+        core.tick(10.0);
+        assert_eq!(audio.script().starts.len(), 2);
+        // Not at every tick ...
+        core.tick(10.05);
+        assert_eq!(audio.script().starts.len(), 2);
+        core.tick(10.2);
+        assert_eq!(audio.script().starts.len(), 3);
+        assert_eq!(events(&mut core), []);
+
+        // ... and when the predecessor has gone, it is as if it had
+        // never been there.
+        audio.script().state = AudioState::Running;
+        core.tick(10.4);
+        assert!(!core.retrying());
+        let running = Status {
+            audio: AudioState::Running,
+            bypass: false,
+        };
+        assert_eq!(events(&mut core), [Event::Status(running)]);
+        assert_eq!(audio.script().starts.len(), 3);
+
+        // One that stays is another instance after all, and reported.
+        let audio = Scripted::new(another.clone());
+        let core = Core::new(audio.clone(), Config::default(), None);
+        let mut core = core.expecting_a_predecessor();
+        core.set_bypass(true);
+        events(&mut core);
+        core.tick(0.0);
+        core.tick(PREDECESSOR_PATIENCE_S - 0.1);
+        assert_eq!(events(&mut core), []);
+        let tries = audio.script().starts.len();
+        core.tick(PREDECESSOR_PATIENCE_S);
+        assert_eq!(events(&mut core), [Event::Status(failed(true))]);
+        assert!(!core.retrying());
+        core.tick(PREDECESSOR_PATIENCE_S + 1.0);
+        assert_eq!(audio.script().starts.len(), tries);
+        // Every try passed the original on, as was asked.
+        assert!(audio.script().bypass);
+
+        // Asking for the microphone again starts the patience over.
+        core.restart_audio();
+        assert_eq!(core.status().audio, AudioState::Connecting);
+        assert!(core.retrying());
     }
 }

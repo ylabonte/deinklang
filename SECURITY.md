@@ -29,7 +29,23 @@ Deinklang sits between a microphone and the programs that record from it, and
 on Windows part of it runs inside the audio engine. So these matter most:
 
 * the places where Deinklang takes something from other programs on the
-  machine. On Windows that is the shared memory block between the effect and
+  machine. On Linux that is the socket of the service,
+  `$XDG_RUNTIME_DIR/deinklang/service.sock`, which is for the programs of
+  the same user and nobody else: the directory and the socket admit only
+  that user, the runtime directory above them has to be that user's
+  alone, and each end of a connection checks that the other is a process
+  of the same user. Through it a program can do what the window can:
+  change the settings, switch the processing off, choose the microphone,
+  read the levels and the spectrum display, and end the service. It gets
+  no audio. Nothing that arrives is trusted: a line that is too long or
+  is not the protocol ends that connection and no other, numbers are
+  brought within their limits before they reach the chain, and a client
+  that does not read is let go of, not waited for. What counts is
+  getting more out of it than that: reaching it as another user, crashing
+  or stalling the service or the sound, settings beyond their limits, a
+  file written somewhere else than the configuration file, or audio.
+  Keeping others out of it does not count, see below. On
+  Windows it is the shared memory block between the effect and
   the tools: every user logged on to the machine can write it and so change
   the settings, by design, and nothing read from it is trusted. What counts
   is getting more out of it than that: crashing or taking over the audio
@@ -48,6 +64,13 @@ on Windows part of it runs inside the audio engine. So these matter most:
 
 Not a vulnerability in Deinklang: that the programs of a user can record the
 processed voice from Deinklang's microphone, which is what it is for; that
+they can change the settings of that user's service and end it; that they
+can keep that user's windows and `deinklang quit` out of the service by
+holding every connection it takes (sixteen clients, and eight more that
+have not said hello yet), while the service and the sound go on, whoever
+is kept out is told that it takes no more connections, and a signal
+still ends it: the programs of one user are not protected from each
+other, and that is not a boundary Deinklang defends; that
 every user logged on to a Windows machine can change the effect's settings;
 that installing the Windows effect needs administrator rights; that Windows
 may refuse to load it because it is not signed; and that `install

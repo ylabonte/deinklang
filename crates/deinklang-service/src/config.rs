@@ -43,7 +43,16 @@ pub enum Fault {
     /// The number under this key is infinite, not a number, or too large
     /// for the precision the chain works with.
     UnusableNumber(String),
+    /// The text under this key is longer than anything it could name.
+    TooLong(String),
+    /// The text under this key holds a control character, which no name
+    /// has and which the audio system cannot be handed.
+    ControlCharacter(String),
 }
+
+/// The longest identifier of a microphone that is taken, in bytes. The
+/// ones the audio system hands out are a tenth of that.
+pub const MAX_INPUT: usize = 1024;
 
 /// A configuration that could not be read or written.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -79,14 +88,30 @@ impl Config {
 
     /// Reads a configuration from its text form.
     pub fn parse(text: &str) -> Result<Self, Fault> {
-        let config = toml::from_str(text).map_err(|e| Fault::Toml(e.to_string()))?;
+        let config: Self = toml::from_str(text).map_err(not_toml)?;
         // TOML can spell "infinite" and "not a number", and the chain would
-        // carry such a parameter straight into the signal.
-        let table: toml::Table = toml::from_str(text).map_err(|e| Fault::Toml(e.to_string()))?;
+        // carry such a parameter straight into the signal. Looked for in
+        // the text, so that it is also found under a key the program does
+        // not know.
+        let table: toml::Table = toml::from_str(text).map_err(not_toml)?;
         match unusable_number(&toml::Value::Table(table), "") {
             Some(key) => Err(Fault::UnusableNumber(key)),
-            None => Ok(config),
+            None => config.check().map(|()| config),
         }
+    }
+
+    /// Whether this configuration can be used: the one rule for whatever
+    /// way it came in, as a file or from another program. Nothing is
+    /// altered and no range is asked for: a number only has to be one
+    /// (the chain brings what it is given into its limits itself, see
+    /// [`Self::effective_settings`]), and the microphone's identifier has
+    /// to be something that could name a microphone.
+    pub fn check(&self) -> Result<(), Fault> {
+        let value = toml::Value::try_from(self).map_err(not_toml)?;
+        if let Some(key) = unusable_number(&value, "") {
+            return Err(Fault::UnusableNumber(key));
+        }
+        self.input.as_deref().map_or(Ok(()), usable_input)
     }
 
     pub fn save(&self, path: &Path) -> Result<(), Error> {
@@ -111,13 +136,39 @@ impl Config {
         settings
     }
 
-    /// The parameters the chain should run with right now.
+    /// The parameters the chain should run with right now: what the view
+    /// in charge says, with every number inside the limits the chain can
+    /// work with. What is stored stays as it was written; only what
+    /// reaches the chain, and what is shown of it, is brought back.
     pub fn effective_settings(&self) -> Settings {
-        if self.expert {
+        let settings = if self.expert {
             self.settings
         } else {
             self.simple_settings()
-        }
+        };
+        settings.within_limits()
+    }
+
+    /// This configuration with what was changed between `before` and
+    /// `after` changed in it the same way, and everything else as it is.
+    ///
+    /// For a window that could not hand over what was set in it, and
+    /// finds a service that has a configuration of its own: what the
+    /// user set is kept, and nothing else of what the window shows is
+    /// passed off as the user's wish. What was changed is found by
+    /// comparing the two as they are stored, key by key, so that a key
+    /// added to the configuration later needs no line here.
+    #[must_use]
+    pub fn with_changes(&self, before: &Self, after: &Self) -> Self {
+        let stored = |config: &Self| toml::Value::try_from(config).ok();
+        let changed = || {
+            let mut ours = stored(self)?;
+            carry(&mut ours, &stored(before)?, &stored(after)?);
+            ours.try_into().ok()
+        };
+        // Nothing here cannot be stored. If it could not, the side to
+        // err on would be to leave this configuration as it is.
+        changed().unwrap_or_else(|| self.clone())
     }
 
     /// Switches one stage of the chain on or off in the current view.
@@ -164,6 +215,46 @@ impl Config {
         self.settings.input_gain_db = derived.input_gain_db;
         self.settings.gate.threshold_db = derived.gate.threshold_db;
     }
+}
+
+/// Whether `input` could be the identifier of a microphone.
+pub fn usable_input(input: &str) -> Result<(), Fault> {
+    if input.len() > MAX_INPUT {
+        Err(Fault::TooLong("input".into()))
+    } else if input.chars().any(char::is_control) {
+        Err(Fault::ControlCharacter("input".into()))
+    } else {
+        Ok(())
+    }
+}
+
+/// Makes of `target` what the change from `before` to `after` makes of
+/// `before`, key by key: what is the same in both is left as `target`
+/// has it.
+fn carry(target: &mut toml::Value, before: &toml::Value, after: &toml::Value) {
+    use toml::Value::Table;
+    let (Table(target), Table(before), Table(after)) = (&mut *target, before, after) else {
+        // A value, or a list, which is one as a whole.
+        *target = after.clone();
+        return;
+    };
+    for (key, new) in after {
+        match (target.get_mut(key), before.get(key)) {
+            (_, Some(old)) if old == new => {}
+            (Some(target), Some(old)) => carry(target, old, new),
+            _ => drop(target.insert(key.clone(), new.clone())),
+        }
+    }
+    // What was set and is not any more: a microphone that was given back
+    // to the system's choice is stored as no key at all.
+    for key in before.keys().filter(|key| !after.contains_key(*key)) {
+        target.remove(key);
+    }
+}
+
+/// What the TOML side said about a text or a value that it would not take.
+fn not_toml(said: impl std::fmt::Display) -> Fault {
+    Fault::Toml(said.to_string())
 }
 
 /// The key of the first number in `value` that is infinite, not a number,
@@ -231,6 +322,114 @@ mod tests {
         let config = Config::parse("[settings]\ninput_gain_db = 6").unwrap();
         assert_eq!(config.settings.input_gain_db, 6.0);
         assert_eq!(Config::parse("").unwrap(), Config::default());
+    }
+
+    #[test]
+    fn a_microphone_no_system_could_name_is_refused() {
+        let named = |input: &str| Config {
+            input: Some(input.to_owned()),
+            ..Config::default()
+        };
+        assert_eq!(named(&"x".repeat(MAX_INPUT)).check(), Ok(()));
+        assert_eq!(
+            named(&"x".repeat(MAX_INPUT + 1)).check(),
+            Err(Fault::TooLong("input".into()))
+        );
+        // The audio system takes its texts with a zero at the end: one in
+        // the middle has brought its thread down.
+        for odd in ["usb\0mic", "usb\nmic", "\u{7f}"] {
+            let fault = named(odd).check().unwrap_err();
+            assert_eq!(fault, Fault::ControlCharacter("input".into()), "{odd:?}");
+        }
+        assert_eq!(
+            named("alsa_input.usb-Füße_2i2.analog-stereo").check(),
+            Ok(())
+        );
+        assert_eq!(Config::default().check(), Ok(()));
+
+        // The file goes by the same rule.
+        let fault = Config::parse("input = \"a\\u0000b\"").unwrap_err();
+        assert_eq!(fault, Fault::ControlCharacter("input".into()));
+        let text = format!("input = \"{}\"", "x".repeat(MAX_INPUT + 1));
+        assert_eq!(
+            Config::parse(&text).unwrap_err(),
+            Fault::TooLong("input".into())
+        );
+    }
+
+    #[test]
+    fn a_number_that_is_none_is_refused_wherever_the_configuration_comes_from() {
+        let mut config = Config::default();
+        config.settings.gate.threshold_db = f32::NAN;
+        assert_eq!(
+            config.check(),
+            Err(Fault::UnusableNumber("settings.gate.threshold_db".into()))
+        );
+        let mut config = Config::default();
+        config.macros.warmth = f32::INFINITY;
+        assert_eq!(
+            config.check(),
+            Err(Fault::UnusableNumber("macros.warmth".into()))
+        );
+    }
+
+    #[test]
+    fn numbers_beyond_what_the_chain_can_work_with_are_kept_and_not_passed_on() {
+        // Finite, and far outside anything a control offers.
+        let text = "expert = true\n[settings]\noutput_gain_db = 10000.0\n";
+        let config = Config::parse(text).unwrap();
+        // What was written stays as it was written ...
+        assert_eq!(config.settings.output_gain_db, 10_000.0);
+        // ... and the chain gets the nearest it can work with.
+        assert_eq!(config.effective_settings().output_gain_db, 40.0);
+        // In the simple view too, where the controls are what is stored.
+        let config = Config::parse("[macros]\nwarmth = 1e30\n").unwrap();
+        let settings = config.effective_settings();
+        assert_eq!(settings, settings.within_limits());
+    }
+
+    #[test]
+    fn what_was_changed_in_one_configuration_is_carried_over_to_another() {
+        // What a window showed when it last agreed with its service.
+        let mut before = Config::default();
+        before.macros.warmth = 0.2;
+        before.input = Some("usb".into());
+        before.settings.compressor.ratio = 3.0;
+        // What its user has made of it since.
+        let mut after = before.clone();
+        after.macros.warmth = 0.8;
+        after.language = Preference::De;
+        // What a service has that the window finds then.
+        let mut theirs = Config::default();
+        theirs.macros.warmth = 0.5;
+        theirs.macros.air = 0.9;
+        theirs.settings.compressor.ratio = 6.0;
+        theirs.expert = true;
+
+        // What the user set is set; everything else is the service's.
+        let mut wanted = theirs.clone();
+        wanted.macros.warmth = 0.8;
+        wanted.language = after.language;
+        assert_eq!(theirs.with_changes(&before, &after), wanted);
+        // Nothing changed, nothing carried over.
+        assert_eq!(theirs.with_changes(&before, &before), theirs);
+        assert_eq!(theirs.with_changes(&after, &after), theirs);
+
+        // A microphone that was chosen, and one that was given back to
+        // the system's choice.
+        let mut chosen = before.clone();
+        chosen.input = Some("headset".into());
+        let carried = theirs.with_changes(&before, &chosen);
+        assert_eq!(carried.input.as_deref(), Some("headset"));
+        chosen.input = None;
+        theirs.input = Some("built-in".into());
+        assert_eq!(theirs.with_changes(&before, &chosen).input, None);
+        // One that was chosen where there was none before.
+        let carried = Config::default().with_changes(&chosen, &before);
+        assert_eq!(carried.input.as_deref(), Some("usb"));
+        // What the other side has set there meanwhile gives way too.
+        let carried = theirs.with_changes(&chosen, &before);
+        assert_eq!(carried.input.as_deref(), Some("usb"));
     }
 
     #[test]
