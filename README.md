@@ -703,9 +703,9 @@ nobody reads the error output, the graphics adapter, the icon, how a path
 is written. Hardly anything of it is to be done anywhere but on Windows.
 The icon is drawn by the program itself (`icon.rs`), in the window as in
 the file Windows needs, `crates/deinklang/assets/deinklang.ico`, which a
-test holds against the drawing. That test leaves the file as it should be in `target/icon`, with a
-picture of every size: after a change to the drawing, look at them and copy
-the file from there.
+test holds against the drawing. That test leaves the file as it should be
+in `target/icon`, with a picture of every size: after a change to the
+drawing, look at them and copy the file from there.
 
 What is specific to a system about sound is in
 `crates/deinklang-engine/src/backend`. A platform has to deliver the
