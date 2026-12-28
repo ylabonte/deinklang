@@ -1,0 +1,302 @@
+# A first trial on a real PC
+
+Deinklang on Windows has run in a virtual machine only. This sheet is for
+the first trial with real hardware. It is to answer two questions:
+
+1. Does Windows load the effect on your microphone?
+2. Do your voice chat and your games get the processed voice?
+
+"No" is as useful an answer as "yes". There is no window yet: everything
+here is typed into a terminal. Half an hour is enough. **Not during a call,
+a recording or a game**: setting up and removing interrupt all sound.
+
+## 1. Look up first
+
+* **The version of Windows.** Press Windows+R, type `winver`, and note the
+  version and the OS build ("26H2", "26300.1234"). Only 64-bit Intel or AMD
+  is supported.
+* **Smart App Control.** Windows Security > App & browser control > Smart
+  App Control. If it is on, it blocks this package, which is not signed;
+  there is no exception for a single program. Then decide whether the trial
+  is worth switching it off for. It protects the whole PC, and not every
+  state of Windows 11 lets you switch it on again without setting Windows
+  up anew. Read what Windows says when you go to switch it off, and stop
+  there if it says that there is no way back. Installing the updates of
+  Windows first may change that.
+* **Access to the microphone.** Settings > Privacy & security > Microphone:
+  "Let desktop apps access your microphone" has to be on.
+* **The microphone's format.** Settings > System > Sound > your microphone >
+  Format: note the number of channels and the rate. Only the first channel
+  is processed and goes to all channels, so on an interface with several
+  inputs the microphone has to be plugged into the first.
+
+## 2. Get the package ready
+
+The package is the artifact `deinklang-windows` of a run of the workflow
+"CI" on GitHub (it needs a login there and is deleted after 30 days). Take
+it from a [run on `main`](https://github.com/ylabonte/deinklang/actions/workflows/ci.yml?query=branch%3Amain+event%3Apush)
+(the event has to be "push", not a pull request) in which the job "Windows
+package on Windows" is green: there this very library was loaded and tested
+on a Windows server.
+
+1. Windows marks what comes from the internet. Right-click the zip file >
+   Properties > Unblock, if that is offered.
+2. Extract the whole zip file into a folder. The two program files have to
+   stay next to each other; starting the setup from inside the zip file
+   does not work.
+3. Right-click into the folder > Open in Terminal. Every command below is
+   typed there.
+
+| File | What it is |
+| --- | --- |
+| `deinklang-apo-setup.exe` | The setup, a program for the terminal |
+| `deinklang_apo.dll` | The effect, which the setup installs |
+| `windows-trial.txt` | This sheet; its last line names the source |
+| `LICENSE.txt` | The licence of Deinklang |
+| `third-party-licences.txt` | Those of what is built into it |
+| `rust-library-licences.html` | Those of Rust's standard library |
+
+## 3. See what is there
+
+```
+.\deinklang-apo-setup list
+.\deinklang-apo-setup status
+```
+
+Neither changes anything. `list` numbers the microphones and shows whether
+each is active and which effects its driver has registered:
+
+```text
+1. Microphone (Scarlett 2i2 USB) (active)
+   {6b4e9d1c-0001-4a5b-8c7d-112233445566}
+   no effects (the driver registers none: no FxProperties key)
+```
+
+`status` should begin with `Not installed (there is no backup).` Look at the
+line `DisableProtectedAudioDG` as well. If it says `1`, another program has
+set the switch of section 5 already.
+
+Keep the text of both; you need it for comparison at the end.
+
+## 4. Install
+
+Close voice chats, games, browsers and recorders. The self-test cannot tell
+kinds of stream apart while another program uses the microphone.
+
+```
+.\deinklang-apo-setup install --endpoint 1
+```
+
+Instead of `1`, take the number that `list` gave your microphone. Windows
+asks for administrator rights, and the work goes on in a second window. It
+takes one or two minutes. **Leave that window open** until it says
+`Press Enter to close this window.`
+
+What happens:
+
+* **All sound stops** for a few seconds, at least once and again for every
+  place in which the effect is tried (four at most). Programs that were
+  playing or recording may have to be started again.
+* In every such place your microphone is opened four times for a moment.
+  Nothing it hears is kept.
+* If the effect runs, it stays. If not, everything is taken back by itself.
+
+This is what success looks like. The last line names the place the effect
+got; there are also `legacy pre-mix effect (LFX)`, `stream effect (SFX)` and
+`mode effect (MFX)`:
+
+```text
+  default             the effect ran
+  communications      the effect ran
+  raw                 the effect ran
+  communications+raw  the effect ran
+Installed as endpoint effect (EFX).
+```
+
+Other answers for a kind of stream are `the effect did NOT run`, `not
+conclusive: the effect was already running for another program` and `could
+not be tested`, with the reason. Many microphones offer no raw mode; that is
+no fault.
+
+Installed? Go on with section 6.
+
+## 5. If nothing loaded
+
+Then it says `The audio engine did not run the effect in any slot.` and
+`Everything is as it was before.` You can stop here; that is a result.
+
+The likely reason is that Windows refuses effects that are not signed by
+Microsoft. There is a switch for that, `DisableProtectedAudioDG`. It is
+never set unless you ask for it. **What it costs:**
+
+* It counts for the whole PC, not only for this microphone.
+* Films, music or programs with copy protection may refuse to play while it
+  is set.
+* The audio engine then loads unsigned effects of any other program too, if
+  one was installed with administrator rights.
+
+`uninstall` puts the switch back to what it was. If you accept that:
+
+```
+.\deinklang-apo-setup install --endpoint 1 --allow-unsigned
+```
+
+If that loads nothing either, some machines take up a new effect only after
+a restart. This leaves the effect in place without testing it:
+
+```
+.\deinklang-apo-setup install --endpoint 1 --allow-unsigned --slot efx --no-verify
+```
+
+Restart the PC, then see whether it runs:
+
+```
+.\deinklang-apo-setup selftest
+```
+
+If it still did not run anywhere, remove it (section 8).
+
+## 6. Who gets the effect?
+
+After the installation the effect is in probe mode: it makes the microphone
+12 dB quieter and does nothing else. That is easy to hear, and these two
+commands switch it at once, also while a program is recording:
+
+```
+.\deinklang-apo-setup mode bypass
+.\deinklang-apo-setup mode probe
+```
+
+`bypass` leaves the signal alone. If either says that the shared block
+cannot be opened, note the message and try again in a terminal that was
+started as administrator.
+
+Try a recorder first, then your voice chat, then the voice chat of one game,
+**one at a time with the others closed**:
+
+1. Switch off what the program does to the volume by itself (automatic gain
+   control, noise suppression, automatic input sensitivity). It would even
+   out the difference you are listening for.
+2. Use its own microphone test, or record yourself.
+3. Speak evenly and switch between `bypass` and `probe`. Does the voice get
+   clearly quieter with `probe`? Then this program gets the effect.
+4. While it is recording, run `status` and keep the text:
+
+```
+.\deinklang-apo-setup status
+```
+
+It should say `The effect is processing audio right now: probe mode, 12 dB
+quieter`. `Last stream` shows the rate and the number of channels the effect
+works with.
+
+A program that opens the microphone in exclusive mode gets past every effect
+of Windows. How the cheat protection of games takes to an effect in the
+Windows audio engine has not been tried; if you want to be careful, take a
+game without one.
+
+## 7. How does it sound?
+
+```
+.\deinklang-apo-setup mode chain
+```
+
+This runs the voice chain with its default settings, which know neither your
+microphone nor your room. For a fair impression use a configuration that was
+calibrated on Linux with the same microphone, the same interface and the
+same position of its gain knob. There it is in
+`~/.config/deinklang/config.toml`; copy the file into the folder of the
+package:
+
+```
+.\deinklang-apo-setup mode chain --config config.toml
+```
+
+Listen to a recording of yourself: hum, crackling, gaps, cut-off beginnings
+of words, a voice that is too loud or too quiet? If there is silence, look
+whether the microphone is on the first input. If `status` says `NOT the voice
+chain`, the microphone runs at a rate the chain does not support; the line
+names those it does.
+
+Then run `status` three times and keep the text: while a program records, a
+moment after it was closed, and with everything closed.
+
+You may leave the effect installed for a few days, also across restarts of
+the PC. It goes on in the mode and with the settings it was given last.
+
+## 8. Take everything back
+
+Close what uses the microphone. All sound stops once more for a few seconds.
+
+```
+.\deinklang-apo-setup uninstall
+```
+
+Windows asks for administrator rights again, and the work goes on in a
+second window. There it should end with `Deinklang's effect is removed.`
+Then run `list` and `status` again and compare them with section 3. If it
+says `Not everything could be put back`, run `uninstall` again; the record
+of what is left is kept.
+
+What the installation changes, and what `uninstall` does with it:
+
+| What | Afterwards |
+| --- | --- |
+| `%ProgramFiles%\Deinklang\deinklang_apo.dll` | removed |
+| `%ProgramData%\Deinklang\shared.bin` (mode, settings, levels) | removed |
+| `%ProgramData%\Deinklang\backup.toml` (the values before) | removed |
+| `%ProgramData%\Deinklang\setup.log` | **stays**, see below |
+| Registry: the effects of this one microphone (`FxProperties`) | as before |
+| Registry: two keys that make the effect known to Windows | removed |
+| Registry: `DisableProtectedAudioDG`, with `--allow-unsigned` only | as before |
+
+A registry value that something else has changed in the meantime is left
+alone and named. The two keys are, below `HKEY_LOCAL_MACHINE`:
+
+```text
+SOFTWARE\Classes\CLSID\{00FC2DDE-A6EB-4EA6-AD32-98820846177C}
+SOFTWARE\Classes\AudioEngine\AudioProcessingObjects\{00FC2DDE-A6EB-4EA6-AD32-98820846177C}
+```
+
+When you have copied `setup.log`, you can delete `%ProgramData%\Deinklang`
+and the folder of the package. If you switched Smart App Control off for the
+trial, switch it on again.
+
+## If something goes wrong
+
+* **No sound.** Restart the PC. Or start a terminal as administrator and
+  type `net start audiosrv`.
+* **The window was closed in the middle, or the PC went down.** Run
+  `uninstall`: it puts back what was changed up to then.
+* **The microphone is silent or sounds wrong.** `mode bypass` takes the
+  processing out at once, `uninstall` the whole effect.
+* **`Deinklang is installed already`.** Run `uninstall` first.
+* **`deinklang_apo.dll is not next to this program`.** Extract the whole zip
+  file (section 2).
+* **Windows says that it blocked the program.** Smart App Control is on, or
+  the zip file was not unblocked (sections 1 and 2). Nothing was changed.
+
+## 9. What to send back
+
+* The version of Windows, and whether Smart App Control was on.
+* The microphone or interface, the format from section 1, and the last line
+  of `windows-trial.txt`, which names the build.
+* The text of `list` and `status` from sections 3, 6, 7 and 8, and of
+  `selftest` if you ran it.
+* `setup.log`: type `%ProgramData%\Deinklang` into the address bar of the
+  Explorer. It holds everything `install` and `uninstall` said and did.
+* For each program you tried: did it get quieter in probe mode?
+* How it sounded, in your own words.
+
+**Before you send it**, look through the text; issues on GitHub are public.
+
+* `list` names every microphone Windows knows, also earlier ones. The name
+  of a headset or a phone can contain a person's name. The log names the
+  microphone you installed on. Replace what you do not want to show.
+* The long numbers in braces below the names stand for the devices of this
+  one PC. You can shorten them.
+* Copy only what the setup printed: the terminal's own prompt usually
+  contains your user name.
+* Write the version of Windows down instead of sending a picture of the
+  `winver` window, which can show who Windows is licensed to.
+* Do not send `config.toml` or a recording of your voice; neither is needed.

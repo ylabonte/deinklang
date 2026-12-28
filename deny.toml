@@ -9,8 +9,9 @@ unmaintained = "all"
 # Each of these comes through the window toolkit, not by our own choice,
 # and the crate between us and it accepts no version that would settle it.
 # All but one are crates that are no longer looked after and have no known
-# vulnerability; the one that has says so. An entry goes when the crate
-# between us and it has moved on.
+# vulnerability; the one about a vulnerability is corrected in the version
+# we use, and says so. An entry goes when the crate between us and it has
+# moved on.
 ignore = [
     # eframe -> accesskit_unix -> atspi -> zbus 5. The successors exist in
     # zbus 6; waiting for https://github.com/AccessKit/accesskit/issues/881
@@ -18,20 +19,12 @@ ignore = [
     { id = "RUSTSEC-2026-0370", reason = "zvariant 5, through accesskit_unix; see above" },
     { id = "RUSTSEC-2026-0371", reason = "zbus_names 4, through accesskit_unix; see above" },
     { id = "RUSTSEC-2026-0372", reason = "zvariant_derive 5, through accesskit_unix; see above" },
-    # A vulnerability, and the same wait: it is corrected in zbus 6.9.0,
-    # and accesskit_unix 0.24.2, the newest there is, asks for zbus 5. One
-    # message with a header field or flag that zbus 5 does not know, on a
-    # bus that passes it on, cuts a program off from that bus. The window
-    # uses zbus only for screen readers: on the user's session bus, to
-    # learn whether one is wanted, and on the accessibility bus, over
-    # which it reads the window. Any program of the same user can send on
-    # both. What it gains is that the screen reader loses this window
-    # until the window is started anew (where the window does the
-    # processing itself, that interrupts the virtual microphone). The
-    # sound does not go over D-Bus and the attack does not touch it.
-    # Giving up screen readers to be rid of the entry would cost more than
-    # it guards against.
-    { id = "RUSTSEC-2026-0724", reason = "zbus 5, through accesskit_unix; costs only the window's link to screen readers; see above" },
+    # A vulnerability that zbus 5.19.1, the version in Cargo.lock, has
+    # corrected. The advisory still names 6.9.0 as the first good version,
+    # so the check would refuse 5.19.1 too. The entry goes as soon as
+    # https://github.com/rustsec/advisory-db/pull/3841 is in. Until then
+    # zbus must not go back below 5.19.1: this check would not notice.
+    { id = "RUSTSEC-2026-0724", reason = "corrected in zbus 5.19.1, which we use; the advisory does not know it yet; see above" },
     # winit -> sctk-adwaita -> ab_glyph -> ttf-parser, for the title bar on
     # Wayland without server-side decorations. Waiting for
     # https://github.com/PolyMeilex/sctk-adwaita/issues/99 and

@@ -1,0 +1,114 @@
+//! `docs/windows-trial.md` is followed by somebody who has nothing else to
+//! go by, on a machine nobody has tried. So the commands in it have to be
+//! ones the setup understands, and what it says the setup prints has to be
+//! what the setup prints.
+
+use deinklang_apo_setup::args::{self, Command};
+use deinklang_apo_setup::plan::Slot;
+use deinklang_apo_setup::selftest::{ModeResult, StreamMode, Verdict, table};
+use deinklang_apo_setup::{names, text};
+use deinklang_windows::Mode;
+use deinklang_windows::identity::{BLOCK_FILE, DIRECTORY, DLL_NAME};
+
+const SHEET: &str = include_str!("../../../docs/windows-trial.md");
+
+/// The commands of the sheet: the lines that start the setup.
+fn commands() -> Vec<Command> {
+    SHEET
+        .lines()
+        .filter_map(|line| line.strip_prefix(r".\deinklang-apo-setup "))
+        .map(|line| {
+            args::parse(line.split_whitespace().map(str::to_owned))
+                .unwrap_or_else(|reason| panic!("{line}: {reason}"))
+                .command
+        })
+        .collect()
+}
+
+/// Text with every line break and run of spaces as one space, since the
+/// sheet breaks its lines where it likes.
+fn flat(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+#[test]
+fn the_setup_understands_every_command_of_the_sheet() {
+    let commands = commands();
+    for wanted in [
+        Command::List,
+        Command::Status,
+        Command::SelfTest,
+        Command::Uninstall,
+    ] {
+        assert!(commands.contains(&wanted), "{wanted:?}");
+    }
+    for wanted in [Mode::Probe, Mode::Bypass, Mode::Chain] {
+        assert!(
+            commands
+                .iter()
+                .any(|command| matches!(command, Command::Mode { mode, .. } if *mode == wanted)),
+            "{}",
+            wanted.name()
+        );
+    }
+}
+
+#[test]
+fn the_sheet_sets_the_switch_only_after_it_has_said_what_it_costs() {
+    let switches: Vec<bool> = commands()
+        .iter()
+        .filter_map(|command| match command {
+            Command::Install { allow_unsigned, .. } => Some(*allow_unsigned),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(switches, [false, true, true]);
+    let price = SHEET.find("**What it costs:**").unwrap();
+    assert!(price < SHEET.find("--allow-unsigned").unwrap());
+}
+
+#[test]
+fn the_sheet_quotes_the_self_test_as_it_is_printed() {
+    let ran = StreamMode::ALL.map(|mode| ModeResult {
+        mode,
+        verdict: Verdict::Ran,
+    });
+    let printed = SHEET.replace("\r\n", "\n");
+    assert!(printed.contains(&table(&ran).join("\n")));
+
+    let sheet = flat(SHEET);
+    for verdict in [
+        Verdict::DidNotRun,
+        Verdict::Busy,
+        Verdict::Unavailable(String::new()),
+    ] {
+        let lines = table(&[ModeResult {
+            mode: StreamMode::Default,
+            verdict,
+        }]);
+        let line = flat(&lines[0]);
+        let said = line.strip_prefix("default ").unwrap().trim_end_matches(':');
+        assert!(sheet.contains(said), "{said}");
+    }
+    for slot in Slot::ALL {
+        assert!(sheet.contains(slot.title()), "{}", slot.title());
+    }
+}
+
+#[test]
+fn the_sheet_names_what_the_setup_names() {
+    let sheet = flat(SHEET);
+    for named in [
+        names::SWITCH.to_owned(),
+        names::class_key(),
+        names::apo_key(),
+        format!(r"%ProgramFiles%\{DIRECTORY}\{DLL_NAME}"),
+        format!(r"%ProgramData%\{DIRECTORY}\{BLOCK_FILE}"),
+    ] {
+        assert!(sheet.contains(&named), "{named}");
+    }
+    let quoted = "Not everything could be put back";
+    assert!(sheet.contains(quoted) && text::UNDO_INCOMPLETE.starts_with(quoted));
+    let way_out = "net start audiosrv";
+    assert!(sheet.contains(way_out) && text::AUDIO_NOT_STARTED.contains(way_out));
+}
