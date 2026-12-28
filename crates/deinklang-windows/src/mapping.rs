@@ -13,7 +13,7 @@
 
 use std::ffi::OsString;
 use std::fs::File;
-use std::io::{self, Read};
+use std::io;
 use std::os::windows::io::FromRawHandle;
 use std::path::{Path, PathBuf};
 use std::ptr;
@@ -500,7 +500,7 @@ fn map(path: &Path, taking: Taking, bytes: usize) -> io::Result<View> {
         // block of another version, which may be shorter and is in order.
         let size = u64::from(information.nFileSizeHigh) << 32 | u64::from(information.nFileSizeLow);
         if size < bytes as u64 {
-            let mismatch = older::too_short(&std::fs::read(path)?, size);
+            let mismatch = older::too_short(&older::read_start(path, older::HEAD)?, size);
             if taking == Taking::AsItIs || matches!(mismatch, Mismatch::Version(_)) {
                 return Err(unusable(mismatch));
             }
@@ -556,6 +556,10 @@ pub fn open_or_create(path: &Path, control: &Control) -> io::Result<Mapped> {
 /// the file. One that somebody else made good meanwhile stays, and so does
 /// the block of another version: that is an error.
 ///
+/// Of zeros or an empty file nobody can tell which version it was. The caller
+/// has to know that it is this one's, by the name of the file: an effect of
+/// another version could do nothing with the block this makes.
+///
 /// The effect opens the block again when the next stream starts.
 pub fn mend(path: &Path, control: &Control) -> io::Result<Mapped> {
     let mapped = Mapped(map(path, Taking::Growing, BYTES)?);
@@ -587,11 +591,8 @@ impl Pulse {
 /// Maps the shared block at `path` to see whether its effect runs, whichever
 /// of the versions this program knows it is.
 pub fn watch(path: &Path) -> io::Result<Pulse> {
-    let mut head = Vec::new();
     // Follows a link, which `map` refuses.
-    File::open(path)?
-        .take(older::HEAD as u64)
-        .read_to_end(&mut head)?;
+    let head = older::read_start(path, older::HEAD)?;
     let version = older::version(&head).ok_or_else(|| unusable(Mismatch::NotABlock))?;
     let (bytes, at) = older::calls(version).ok_or_else(|| unusable(Mismatch::Version(version)))?;
     let view = map(path, Taking::AsItIs, bytes)?;

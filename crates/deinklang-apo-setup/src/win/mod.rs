@@ -16,9 +16,9 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use deinklang_service::attach::{Outcome, Reach, Stage};
-use deinklang_windows::block::Trouble;
+use deinklang_windows::block::BYTES;
 use deinklang_windows::identity::{BLOCK_FILE, DIRECTORY, is_block_name, is_library_name};
-use deinklang_windows::{Control, Mode, mapping, older};
+use deinklang_windows::{Block, Control, Mode, mapping, older};
 use windows::Win32::Foundation::ERROR_CANCELLED;
 use windows::Win32::Security::{SE_BACKUP_NAME, SE_RESTORE_NAME};
 use windows::Win32::Storage::FileSystem::{
@@ -49,7 +49,7 @@ use crate::report::{self, BlockReport, Snapshot};
 use crate::selftest::{self, ModeResult, StreamFault};
 use crate::services::AudioServices;
 use crate::shared_block::{self, Installation};
-use crate::{chain_settings, exit_code, lock, names, retry, text};
+use crate::{exit_code, lock, mode, names, retry, text};
 
 /// See `crate::console_width`. One less than there is room for: after a
 /// line that is full Windows' older console begins the next one by itself,
@@ -136,13 +136,6 @@ impl Paths {
     /// (`mapping::block_path`).
     fn block(&self, file: &str) -> PathBuf {
         self.directory.join(file)
-    }
-
-    /// The one the installed effect works with, which may be that of
-    /// another version; without an installation the one of this.
-    fn installed_block(&self, backup: &io::Result<Option<Journal>>) -> PathBuf {
-        let there = backup.as_ref().ok().and_then(Option::as_ref);
-        self.block(there.map_or(BLOCK_FILE, |journal| journal.backup.block_file()))
     }
 
     /// Makes sure that the directory and what the setup keeps in it are
@@ -369,12 +362,12 @@ impl System for Machine<'_> {
     }
 
     fn read_block(&self, file: &str) -> Option<Control> {
-        let bytes = std::fs::read(self.paths.block(file)).ok()?;
+        let bytes = older::read_start(&self.paths.block(file), BYTES).ok()?;
         older::stored_control(&bytes).ok()
     }
 
     fn read_mode(&self, file: &str) -> Option<Mode> {
-        let bytes = std::fs::read(self.paths.block(file)).ok()?;
+        let bytes = older::read_start(&self.paths.block(file), BYTES).ok()?;
         older::stored_mode(&bytes)
     }
 
@@ -490,7 +483,8 @@ fn status(out: &mut dyn Write) -> Looked {
     let paths = explained("Paths", Paths::new())?;
     let journal = Journal::load(&paths.backup);
     let installation = Installation::of(&journal);
-    let block = mapping::open(&paths.installed_block(&journal))
+    let file = shared_block::installed_file(&journal);
+    let block = mapping::open(&paths.block(file))
         .map(|mapped| {
             let block = mapped.block();
             let earlier = block.status();
@@ -502,7 +496,7 @@ fn status(out: &mut dyn Write) -> Looked {
                 levels: block.peek_levels(),
             }
         })
-        .map_err(|error| shared_block::explained(&error, installation));
+        .map_err(|error| shared_block::explained(&error, installation, file));
     let registry = WindowsRegistry::machine();
     let registered = explained(
         "Reading the registry",
@@ -523,78 +517,63 @@ fn status(out: &mut dyn Write) -> Looked {
     Ok(true)
 }
 
+/// A shared block that is mapped, and where its file is.
+struct OpenBlock {
+    mapped: mapping::Mapped,
+    path: PathBuf,
+}
+
+impl mode::Files for Paths {
+    type Open = OpenBlock;
+
+    fn open(&self, file: &str) -> io::Result<OpenBlock> {
+        let path = self.block(file);
+        let mapped = mapping::open(&path)?;
+        Ok(OpenBlock { mapped, path })
+    }
+
+    fn mend(&self, file: &str, control: &Control) -> io::Result<OpenBlock> {
+        let path = self.block(file);
+        let mapped = mapping::mend(&path, control)?;
+        Ok(OpenBlock { mapped, path })
+    }
+}
+
+impl mode::Open for OpenBlock {
+    fn block(&self) -> Block<'_> {
+        self.mapped.block()
+    }
+
+    fn save(&self) -> io::Result<()> {
+        self.mapped.save(&self.path)
+    }
+
+    fn let_others_write(&self) {
+        std::thread::sleep(shared_block::OVERRULED_WITHIN);
+    }
+}
+
 fn set_mode(out: &mut dyn Write, mode: Mode, config: Option<&Path>) -> Looked {
     let paths = explained("Paths", Paths::new())?;
     let backup = Journal::load(&paths.backup);
-    let path = paths.installed_block(&backup);
-    let (mapped, made_anew) = match mapping::open(&path) {
-        Ok(mapped) => (mapped, false),
-        Err(error) => {
-            let installation = Installation::of(&backup);
-            let why = |error: &io::Error| {
-                format!(
-                    "Shared block: {}",
-                    shared_block::explained(error, installation)
-                )
-            };
-            if !shared_block::can_be_made_anew(Trouble::of(&error), installation) {
-                return Err(why(&error));
-            }
-            let control = Control {
-                mode,
-                original: false,
-                settings: chain_settings(config)?,
-            };
-            let mapped = mapping::mend(&path, &control).map_err(|error| why(&error))?;
-            (mapped, true)
-        }
-    };
-    let block = mapped.block();
-    let settings = match (config, block.read_control()) {
-        // Without a file the chain keeps the settings it has.
-        (None, Some((_, control))) => control.settings,
-        _ => chain_settings(config)?,
-    };
-    let control = Control {
-        mode,
-        original: false,
-        settings,
-    };
-    let mut saved = Ok(());
-    let stayed = shared_block::set(block, &control, || {
-        saved = mapped.save(&path);
-        std::thread::sleep(shared_block::OVERRULED_WITHIN);
-    });
-    if !stayed {
-        print(out, [shared_block::OVERRULED.to_owned()]);
-        return Ok(false);
-    }
-    if let Err(error) = saved {
-        print(out, [shared_block::not_on_the_disk(&error)]);
-    }
-    if made_anew {
-        print(out, [shared_block::MADE_ANEW.to_owned()]);
-        if config.is_none() {
-            print(out, [shared_block::WITH_DEFAULTS.to_owned()]);
-        }
-    }
-    print(out, [text::after_install(mode).to_owned()]);
-    Ok(true)
+    let (stayed, said) = mode::set(&paths, &backup, mode, config)?;
+    print(out, said);
+    Ok(stayed)
 }
 
 fn run_self_test(out: &mut dyn Write) -> Looked {
     let paths = explained("Paths", Paths::new())?;
     let backup = Journal::load(&paths.backup);
     let installation = Installation::of(&backup);
-    let block = paths.installed_block(&backup);
+    let file = shared_block::installed_file(&backup).to_owned();
     let journal = backup
         .map_err(|error| format!("The backup cannot be read: {}", text::reason(&error)))?
         .ok_or("The effect is not installed (there is no backup).")?;
     explained("COM", endpoints::initialize_com())?;
     let results = explained(
         "The self-test",
-        self_test(&journal.backup.endpoint, &block, |error| {
-            shared_block::explained(error, installation)
+        self_test(&journal.backup.endpoint, &paths.block(&file), |error| {
+            shared_block::explained(error, installation, &file)
         }),
     )?;
     print(out, selftest::table(&results));

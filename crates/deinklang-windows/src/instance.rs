@@ -26,10 +26,10 @@ use deinklang_dsp::calibration::Frame;
 
 use crate::block::{
     AT_CHANNELS, AT_COMPRESSOR, AT_DEESSER, AT_FRAMES, AT_GATE, AT_INPUT_PEAK, AT_INPUT_POWER,
-    AT_LAST_NUMBER, AT_LEVELLER, AT_LIMITER, AT_MAX_FRAMES, AT_OUTPUT_PEAK, AT_OUTPUT_POWER,
-    AT_PROCESS, AT_RATE, AT_REPORTER, AT_REPORTER_BEAT, AT_STATE, AT_VOICE, Block, Counter,
-    ENTRIES, ENTRY_BEAT, ENTRY_NUMBER, ENTRY_PROCESS, ENTRY_RATE, ENTRY_STATE, State, entry,
-    in_ring, measured,
+    AT_LAST_NUMBER, AT_LAST_STREAM, AT_LEVELLER, AT_LIMITER, AT_MAX_FRAMES, AT_OUTPUT_PEAK,
+    AT_OUTPUT_POWER, AT_PROCESS, AT_RATE, AT_REPORTER, AT_REPORTER_BEAT, AT_STATE, AT_VOICE, Block,
+    Counter, ENTRIES, ENTRY_BEAT, ENTRY_NUMBER, ENTRY_PROCESS, ENTRY_RATE, ENTRY_STATE, State,
+    entry, in_ring, measured,
 };
 
 /// How long the reporter's beat may stand still before another instance
@@ -94,6 +94,16 @@ impl<'m> Instance<'m> {
         instance.entry = instance
             .find_entry(|process| process == 0)
             .or_else(|| instance.find_entry(|process| process != stream.process));
+        // Now and not with the first block of audio: that Windows started a
+        // stream and never sent any through it is worth knowing.
+        for (at, value) in (AT_LAST_STREAM..).zip([
+            stream.process,
+            stream.rate,
+            stream.channels,
+            stream.max_frames,
+        ]) {
+            instance.store(at, value);
+        }
         block.count(Counter::Locked);
         instance
     }
@@ -101,17 +111,8 @@ impl<'m> Instance<'m> {
     /// Takes the first entry whose process passes `free`.
     fn find_entry(&self, free: impl Fn(u32) -> bool) -> Option<usize> {
         let index = (0..ENTRIES).find(|&index| {
-            let holder = self.block.word(entry(index, ENTRY_PROCESS));
-            let process = holder.load(Ordering::Relaxed);
-            free(process)
-                && holder
-                    .compare_exchange(
-                        process,
-                        self.stream.process,
-                        Ordering::Relaxed,
-                        Ordering::Relaxed,
-                    )
-                    .is_ok()
+            let process = self.load(entry(index, ENTRY_PROCESS));
+            free(process) && self.claim(index, process)
         })?;
         for (word, value) in [
             (ENTRY_STATE, State::Idle.word()),
@@ -122,6 +123,22 @@ impl<'m> Instance<'m> {
             self.store(entry(index, word), value);
         }
         Some(index)
+    }
+
+    /// Takes the entry at `index` if its process is still `seen`: of several
+    /// that saw it free, one gets it.
+    fn claim(&self, index: usize, seen: u32) -> bool {
+        // If somebody gave it back, what they did with it was before this
+        // (the other half is in `drop`).
+        self.block
+            .word(entry(index, ENTRY_PROCESS))
+            .compare_exchange(
+                seen,
+                self.stream.process,
+                Ordering::Acquire,
+                Ordering::Relaxed,
+            )
+            .is_ok()
     }
 
     fn load(&self, at: usize) -> u32 {
@@ -483,11 +500,87 @@ pub(crate) mod tests {
         run(&mut late, State::Faulted, 1.0);
         let state = states(&block.status())[ENTRIES - 1];
         assert_eq!(state, (late.number, State::Faulted));
+    }
 
-        // An empty one goes before that of another process.
-        new.clear();
-        let _elsewhere = Instance::join(block, stream(3));
-        assert_eq!(block.status().entries.iter().flatten().count(), 2);
+    #[test]
+    fn an_empty_entry_goes_before_that_of_another_process() {
+        let block = block();
+        let mut others: Vec<_> = (0..ENTRIES)
+            .map(|_| Instance::join(block, stream(1)))
+            .collect();
+        // Behind entries of the other process, which may be alive.
+        drop(others.remove(5));
+        let new = Instance::join(block, stream(2));
+        assert_eq!(new.entry, Some(5));
+        assert!(others.iter().all(|it| it.holds(it.entry.unwrap())));
+    }
+
+    #[test]
+    fn a_running_stream_takes_no_entry_from_another_process() {
+        let block = block();
+        let mut late = Instance::join(block, stream(2));
+        // Its entry goes to somebody else, as all the others do.
+        block
+            .word(entry(late.entry.unwrap(), ENTRY_PROCESS))
+            .store(0, Ordering::Relaxed);
+        let others: Vec<_> = (0..ENTRIES)
+            .map(|_| Instance::join(block, stream(1)))
+            .collect();
+        for _ in 0..3 {
+            run(&mut late, State::Chain, 0.5);
+            assert_eq!(late.entry, None);
+        }
+        assert!(others.iter().all(|it| it.holds(it.entry.unwrap())));
+    }
+
+    #[test]
+    fn a_stream_that_ends_gives_only_its_own_entry_back() {
+        let block = block();
+        let old = Instance::join(block, stream(1));
+        let index = old.entry.unwrap();
+        block
+            .word(entry(index, ENTRY_PROCESS))
+            .store(0, Ordering::Relaxed);
+        // The same process, so that only the number tells them apart.
+        let new = Instance::join(block, stream(1));
+        assert_eq!(new.entry, Some(index));
+        drop(old);
+        assert!(new.holds(index));
+        assert_eq!(states(&block.status()), [(new.number, State::Idle)]);
+    }
+
+    #[test]
+    fn of_two_instances_that_see_the_same_free_entry_one_gets_it() {
+        let block = block();
+        let instances = [1, 2].map(|process| Instance::join(block, stream(process)));
+        // An empty one, and one that a process has left behind.
+        for free in [0, 9] {
+            let holder = block.word(entry(7, ENTRY_PROCESS));
+            holder.store(free, Ordering::Relaxed);
+            // Both have looked, and then both take it.
+            let taken = instances.each_ref().map(|it| it.claim(7, free));
+            assert_eq!(taken, [true, false], "{free}");
+            assert_eq!(holder.load(Ordering::Relaxed), 1);
+        }
+    }
+
+    #[test]
+    fn a_stream_is_known_before_any_audio_goes_through_it() {
+        let block = block();
+        let mut first = Instance::join(block, stream(1));
+        assert_eq!(block.status().last_stream, stream(1));
+        run(&mut first, State::Chain, 0.5);
+        let other = Stream {
+            process: 2,
+            rate: 44_100,
+            channels: 1,
+            max_frames: 441,
+        };
+        let _second = Instance::join(block, other);
+        run(&mut first, State::Chain, 0.5);
+        let status = block.status();
+        assert_eq!(status.last_stream, other);
+        assert_eq!((status.process, status.rate), (1, 48_000), "the reporter");
     }
 
     #[test]

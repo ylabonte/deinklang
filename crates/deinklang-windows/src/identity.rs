@@ -73,14 +73,20 @@ pub const UNNUMBERED_BLOCK_FILE: &str = "shared.bin";
 
 /// Whether a file of this name is the shared block of any version.
 pub fn is_block_name(name: &str) -> bool {
+    block_version(name).is_some()
+}
+
+/// The version of the shared block a file of this name is for, if it is for
+/// one. Without a version in the name it is one of the first, and counts as 1.
+pub fn block_version(name: &str) -> Option<u32> {
     let name = name.to_ascii_lowercase();
-    let version = name
-        .strip_prefix("shared-")
-        .and_then(|rest| rest.strip_suffix(".bin"));
-    name == UNNUMBERED_BLOCK_FILE
-        || version.is_some_and(|digits| {
-            (1..=9).contains(&digits.len()) && digits.bytes().all(|byte| byte.is_ascii_digit())
-        })
+    if name == UNNUMBERED_BLOCK_FILE {
+        return Some(1);
+    }
+    let digits = name.strip_prefix("shared-")?.strip_suffix(".bin")?;
+    let number =
+        (1..=9).contains(&digits.len()) && digits.bytes().all(|byte| byte.is_ascii_digit());
+    number.then(|| digits.parse().ok()).flatten()
 }
 
 /// Names a file to use as the shared block in place of the one below
@@ -136,6 +142,14 @@ mod tests {
             r"..\shared-3.bin",
         ] {
             assert!(!is_block_name(other), "{other}");
+        }
+        for (name, version) in [
+            (BLOCK_FILE, crate::block::VERSION),
+            (UNNUMBERED_BLOCK_FILE, 1),
+            ("shared-2.bin", 2),
+            ("Shared-999999999.bin", 999_999_999),
+        ] {
+            assert_eq!(block_version(name), Some(version), "{name}");
         }
     }
 

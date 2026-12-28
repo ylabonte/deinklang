@@ -14,32 +14,50 @@
 //! | 0..3 | whoever creates the file | [`MAGIC`], [`VERSION`], [`WORDS`] |
 //! | 8 | the service | sequence number of the settings |
 //! | 9 | the service | its beat |
-//! | 16..64, 64..112 | the service | two sets of settings: [`Mode`], original, 2 free, the 44 words of [`crate::wire`] |
+//! | 10 | the service | the number given to the last settings that were begun |
 //! | 128..134 | the reporter | process, rate, channels, largest block, [`State`]; and by any instance the last error |
 //! | 136..145 | every instance | the counters ([`Counter`]) |
 //! | 148 | every instance | the number given to the last one |
 //! | 149, 150 | the reporter | its number (0 for none), its beat |
 //! | 152..162 | the reporter | the meters ([`Levels`]) |
 //! | 168 | the reporter | number of frames measured, wrapping |
+//! | 172..176 | every instance | the stream that began last: process, rate, channels, largest block |
 //! | 256..384 | each instance its own | 16 entries of 8 words: number, process, [`State`], beat, rate, 3 free |
 //! | 512..768 | the reporter | the last 128 frames measured: power, peak |
+//! | 768..960 | the service | four sets of settings of 48 words: [`Mode`], original, seal, 1 free, the 44 words of [`crate::wire`] |
 //!
 //! Every other word is 0 and is left alone.
 //!
 //! **Settings.** They are many words that belong together, handed over
 //! without a lock: the set in force is the one the sequence number names by
-//! its lowest bit. A writer fills the other set and then raises the number,
-//! so one that dies at any word leaves the older set in force and whole. A
-//! reader looks at the number, copies the set, and looks again: if the number
-//! is the same, nobody has touched the set meanwhile. There is one writer at
-//! a time; two at once could mix their settings, which decoding would still
-//! turn into valid ones.
+//! its two lowest bits. There can be several writers, a setup next to the
+//! service or two setups, and none waits for another:
+//!
+//! * Each takes a number of its own (word 10). It says which set to fill, and
+//!   one that would fill the set in force is passed over. So writers at the
+//!   same time fill different sets, and no two settings have one number.
+//! * The words are followed by the number, which becomes the sequence number.
+//!   Of several writers the one that ends last is in force.
+//! * The seal is a checksum of the set and its number. A reader copies the set
+//!   and takes it only if the seal fits: then it is what one writer wrote, and
+//!   all of it.
+//! * A writer that dies leaves a number nobody uses. There is nothing to take
+//!   away from it, and no question whether it is still alive. That is why
+//!   there is no lock: every local user could hold one for ever, and one that
+//!   is taken from a writer that was only held up protects nothing.
+//! * A writer that is held up while several others begin may come back to a
+//!   set that is somebody else's by now. It looks after every word, so it spoils
+//!   one word at most, which the seal gives away, and begins anew with another
+//!   number. Only if that happens and one of the two then dies can the set in
+//!   force stay spoilt. Running streams then keep the settings they have, new
+//!   ones pass the audio on as it came, and whoever writes next mends it.
 //!
 //! **Instances.** Windows may make one object for each stream, and all of
 //! them work with one block: see [`crate::instance`].
 //!
 //! Every local user can write the file. Nothing read from it is trusted:
-//! see [`crate::wire`], `Mode::from_word` and `measured`.
+//! see [`crate::wire`], `Mode::from_word` and `measured`. The seal is no
+//! protection against anybody: it only tells what is whole.
 
 use std::sync::atomic::{AtomicU32, Ordering, fence};
 use std::{fmt, io};
@@ -47,6 +65,7 @@ use std::{fmt, io};
 use deinklang_dsp::Settings;
 use deinklang_dsp::calibration::Frame;
 
+use crate::instance::Stream;
 use crate::wire;
 
 /// First word of every block: the letters `DKLG`.
@@ -56,8 +75,8 @@ pub const MAGIC: u32 = u32::from_le_bytes(*b"DKLG");
 /// version is not used at all ([`crate::older`] reads the settings out of
 /// earlier ones).
 ///
-/// Version 2 added the leveller. Version 3 has two sets of settings, room for
-/// several instances, and the measured frames.
+/// Version 2 added the leveller. Version 3 has several sets of settings, room
+/// for several instances, and the measured frames.
 pub const VERSION: u32 = 3;
 
 /// Length of the block in words.
@@ -75,13 +94,19 @@ const AT_WORDS: usize = 2;
 
 const AT_SEQUENCE: usize = 8;
 const AT_SERVICE_BEAT: usize = 9;
+const AT_LAST_SETTINGS: usize = 10;
 
-/// The two sets of settings, and where things are within one.
-const AT_SETS: [usize; 2] = [16, 64];
+/// The sets of settings, and where things are within one.
+const AT_SETS: usize = 768;
+const SETS: u32 = 4;
 const SET: usize = 48;
 const SET_MODE: usize = 0;
 const SET_ORIGINAL: usize = 1;
+const SET_SEAL: usize = 2;
 const SET_SETTINGS: usize = 4;
+
+/// The words of one set.
+type Set = [u32; SET];
 
 pub(crate) const AT_PROCESS: usize = 128;
 pub(crate) const AT_RATE: usize = 129;
@@ -109,6 +134,9 @@ pub(crate) const AT_OUTPUT_POWER: usize = AT_LEVELS + 9;
 
 pub(crate) const AT_FRAMES: usize = 168;
 
+/// Process, rate, channels and largest block of the stream that began last.
+pub(crate) const AT_LAST_STREAM: usize = 172;
+
 /// The entries of the instances, and where things are within one.
 const AT_ENTRIES: usize = 256;
 const ENTRY: usize = 8;
@@ -127,18 +155,25 @@ const AT_RING: usize = 512;
 pub const RING: u32 = 128;
 
 const _: () = assert!(SET_SETTINGS + wire::WORDS == SET);
-const _: () = assert!(AT_SETS[0] + SET <= AT_SETS[1] && AT_SETS[1] + SET <= AT_PROCESS);
 const _: () = assert!(AT_COUNTERS + Counter::ALL.len() <= AT_LAST_NUMBER);
 const _: () = assert!(AT_OUTPUT_POWER < AT_FRAMES);
+const _: () = assert!(AT_LAST_STREAM + 4 <= AT_ENTRIES);
 const _: () = assert!(AT_ENTRIES + ENTRIES * ENTRY <= AT_RING);
-const _: () = assert!(AT_RING + 2 * RING as usize <= WORDS);
-// The number of frames wraps around, and the ring has to go on evenly then.
-const _: () = assert!(RING.is_power_of_two());
+const _: () = assert!(AT_RING + 2 * RING as usize <= AT_SETS);
+const _: () = assert!(AT_SETS + SETS as usize * SET <= WORDS);
+// The number of frames and that of the settings wrap around, and the ring and
+// the sets have to go on evenly then.
+const _: () = assert!(RING.is_power_of_two() && SETS.is_power_of_two());
 
 /// How often a reader tries to get a consistent set of settings before it
 /// gives up for this time. It runs on the realtime thread and must not
 /// wait for a writer.
 const READ_ATTEMPTS: usize = 3;
+
+/// How many steps a writer takes before it gives up: enough to begin a
+/// hundred times. Only somebody who writes without a pause, or who fills the
+/// block with nonsense, can keep it busy for that long.
+const WRITE_STEPS: usize = 100 * (SET + 4);
 
 /// The place of word `word` of entry `index`.
 pub(crate) fn entry(index: usize, word: usize) -> usize {
@@ -191,13 +226,14 @@ impl Mode {
         }
     }
 
+    /// The mode a word stands for, if it stands for one.
+    pub(crate) fn known(word: u32) -> Option<Self> {
+        Self::ALL.into_iter().find(|mode| mode.word() == word)
+    }
+
     /// A word nobody defined leaves the audio alone.
     pub(crate) fn from_word(word: u32) -> Self {
-        match word {
-            1 => Self::Probe,
-            2 => Self::Chain,
-            _ => Self::Bypass,
-        }
+        Self::known(word).unwrap_or(Self::Bypass)
     }
 
     /// The name on the command line.
@@ -339,7 +375,7 @@ pub struct Entry {
 }
 
 /// What the object reports about itself: the counters from all instances
-/// together, the stream's format and the state from the one that reports.
+/// together, the format and the state from the one that reports.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Status {
     /// The process of the reporter (the audio engine).
@@ -350,6 +386,8 @@ pub struct Status {
     pub channels: u32,
     pub max_frames: u32,
     pub state: State,
+    /// The stream that began last, whether any audio went through it or not.
+    pub last_stream: Stream,
     /// The most recent error of any instance as an `HRESULT`, 0 if there
     /// was none.
     pub error: u32,
@@ -487,13 +525,11 @@ impl<'m> Block<'m> {
         let block = Self { words };
         // The sequence number goes on from whatever is there: somebody who
         // has the memory mapped still notices that the settings are new. So
-        // does the last number given out, which must not come up twice.
+        // do the last numbers given out, which must not come up twice.
         block.write_control(control);
         let in_force = set_of(block.sequence());
-        // Whoever still copies the set from before sees the new number.
-        fence(Ordering::Release);
         for (at, word) in words.iter().enumerate() {
-            if ![AT_SEQUENCE, AT_LAST_NUMBER].contains(&at)
+            if ![AT_SEQUENCE, AT_LAST_SETTINGS, AT_LAST_NUMBER].contains(&at)
                 && !(in_force..in_force + SET).contains(&at)
             {
                 word.store(0, Ordering::Relaxed);
@@ -543,32 +579,52 @@ impl<'m> Block<'m> {
 
     // The tools' side.
 
-    /// Hands new settings to the object. One writer at a time.
+    /// Hands new settings to the object. If somebody else does the same
+    /// meanwhile, the settings of one of the two are in force afterwards, and
+    /// whole.
     pub fn write_control(&self, control: &Control) {
-        self.write_words(control, usize::MAX);
+        self.write_words(
+            control.mode.word(),
+            u32::from(control.original),
+            &wire::encode(&control.settings),
+        );
     }
 
-    /// The first `limit` steps of [`Self::write_control`], each of which
-    /// stores one word.
-    fn write_words(&self, control: &Control, limit: usize) {
-        let next = self.sequence().wrapping_add(1);
-        let set = set_of(next);
-        // A reader that sees any of the words below then also sees the
-        // number that put this set out of force (the other half is the
-        // fence in `read_control`).
-        fence(Ordering::Release);
-        let settings = wire::encode(&control.settings);
-        let steps = [
-            (set + SET_MODE, control.mode.word()),
-            (set + SET_ORIGINAL, u32::from(control.original)),
-        ]
-        .into_iter()
-        .chain((set + SET_SETTINGS..).zip(settings))
-        .chain([(AT_SEQUENCE, next)]);
-        for (at, value) in steps.take(limit) {
-            // None before the one before it: the number comes last.
-            self.words[at].store(value, Ordering::Release);
+    /// The same for words that need not make sense, as any program may write
+    /// them: the object has to cope with those.
+    pub fn write_words(&self, mode: u32, original: u32, settings: &[u32; wire::WORDS]) {
+        let mut writer = Writer::new(*self, mode, original, settings);
+        for _ in 0..WRITE_STEPS {
+            if writer.step() {
+                return;
+            }
         }
+    }
+
+    /// The last number given to settings, and the one to take next.
+    fn next_number(&self) -> (u32, u32) {
+        let last = self.load(AT_LAST_SETTINGS);
+        let mut number = last.wrapping_add(1);
+        // That is not the one in force either, whatever is in the block.
+        if set_of(number) == set_of(self.sequence()) {
+            number = number.wrapping_add(1);
+        }
+        (last, number)
+    }
+
+    /// Takes the number that comes after `last`. Of several that have seen the
+    /// same one, one gets it.
+    fn take_number(&self, last: u32, number: u32) -> bool {
+        self.words[AT_LAST_SETTINGS]
+            .compare_exchange(last, number, Ordering::AcqRel, Ordering::Relaxed)
+            .is_ok()
+    }
+
+    /// Whether so many numbers were given since this one that its set may be
+    /// somebody else's by now.
+    fn overtaken(&self, number: u32) -> bool {
+        let last = self.words[AT_LAST_SETTINGS].load(Ordering::Acquire);
+        last.wrapping_sub(number) >= SETS
     }
 
     /// Says that the service is there. To be called at least once a second.
@@ -583,6 +639,12 @@ impl<'m> Block<'m> {
             channels: self.load(AT_CHANNELS),
             max_frames: self.load(AT_MAX_FRAMES),
             state: State::from_word(self.load(AT_STATE)),
+            last_stream: Stream {
+                process: self.load(AT_LAST_STREAM),
+                rate: self.load(AT_LAST_STREAM + 1),
+                channels: self.load(AT_LAST_STREAM + 2),
+                max_frames: self.load(AT_LAST_STREAM + 3),
+            },
             error: self.load(AT_ERROR),
             entries: std::array::from_fn(|index| self.entry(index)),
             counters: Counter::ALL.map(|counter| self.load(counter.at())),
@@ -643,25 +705,37 @@ impl<'m> Block<'m> {
     }
 
     /// The settings together with their [`Self::sequence`], or `None` if
-    /// they were written faster than they could be read: ask again with the
-    /// next block of audio.
+    /// there are none that belong together: they were written faster than they
+    /// could be read, or are damaged. Ask again with the next block of audio.
     pub fn read_control(&self) -> Option<(u32, Control)> {
+        let (number, set) = self.read_set(|_| {})?;
+        let [mode, original, _, _, settings @ ..] = &set;
+        let control = Control {
+            mode: Mode::from_word(*mode),
+            original: *original != 0,
+            settings: wire::decode(settings),
+        };
+        Some((number, control))
+    }
+
+    /// The mode in those settings, if its word stands for one.
+    pub(crate) fn read_mode(&self) -> Option<Mode> {
+        let (_, set) = self.read_set(|_| {})?;
+        Mode::known(set[SET_MODE])
+    }
+
+    /// The set in force and its number. `before` is called before each word
+    /// of it is copied: the tests let others write there.
+    fn read_set(&self, mut before: impl FnMut(usize)) -> Option<(u32, Set)> {
         for _ in 0..READ_ATTEMPTS {
-            let before = self.sequence();
-            let set = &self.words[set_of(before)..][..SET];
-            let word = |at: usize| set[at].load(Ordering::Relaxed);
-            let mode = word(SET_MODE);
-            let original = word(SET_ORIGINAL);
-            let settings = std::array::from_fn(|index| word(SET_SETTINGS + index));
-            // See `write_words`.
-            fence(Ordering::Acquire);
-            if self.load(AT_SEQUENCE) == before {
-                let control = Control {
-                    mode: Mode::from_word(mode),
-                    original: original != 0,
-                    settings: wire::decode(&settings),
-                };
-                return Some((before, control));
+            let number = self.sequence();
+            let words = &self.words[set_of(number)..][..SET];
+            let set: Set = std::array::from_fn(|at| {
+                before(at);
+                words[at].load(Ordering::Relaxed)
+            });
+            if set[SET_SEAL] == seal(number, &set) {
+                return Some((number, set));
             }
         }
         None
@@ -695,9 +769,91 @@ pub fn zeroed() -> Box<Words> {
     Box::new([const { AtomicU32::new(0) }; WORDS])
 }
 
-/// Where the set of settings begins that this sequence number puts in force.
-fn set_of(sequence: u32) -> usize {
-    AT_SETS[(sequence & 1) as usize]
+/// Where the set of settings with this number begins.
+fn set_of(number: u32) -> usize {
+    AT_SETS + (number % SETS) as usize * SET
+}
+
+/// What tells that the words of a set belong together and to this number: a
+/// checksum. It takes in one word after the other, each in two steps that can
+/// be undone, so if a single word is another one, or the number, it always
+/// comes out different. If more are, all but once in four billion times or so:
+/// for that the second step brings the upper bits down, because the numbers
+/// people set differ in nothing but those.
+fn seal(number: u32, set: &Set) -> u32 {
+    let sealed = set.iter().enumerate().filter(|(at, _)| *at != SET_SEAL);
+    [number]
+        .iter()
+        .chain(sealed.map(|(_, word)| word))
+        .fold(0x811C_9DC5, |sum, word| {
+            let sum = (sum ^ word).wrapping_mul(0x9E37_79B1);
+            sum ^ (sum >> 15)
+        })
+}
+
+/// Settings on their way into the block, step by step: whatever others do
+/// happens between two of them.
+struct Writer<'m> {
+    block: Block<'m>,
+    set: Set,
+    /// What it is about to take: [`Block::next_number`].
+    next: Option<(u32, u32)>,
+    /// None before it has one.
+    number: Option<u32>,
+    /// How many steps were done with this number.
+    done: usize,
+}
+
+impl<'m> Writer<'m> {
+    fn new(block: Block<'m>, mode: u32, original: u32, settings: &[u32; wire::WORDS]) -> Self {
+        let mut set = [0; SET];
+        set[SET_MODE] = mode;
+        set[SET_ORIGINAL] = original;
+        set[SET_SETTINGS..].copy_from_slice(settings);
+        Self {
+            block,
+            set,
+            next: None,
+            number: None,
+            done: 0,
+        }
+    }
+
+    /// Changes at most one word of the block. Returns whether that was all.
+    fn step(&mut self) -> bool {
+        let Some(number) = self.number else {
+            let Some((last, number)) = self.next.take() else {
+                self.next = Some(self.block.next_number());
+                return false;
+            };
+            if self.block.take_number(last, number) {
+                self.number = Some(number);
+                self.set[SET_SEAL] = seal(number, &self.set);
+                self.done = 0;
+            }
+            return false;
+        };
+        if self.done > SET {
+            // Whoever was held up right before that may have put a set in
+            // force that is being written over.
+            let whole = self.block.read_control().is_some();
+            if !whole {
+                self.number = None;
+            }
+            return whole;
+        }
+        if let Some(word) = self.set.get(self.done) {
+            self.block.words[set_of(number) + self.done].store(*word, Ordering::Relaxed);
+            if self.block.overtaken(number) {
+                self.number = None;
+            }
+        } else {
+            // Whoever sees the number also sees the words.
+            self.block.words[AT_SEQUENCE].store(number, Ordering::Release);
+        }
+        self.done += 1;
+        false
+    }
 }
 
 /// Follows the frames the effect measures ([`deinklang_dsp::calibration`]).
@@ -805,9 +961,9 @@ mod tests {
         assert_eq!(block.sequence(), second);
 
         // As often as anybody likes, also past the end of the numbers.
-        block
-            .word(AT_SEQUENCE)
-            .store(u32::MAX - 1, Ordering::Relaxed);
+        for at in [AT_SEQUENCE, AT_LAST_SETTINGS] {
+            block.word(at).store(u32::MAX - 1, Ordering::Relaxed);
+        }
         for gain in [1.0, 2.0, 3.0, 4.0] {
             let before = block.sequence();
             changed.settings.output_gain_db = gain;
@@ -821,47 +977,425 @@ mod tests {
         assert_eq!(block.sequence(), 2);
     }
 
-    #[test]
-    fn readers_only_ever_see_settings_that_were_written() {
-        let block = Block::in_memory(&control(Mode::Probe));
-        // Two sets that differ in every number the writer touches.
-        let quiet = Control {
-            mode: Mode::Chain,
-            original: false,
-            settings: Settings {
-                input_gain_db: -20.0,
-                output_gain_db: -20.0,
-                ..Settings::default()
-            },
+    /// Settings that differ from those with another number in every word the
+    /// checks below look at, from the first to the last.
+    fn numbered(number: u32) -> Control {
+        let mut settings = Settings {
+            input_gain_db: number as f32 / 8.0,
+            output_gain_db: number as f32 / -8.0,
+            ..Settings::default()
         };
-        let loud = Control {
-            mode: Mode::Probe,
-            original: false,
-            settings: Settings {
-                input_gain_db: 20.0,
-                output_gain_db: 20.0,
-                ..Settings::default()
-            },
-        };
+        settings.leveller.bass_db = (number % 32) as f32 / 8.0;
+        Control {
+            mode: Mode::ALL[number as usize % 3],
+            original: number % 2 == 1,
+            settings,
+        }
+    }
 
+    fn writer(block: Block<'_>, number: u32) -> Writer<'_> {
+        let Control {
+            mode,
+            original,
+            settings,
+        } = numbered(number);
+        let settings = wire::encode(&settings);
+        Writer::new(block, mode.word(), u32::from(original), &settings)
+    }
+
+    /// How many steps a writer takes until it has a number, and altogether, if
+    /// nobody disturbs it: the words follow, the number once more, and a look
+    /// at the result.
+    const NUMBERED: usize = 2;
+    const STEPS: usize = NUMBERED + SET + 2;
+
+    /// Takes steps until the writer is done.
+    fn finish(writer: &mut Writer) {
+        for _ in 0..3 * STEPS {
+            if writer.step() {
+                return;
+            }
+        }
+        panic!("the writer does not get through");
+    }
+
+    /// The effect, as far as settings go: it looks at the number with every
+    /// block of audio, and reads the settings if that is another one.
+    #[derive(Default)]
+    struct Effect {
+        has: Option<(u32, Control)>,
+        /// Everything it ever had.
+        had: Vec<(u32, Control)>,
+    }
+
+    impl Effect {
+        fn look(&mut self, block: Block) {
+            if self.has.map(|(number, _)| number) != Some(block.sequence())
+                && let Some(read) = block.read_control()
+            {
+                self.has = Some(read);
+                self.had.push(read);
+            }
+        }
+
+        /// What has to hold at all times: it has settings somebody wrote, as
+        /// they were written, and never two under one number.
+        fn check(&self, written: std::ops::Range<u32>, when: &str) {
+            for (at, (number, control)) in self.had.iter().enumerate() {
+                let whole = written.clone().any(|one| numbered(one) == *control);
+                assert!(whole, "{when}: {control:?}");
+                for (other, others) in &self.had[..at] {
+                    assert!(number != other || control == others, "{when}: {number}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn of_two_writers_at_once_one_is_in_force_and_the_effect_has_it() {
+        // One comes to any word, another one to any word, then the one ends
+        // and then the other. With `second` at the end this is how two that
+        // shared a set and a number left the effect with a mixture.
+        let words = zeroed();
+        for first in 0..=STEPS {
+            for second in 0..=STEPS {
+                let when = format!("{first} and {second} steps");
+                let block = Block::format(&words, &numbered(0));
+                let mut effect = Effect::default();
+                let mut writers = [writer(block, 1), writer(block, 2)];
+                for (writer, steps) in writers.iter_mut().zip([first, second]) {
+                    // One that is done takes no more steps.
+                    let _ = (0..steps).any(|_| writer.step());
+                    effect.look(block);
+                    assert!(block.read_control().is_some(), "{when}");
+                }
+                for writer in &mut writers {
+                    finish(writer);
+                    effect.look(block);
+                    // The effect goes by what everybody else finds there.
+                    assert_eq!(effect.has, block.read_control(), "{when}");
+                }
+                effect.check(0..3, &when);
+                let (_, control) = effect.has.unwrap();
+                assert_ne!(control, numbered(0), "{when}");
+            }
+        }
+    }
+
+    #[test]
+    fn writers_that_die_keep_nobody_from_writing() {
+        let words = zeroed();
+        // Many more than there are sets, at any word, and one of them right
+        // before its number would have been the one in force.
+        for died_after in 0..STEPS - 1 {
+            let when = format!("after {died_after} steps");
+            let block = Block::format(&words, &numbered(0));
+            let mut effect = Effect::default();
+            effect.look(block);
+            let before = effect.has;
+            for number in 1..20 {
+                let mut dead = writer(block, number);
+                for _ in 0..died_after {
+                    assert!(!dead.step(), "{when}");
+                }
+                assert_eq!(block.read_control(), before, "{when}: {number}");
+            }
+            let mut next = writer(block, 20);
+            let steps = (1..3 * STEPS).find(|_| next.step());
+            assert_eq!(steps, Some(STEPS), "{when}: it waits for nobody");
+            effect.look(block);
+            assert_eq!(effect.has.unwrap().1, numbered(20), "{when}");
+        }
+    }
+
+    #[test]
+    fn a_writer_that_was_held_up_does_not_mix_its_settings_into_others() {
+        let words = zeroed();
+        for held_after in 0..STEPS {
+            for others in 1..=2 * SETS {
+                let when = format!("after {held_after} steps, by {others} others");
+                let block = Block::format(&words, &numbered(0));
+                let mut effect = Effect::default();
+                let mut held = writer(block, 1);
+                for _ in 0..held_after {
+                    held.step();
+                }
+                for number in 2..2 + others {
+                    block.write_control(&numbered(number));
+                    effect.look(block);
+                }
+                let mut done = false;
+                for steps in 0.. {
+                    assert!(steps < 3 * STEPS, "{when}: it gets through");
+                    if done {
+                        break;
+                    }
+                    done = held.step();
+                    effect.look(block);
+                    // Somebody who asks at this very moment. The set may be
+                    // spoilt, and is then not taken for one that is whole.
+                    let mut other = Effect::default();
+                    other.look(block);
+                    other.check(0..2 + others, &when);
+                }
+                assert_eq!(effect.has, block.read_control(), "{when}");
+                effect.check(0..2 + others, &when);
+            }
+        }
+    }
+
+    #[test]
+    fn a_writer_that_was_held_up_spoils_one_word_of_somebody_else_at_most() {
+        let words = zeroed();
+        let now = || -> Vec<u32> {
+            let words = words.iter();
+            words.map(|word| word.load(Ordering::Relaxed)).collect()
+        };
+        for held_after in NUMBERED..NUMBERED + SET {
+            let block = Block::format(&words, &numbered(0));
+            let mut held = writer(block, 1);
+            for _ in 0..held_after {
+                assert!(!held.step());
+            }
+            let set = held.number.map(set_of);
+            // Until its set is in force with the settings of somebody else.
+            for number in 2..2 + 2 * SETS {
+                block.write_control(&numbered(number));
+                if Some(set_of(block.sequence())) == set {
+                    break;
+                }
+            }
+            let before = now();
+            assert!(!held.step());
+            assert_eq!(held.number, None, "after {held_after} steps");
+            let after = now();
+            let spoilt = before.iter().zip(&after).filter(|(a, b)| a != b);
+            assert!(spoilt.count() <= 1, "after {held_after} steps");
+            finish(&mut held);
+            assert_eq!(block.read_control().unwrap().1, numbered(1));
+        }
+    }
+
+    #[test]
+    fn a_set_that_is_written_over_while_it_is_put_in_force_is_noticed() {
+        let block = Block::in_memory(&numbered(0));
+        let mut effect = Effect::default();
+        // Everything but its number is written when it is held up.
+        let mut held = writer(block, 1);
+        for _ in 0..NUMBERED + SET {
+            assert!(!held.step());
+        }
+        let number = held.number.unwrap();
+        // Others die, until one is given the same set.
+        let mut others = (0..2 * SETS).map(|_| {
+            let mut other = writer(block, 2);
+            for _ in 0..NUMBERED {
+                other.step();
+            }
+            other
+        });
+        let mut other = others
+            .find(|it| it.number.map(set_of) == Some(set_of(number)))
+            .unwrap();
+        for _ in 0..10 {
+            assert!(!other.step());
+        }
+        // And dies as well. The one held up puts what is left of its set in
+        // force, sees it, and does it again.
+        assert!(!held.step());
+        assert_eq!(block.sequence(), number);
+        assert_eq!(block.read_control(), None);
+        finish(&mut held);
+        effect.look(block);
+        assert_eq!(effect.has.unwrap().1, numbered(1));
+        assert_ne!(block.sequence(), number);
+    }
+
+    #[test]
+    fn whatever_the_order_of_many_writers_nothing_is_ever_mixed() {
+        let words = zeroed();
+        let mut seed = 0x00C0_FFEE_u32;
+        let mut random = |below: u32| {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed % below
+        };
+        for round in 0..2_000 {
+            let when = format!("round {round}");
+            let block = Block::format(&words, &numbered(0));
+            let mut effect = Effect::default();
+            let mut writers: Vec<_> = (1..=8).map(|it| writer(block, it)).collect();
+            while !writers.is_empty() {
+                // One after the other goes on for a while, ends or dies.
+                let chosen = random(writers.len() as u32) as usize;
+                let mut gone = random(40) == 0;
+                for _ in 0..random(2 * STEPS as u32) {
+                    if gone {
+                        break;
+                    }
+                    gone = writers[chosen].step();
+                    if random(8) == 0 {
+                        effect.look(block);
+                    }
+                }
+                if gone {
+                    writers.swap_remove(chosen);
+                }
+            }
+            // Whatever they left behind, the next one gets through.
+            block.write_control(&numbered(9));
+            effect.look(block);
+            assert_eq!(effect.has.unwrap().1, numbered(9), "{when}");
+            effect.check(0..10, &when);
+        }
+    }
+
+    #[test]
+    fn no_number_in_the_block_keeps_a_writer_out() {
+        let block = Block::in_memory(&numbered(0));
+        let odd = [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5,
+            u32::MAX / 2,
+            u32::MAX / 2 + 1,
+            u32::MAX / 2 + 2,
+            u32::MAX - 1,
+            u32::MAX,
+        ];
+        for in_force in odd {
+            for last in odd {
+                block.word(AT_SEQUENCE).store(in_force, Ordering::Relaxed);
+                block.word(AT_LAST_SETTINGS).store(last, Ordering::Relaxed);
+                // Nobody waits for anything here, or takes a set for whole
+                // that is not.
+                let mut effect = Effect::default();
+                effect.look(block);
+                effect.check(0..3, "before");
+                for number in [1, 2] {
+                    let mut writer = writer(block, number);
+                    finish(&mut writer);
+                    let read = block.read_control().map(|(_, control)| control);
+                    assert_eq!(read, Some(numbered(number)), "{in_force}, {last}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_writer_gives_up_if_others_never_let_it_through() {
+        let block = Block::in_memory(&numbered(0));
+        let done = std::sync::atomic::AtomicBool::new(false);
         std::thread::scope(|scope| {
+            // Takes numbers as fast as it can and never writes anything.
             scope.spawn(|| {
-                for round in 0..20_000 {
-                    block.write_control(if round % 2 == 0 { &quiet } else { &loud });
+                while !done.load(Ordering::Relaxed) {
+                    block
+                        .word(AT_LAST_SETTINGS)
+                        .fetch_add(SETS, Ordering::Relaxed);
                 }
             });
+            // That this comes back is the test.
+            for number in 0..100 {
+                block.write_control(&numbered(number));
+            }
+            done.store(true, Ordering::Relaxed);
+        });
+        block.write_control(&numbered(7));
+        assert_eq!(block.read_control().unwrap().1, numbered(7));
+    }
+
+    #[test]
+    fn settings_that_change_while_they_are_copied_are_not_taken() {
+        let words = zeroed();
+        for at in 0..SET {
+            let block = Block::format(&words, &numbered(0));
+            // Before the word `at` is copied, others write until the very set
+            // is in force again, with other settings.
+            let first = set_of(block.sequence());
+            let mut changes = 1;
+            let mut number = 0;
+            let mut write = |copied: usize, changes: &mut u32| {
+                if copied == at && *changes > 0 {
+                    *changes -= 1;
+                    for _ in 0..SETS {
+                        number += 1;
+                        block.write_control(&numbered(number));
+                    }
+                    assert_eq!(set_of(block.sequence()), first);
+                }
+            };
+            // Once: the second attempt gets the settings of now, whole.
+            let (read, set) = block
+                .read_set(|copied| write(copied, &mut changes))
+                .unwrap();
+            assert_eq!(read, block.sequence(), "word {at}");
+            assert_eq!(set[SET_SETTINGS], (SETS as f32 / 8.0).to_bits());
+            let last = numbered(SETS).settings.leveller.bass_db;
+            assert_eq!(set[SET - 1], last.to_bits(), "word {at}");
+            // Again and again: none, rather than a mixture.
+            changes = u32::MAX;
+            let read = block.read_set(|copied| write(copied, &mut changes));
+            assert!(read.is_none(), "word {at}");
+            assert_eq!(u32::MAX - changes, READ_ATTEMPTS as u32, "bounded");
+        }
+    }
+
+    #[test]
+    fn a_word_that_was_changed_in_the_set_in_force_breaks_the_seal() {
+        let block = Block::in_memory(&numbered(1));
+        let begin = set_of(block.sequence());
+        for at in begin..begin + SET {
+            let word = block.word(at);
+            let before = word.fetch_xor(1, Ordering::Relaxed);
+            assert_eq!(block.read_control(), None, "word {at}");
+            word.store(before, Ordering::Relaxed);
+            assert!(block.read_control().is_some(), "word {at}");
+        }
+        // Two of the numbers people set, whose lower bits are all 0. Among
+        // this many pairs a weak checksum has the same seal many times.
+        let sealed: std::collections::HashSet<u32> = (0..100 * 100)
+            .map(|pair| {
+                let mut set = [0; SET];
+                set[SET - 2] = ((pair % 100) as f32 / 8.0).to_bits();
+                set[SET - 1] = ((pair / 100) as f32 / 8.0).to_bits();
+                seal(1, &set)
+            })
+            .collect();
+        assert!(sealed.len() >= 100 * 100 - 1, "{}", sealed.len());
+        // Nor does nothing at all count as settings.
+        for all in [0, 1, u32::MAX] {
+            for number in 0..100 {
+                assert_ne!(seal(number, &[all; SET]), all, "{number}");
+            }
+        }
+    }
+
+    #[test]
+    fn readers_only_ever_see_settings_that_were_written() {
+        let block = Block::in_memory(&numbered(0));
+        std::thread::scope(|scope| {
+            for first in [1, 2] {
+                scope.spawn(move || {
+                    for round in 0..20_000 {
+                        block.write_control(&numbered(first + 2 * (round % 50)));
+                    }
+                });
+            }
             let mut seen = 0;
             for _ in 0..20_000 {
                 if let Some((_, read)) = block.read_control() {
-                    assert!(
-                        read == quiet || read == loud || read == control(Mode::Probe),
-                        "{read:?}"
-                    );
+                    assert!((0..=100).any(|it| read == numbered(it)), "{read:?}");
                     seen += 1;
                 }
             }
             assert!(seen > 0);
         });
+        assert!(block.read_control().is_some());
     }
 
     #[test]
@@ -915,15 +1449,14 @@ mod tests {
         }
         let before = words[AT_SEQUENCE].load(Ordering::Relaxed);
         let block = Block::format(&words, &control(Mode::Probe));
-        assert_eq!(
-            block.read_control(),
-            Some((before.wrapping_add(1), control(Mode::Probe))),
-            "a reader from before notices"
-        );
+        let (number, read) = block.read_control().unwrap();
+        assert_ne!(number, before, "a reader from before notices");
+        assert_eq!(read, control(Mode::Probe));
 
         let status = block.status();
         assert_eq!(status.state, State::Idle);
         assert_eq!((status.process, status.rate, status.error), (0, 0, 0));
+        assert_eq!(status.last_stream.process, 0);
         assert_eq!(status.entries, [None; ENTRIES]);
         for counter in Counter::ALL {
             assert_eq!(status.counter(counter), 0, "{counter:?}");
@@ -933,7 +1466,7 @@ mod tests {
         assert_eq!(block.service_beat(), 0);
         let used = |at: usize| {
             at < 3
-                || [AT_SEQUENCE, AT_LAST_NUMBER].contains(&at)
+                || [AT_SEQUENCE, AT_LAST_SETTINGS, AT_LAST_NUMBER].contains(&at)
                 || (set_of(block.sequence())..)
                     .take(SET)
                     .any(|word| word == at)
@@ -954,7 +1487,7 @@ mod tests {
         assert_eq!((word(1), word(2)), (3, 1024));
         assert_eq!(BYTES, 4096);
 
-        // The first settings are in the second set, the next in the first.
+        // The first settings are in the second set, the next in the third.
         let second = Control {
             mode: Mode::Probe,
             original: true,
@@ -963,17 +1496,36 @@ mod tests {
                 ..first.settings
             },
         };
-        assert_eq!(word(8), 1, "the sequence number");
-        assert_eq!((word(64), word(65)), (2, 0), "mode and original");
-        assert_eq!(word(68), first.settings.input_gain_db.to_bits());
-        assert_eq!(word(111), first.settings.leveller.bass_db.to_bits());
-        assert_eq!(word(16), 0);
+        assert_eq!(
+            (word(8), word(10)),
+            (1, 1),
+            "the number, given and in force"
+        );
+        assert_eq!((word(816), word(817)), (2, 0), "mode and original");
+        assert_eq!(word(820), first.settings.input_gain_db.to_bits());
+        assert_eq!(word(863), first.settings.leveller.bass_db.to_bits());
+        // The number, and then every word but the seal and in their order.
+        let seal = |number: u32, set: usize| {
+            let sealed = (set..set + 2).chain(set + 3..set + 48);
+            let mut sum = 0x811C_9DC5;
+            for word in [number].into_iter().chain(sealed.map(word)) {
+                sum = (sum ^ word).wrapping_mul(0x9E37_79B1);
+                sum ^= sum >> 15;
+            }
+            sum
+        };
+        assert_eq!((word(818), word(819)), (seal(1, 816), 0));
+        assert_eq!(word(864), 0);
         block.write_control(&second);
-        assert_eq!(word(8), 2);
-        assert_eq!((word(16), word(17)), (1, 1));
-        assert_eq!(word(20), 5.5_f32.to_bits());
-        assert_eq!(word(63), second.settings.leveller.bass_db.to_bits());
-        assert_eq!(word(64), 2, "the other set is left alone");
+        assert_eq!((word(8), word(10)), (2, 2));
+        assert_eq!((word(864), word(865)), (1, 1));
+        assert_eq!((word(866), word(867)), (seal(2, 864), 0));
+        assert_eq!(word(868), 5.5_f32.to_bits());
+        assert_eq!(word(911), second.settings.leveller.bass_db.to_bits());
+        assert_eq!(word(816), 2, "the other sets are left alone");
+        block.write_control(&first);
+        block.write_control(&second);
+        assert_eq!((word(912), word(768)), (2, 1), "the fourth, the first");
 
         block.beat_as_service();
         assert_eq!(word(9), 1);
@@ -1011,6 +1563,10 @@ mod tests {
             [4711, 48_000, 2, 480, 3, 0x887D_0003]
         );
         assert_eq!([word(148), word(149), word(150)], [1, 1, 1]);
+        assert_eq!(
+            [word(172), word(173), word(174), word(175)],
+            [4711, 48_000, 2, 480]
+        );
         let levels = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 0.5, 8.0, 9.0, 10.0_f32];
         for (at, level) in (152..).zip(levels) {
             assert_eq!(word(at), level.to_bits(), "word {at}");
@@ -1039,37 +1595,11 @@ mod tests {
     }
 
     #[test]
-    fn a_writer_that_dies_at_any_word_leaves_the_older_settings_whole() {
-        let words = zeroed();
-        let first = control(Mode::Chain);
-        let mut second = control(Mode::Probe);
-        second.original = true;
-        second.settings.input_gain_db = -7.0;
-        second.settings.leveller.bass_db = 5.0;
-        let mut third = first;
-        third.settings.output_gain_db = 2.5;
-        let steps = 2 + wire::WORDS + 1;
-        for (older, newer) in [(first, second), (second, first)] {
-            for died_after in 0..=steps {
-                let block = Block::format(&words, &older);
-                block.write_words(&newer, died_after);
-                let in_force = if died_after < steps { older } else { newer };
-                let when = format!("after {died_after} words");
-                assert_eq!(block.read_control().unwrap().1, in_force, "{when}");
-                // What it left behind does not get into the next set.
-                block.write_control(&third);
-                assert_eq!(block.read_control().unwrap().1, third, "{when}");
-            }
-        }
-    }
-
-    #[test]
     fn words_nobody_defined_mean_the_harmless_thing() {
         let block = Block::in_memory(&control(Mode::Chain));
-        block
-            .word(set_of(block.sequence()) + SET_MODE)
-            .store(77, Ordering::Relaxed);
+        block.write_words(77, 0, &wire::encode(&Settings::default()));
         assert_eq!(block.read_control().unwrap().1.mode, Mode::Bypass);
+        assert_eq!(block.read_mode(), None);
         block.word(AT_STATE).store(77, Ordering::Relaxed);
         assert_eq!(block.status().state, State::Idle);
         for state in [

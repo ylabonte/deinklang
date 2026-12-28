@@ -630,7 +630,10 @@ If something goes wrong on the way:
   passes the microphone on unprocessed. `status` says so, and `mode chain`
   makes the file anew; the effect takes it up when a program next opens the
   microphone. If it is missing, `install` makes it. If the installation was
-  interrupted as well, `uninstall` or `install` is what helps.
+  interrupted as well, `uninstall` or `install` is what helps. The file of an
+  effect of another version is not made anew, because that effect could not
+  use it: the setup it was installed with can, and `install` with the new one
+  replaces the effect.
 * **A value cannot be put back.** Then nothing else is removed either:
   the effect stays registered and its library stays in place, because a
   microphone that names an effect Windows cannot find loses all its
@@ -703,7 +706,8 @@ was; `uninstall` puts that back.
 * There are no meters and no calibration for the effect yet, although it
   measures both. `deinklang-apo-setup status` shows the highest levels since
   the recording began. If several programs record at once, they are those of
-  one of the streams, and `status` counts how many of all streams failed.
+  one of the streams; `status` also says how many of the streams it sees
+  running have failed (it sees up to 16 at a time).
 * Everybody who is logged on to the computer may write the file through which
   the settings go, so that a second user can use the effect as well. They can
   change the sound within the limits above and read how loud somebody speaks,
@@ -712,7 +716,8 @@ was; `uninstall` puts that back.
 * Effect and setup have to come from the same build; `status` says whether
   they do. The memory they share has a version, which is in the name of its
   file, and a block of another version is not used: `mode` and `status` of
-  a new setup say which version they found and change nothing. Until
+  a new setup say that it is of another version and change nothing, also if
+  the file is damaged. Until
   `install` replaces it, the installed effect goes on as it was, also after
   a restart, in the mode and with the settings it has.
 * Only 64-bit Intel/AMD is built and tested.

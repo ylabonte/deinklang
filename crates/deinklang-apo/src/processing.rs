@@ -18,8 +18,9 @@
 //!   the audio passes untouched and the shared block says so.
 //! * Without a shared block (not installed properly, or the audio engine
 //!   may not open it), or without settings in it that belong together, the
-//!   audio passes untouched: whatever went wrong, nobody's voice gets
-//!   quieter over it. The probe only runs when the block asks for it.
+//!   audio of a stream that begins passes untouched: whatever went wrong,
+//!   nobody's voice gets quieter over it. A stream that has settings already
+//!   goes on with them. The probe only runs when the block asks for it.
 //! * What the calibration needs to know is measured here, on the first
 //!   channel in front of the chain and in every mode, because no program
 //!   gets to hear the microphone as it is while the object runs. No sound
@@ -231,7 +232,10 @@ impl Drop for NoDenormals {
 
 /// What exists between lock and unlock.
 struct Stream<'m> {
-    /// This stream in the shared block, if there is one.
+    /// The shared block there was when the stream began, if there was one.
+    /// One that is found later is not for this stream.
+    block: Option<Block<'m>>,
+    /// This stream in that block.
     instance: Option<Instance<'m>>,
     /// Measures the first channel as it comes in.
     meter: FrameMeter,
@@ -398,7 +402,7 @@ impl<'m> Core<'m> {
     }
 
     /// Hands in the shared block that was missing before, for the streams
-    /// that begin from now on.
+    /// that begin from now on. One that runs goes on without it.
     pub fn connect(&mut self, block: Block<'m>) {
         self.block = Some(block);
     }
@@ -434,6 +438,7 @@ impl<'m> Core<'m> {
         let control = read.map_or_else(without_settings, |(_, control)| control);
         let runs_chain = deinklang_dsp::supports(format.rate);
         let mut stream = Stream {
+            block: self.block,
             instance: None,
             meter: FrameMeter::new(format.rate),
             channels: format.channels as usize,
@@ -482,7 +487,7 @@ impl<'m> Core<'m> {
     /// Returns what was done with the block, or `None` outside a stream.
     pub fn process(&mut self, buffer: &mut [f32]) -> Option<State> {
         let stream = self.stream.as_mut()?;
-        let block = self.block;
+        let block = stream.block;
         let whole_frames = buffer.len() - buffer.len() % stream.channels;
         let buffer = &mut buffer[..whole_frames];
         let frames = (whole_frames / stream.channels) as u32;
@@ -546,6 +551,7 @@ mod tests {
     use super::*;
     use deinklang_dsp::{Calibration, Macros};
     use deinklang_windows::block::{FrameReader, zeroed};
+    use deinklang_windows::wire;
 
     const STEREO_48K: Format = Format {
         float: true,
@@ -619,11 +625,19 @@ mod tests {
         let mut buffer = input.clone();
         assert_eq!(core.process(&mut buffer), Some(State::Bypassed));
         assert_eq!(buffer, input);
-        assert!(core.unlock());
 
-        // It is there when the next stream begins.
+        // It comes to be there. The stream that runs has no entry in it, and
+        // goes on as it began, also if the engine starts it once more.
         let block = block(Mode::Probe);
         core.connect(block);
+        let again = core.lock(&STEREO_48K, 480, 77);
+        assert_eq!(again, Err(LockError::AlreadyLocked));
+        assert_eq!(core.process(&mut buffer), Some(State::Bypassed));
+        assert_eq!(buffer, input);
+        assert_eq!(block.status().counter(Counter::Locked), 0);
+
+        // The next stream works with it.
+        assert!(core.unlock());
         core.lock(&STEREO_48K, 480, 77).unwrap();
         assert_eq!(core.process(&mut buffer), Some(State::Probe));
         assert_eq!(buffer[2], input[2] * PROBE_GAIN);
@@ -632,14 +646,13 @@ mod tests {
 
     #[test]
     fn a_block_whose_settings_make_no_sense_leaves_the_audio_alone() {
-        // Every word says something else, and none of it anything: the mode
-        // is one nobody defined.
+        // Every word says something else, and none of it anything.
         for rubbish in [u32::MAX, 0x7FC0_0000, 0xDEAD_BEEF, 0] {
             let words = zeroed();
             let block = Block::format(
                 &words,
                 &Control {
-                    mode: Mode::Chain,
+                    mode: Mode::Probe,
                     original: false,
                     settings: Settings::default(),
                 },
@@ -649,17 +662,21 @@ mod tests {
                 word.store(rubbish, std::sync::atomic::Ordering::Relaxed);
             }
             let input = stereo_tone(480, 0.8);
+            // A stream that runs keeps the settings it has.
             for _ in 0..100 {
+                let mut buffer = input.clone();
+                assert_eq!(core.process(&mut buffer), Some(State::Probe));
+            }
+            assert!(core.unlock());
+            // One that begins with it has none, and so has one that is given
+            // a mode nobody defined.
+            let mut core = locked(Some(block), &STEREO_48K, 480);
+            for _ in 0..2 {
                 let mut buffer = input.clone();
                 assert_eq!(core.process(&mut buffer), Some(State::Bypassed));
                 assert_eq!(buffer, input, "{rubbish:x}");
+                block.write_words(rubbish.max(3), rubbish, &[rubbish; wire::WORDS]);
             }
-            assert!(core.unlock());
-            // A stream that begins with it.
-            let mut core = locked(Some(block), &STEREO_48K, 480);
-            let mut buffer = input.clone();
-            assert_eq!(core.process(&mut buffer), Some(State::Bypassed));
-            assert_eq!(buffer, input, "{rubbish:x}");
         }
     }
 
@@ -909,8 +926,8 @@ mod tests {
         };
         let block = Block::format(&words, &bypass);
         let mut core = locked(Some(block), &STEREO_48K, 480);
-        // A writer at work: the mode is in the set that is not in force.
-        words[16].store(1, std::sync::atomic::Ordering::SeqCst);
+        // A writer at work: the mode is in a set that is not in force.
+        words[864].store(1, std::sync::atomic::Ordering::SeqCst);
         let mut buffer = vec![0.5; 960];
         core.process(&mut buffer);
         assert_eq!(buffer[0], 0.5, "still the settings from before");
@@ -1098,17 +1115,7 @@ mod tests {
         // Every user of the machine can write the block. Whatever is in
         // it, and whatever came before, the chain keeps running and what
         // leaves it is a number within bounds.
-        let words = zeroed();
-        let block = Block::format(
-            &words,
-            &Control {
-                mode: Mode::Chain,
-                original: false,
-                settings: Settings::default(),
-            },
-        );
-        // The mode is in the second set so far.
-        words[16].store(2, std::sync::atomic::Ordering::Relaxed);
+        let block = block(Mode::Chain);
         let format = Format { rate, ..STEREO_48K };
         let mut core = locked(Some(block), &format, 480);
         let mut seed = 0x00C0_FFEE_u32;
@@ -1120,9 +1127,7 @@ mod tests {
         };
         let mut noise_seed = 11;
         for round in 0..6_000 {
-            // The settings end the two sets, which begin at 16 and at 64
-            // (see `deinklang_windows::block`).
-            for word in words[20..64].iter().chain(&words[68..112]) {
+            let settings = std::array::from_fn(|_| {
                 let unit = (next() >> 8) as f32 / (1 << 24) as f32;
                 // For the first half nothing but arbitrary bits, which as
                 // numbers are mostly far out of any range: block after
@@ -1130,16 +1135,15 @@ mod tests {
                 // other. Then a mix: a switch that is off, arbitrary bits,
                 // a number of the size of a level or gain, one of the size
                 // of a frequency or time.
-                let value = match if round < 3_000 { 1 } else { next() % 4 } {
+                match if round < 3_000 { 1 } else { next() % 4 } {
                     0 => 0,
                     1 => next(),
                     2 => (unit * 300.0 - 150.0).to_bits(),
                     _ => (unit * 30_000.0).to_bits(),
-                };
-                word.store(value, std::sync::atomic::Ordering::Relaxed);
-            }
-            // The mode stays, and the number goes on as a writer's does.
-            words[8].fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                }
+            });
+            // 2 is the chain.
+            block.write_words(2, 0, &settings);
 
             // Mostly a loud signal, now and then what a broken driver
             // delivers.

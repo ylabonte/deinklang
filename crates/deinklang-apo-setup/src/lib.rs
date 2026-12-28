@@ -26,6 +26,7 @@ pub mod install;
 pub mod journal;
 pub mod library;
 pub mod lock;
+pub mod mode;
 pub mod names;
 pub mod plan;
 pub mod registry;

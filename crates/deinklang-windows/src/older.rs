@@ -13,10 +13,16 @@
 //! | 10..54 | the settings, in the order of [`crate::wire`]; version 1 ended at 51, without the leveller |
 //! | 77 | the number of blocks of audio processed |
 
+use std::fs::File;
+use std::io::{self, Read};
+use std::path::Path;
+use std::sync::atomic::Ordering;
+
 use deinklang_dsp::leveller::LevellerSettings;
 
 use crate::block::{
-    AT_MAGIC, AT_VERSION, BYTES, Block, Control, Counter, MAGIC, Mismatch, Mode, VERSION, zeroed,
+    AT_MAGIC, AT_VERSION, BYTES, Block, Control, Counter, MAGIC, Mismatch, Mode, VERSION, Words,
+    zeroed,
 };
 use crate::wire;
 
@@ -28,6 +34,17 @@ const AT_CALLS: usize = 77;
 
 /// How many bytes tell which version a file is ([`version`]).
 pub const HEAD: usize = 4 * (AT_VERSION + 1);
+
+/// The first `limit` bytes of a file, or all of a shorter one. Every local
+/// user can write a block and make its file as long as they like, so nobody
+/// reads it whole.
+pub fn read_start(path: &Path, limit: usize) -> io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    File::open(path)?
+        .take(limit as u64)
+        .read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
 
 fn word(bytes: &[u8], at: usize) -> Option<u32> {
     let (words, _) = bytes.as_chunks::<4>();
@@ -61,6 +78,15 @@ pub fn calls(version: u32) -> Option<(usize, usize)> {
     }
 }
 
+/// A file that is as long as a block of this version, as one.
+fn in_memory(bytes: &[u8]) -> Box<Words> {
+    let words = zeroed();
+    for (at, copy) in words.iter().enumerate() {
+        copy.store(word(bytes, at).unwrap_or_default(), Ordering::Relaxed);
+    }
+    words
+}
+
 /// What the file of a block tells the object, for this version and those
 /// before.
 pub fn stored_control(bytes: &[u8]) -> Result<Control, Mismatch> {
@@ -68,11 +94,7 @@ pub fn stored_control(bytes: &[u8]) -> Result<Control, Mismatch> {
         Some(version @ (1 | 2)) => version,
         _ if bytes.len() < BYTES => return Err(too_short(bytes, bytes.len() as u64)),
         _ => {
-            let words = zeroed();
-            for (at, copy) in words.iter().enumerate() {
-                let value = word(bytes, at).unwrap_or_default();
-                copy.store(value, std::sync::atomic::Ordering::Relaxed);
-            }
+            let words = in_memory(bytes);
             let read = Block::attach(&words)?.read_control();
             return read.map(|(_, control)| control).ok_or(Mismatch::NotABlock);
         }
@@ -99,15 +121,13 @@ pub fn stored_control(bytes: &[u8]) -> Result<Control, Mismatch> {
     })
 }
 
-/// The mode in the file of a block, also of an older one whose settings
-/// cannot be used. None if the word stands for no mode.
+/// The mode in the file of a block, also of one of version 1 or 2 whose
+/// settings cannot be used. None if the word stands for no mode.
 pub fn stored_mode(bytes: &[u8]) -> Option<Mode> {
     match version(bytes)? {
-        1 | 2 => {
-            let mode = word(bytes, AT_MODE)?;
-            Mode::ALL.into_iter().find(|known| known.word() == mode)
-        }
-        _ => stored_control(bytes).ok().map(|control| control.mode),
+        1 | 2 => Mode::known(word(bytes, AT_MODE)?),
+        _ if bytes.len() < BYTES => None,
+        _ => Block::attach(&in_memory(bytes)).ok()?.read_mode(),
     }
 }
 
@@ -155,7 +175,7 @@ mod tests {
         let words = words.iter();
         bytes(
             &words
-                .map(|word| word.load(std::sync::atomic::Ordering::Relaxed))
+                .map(|word| word.load(Ordering::Relaxed))
                 .collect::<Vec<_>>(),
         )
     }
@@ -190,6 +210,46 @@ mod tests {
             assert_eq!(stored_mode(&bytes(&words)), None);
             assert_eq!(stored_mode(&bytes(&words[..9])), None);
         }
+    }
+
+    #[test]
+    fn a_mode_nobody_defined_is_not_known_in_any_version() {
+        let words = zeroed();
+        let settings = wire::encode(&Settings::default());
+        for (mode, known) in [(2, Some(Mode::Chain)), (9, None)] {
+            Block::format(&words, &control(Mode::Probe)).write_words(mode, 0, &settings);
+            let today: Vec<_> = words
+                .iter()
+                .map(|word| word.load(Ordering::Relaxed))
+                .collect();
+            let mut old = older(2, &control(Mode::Probe));
+            old[9] = mode;
+            for file in [bytes(&today), bytes(&old)] {
+                assert_eq!(stored_mode(&file), known);
+                // The effect leaves the audio alone then.
+                let goes_by = known.unwrap_or(Mode::Bypass);
+                assert_eq!(stored_control(&file).unwrap().mode, goes_by);
+            }
+        }
+        // Settings that are not whole say nothing, not even that.
+        let mut damaged = of_today(&control(Mode::Chain));
+        damaged[4 * 820] ^= 1;
+        assert_eq!(stored_control(&damaged), Err(Mismatch::NotABlock));
+        assert_eq!(stored_mode(&damaged), None);
+    }
+
+    #[test]
+    fn of_a_file_only_as_much_is_read_as_is_asked_for() {
+        let path =
+            std::env::temp_dir().join(format!("deinklang-older-test-{}.bin", std::process::id()));
+        std::fs::write(&path, [1, 2, 3, 4, 5]).unwrap();
+        for (limit, read) in [(0, 0), (3, 3), (5, 5), (6, 5)] {
+            let start = read_start(&path, limit).unwrap();
+            assert_eq!(start, [1, 2, 3, 4, 5][..read], "{limit}");
+        }
+        std::fs::remove_file(&path).unwrap();
+        let missing = read_start(&path, 1).unwrap_err();
+        assert_eq!(missing.kind(), io::ErrorKind::NotFound);
     }
 
     #[test]

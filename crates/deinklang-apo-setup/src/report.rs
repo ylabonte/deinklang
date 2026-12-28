@@ -46,7 +46,7 @@ pub fn enhancements_note(registry: &dyn Registry, guid: &str) -> io::Result<Opti
 /// The shared block, read twice a moment apart.
 #[derive(Clone, Copy, Debug)]
 pub struct BlockReport {
-    /// What the tools last asked for; none while somebody is writing.
+    /// What the tools last asked for; none if the settings are not whole.
     pub control: Option<Control>,
     pub earlier: Status,
     pub now: Status,
@@ -165,7 +165,9 @@ fn block(report: &BlockReport, lines: &mut Vec<String>) {
     } = report;
     lines.push(match control {
         Some(control) => format!("Shared block: mode {}", control.mode.name()),
-        None => "Shared block: somebody is writing the settings".to_owned(),
+        None => {
+            "Shared block: the settings in it are not whole (`mode` writes new ones)".to_owned()
+        }
     });
 
     let calls = now.calls_since(earlier);
@@ -228,9 +230,10 @@ fn block(report: &BlockReport, lines: &mut Vec<String>) {
     if now.counter(Counter::Locked) == 0 {
         lines.push("  No stream has been started since the block was created.".to_owned());
     } else {
+        let last = &now.last_stream;
         lines.push(format!(
             "  Last stream: {} Hz, {} channel(s), up to {} frames a block, in process {}",
-            now.rate, now.channels, now.max_frames, now.process
+            last.rate, last.channels, last.max_frames, last.process
         ));
     }
     lines.push(format!(
@@ -434,6 +437,20 @@ mod tests {
             max_frames: 480,
         };
         let mut instance = Instance::join(block, stream);
+        // Windows started a stream, and no audio has come through it.
+        let waiting = BlockReport {
+            control: None,
+            earlier,
+            now: block.status(),
+            levels: block.peek_levels(),
+        };
+        let mut lines = Vec::new();
+        super::block(&waiting, &mut lines);
+        assert!(lines[1].contains("not processing audio right now"));
+        assert_eq!(
+            lines[2],
+            "  Last stream: 48000 Hz, 2 channel(s), up to 480 frames a block, in process 4242"
+        );
         instance.begin(480);
         instance.publish(&Meters {
             input_peak: 0.5,
@@ -533,7 +550,10 @@ mod tests {
         report.now = block.status();
         report.control = None;
         let lines = lines(&report);
-        assert_eq!(lines[0], "Shared block: somebody is writing the settings");
+        assert_eq!(
+            lines[0],
+            "Shared block: the settings in it are not whole (`mode` writes new ones)"
+        );
         assert_eq!(lines.last().unwrap(), "  Last error: 0x887D0003");
     }
 
