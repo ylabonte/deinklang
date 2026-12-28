@@ -894,10 +894,11 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use super::*;
+    use crate::attach::Reach;
     use crate::config::Config;
     use crate::host::memory::{self, Memory};
     use crate::host::{Host, Listener};
-    use crate::proto::{AudioState, Role, Status};
+    use crate::proto::{AudioState, Delivery, Role, Status};
     use crate::server::testing::{PATIENCE, Raw, Service, Setup, eventually, impostor, welcome_in};
     use crate::server::{Ended, Limits};
     use crate::wire::{PROGRAM, Violation};
@@ -1038,6 +1039,8 @@ mod tests {
             audio: AudioState::Running,
             bypass,
             rate: 48_000,
+            processed: None,
+            reach: Reach::Every,
         })
     }
 
@@ -1320,7 +1323,9 @@ mod tests {
         let leaving = impostor(&host, |client| {
             let _ = client.heard();
             let mut welcome = Service::welcome_of_a_test();
-            welcome.microphone = "Microphone of a service that leaves".into();
+            welcome.delivery = Delivery::Virtual {
+                name: "Microphone of a service that leaves".into(),
+            };
             client.answer(&FromService::Event(Event::Welcome(Box::new(welcome))));
             client.answer(&FromService::Closing(Closing::Unused));
         });
@@ -1331,7 +1336,9 @@ mod tests {
         // Whichever welcome the window sees first, the last is of the
         // service that goes on, and nothing was said of a problem.
         eventually("the welcome of the next service", || {
-            let of_the_next = |event: &Event| matches!(event, Event::Welcome(it) if it.microphone == "Microphone of a test");
+            let next = Service::welcome_of_a_test().delivery;
+            let of_the_next =
+                |event: &Event| matches!(event, Event::Welcome(it) if it.delivery == next);
             link.next_event().filter(of_the_next)
         });
         assert_eq!(link.line(), Line::Up);

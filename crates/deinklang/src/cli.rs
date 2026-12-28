@@ -10,14 +10,16 @@ use std::time::{Duration, Instant};
 
 use deinklang_dsp::{SAMPLE_RATES, VoiceChain};
 use deinklang_engine::{InputDevice, Names};
-use deinklang_service::audio::Audio;
+use deinklang_service::audio::{Audio, Leaving};
 use deinklang_service::client::{self, Order, Patience, Quit, establish, nobody};
 use deinklang_service::config::Config;
 use deinklang_service::core::{Core, Report};
 use deinklang_service::host::{Fault, Host};
 use deinklang_service::hub::Hub;
 use deinklang_service::link::Outage;
-use deinklang_service::proto::{AudioState, Lifetime, Live, Notice, Role};
+use deinklang_service::proto::{
+    AudioState, Delivery, Lifetime, Live, Notice, ProcessorTrouble, Role, Status, Trouble,
+};
 use deinklang_service::server::{Ended, Limits, Note, Stop, serve};
 use deinklang_text::{Column, Message, OrList, Texts};
 
@@ -61,12 +63,10 @@ pub fn headless(
     seconds: Option<u64>,
     out: &mut dyn Write,
 ) -> Result<(), String> {
-    let microphone = names.microphone.clone();
     headless_on(
         native::audio(names),
         REPORT_INTERVAL,
         texts,
-        &microphone,
         config,
         seconds,
         out,
@@ -78,13 +78,28 @@ fn headless_on(
     audio: impl Audio,
     interval: Duration,
     texts: Texts,
-    microphone: &str,
     config: &Config,
     seconds: Option<u64>,
     out: &mut dyn Write,
 ) -> Result<(), String> {
     // Without a place to write to: this command only reads the configuration.
     let mut core = Core::new(audio, config.clone(), None);
+    let ended = report(&mut core, interval, texts, config, seconds, out);
+    // Nobody has asked for the original microphone.
+    core.leave(Leaving::SessionEnds);
+    ended
+}
+
+/// Runs `core` and prints what it reports, until the time is over, nobody
+/// reads along any more or there is nothing left to run.
+fn report(
+    core: &mut Core<impl Audio>,
+    interval: Duration,
+    texts: Texts,
+    config: &Config,
+    seconds: Option<u64>,
+    out: &mut dyn Write,
+) -> Result<(), String> {
     core.watch(true);
 
     let column = |value, width, decimals| Column {
@@ -96,9 +111,27 @@ fn headless_on(
     let started = Instant::now();
     let mut announced = false;
     let mut ticked = false;
+    let mut told = None;
     loop {
-        if let AudioState::Failed(error) = core.status().audio {
-            return Err(explain::audio(texts, &error));
+        let status = core.status();
+        let goes_on = status.audio.has_sound();
+        match &status.audio {
+            AudioState::Failed(Trouble::Engine(error)) => return Err(explain::audio(texts, error)),
+            // One program goes without the processing, the others do not:
+            // worth a line, and no end.
+            AudioState::Failed(Trouble::Processor(trouble)) if goes_on => {
+                if told.as_ref() != Some(trouble) {
+                    if !say(out, &processor(texts, trouble, &status)) {
+                        return Ok(());
+                    }
+                    told = Some(trouble.clone());
+                }
+            }
+            AudioState::Failed(Trouble::Processor(trouble)) => {
+                return Err(processor(texts, trouble, &status));
+            }
+            AudioState::NotAttached => return Err(not_set_up(texts)),
+            AudioState::Connecting | AudioState::Running | AudioState::Ready => told = None,
         }
         while let Some(report) = core.next_report() {
             let heard = match report {
@@ -132,11 +165,15 @@ fn headless_on(
         }
         if !announced {
             announced = true;
-            let rate = core.status().rate as f32;
+            let rate = status.rate as f32;
             let delay_ms = config.effective_settings().latency_samples(rate) as f32 * 1000.0 / rate;
-            let announcement = texts.say(Message::Announcement {
-                microphone,
-                delay: column(delay_ms, 0, 1),
+            let delay = column(delay_ms, 0, 1);
+            let announcement = texts.say(match &core.delivery() {
+                Delivery::Virtual { name } => Message::Announcement {
+                    microphone: name,
+                    delay,
+                },
+                Delivery::Direct => Message::AnnouncementInPlace { delay },
             });
             if !say(out, &announcement) {
                 return Ok(());
@@ -151,10 +188,21 @@ fn headless_on(
     }
 }
 
+/// What is wrong with the microphone that is processed in place, for a
+/// terminal: with ordinary spaces, which every program that reads along
+/// knows.
+fn processor(texts: Texts, trouble: &ProcessorTrouble, status: &Status) -> String {
+    explain::processor(texts, trouble, status.processed.as_ref()).replace('\u{a0}', " ")
+}
+
+/// Why there is no sound while no microphone is set up.
+fn not_set_up(texts: Texts) -> String {
+    let setup = explain::SETUP;
+    texts.say(Message::NoMicrophoneSetUp { setup })
+}
+
 /// What a service is started with.
 pub struct ServiceStart {
-    /// What other programs are to call the virtual microphone.
-    pub microphone: String,
     pub config: Config,
     /// Where the configuration is kept.
     pub path: Option<PathBuf>,
@@ -192,7 +240,7 @@ pub fn service<H: Host, A: Audio>(
     // The service before this one may have gone a moment ago, and the
     // sound system not have noticed yet.
     let core = Core::new(audio(), start.config, start.path).expecting_a_predecessor();
-    let hub = Hub::new(core, start.microphone, file, start.lifetime);
+    let hub = Hub::new(core, file, start.lifetime);
     let mut note = |note: Note| {
         let line = match note {
             Note::Started => Message::ServiceStarted {
@@ -282,6 +330,7 @@ pub fn status<H: Host>(texts: Texts, host: &H, out: &mut dyn Write) -> Result<bo
         Err(outage) => return Err(explain::outage(texts, &outage)),
     };
     let service = &welcome.service;
+    let microphone = &explain::processed(texts, welcome.status.processed.as_ref());
     let failed;
     let lines = [
         Message::StatusService {
@@ -292,13 +341,23 @@ pub fn status<H: Host>(texts: Texts, host: &H, out: &mut dyn Write) -> Result<bo
             windows: service.windows,
         },
         match &welcome.status.audio {
-            AudioState::Running => Message::StatusSoundRunning {
-                microphone: &welcome.microphone,
+            AudioState::Running => match &welcome.delivery {
+                Delivery::Virtual { name } => Message::StatusSoundRunning { microphone: name },
+                Delivery::Direct => Message::StatusSoundInPlace { microphone },
             },
+            AudioState::Ready => Message::StatusSoundReady { microphone },
             AudioState::Connecting => Message::StatusSoundConnecting,
-            AudioState::Failed(error) => {
+            AudioState::NotAttached => {
+                failed = not_set_up(texts);
+                Message::StatusSoundFailed { reason: &failed }
+            }
+            AudioState::Failed(Trouble::Engine(error)) => {
                 failed = explain::audio(texts, error);
                 Message::StatusSoundFailed { reason: &failed }
+            }
+            AudioState::Failed(Trouble::Processor(trouble)) => {
+                failed = processor(texts, trouble, &welcome.status);
+                Message::StatusSoundProblem { problem: &failed }
             }
         },
         if welcome.status.bypass {
@@ -415,9 +474,6 @@ pub mod testing {
 
     use super::*;
 
-    /// What the tests say other programs call the virtual microphone.
-    pub const MICROPHONE: &str = "Microphone of a test";
-
     /// An audio side that nothing plays to and nobody listens to: for
     /// where one has to be named and none is used.
     pub fn unheard() -> Scripted {
@@ -460,7 +516,6 @@ pub mod testing {
             state: AudioState,
         ) -> Self {
             let start = ServiceStart {
-                microphone: MICROPHONE.into(),
                 config: Config::default(),
                 path,
                 lifetime,
@@ -540,7 +595,7 @@ mod tests {
     use deinklang_service::wire::{self, FromService, PROTOCOL, Refusal, Refused};
     use deinklang_text::{Language, proof};
 
-    use super::testing::{MICROPHONE, Serving, eventually, unheard, window};
+    use super::testing::{Serving, eventually, unheard, window};
     use super::*;
 
     const SHORT: Duration = Duration::from_millis(1);
@@ -625,7 +680,7 @@ mod tests {
             printed: Vec::new(),
         };
         let config = Config::default();
-        let ended = headless_on(audio, SHORT, texts, MICROPHONE, &config, Some(0), &mut out);
+        let ended = headless_on(audio, SHORT, texts, &config, Some(0), &mut out);
         out.flush().unwrap();
         (String::from_utf8(out.printed).unwrap(), ended)
     }
@@ -743,7 +798,11 @@ mod tests {
     #[test]
     fn headless_ends_with_the_reason_when_audio_fails() {
         let failed = |error: deinklang_engine::Error, language| {
-            headless_with(Texts::new(language), AudioState::Failed(error), false)
+            headless_with(
+                Texts::new(language),
+                AudioState::Failed(error.into()),
+                false,
+            )
         };
         let another = deinklang_engine::Error::AlreadyRunning;
         assert_eq!(
@@ -778,15 +837,7 @@ mod tests {
         let config = Config::default();
         // It ends with the announcement that goes nowhere, although it
         // was given all the time in the world.
-        let ended = headless_on(
-            audio.clone(),
-            SHORT,
-            texts,
-            MICROPHONE,
-            &config,
-            None,
-            &mut closed,
-        );
+        let ended = headless_on(audio.clone(), SHORT, texts, &config, None, &mut closed);
         assert_eq!(ended, Ok(()));
         // The meters were only read to forget what had piled up.
         assert_eq!(audio.script().meter_readings, 1);
@@ -866,7 +917,6 @@ mod tests {
 
         // A second one has no place next to it.
         let start = |lifetime| ServiceStart {
-            microphone: MICROPHONE.into(),
             config: Config::default(),
             path: None,
             lifetime,
@@ -904,6 +954,159 @@ mod tests {
             )
         );
         assert_eq!(asked(english, &host).0, Ok(false));
+    }
+
+    /// The audio side where the system processes the microphone itself.
+    fn in_place(state: AudioState, name: Option<&str>) -> Scripted {
+        let audio = Scripted::new(state);
+        {
+            let mut script = audio.script();
+            script.delivery = Delivery::Direct;
+            script.processed = name.map(|name| deinklang_engine::InputDevice {
+                id: "{0.0.1}".into(),
+                name: name.into(),
+            });
+        }
+        audio
+    }
+
+    #[test]
+    fn status_says_how_a_microphone_that_is_processed_in_place_is_doing() {
+        let sound = |language, state: AudioState| {
+            let host = Memory::new();
+            let texts = Texts::new(language);
+            let microphone = (state != AudioState::NotAttached).then_some("Scarlett 2i2");
+            let serving = Serving::start(&host, texts, Lifetime::Stays);
+            {
+                let theirs = in_place(state, microphone);
+                let mut script = serving.audio.script();
+                let theirs = theirs.script();
+                script.state = theirs.state.clone();
+                script.delivery = theirs.delivery.clone();
+                script.processed = theirs.processed.clone();
+            }
+            let line = eventually("the service to notice", || {
+                let (running, said) = asked(texts, &host);
+                assert_eq!(running, Ok(true));
+                let line = said
+                    .lines()
+                    .find(|line| line.starts_with("Sound:") || line.starts_with("Ton:"))
+                    .unwrap()
+                    .to_owned();
+                (!line.contains(Scripted::MICROPHONE)).then_some(line)
+            });
+            told_to_end(texts, &host).0.unwrap();
+            serving.ended().0.unwrap();
+            line
+        };
+        let wrong_rate = || AudioState::Failed(ProcessorTrouble::WrongRate(384_000).into());
+        let both = |state: fn() -> AudioState| {
+            Language::ALL.map(|language| (language, sound(language, state())))
+        };
+        for (language, line) in both(|| AudioState::Running) {
+            let expected = match language {
+                Language::En => "Sound: running, on \"Scarlett 2i2\"",
+                Language::De => "Ton: läuft, mit „Scarlett 2i2“",
+            };
+            assert_eq!(line, expected);
+        }
+        for (language, line) in both(|| AudioState::Ready) {
+            let expected = match language {
+                Language::En => "Sound: ready, on \"Scarlett 2i2\"; no other program is recording",
+                Language::De => {
+                    "Ton: bereit, mit „Scarlett 2i2“; gerade nimmt kein anderes Programm auf"
+                }
+            };
+            assert_eq!(line, expected);
+        }
+        for (language, line) in both(|| AudioState::NotAttached) {
+            let reason = not_set_up(Texts::new(language));
+            assert!(line.ends_with(&format!("({reason})")), "{line}");
+        }
+        // With spaces that every terminal and every script knows.
+        assert_eq!(
+            sound(Language::En, wrong_rate()),
+            "Sound: The microphone runs at 384 kHz, which Deinklang cannot process; \
+             choose 48 kHz in Windows' sound settings"
+        );
+    }
+
+    #[test]
+    fn headless_says_that_the_microphone_itself_is_processed_or_why_not() {
+        let run = |language, state| {
+            let texts = Texts::new(language);
+            let mut out = Vec::new();
+            let audio = in_place(state, None);
+            let config = Config::default();
+            let ended = headless_on(audio.clone(), SHORT, texts, &config, Some(0), &mut out);
+            // However it ends, nobody has asked for the original.
+            assert_eq!(audio.script().leavings, [Leaving::SessionEnds]);
+            (String::from_utf8(out).unwrap(), ended)
+        };
+        for state in [AudioState::Running, AudioState::Ready] {
+            let (said, ended) = run(Language::En, state.clone());
+            assert_eq!(ended, Ok(()));
+            assert!(said.starts_with("Running. The microphone itself"), "{said}");
+            let (said, _) = run(Language::De, state);
+            assert!(said.starts_with("Läuft. Bearbeitet wird"), "{said}");
+        }
+        assert_eq!(
+            run(Language::En, AudioState::NotAttached),
+            (
+                String::new(),
+                Err(
+                    "no microphone is set up yet; \"deinklang-apo-setup install\" does that".into()
+                )
+            )
+        );
+        let not_running = AudioState::Failed(ProcessorTrouble::NotRunning.into());
+        assert_eq!(
+            run(Language::De, not_running).1,
+            Err(
+                "Windows führt Deinklang an diesem Mikrofon nicht aus; andere hören dich \
+                 unbearbeitet. Hilfe: deinklang-apo-setup uninstall, dann neu einrichten"
+                    .into()
+            )
+        );
+    }
+
+    #[test]
+    fn headless_goes_on_while_only_one_program_goes_without_the_processing() {
+        let texts = Texts::new(Language::En);
+        let audio = in_place(AudioState::Failed(ProcessorTrouble::Faulted.into()), None);
+        let config = Config::default();
+        let said = processor(
+            texts,
+            &ProcessorTrouble::Faulted,
+            &Core::new(audio.clone(), config.clone(), None).status(),
+        );
+        let mut out = Vec::new();
+        let ended = headless_on(audio.clone(), SHORT, texts, &config, Some(0), &mut out);
+        assert_eq!(ended, Ok(()));
+        // Said once, although it was there at every look.
+        let out = String::from_utf8(out).unwrap();
+        assert_eq!(out.matches(&said).count(), 1, "{out}");
+        assert!(out.contains("Running. The microphone itself"), "{out}");
+
+        // And it ends where nobody reads that.
+        let (reader, mut closed) = std::io::pipe().unwrap();
+        drop(reader);
+        let audio = in_place(AudioState::Failed(ProcessorTrouble::Faulted.into()), None);
+        let ended = headless_on(audio.clone(), SHORT, texts, &config, None, &mut closed);
+        assert_eq!(ended, Ok(()));
+        assert_eq!(audio.script().meter_readings, 1);
+    }
+
+    #[test]
+    fn english_on_the_command_line_needs_nothing_but_ascii() {
+        let texts = Texts::new(Language::En);
+        let status = in_place(AudioState::Ready, None);
+        let core = Core::new(status, Config::default(), None);
+        for (name, trouble) in explain::processor_troubles() {
+            let said = processor(texts, &trouble, &core.status());
+            assert!(said.is_ascii(), "{name}: {said}");
+        }
+        assert!(not_set_up(texts).is_ascii());
     }
 
     /// The host of the tests, which notes how often a service on it has
@@ -951,7 +1154,6 @@ mod tests {
                 cut_loose: std::sync::atomic::AtomicUsize::new(0),
             };
             let start = ServiceStart {
-                microphone: MICROPHONE.into(),
                 config: Config::default(),
                 path: None,
                 lifetime,
@@ -971,7 +1173,6 @@ mod tests {
             // One that finds another in its place cuts nothing loose.
             let _other = host.claim().unwrap();
             let start = ServiceStart {
-                microphone: MICROPHONE.into(),
                 config: Config::default(),
                 path: None,
                 lifetime,
@@ -995,7 +1196,7 @@ mod tests {
             german,
             Lifetime::WithWindows,
             Some(path),
-            AudioState::Failed(gone),
+            AudioState::Failed(gone.into()),
         );
         let window = window(&host);
         let (running, said) = asked(english, &host);
@@ -1017,7 +1218,6 @@ mod tests {
 
         // Somebody who starts a service by hand is told whose this is.
         let start = ServiceStart {
-            microphone: MICROPHONE.into(),
             config: Config::default(),
             path: None,
             lifetime: Lifetime::Stays,
@@ -1212,7 +1412,7 @@ mod tests {
             let state = AudioState::Running;
             let serving = Serving::start_with(&host, texts, Lifetime::Stays, Some(path), state);
             let theirs = [
-                MICROPHONE,
+                Scripted::MICROPHONE,
                 env!("CARGO_PKG_VERSION"),
                 "/somewhere/config.toml",
             ];
@@ -1237,7 +1437,7 @@ mod tests {
             // The name of the virtual microphone is handed in: it is what
             // the voice chat lists, in the language of the system.
             for line in speaking.lines().chain(waiting.lines()) {
-                let stray = proof::stray_besides(line, &[MICROPHONE]);
+                let stray = proof::stray_besides(line, &[Scripted::MICROPHONE]);
                 assert_eq!(stray, None, "{line}");
             }
             assert_eq!(speaking.lines().count() + waiting.lines().count(), 4);

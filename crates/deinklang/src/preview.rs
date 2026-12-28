@@ -11,9 +11,10 @@ use deinklang_dsp::util::SILENCE_DB;
 use deinklang_dsp::{Calibration, Macros, Settings, Stage};
 use deinklang_engine::identity::NAME;
 use deinklang_engine::{InputDevice, MeterSnapshot, SAMPLE_RATE};
+use deinklang_service::attach::Reach;
 use deinklang_service::config::{Error as ConfigError, Fault};
 use deinklang_service::link::Outage;
-use deinklang_service::proto::{AudioState, Lifetime, Notice};
+use deinklang_service::proto::{AudioState, Delivery, Lifetime, Notice, ProcessorTrouble};
 use deinklang_service::wire::PROTOCOL;
 use deinklang_text::{Amount, Language, Message, Preference, Texts, proof};
 use eframe::egui::{self, Color32, Event, Key, Modifiers, Pos2, Rect, Shape, Stroke, Vec2, vec2};
@@ -109,12 +110,19 @@ const CLIPPING: MeterSnapshot = MeterSnapshot {
     active: true,
 };
 
+/// Whether there is anything to measure in a view.
+fn sounds(app: &App) -> bool {
+    let faulted = Status::Failed(ProcessorTrouble::Faulted.into());
+    let status = app.status();
+    status == Status::Running || status == Status::Ready || status == faulted
+}
+
 /// Lets the displays settle on `moment`, or on nothing while there is no
 /// sound: then there is nothing to measure either.
 fn animate(harness: &mut Harness<'_, App>, steps: usize, moment: &MeterSnapshot) {
     let signal = voice(8_192);
     for _ in 0..steps {
-        if harness.state().status() == Status::Running {
+        if sounds(harness.state()) {
             let mut script = harness.state().script();
             script.output = signal.clone();
             script.meters = Some(*moment);
@@ -249,6 +257,104 @@ fn speaks(language: Language) -> Config {
     }
 }
 
+/// The microphone of a view in which it is processed in place, by the name
+/// Windows gives one.
+fn scarlett() -> InputDevice {
+    InputDevice {
+        id: "{0.0.1.00000000}.{6cf0a8b1}".into(),
+        name: "Mikrofon (Scarlett 2i2 USB)".into(),
+    }
+}
+
+/// One whose name is longer than there is room for.
+fn headset() -> InputDevice {
+    InputDevice {
+        id: "{0.0.1.00000000}.{b1d3772e}".into(),
+        name: "Headset Microphone (2- HyperX Cloud III Wireless Gaming Headset)".into(),
+    }
+}
+
+/// A window on a system that processes the real microphone itself.
+fn in_place(language: Language, state: AudioState) -> App {
+    let microphone = (state != AudioState::NotAttached).then(scarlett);
+    App::preview_in_place(speaks(language), state, microphone, Reach::Every)
+}
+
+/// What the banner says where none is set up.
+const NOT_SET_UP: Message<'_> = Message::NotSetUp {
+    setup: explain::SETUP,
+};
+
+/// Every view of such a window.
+fn views_in_place(language: Language) -> Vec<(&'static str, App)> {
+    let some = |state| {
+        let microphone = Some(headset());
+        App::preview_in_place(speaks(language), state, microphone, Reach::NotEvery)
+    };
+    let original = |state| {
+        let mut app = in_place(language, state);
+        app.set_bypass(true);
+        app
+    };
+    let failed = |error| {
+        let mut app = in_place(language, AudioState::Ready);
+        let mut wizard = Wizard::new();
+        wizard.finish_with(Err(error));
+        app.wizard = Some(wizard);
+        app
+    };
+    let mut views = vec![
+        ("in-place-active", in_place(language, AudioState::Running)),
+        ("in-place-ready", in_place(language, AudioState::Ready)),
+        ("in-place-active-some", some(AudioState::Running)),
+        ("in-place-ready-some", some(AudioState::Ready)),
+        ("in-place-active-original", original(AudioState::Running)),
+        ("in-place-ready-original", original(AudioState::Ready)),
+        (
+            "in-place-not-set-up",
+            in_place(language, AudioState::NotAttached),
+        ),
+        (
+            // Nothing is known of the microphone yet.
+            "in-place-connecting",
+            App::preview_in_place(speaks(language), AudioState::Connecting, None, Reach::Every),
+        ),
+        (
+            "in-place-wizard-failed",
+            failed(calibration::Error::NoSpeech),
+        ),
+        (
+            "in-place-wizard-no-signal",
+            failed(calibration::Error::NoSignal),
+        ),
+    ];
+    let troubles = explain::processor_troubles().into_iter();
+    views.extend(troubles.map(|(name, trouble)| {
+        let state = AudioState::Failed(trouble.into());
+        (name, in_place(language, state))
+    }));
+    views
+}
+
+/// Puts the pointer on the status in the top bar, for its hint.
+fn point_at_the_status(harness: &mut Harness<'_, App>) {
+    harness.ctx.all_styles_mut(|style| {
+        style.interaction.tooltip_delay = 0.0;
+        style.interaction.show_tooltips_only_when_still = false;
+    });
+    let status = match harness.state().status() {
+        Status::Ready => said(harness, Message::StatusReady),
+        _ => said(
+            harness,
+            Message::StatusActive {
+                delay: Amount::delay(harness.state().latency_ms()),
+            },
+        ),
+    };
+    let status = find_painted(harness, &status).expect("the status is on display");
+    harness.hover_at(status.center());
+}
+
 /// Where a service of the views keeps a configuration that the window was
 /// not told to use.
 const ELSEWHERE: &str = "/home/anna/projects/podcast/deinklang/config.toml";
@@ -287,14 +393,14 @@ fn views(language: Language) -> Vec<(&'static str, App)> {
 
     let mut failed = App::preview(
         speaks(language),
-        Status::Failed(deinklang_engine::Error::Backend(
-            "PipeWire: connection refused".into(),
-        )),
+        Status::Failed(
+            deinklang_engine::Error::Backend("PipeWire: connection refused".into()).into(),
+        ),
     );
     failed.config.input = Some("alsa_input.gone".into());
 
     // A system on which the window has no way to the sound yet.
-    let unsupported = Status::Failed(deinklang_engine::Error::Unsupported);
+    let unsupported = Status::Failed(deinklang_engine::Error::Unsupported.into());
     let without_sound = App::preview(speaks(language), unsupported);
 
     // What takes the most room in the top bar: no audio yet.
@@ -336,7 +442,7 @@ fn views(language: Language) -> Vec<(&'static str, App)> {
         app
     };
 
-    vec![
+    let mut views = vec![
         ("simple", simple),
         ("expert", expert),
         ("leveller", distant),
@@ -392,7 +498,9 @@ fn views(language: Language) -> Vec<(&'static str, App)> {
             "wizard-no-signal",
             wizard(|w| w.finish_with(Err(calibration::Error::NoSignal))),
         ),
-    ]
+    ];
+    views.extend(views_in_place(language));
+    views
 }
 
 /// Scrolls the parameters of the expert view to their end, where the
@@ -429,7 +537,9 @@ const LAPTOP_SIZE: [f32; 2] = [1264.0, 634.0];
 /// (`simple-de`), and in the window as it opens on a laptop
 /// (`simple-de-laptop`) and the smallest one (`simple-de-small`) with every
 /// stage working hard, which is when space is tightest; the parameters the
-/// expert view has further down (`expert-de-end`); the lists behind the
+/// expert view has further down (`expert-de-end`); the hint on the status
+/// where the real microphone is processed (`in-place-ready-de-hint`), and
+/// everything that can be wrong there (`trouble-faulted-de`); the lists behind the
 /// two selectors of the top bar (`microphones-de`, `languages-de`). The
 /// pictures and the check of the layout go through the same scenes: what
 /// the check passes is what the pictures show.
@@ -447,6 +557,15 @@ fn scenes(language: Language, render: bool, mut show: impl FnMut(&str, &mut Harn
             if name == "expert" {
                 scroll_to_the_end(&mut harness);
                 show(&format!("{name}-{tag}{suffix}-end"), &mut harness);
+            }
+            // The hint on the status, which has the most to say there.
+            if matches!(name, "in-place-active" | "in-place-ready")
+                || matches!(name, "in-place-active-some" | "in-place-ready-some")
+                || matches!(name, "in-place-active-original" | "in-place-ready-original")
+            {
+                point_at_the_status(&mut harness);
+                animate(&mut harness, 3, moment);
+                show(&format!("{name}-{tag}{suffix}-hint"), &mut harness);
             }
         }
         for (name, selector) in [
@@ -470,7 +589,7 @@ fn a_view_without_sound_shows_none() {
         let mut harness = harness(app, false);
         animate(&mut harness, 4, &SPEECH);
         let app = harness.state();
-        let sounds = app.status() == Status::Running;
+        let sounds = sounds(app);
         *if sounds { &mut with } else { &mut without } += 1;
         assert_eq!(app.meters.input.peak > SILENCE_DB, sounds, "{name}");
         assert_eq!(app.meters.output.peak > SILENCE_DB, sounds, "{name}");
@@ -504,7 +623,7 @@ fn a_window_without_sound_is_not_drawn_again_until_something_happens() {
     for expert in [false, true] {
         let mut config = Config::default();
         config.set_expert(expert);
-        let unsupported = Status::Failed(deinklang_engine::Error::Unsupported);
+        let unsupported = Status::Failed(deinklang_engine::Error::Unsupported.into());
         let mut harness = harness(App::preview(config, unsupported), false);
         frames_until_it_rests(&mut harness);
 
@@ -526,7 +645,7 @@ fn a_window_without_sound_is_not_drawn_again_until_something_happens() {
 
 #[test]
 fn what_is_set_in_a_frame_is_handed_on_without_waiting_for_the_user_to_move() {
-    let unsupported = Status::Failed(deinklang_engine::Error::Unsupported);
+    let unsupported = Status::Failed(deinklang_engine::Error::Unsupported.into());
     let app = App::preview(Config::default(), unsupported);
     // Set while a frame is drawn, as by a control, and not by anything
     // for which egui draws another frame in any case.
@@ -564,7 +683,7 @@ fn a_window_with_sound_moves_steadily_and_comes_to_rest_when_the_sound_ends() {
     assert!(next > Duration::ZERO && next <= interval, "{next:?}");
 
     let gone = deinklang_engine::Error::Backend("gone".into());
-    harness.state().script().state = AudioState::Failed(gone);
+    harness.state().script().state = AudioState::Failed(gone.into());
     harness.step();
     // The bars fall back first, and are not left hanging. After that the
     // window only looks once a second whether the sound is back.
@@ -669,6 +788,9 @@ struct Painted {
     clip: Rect,
     /// Its place in the order of painting: later is further up.
     order: usize,
+    /// Whether it ends in an ellipsis for want of room: `text` is all of
+    /// it either way.
+    shortened: bool,
 }
 
 impl Painted {
@@ -690,6 +812,7 @@ fn collect_texts(shape: &Shape, clip: Rect, order: usize, into: &mut Vec<Painted
             rect: text.visual_bounding_rect(),
             clip,
             order,
+            shortened: text.galley.elided,
         }),
         Shape::Vec(shapes) => {
             for shape in shapes {
@@ -724,6 +847,12 @@ fn find_painted(harness: &Harness<'_, App>, part: &str) -> Option<Rect> {
     painted(harness)
         .into_iter()
         .find_map(|(text, rect)| text.contains(part).then_some(rect))
+}
+
+/// Whether exactly `text` is on display, all of it.
+fn shows_whole(harness: &Harness<'_, App>, text: &str) -> bool {
+    let all = all_painted(harness);
+    all.iter().any(|it| it.text == text && !it.shortened)
 }
 
 /// Every shape painted in the last frame, in the order of painting. None
@@ -1562,9 +1691,9 @@ fn a_failure_shows_and_the_microphone_can_be_opened_again() {
     );
 
     let gone = deinklang_engine::Error::Backend("gone".into());
-    harness.state().script().state = deinklang_service::proto::AudioState::Failed(gone.clone());
+    harness.state().script().state = AudioState::Failed(gone.clone().into());
     settle(&mut harness);
-    assert_eq!(harness.state().status(), Status::Failed(gone));
+    assert_eq!(harness.state().status(), Status::Failed(gone.into()));
     // What is wrong is on display, in the words of the audio system.
     let problem = said(&harness, Message::NoSound { reason: "gone" });
     assert!(find_painted(&harness, &problem).is_some());
@@ -1903,7 +2032,7 @@ fn a_reason_that_is_longer_than_the_window_is_wide_is_shortened_and_shown_whole_
         let message = texts.say(Message::NoSound { reason: words });
         let error = deinklang_engine::Error::Backend(words.to_owned());
         shown(
-            App::preview(speaks(language), Status::Failed(error)),
+            App::preview(speaks(language), Status::Failed(error.into())),
             &message,
         )
     };
@@ -2578,7 +2707,11 @@ fn on_display(harness: &Harness<'_, App>) -> Vec<String> {
 /// said it about. They are known by their value from what the window was
 /// given, not from a list of texts.
 fn names_from_outside(app: &App) -> Vec<String> {
-    let mut names = vec![NAME.to_owned(), app.microphone.clone()];
+    let mut names = vec![NAME.to_owned(), explain::SETUP.to_owned()];
+    if let Delivery::Virtual { name } = &app.delivery {
+        names.push(name.clone());
+    }
+    names.extend(app.script().processed.iter().map(|it| it.name.clone()));
     names.extend(app.devices.iter().map(|device| device.name.clone()));
     // A microphone that is not plugged in is shown by its identifier.
     names.extend(app.config.input.clone());
@@ -2702,6 +2835,11 @@ fn every_text_on_display_comes_from_the_message_tables() {
             }
             // The lists behind the two selectors of the top bar.
             for selector in [Message::Microphone, Message::LanguageSetting] {
+                // One that is processed in place is not chosen from a list.
+                let direct = harness.state().delivery == Delivery::Direct;
+                if direct && selector == Message::Microphone {
+                    continue;
+                }
                 harness.get_by_label(&proof.say(selector)).click();
                 settle(&mut harness);
                 assert_all_from_the_tables(&harness, &mut seen, name);
@@ -2738,6 +2876,18 @@ fn every_text_on_display_comes_from_the_message_tables() {
             Message::NotConnected {
                 id: "alsa_input.gone",
             },
+            NOT_SET_UP,
+            Message::InPlaceNone,
+            Message::InPlaceSetUpOn {
+                name: NAME,
+                microphone: &headset().name,
+            },
+            Message::NoSignalInPlace {
+                microphone: &scarlett().name,
+            },
+            Message::NoSpeechInPlace {
+                microphone: &scarlett().name,
+            },
             Message::NoConnection {
                 reason: &proof.say(Message::ServiceEnded),
             },
@@ -2757,6 +2907,10 @@ fn every_text_on_display_comes_from_the_message_tables() {
                 seen.contains(&expected),
                 "{language:?}: {expected} never showed"
             );
+        }
+        for (_, trouble) in explain::processor_troubles() {
+            let expected = explain::processor(proof, &trouble, Some(&scarlett()));
+            assert!(seen.contains(&expected), "{language:?}: {expected}");
         }
         let lines_of_a_stage = [
             proof.say(Message::NoiseFilterPurpose),
@@ -2923,16 +3077,20 @@ fn the_lists_of_the_top_bar_give_their_entries_the_same_room() {
 #[test]
 fn the_virtual_microphone_is_named_in_the_language_of_the_system() {
     // Not in the one the window is set to: other programs list it.
-    let named = |wanted: &[&str], config: Config| App::preview_on_system(config, wanted).microphone;
+    let called = |name: &str| Delivery::Virtual { name: name.into() };
+    let named = |wanted: &[&str], config: Config| App::preview_on_system(config, wanted).delivery;
     assert_eq!(
         named(&["de_DE"], speaks(Language::En)),
-        "Deinklang Mikrofon"
+        called("Deinklang Mikrofon")
     );
     assert_eq!(
         named(&["en_GB"], speaks(Language::De)),
-        "Deinklang Microphone"
+        called("Deinklang Microphone")
     );
-    assert_eq!(named(&[], Config::default()), "Deinklang Microphone");
+    assert_eq!(
+        named(&[], Config::default()),
+        called("Deinklang Microphone")
+    );
 
     // The hint on the status quotes that name, in the window's language.
     let mut harness = harness(
@@ -2944,7 +3102,7 @@ fn the_virtual_microphone_is_named_in_the_language_of_the_system() {
         microphone: "Deinklang Mikrofon",
     });
     assert!(hint.starts_with("Select “Deinklang Mikrofon” as the microphone"));
-    assert_eq!(harness.state().microphone, "Deinklang Mikrofon");
+    assert_eq!(harness.state().delivery, called("Deinklang Mikrofon"));
 
     // And it is the name the sound system was given.
     let given = |wanted: &[&str], config: Config| {
@@ -3084,7 +3242,7 @@ fn the_language_that_was_set_is_kept_with_the_configuration() {
 #[test]
 fn a_window_without_a_way_to_the_sound_says_so_and_does_not_look_broken() {
     for language in Language::ALL {
-        let unsupported = Status::Failed(deinklang_engine::Error::Unsupported);
+        let unsupported = Status::Failed(deinklang_engine::Error::Unsupported.into());
         let app = App::preview(speaks(language), unsupported);
         let mut harness = harness(app, false);
         settle(&mut harness);
@@ -3136,9 +3294,187 @@ fn a_window_without_a_way_to_the_sound_says_so_and_does_not_look_broken() {
 }
 
 #[test]
+fn a_window_without_a_microphone_set_up_says_so_calmly_and_offers_nothing_in_vain() {
+    for language in Language::ALL {
+        let app = in_place(language, AudioState::NotAttached);
+        let mut harness = sized_harness(app, false, MIN_WINDOW_SIZE);
+        settle(&mut harness);
+        let note = said(&harness, NOT_SET_UP);
+        assert!(shows_whole(&harness, &note), "{language:?}: {note}");
+        assert_eq!(banner_around(&harness, &note), banner_in(theme::TEXT_DIM));
+        let status = said(&harness, Message::StatusNotSetUp);
+        assert_eq!(dot_beside(&harness, &status), theme::TEXT_MUTED);
+        for message in [Message::Calibrate, Message::HearOriginal] {
+            let label = said(&harness, message);
+            let button = harness.get_by_label(&label);
+            assert!(button.accesskit_node().is_disabled(), "{label}");
+            button.click();
+        }
+        settle(&mut harness);
+        assert!(harness.state().wizard.is_none() && !harness.state().bypass);
+        // A problem with the settings is more urgent.
+        harness.state_mut().left_behind = true;
+        settle(&mut harness);
+        assert!(find_painted(&harness, &note).is_none());
+        let left_behind = said(&harness, Message::LeftBehind);
+        assert_eq!(banner_around(&harness, &left_behind), banner_in(theme::BAD));
+        // Set up in the meantime, everything can be used.
+        harness.state_mut().left_behind = false;
+        harness.state().script().state = AudioState::Ready;
+        harness.state().script().processed = Some(scarlett());
+        settle(&mut harness);
+        assert!(find_painted(&harness, &note).is_none());
+        assert!(find_painted(&harness, &scarlett().name).is_some());
+        let calibrate = said(&harness, Message::Calibrate);
+        let button = harness.get_by_label(&calibrate);
+        assert!(!button.accesskit_node().is_disabled());
+    }
+}
+
+#[test]
+fn what_is_wrong_with_a_microphone_processed_in_place_fits_the_smallest_window() {
+    for language in Language::ALL {
+        for (name, trouble) in explain::processor_troubles() {
+            let state = AudioState::Failed(trouble.clone().into());
+            let app = in_place(language, state);
+            let mut harness = sized_harness(app, false, MIN_WINDOW_SIZE);
+            settle(&mut harness);
+            let words = explain::processor(harness.state().texts, &trouble, Some(&scarlett()));
+            // Not shortened, and red.
+            assert!(shows_whole(&harness, &words), "{language:?}: {words}");
+            assert_eq!(banner_around(&harness, &words), banner_in(theme::BAD));
+            // Opening the microphone again would change nothing.
+            let reconnect = said(&harness, Message::Reconnect);
+            assert!(harness.query_by_label(&reconnect).is_none(), "{name}");
+            // A click neither puts it away nor what is waiting behind it.
+            harness.state_mut().left_behind = true;
+            let banner = find_painted(&harness, &words).unwrap();
+            harness.drag_at(banner.left_center() + vec2(5.0, 0.0));
+            harness.drop_at(banner.left_center() + vec2(5.0, 0.0));
+            settle(&mut harness);
+            assert!(shows_whole(&harness, &words), "{language:?}, {name}");
+            assert!(harness.state().left_behind);
+        }
+    }
+}
+
+#[test]
+fn a_microphone_that_is_ready_shows_a_ring_and_its_levels() {
+    let mut harness = harness(in_place(Language::En, AudioState::Ready), false);
+    animate(&mut harness, 10, &SPEECH);
+    let status = said(&harness, Message::StatusReady);
+    // Hollow, so that it is told from the one of a running microphone
+    // without its colour.
+    assert_eq!(dot_beside(&harness, &status), Color32::TRANSPARENT);
+    // The window listens itself, so there is a level, and it moves.
+    assert!(harness.state().meters.input.hold > SILENCE_DB);
+    assert!(next_frame(&harness) <= Duration::from_millis(33));
+}
+
+#[test]
+fn nothing_is_explained_on_the_status_of_a_virtual_microphone_that_nobody_records_from() {
+    for status in [Status::Ready, Status::NotAttached] {
+        let app = App::preview(Config::default(), status.clone());
+        let mut harness = harness(app, false);
+        settle(&mut harness);
+        assert_eq!(harness.state().status(), status);
+        assert_eq!(harness.state().status_hint(), None);
+    }
+}
+
+#[test]
+fn the_hint_on_the_status_says_who_gets_the_processed_voice_and_what_to_do() {
+    let with = |state, reach, original| {
+        let microphone = Some(scarlett());
+        let mut app = App::preview_in_place(speaks(Language::En), state, microphone, reach);
+        app.set_bypass(original);
+        let mut harness = harness(app, false);
+        settle(&mut harness);
+        point_at_the_status(&mut harness);
+        settle(&mut harness);
+        let all = painted(&harness);
+        let hint = all.iter().find(|(text, _)| text.contains("Keep this"));
+        hint.expect("no hint").0.clone()
+    };
+    let hint = |state, reach| with(state, reach, false);
+    let keep = "Keep this microphone selected in your voice chat; you do not need another one \
+                there.";
+    let delay = "The number is the delay the processing adds; it depends on which stages of the \
+                 chain are switched on.";
+    let every = "“Mikrofon (Scarlett 2i2 USB)” is processed for every program.";
+    assert_eq!(
+        hint(AudioState::Running, Reach::Every),
+        format!("{every}\n{keep}\n{delay}")
+    );
+    let some = "“Mikrofon (Scarlett 2i2 USB)” is processed, but some programs ask Windows for \
+                the untouched signal and may get it unprocessed. Chrome, Edge and programs \
+                built on them can be among them.";
+    assert_eq!(
+        hint(AudioState::Running, Reach::NotEvery),
+        format!("{some}\n{keep}\n{delay}")
+    );
+
+    // Before anybody records there is no number to explain.
+    let set_up = "“Mikrofon (Scarlett 2i2 USB)” is set up. No other program is recording \
+                  right now.";
+    let soon = "As soon as one does, your voice is processed.";
+    assert_eq!(
+        hint(AudioState::Ready, Reach::Every),
+        format!("{set_up}\n{soon}\n{keep}")
+    );
+    let but = "Some programs ask Windows for the untouched signal, though, and may get it \
+               unprocessed. Chrome, Edge and programs built on them can be among them.";
+    assert_eq!(
+        hint(AudioState::Ready, Reach::NotEvery),
+        format!("{set_up}\n{soon} {but}\n{keep}")
+    );
+
+    // While the original is on nobody gets it processed, and the hint does
+    // not say otherwise.
+    for reach in [Reach::Every, Reach::NotEvery] {
+        assert_eq!(
+            with(AudioState::Running, reach, true),
+            format!(
+                "The original is on: other programs get “Mikrofon (Scarlett 2i2 USB)” \
+                 unprocessed until you switch it off.\n{keep}\n{delay}"
+            )
+        );
+        assert_eq!(
+            with(AudioState::Ready, reach, true),
+            format!(
+                "{set_up}\nThe original is on: one that does gets your voice unprocessed \
+                 until you switch it off.\n{keep}"
+            )
+        );
+    }
+}
+
+#[test]
+fn a_microphone_that_is_processed_in_place_is_named_and_not_chosen() {
+    let mut harness = harness(in_place(Language::En, AudioState::Running), false);
+    settle(&mut harness);
+    // What the configuration says about an input means nothing here.
+    harness.state_mut().config.input = Some("alsa_input.gone".into());
+    harness.state().script().inputs = Some(vec![scarlett(), headset()]);
+    settle(&mut harness);
+    let shown = |harness: &Harness<'_, App>, name: &str| find_painted(harness, name);
+    let name = shown(&harness, &scarlett().name).unwrap();
+    assert!(shown(&harness, "alsa_input.gone").is_none());
+    harness.drag_at(name.center());
+    harness.drop_at(name.center());
+    settle(&mut harness);
+    assert!(shown(&harness, "HyperX").is_none());
+    // For whoever does not see it, it says what it is.
+    let microphone = said(&harness, Message::Microphone);
+    let node = harness.get_by_label(&microphone);
+    assert_eq!(node.accesskit_node().value(), Some(scarlett().name));
+    assert!(node.accesskit_node().is_read_only());
+}
+
+#[test]
 fn a_failure_reads_the_same_reason_in_the_words_of_each_language() {
     let shown = |language: Language, error: deinklang_engine::Error| {
-        let app = App::preview(speaks(language), Status::Failed(error));
+        let app = App::preview(speaks(language), Status::Failed(error.into()));
         let mut harness = harness(app, false);
         settle(&mut harness);
         let prefix = said(&harness, Message::NoSound { reason: "" });
@@ -3293,7 +3629,6 @@ mod with_a_service {
     /// starts: with what it finds in the file.
     fn keeping(host: &Memory, file: &Path, lifetime: Lifetime) -> Serving {
         let start = ServiceStart {
-            microphone: cli::testing::MICROPHONE.into(),
             config: Config::load(file).unwrap(),
             path: Some(file.to_owned()),
             lifetime,
@@ -3464,7 +3799,6 @@ mod with_a_service {
         let mut theirs = Config::default();
         theirs.macros.warmth = 0.6;
         let start = ServiceStart {
-            microphone: "Mikrofon eines Dienstes".into(),
             config: theirs.clone(),
             path: None,
             lifetime: Lifetime::Stays,
@@ -3478,7 +3812,9 @@ mod with_a_service {
             (app.status() == Status::Running).then_some(())
         });
         assert_eq!(first.state().config, theirs);
-        assert_eq!(first.state().microphone, "Mikrofon eines Dienstes");
+        // So it does with the name of its microphone.
+        let name = Scripted::MICROPHONE.into();
+        assert_eq!(first.state().delivery, Delivery::Virtual { name });
 
         // What is set in the window reaches the chain of the service.
         first.state_mut().config.macros.warmth = 0.1;
@@ -3607,7 +3943,7 @@ mod with_a_service {
     fn a_window_notices_a_service_that_hangs_also_while_its_microphone_has_failed() {
         let host = Memory::new();
         let gone = deinklang_engine::Error::Backend("gone".into());
-        let failed = AudioState::Failed(gone.clone());
+        let failed = AudioState::Failed(gone.clone().into());
         let service = Serving::start_with(&host, english(), Lifetime::Stays, None, failed);
         let patience = Patience {
             welcome: PATIENCE,
@@ -3619,7 +3955,7 @@ mod with_a_service {
         let app = App::on_line(Box::new(link), Config::default(), None, None, unheard());
         let mut window = harness(app, false);
         frames_until(&mut window, "the failure", |app| {
-            (app.status() == Status::Failed(gone.clone())).then_some(())
+            (app.status() == Status::Failed(gone.clone().into())).then_some(())
         });
         // The service gets stuck where it looks after its microphone.
         let stuck = service.audio.clone();

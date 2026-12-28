@@ -10,9 +10,9 @@ use deinklang_dsp::calibration::{Error as CalibrationError, Frame};
 use deinklang_engine::{Error as AudioError, InputDevice};
 
 use crate::analysis::Analyzer;
-use crate::audio::Audio;
+use crate::audio::{Audio, Leaving};
 use crate::config::Config;
-use crate::proto::{AudioState, Live, Notice, Status};
+use crate::proto::{AudioState, Delivery, Live, Notice, Status, Trouble};
 use crate::wizard::{Phase, Wizard};
 
 /// A change is on disk no later than this long after it was made.
@@ -134,16 +134,21 @@ impl<A: Audio> Core<A> {
     /// How the audio side is doing, and whether the original is passed on.
     pub fn status(&self) -> Status {
         let audio = match self.audio.state() {
-            AudioState::Failed(AudioError::AlreadyRunning) if self.still_patient() => {
-                AudioState::Connecting
-            }
+            state if state == in_the_way() && self.still_patient() => AudioState::Connecting,
             state => state,
         };
         Status {
             audio,
             bypass: self.bypass,
             rate: self.audio.rate(),
+            processed: self.audio.processed(),
+            reach: self.audio.reach(),
         }
+    }
+
+    /// How other programs get the processed voice.
+    pub fn delivery(&self) -> Delivery {
+        self.audio.delivery()
     }
 
     /// The problem with saving that is still there, if there is one.
@@ -174,7 +179,7 @@ impl<A: Audio> Core<A> {
     /// Whether the microphone is being tried again and again, which wants
     /// ticks in quick succession.
     pub fn retrying(&self) -> bool {
-        self.still_patient() && self.audio.state() == AudioState::Failed(AudioError::AlreadyRunning)
+        self.still_patient() && self.audio.state() == in_the_way()
     }
 
     /// Uses this configuration from now on, and remembers it.
@@ -335,6 +340,13 @@ impl<A: Audio> Core<A> {
         }
     }
 
+    /// The end of everything, in order: writes what is still to be
+    /// written, and tells the audio side why it goes.
+    pub fn leave(&mut self, why: Leaving) {
+        self.save();
+        self.audio.leave(why);
+    }
+
     fn start_audio(&mut self) {
         let settings = self.config.effective_settings();
         self.audio.start(self.config.input.as_deref(), &settings);
@@ -361,7 +373,7 @@ impl<A: Audio> Core<A> {
     /// Opens the microphone once more if the last try found a predecessor
     /// in the way and the time for that is not over.
     fn try_again_after_a_predecessor(&mut self) {
-        if !self.patient || self.audio.state() != AudioState::Failed(AudioError::AlreadyRunning) {
+        if !self.patient || self.audio.state() != in_the_way() {
             return;
         }
         let until = *self
@@ -418,6 +430,11 @@ impl<A: Audio> Core<A> {
     }
 }
 
+/// How the audio side is doing while another instance has what it needs.
+const fn in_the_way() -> AudioState {
+    AudioState::Failed(Trouble::Engine(AudioError::AlreadyRunning))
+}
+
 impl<A: Audio> Drop for Core<A> {
     fn drop(&mut self) {
         // Whatever ends the service: the last changes get one more try.
@@ -432,6 +449,7 @@ mod tests {
 
     use super::*;
     use crate::analysis::{POINTS, frequency};
+    use crate::attach::Reach;
     use crate::audio::Scripted;
     use crate::config::Fault;
     use crate::proto::AudioState;
@@ -548,6 +566,8 @@ mod tests {
             audio: AudioState::Running,
             bypass: true,
             rate: SAMPLE_RATE,
+            processed: None,
+            reach: Reach::Every,
         };
         assert_eq!(events(&mut core), [Event::Status(status.clone())]);
         assert_eq!(*core.config(), config);
@@ -556,6 +576,29 @@ mod tests {
         assert!(!core.unsaved() && !core.measuring() && !core.retrying());
         // Nothing is repeated while nothing changes.
         core.tick(1.0);
+        assert_eq!(events(&mut core), []);
+    }
+
+    #[test]
+    fn a_change_to_the_microphone_that_is_processed_in_place_is_reported() {
+        let (mut core, audio) = core(Config::default(), None);
+        let microphone = InputDevice {
+            id: "{0.0.1}".into(),
+            name: "Scarlett 2i2".into(),
+        };
+        let mut expected = core.status();
+        audio.script().state = AudioState::Ready;
+        audio.script().processed = Some(microphone.clone());
+        core.tick(0.0);
+        expected.audio = AudioState::Ready;
+        expected.processed = Some(microphone);
+        assert_eq!(events(&mut core), [Event::Status(expected.clone())]);
+
+        audio.script().reach = Reach::NotEvery;
+        core.tick(1.0);
+        expected.reach = Reach::NotEvery;
+        assert_eq!(events(&mut core), [Event::Status(expected)]);
+        core.tick(2.0);
         assert_eq!(events(&mut core), []);
     }
 
@@ -605,14 +648,16 @@ mod tests {
         core.tick(0.0);
         events(&mut core);
 
-        audio.script().state = AudioState::Failed(gone());
+        audio.script().state = AudioState::Failed(gone().into());
         core.tick(1.0);
         assert_eq!(
             events(&mut core),
             [Event::Status(Status {
-                audio: AudioState::Failed(gone()),
+                audio: AudioState::Failed(gone().into()),
                 bypass: false,
                 rate: SAMPLE_RATE,
+                processed: None,
+                reach: Reach::Every,
             })]
         );
         core.tick(2.0);
@@ -627,6 +672,8 @@ mod tests {
                 audio: AudioState::Running,
                 bypass: false,
                 rate: SAMPLE_RATE,
+                processed: None,
+                reach: Reach::Every,
             })]
         );
     }
@@ -936,7 +983,7 @@ mod tests {
         let (mut core, audio) = core(Config::default(), None);
         core.watch(true);
         events(&mut core);
-        audio.script().state = AudioState::Failed(gone());
+        audio.script().state = AudioState::Failed(gone().into());
         core.tick(1.0);
         assert!(matches!(events(&mut core).first(), Some(Event::Status(_))));
     }
@@ -1094,6 +1141,8 @@ mod tests {
             audio: AudioState::Running,
             bypass: false,
             rate: 44_100,
+            processed: None,
+            reach: Reach::Every,
         };
         assert_eq!(reported.first(), Some(&Event::Status(status)));
         let bands = reported.iter().find_map(|event| match event {
@@ -1138,16 +1187,20 @@ mod tests {
     /// forgets within moments.
     #[test]
     fn a_predecessor_in_the_way_is_waited_for_before_it_counts_as_a_failure() {
-        let another = AudioState::Failed(AudioError::AlreadyRunning);
+        let another = AudioState::Failed(AudioError::AlreadyRunning.into());
         let failed = |bypass| Status {
             audio: another.clone(),
             bypass,
             rate: SAMPLE_RATE,
+            processed: None,
+            reach: Reach::Every,
         };
         let connecting = Status {
             audio: AudioState::Connecting,
             bypass: false,
             rate: SAMPLE_RATE,
+            processed: None,
+            reach: Reach::Every,
         };
         assert_ne!(connecting, failed(false));
 
@@ -1186,6 +1239,8 @@ mod tests {
             audio: AudioState::Running,
             bypass: false,
             rate: SAMPLE_RATE,
+            processed: None,
+            reach: Reach::Every,
         };
         assert_eq!(events(&mut core), [Event::Status(running)]);
         assert_eq!(audio.script().starts.len(), 3);

@@ -777,7 +777,11 @@ existing virtual cable to play into. The three Windows crates go another
 way that needs neither (see above): they put the chain on the real
 microphone instead of offering a second one. They build on every platform,
 to next to nothing where there is no Windows, so that their logic is
-tested everywhere.
+tested everywhere. The service and the window know both ways: the audio
+side says which one it goes (`Delivery` in `crates/deinklang-service`),
+and with it changes what the window asks the user to select. The second
+one runs only in the tests so far, because the service has no audio side
+for Windows yet.
 
 ## Tests
 

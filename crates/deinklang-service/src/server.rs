@@ -24,7 +24,7 @@ use std::sync::mpsc::{SyncSender, sync_channel};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use crate::audio::Audio;
+use crate::audio::{Audio, Leaving};
 use crate::host::{Halves, Listener, Stream};
 use crate::hub::{ClientId, Ending, Hub};
 use crate::mailbox::Latest;
@@ -72,6 +72,15 @@ pub enum Ended {
     Signal,
     /// Its last window has gone.
     Unused,
+}
+
+impl From<Ended> for Leaving {
+    fn from(ended: Ended) -> Self {
+        match ended {
+            Ended::Asked => Self::Asked,
+            Ended::Signal | Ended::Unused => Self::SessionEnds,
+        }
+    }
 }
 
 /// What the service has to say for itself while it runs, for whoever
@@ -454,7 +463,7 @@ pub fn serve<A: Audio, L: Listener, C>(
     };
 
     // First of all, what is to be remembered is written.
-    hub.close();
+    hub.close(ended.into());
     deliver(&mut hub, &connections);
     if hub.notice() != noticed.as_ref() {
         note(Note::Notice(hub.notice().cloned()));
@@ -635,7 +644,7 @@ pub(crate) mod testing {
                 std::thread::spawn(move || {
                     let file = setup.path.as_ref().map(|path| path.display().to_string());
                     let core = Core::new(setup.audio, setup.config, setup.path);
-                    let hub = Hub::new(core, "Microphone of a test".into(), file, setup.lifetime);
+                    let hub = Hub::new(core, file, setup.lifetime);
                     let mut notes = Vec::new();
                     let mut note = |said| notes.push(said);
                     let ended = serve(hub, listener, claim, &stop, setup.limits, &mut note);
@@ -653,7 +662,7 @@ pub(crate) mod testing {
         /// for a stand-in to say.
         pub fn welcome_of_a_test() -> Welcome {
             let core = Core::new(Scripted::new(AudioState::Running), Config::default(), None);
-            let mut hub = Hub::new(core, "Microphone of a test".into(), None, Lifetime::Stays);
+            let mut hub = Hub::new(core, None, Lifetime::Stays);
             hub.connect(Role::Window);
             let (_, first) = hub.next_event().expect("a welcome");
             welcome_in(first)
@@ -859,11 +868,12 @@ mod tests {
 
     use super::testing::{PATIENCE, Raw, Service, Setup, eventually, report_in};
     use super::*;
+    use crate::attach::Reach;
     use crate::audio::Scripted;
     use crate::config::Config;
     use crate::host::memory::Memory;
     use crate::host::{Dialer, Host};
-    use crate::proto::{AudioState, Lifetime, Role, Status};
+    use crate::proto::{AudioState, Delivery, Lifetime, Role, Status};
     use crate::wire::Hello;
 
     fn warmer(warmth: f32) -> Config {
@@ -881,6 +891,8 @@ mod tests {
             audio: AudioState::Running,
             bypass,
             rate: 48_000,
+            processed: None,
+            reach: Reach::Every,
         }))
     }
 
@@ -913,7 +925,10 @@ mod tests {
         let (mut window, welcome) = Raw::welcomed(&host, Role::Window);
         assert_eq!(*welcome.config, Config::default());
         assert_eq!(welcome.status.audio, AudioState::Running);
-        assert_eq!(welcome.microphone, "Microphone of a test");
+        let delivery = Delivery::Virtual {
+            name: Scripted::MICROPHONE.into(),
+        };
+        assert_eq!(welcome.delivery, delivery);
         assert_eq!(welcome.service.process, std::process::id());
         assert_eq!(welcome.service.lifetime, Lifetime::Stays);
         assert_eq!(welcome.service.windows, 1);
@@ -1405,9 +1420,11 @@ mod tests {
         assert_eq!(Config::load(&path).unwrap(), warmer(0.7));
         assert!(!host.claimed());
         assert!(host.dial().is_err());
+        let audio = service.audio.clone();
         let (ended, notes) = service.ended();
         assert_eq!(ended, Ended::Signal);
         assert_eq!(notes, [Note::Started, Note::Ending(Ended::Signal)]);
+        assert_eq!(audio.script().leavings, [Leaving::SessionEnds]);
         std::fs::remove_file(&path).unwrap();
     }
 
@@ -1501,7 +1518,7 @@ mod tests {
         let audio = Scripted::new(AudioState::Running);
         let in_order = Arc::new(Mutex::new(None));
         let core = crate::core::Core::new(audio.clone(), Config::default(), None);
-        let hub = Hub::new(core, "Microphone".into(), None, Lifetime::Stays);
+        let hub = Hub::new(core, None, Lifetime::Stays);
         let claim = Watched {
             _claim: claim,
             audio: audio.clone(),
@@ -1535,8 +1552,11 @@ mod tests {
         // told why it ends.
         assert_eq!(tool.rest(), [FromService::Closing(Closing::Unused)]);
         assert!(left.elapsed() >= Duration::from_secs_f64(crate::hub::LINGER_S));
+        let audio = service.audio.clone();
         let (ended, notes) = service.ended();
         assert_eq!(ended, Ended::Unused);
+        // Closing a window is no request for the original microphone.
+        assert_eq!(audio.script().leavings, [Leaving::SessionEnds]);
         assert_eq!(notes.last(), Some(&Note::Ending(Ended::Unused)));
     }
 
@@ -1562,8 +1582,10 @@ mod tests {
         window.ask(Request::Quit);
         let said = window.rest();
         assert_eq!(said.last(), Some(&FromService::Closing(Closing::Asked)));
+        let audio = service.audio.clone();
         let (ended, notes) = service.ended();
         assert_eq!(ended, Ended::Asked);
+        assert_eq!(audio.script().leavings, [Leaving::Asked]);
         // What the window was told is what the log gets, and then that
         // it is over.
         let noted =
@@ -1620,7 +1642,7 @@ mod tests {
         let listener = host.listen(&claim).unwrap();
         let core =
             crate::core::Core::new(Scripted::new(AudioState::Running), Config::default(), None);
-        let hub = Hub::new(core, "Microphone".into(), None, Lifetime::Stays);
+        let hub = Hub::new(core, None, Lifetime::Stays);
         let started = Instant::now();
         let ended = serve(hub, listener, claim, &stop, Limits::default(), &mut |_| {});
         assert_eq!(ended.unwrap(), Ended::Signal);
