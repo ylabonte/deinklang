@@ -410,6 +410,24 @@ impl Block {
         Box::leak(Box::new(std::array::from_fn(|_| AtomicU32::new(0))))
     }
 
+    /// What the file of a block tells the object. For looking into a file
+    /// that is to be removed soon, which Windows refuses while it is mapped.
+    pub fn stored_control(bytes: &[u8]) -> Result<Control, Mismatch> {
+        let (stored, _) = bytes.as_chunks::<4>();
+        if stored.len() < WORDS {
+            return Err(Mismatch::Short(bytes.len() as u64));
+        }
+        let words = Self::zeroed();
+        for (word, bytes) in words.iter().zip(stored) {
+            word.store(u32::from_le_bytes(*bytes), Ordering::Relaxed);
+        }
+        let block = Self::attach(words)?;
+        // Caught while somebody was writing, it holds no set of settings
+        // that belong together.
+        let control = block.read_control().ok_or(Mismatch::NotABlock)?;
+        Ok(control.1)
+    }
+
     /// Where the block is in this process's memory.
     #[cfg(windows)]
     pub(crate) fn address(&self) -> *const std::ffi::c_void {
@@ -589,6 +607,35 @@ mod tests {
         assert_eq!(
             Mismatch::Short(100).to_string(),
             "shared block is 100 bytes long instead of 512"
+        );
+    }
+
+    #[test]
+    fn the_settings_can_be_read_from_the_bytes_of_the_file() {
+        let block = Block::in_memory(&control(Mode::Chain));
+        let bytes = |block: &Block| -> Vec<u8> {
+            let words = block.words.iter();
+            words
+                .flat_map(|word| word.load(Ordering::Relaxed).to_le_bytes())
+                .collect()
+        };
+        let stored = bytes(&block);
+        assert_eq!(Block::stored_control(&stored), Ok(control(Mode::Chain)));
+        assert_eq!(
+            Block::stored_control(&stored[1..]),
+            Err(Mismatch::Short(511))
+        );
+        assert_eq!(Block::stored_control(&[0; BYTES]), Err(Mismatch::NotABlock));
+        // A writer is half-way.
+        block.words[AT_SEQUENCE].fetch_add(1, Ordering::Relaxed);
+        assert_eq!(
+            Block::stored_control(&bytes(&block)),
+            Err(Mismatch::NotABlock)
+        );
+        block.words[AT_VERSION].store(1, Ordering::Relaxed);
+        assert_eq!(
+            Block::stored_control(&bytes(&block)),
+            Err(Mismatch::Version(1))
         );
     }
 

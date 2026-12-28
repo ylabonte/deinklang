@@ -17,8 +17,8 @@ use std::time::Duration;
 
 use deinklang_service::attach::{Outcome, Reach, Stage};
 use deinklang_windows::block::Trouble;
-use deinklang_windows::identity::{BLOCK_FILE, DIRECTORY};
-use deinklang_windows::{Control, Mode, mapping};
+use deinklang_windows::identity::{BLOCK_FILE, DIRECTORY, is_block_name, is_library_name};
+use deinklang_windows::{Block, Control, Mode, mapping};
 use windows::Win32::Foundation::ERROR_CANCELLED;
 use windows::Win32::Security::{SE_BACKUP_NAME, SE_RESTORE_NAME};
 use windows::Win32::Storage::FileSystem::{
@@ -116,7 +116,6 @@ struct Paths {
     directory: PathBuf,
     backup: PathBuf,
     log: PathBuf,
-    block: PathBuf,
     /// Held while a setup changes the machine ([`lock`]).
     lock: PathBuf,
 }
@@ -127,12 +126,23 @@ impl Paths {
         Ok(Self {
             backup: directory.join("backup.toml"),
             log: directory.join("setup.log"),
-            // Where the processing object in the audio engine looks, which
-            // goes by that process's environment (`mapping::block_path`).
-            block: directory.join(BLOCK_FILE),
             lock: directory.join("setup.lock"),
             directory,
         })
+    }
+
+    /// The shared block in the file of this name. The processing object in
+    /// the audio engine finds it by that process's environment
+    /// (`mapping::block_path`).
+    fn block(&self, file: &str) -> PathBuf {
+        self.directory.join(file)
+    }
+
+    /// The one the installed effect works with, which may be that of
+    /// another version; without an installation the one of this.
+    fn installed_block(&self, backup: &io::Result<Option<Journal>>) -> PathBuf {
+        let there = backup.as_ref().ok().and_then(Option::as_ref);
+        self.block(there.map_or(BLOCK_FILE, |journal| journal.backup.block_file()))
     }
 
     /// Makes sure that the directory and what the setup keeps in it are
@@ -140,9 +150,10 @@ impl Paths {
     /// administrator rights writes there or follows what it finds.
     fn secure(&self) -> Result<(), String> {
         let secured = mapping::secure_directory(&self.directory).and_then(|()| {
-            [&self.log, &self.block, &self.lock]
+            [&self.log, &self.lock]
                 .into_iter()
                 .chain(&journal::files(&self.backup))
+                .chain(&library::files(&self.directory, is_block_name)?)
                 .try_for_each(|file| mapping::verify_file(file))
         });
         secured.map_err(|error| {
@@ -339,46 +350,61 @@ impl System for Machine<'_> {
         stored.map(|path| path.display().to_string())
     }
 
-    fn remove_library(&mut self) -> io::Result<()> {
-        let removed = library_directory().and_then(|directory| library::remove_all(&directory));
-        self.step("files: removed the library", removed)
+    fn has_library(&self, path: &str) -> bool {
+        let path = Path::new(path);
+        library_directory().is_ok_and(|directory| {
+            library::files(&directory, is_library_name)
+                .is_ok_and(|files| files.iter().any(|file| file == path))
+        })
     }
 
-    fn prepare_block(&mut self, mode: Mode) -> io::Result<()> {
+    fn remove_libraries(&mut self, keep: Option<&str>) -> io::Result<()> {
+        let removed =
+            library_directory().and_then(|directory| library::remove_all(&directory, keep));
+        let what = match keep {
+            Some(path) => format!("files: removed the libraries but {path}"),
+            None => "files: removed the libraries".to_owned(),
+        };
+        self.step(&what, removed)
+    }
+
+    fn read_block(&self, file: &str) -> Option<Control> {
+        let bytes = std::fs::read(self.paths.block(file)).ok()?;
+        Block::stored_control(&bytes).ok()
+    }
+
+    fn prepare_block(&mut self, control: &Control) -> io::Result<()> {
+        let path = self.paths.block(BLOCK_FILE);
         let prepared = (|| {
-            let settings = chain_settings(None).map_err(io::Error::other)?;
-            let block = mapping::open_or_create(&self.paths.block, &Control { mode, settings })?;
-            // One that was there keeps its settings and gets the mode.
-            let settings = block
-                .read_control()
-                .map_or(settings, |(_, control)| control.settings);
-            block.write_control(&Control { mode, settings });
+            let block = mapping::open_or_create(&path, control)?;
+            block.write_control(control);
             // Before the installation counts as done: Windows would leave
             // it in memory for minutes, and a power failure in them would
             // leave a file of zeros.
-            mapping::save(&self.paths.block, &block)
+            mapping::save(&path, &block)
         })();
         let what = format!(
             "files: shared block {} in {} mode",
-            self.paths.block.display(),
-            mode.name()
+            path.display(),
+            control.mode.name()
         );
         self.step(&what, prepared)
     }
 
-    fn remove_block(&mut self) -> io::Result<()> {
-        let removed = match std::fs::remove_file(&self.paths.block) {
-            Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
-            _ => Ok(()),
+    fn remove_blocks(&mut self, keep: Option<&str>) -> io::Result<()> {
+        let removed = library::remove_files(&self.paths.directory, is_block_name, keep);
+        let what = match keep {
+            Some(file) => format!("files: removed the shared blocks but {file}"),
+            None => "files: removed the shared blocks".to_owned(),
         };
-        self.step("files: removed the shared block", removed)
+        self.step(&what, removed)
     }
 
-    fn self_test(&mut self, endpoint: &str) -> io::Result<Vec<ModeResult>> {
+    fn self_test(&mut self, endpoint: &str, block: &str) -> io::Result<Vec<ModeResult>> {
         self.record("self-test");
         // What is wrong with the block now is wrong with this attempt, and
         // goes with it.
-        self_test(endpoint, &self.paths.block, io::Error::to_string)
+        self_test(endpoint, &self.paths.block(block), io::Error::to_string)
     }
 
     fn stage(&mut self, stage: Stage) {
@@ -455,7 +481,7 @@ fn status(out: &mut dyn Write) -> Looked {
     let paths = explained("Paths", Paths::new())?;
     let journal = Journal::load(&paths.backup);
     let installation = Installation::of(&journal);
-    let block = mapping::open(&paths.block)
+    let block = mapping::open(&paths.installed_block(&journal))
         .map(|block| {
             let earlier = block.status();
             std::thread::sleep(Duration::from_millis(300));
@@ -489,10 +515,12 @@ fn status(out: &mut dyn Write) -> Looked {
 
 fn set_mode(out: &mut dyn Write, mode: Mode, config: Option<&Path>) -> Looked {
     let paths = explained("Paths", Paths::new())?;
-    let (block, made_anew) = match mapping::open(&paths.block) {
+    let backup = Journal::load(&paths.backup);
+    let path = paths.installed_block(&backup);
+    let (block, made_anew) = match mapping::open(&path) {
         Ok(block) => (block, false),
         Err(error) => {
-            let installation = Installation::of(&Journal::load(&paths.backup));
+            let installation = Installation::of(&backup);
             let why = |error: &io::Error| {
                 format!(
                     "Shared block: {}",
@@ -506,7 +534,7 @@ fn set_mode(out: &mut dyn Write, mode: Mode, config: Option<&Path>) -> Looked {
                 mode,
                 settings: chain_settings(config)?,
             };
-            let block = mapping::mend(&paths.block, &control).map_err(|error| why(&error))?;
+            let block = mapping::mend(&path, &control).map_err(|error| why(&error))?;
             (block, true)
         }
     };
@@ -516,7 +544,7 @@ fn set_mode(out: &mut dyn Write, mode: Mode, config: Option<&Path>) -> Looked {
         _ => chain_settings(config)?,
     };
     block.write_control(&Control { mode, settings });
-    if let Err(error) = mapping::save(&paths.block, &block) {
+    if let Err(error) = mapping::save(&path, &block) {
         print(out, [shared_block::not_on_the_disk(&error)]);
     }
     if made_anew {
@@ -533,13 +561,14 @@ fn run_self_test(out: &mut dyn Write) -> Looked {
     let paths = explained("Paths", Paths::new())?;
     let backup = Journal::load(&paths.backup);
     let installation = Installation::of(&backup);
+    let block = paths.installed_block(&backup);
     let journal = backup
         .map_err(|error| format!("The backup cannot be read: {}", text::reason(&error)))?
         .ok_or("The effect is not installed (there is no backup).")?;
     explained("COM", endpoints::initialize_com())?;
     let results = explained(
         "The self-test",
-        self_test(&journal.backup.endpoint, &paths.block, |error| {
+        self_test(&journal.backup.endpoint, &block, |error| {
             shared_block::explained(error, installation)
         }),
     )?;
@@ -615,6 +644,8 @@ fn change(command: &Command, out: &mut dyn Write) -> Outcome {
         mode,
         slot,
         verify,
+        replace,
+        downgrade,
         library,
     } = command
     else {
@@ -627,14 +658,19 @@ fn change(command: &Command, out: &mut dyn Write) -> Outcome {
         return refuse(out, Outcome::Failed, format!("COM: {error}"));
     }
     let mut machine = Machine::new(out, paths, library_at_hand(library.as_deref()));
-    machine.record(&format!("install on {endpoint}"));
+    machine.record(&match endpoint {
+        Some(endpoint) => format!("install on {endpoint}"),
+        None => "install where it is".to_owned(),
+    });
     enable_privileges(&mut machine);
     let request = Request {
-        microphone: endpoint,
+        microphone: endpoint.as_deref(),
         allow_unsigned: *allow_unsigned,
         mode: *mode,
         slot: *slot,
         verify: *verify,
+        replace: *replace,
+        downgrade: *downgrade,
     };
     install::install(&mut machine, &backup, &request)
 }

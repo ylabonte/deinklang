@@ -100,7 +100,7 @@ pub fn status(registry: &dyn Registry, snapshot: &Snapshot) -> io::Result<Vec<St
                     "  Build of the effect: {build}{}",
                     match same {
                         Some(carried) if carried == *build => ", the one inside this program",
-                        Some(_) => ", NOT the one inside this program",
+                        Some(_) => ", NOT the one inside this program (`install` replaces it)",
                         None => "",
                     }
                 ));
@@ -246,7 +246,7 @@ mod tests {
     use crate::endpoint::Presence;
     use crate::endpoint::tests::{GUID, endpoint};
     use crate::install::Request;
-    use crate::install::tests::{FakeSystem, bare_machine, installed, microphone};
+    use crate::install::tests::{FakeSystem, bare_machine, installed, microphone, request};
     use crate::journal::tests::Scratch;
     use crate::names::pid;
     use crate::registry::Value;
@@ -322,11 +322,8 @@ mod tests {
         let mut system = FakeSystem::new(bare_machine(), &[(Slot::Endpoint, &StreamMode::ALL)]);
         let microphone = microphone();
         let request = Request {
-            microphone: microphone.guid(),
             allow_unsigned: true,
-            mode: Mode::Probe,
-            slot: None,
-            verify: true,
+            ..request(&microphone)
         };
         assert!(installed(&mut system, &scratch.file(), &request));
         let journal = Journal::load(&scratch.file()).unwrap().unwrap();
@@ -363,7 +360,10 @@ mod tests {
         assert!(status(&system, &snapshot).unwrap()[4].contains("THE FILE IS MISSING"));
         // Another build than the one at hand, and none at hand.
         for (carried, says) in [
-            (Some(1), "ab, NOT the one inside this program"),
+            (
+                Some(1),
+                "ab, NOT the one inside this program (`install` replaces it)",
+            ),
             (None, "ab"),
         ] {
             snapshot.carried = carried;

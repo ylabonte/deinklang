@@ -4,28 +4,41 @@
 //! platform.
 //!
 //! Before the first change, installing checks what can be known without
-//! one: nothing is installed yet, the library is at hand, the microphone is
-//! there and this program may record from it. Whatever is wrong with that
-//! ends it with everything as it was, the sound included. Then:
+//! one: the library is at hand, the microphone is there, this program may
+//! record from it, and what is installed already is neither newer nor just
+//! what is asked for. Whatever is wrong with that ends it with everything
+//! as it was, the sound included. Then:
 //!
 //! 1. Stop the audio services, so that the audio engine lets go of the
 //!    library and does not see half an installation.
-//! 2. Copy the library, register its COM class and the processing object,
-//!    create the shared block.
-//! 3. Set the switch for unsigned effects if the user asked for it.
+//! 2. If the effect is installed already, take back what that installation
+//!    changed in the registry. Its library and its shared block stay.
+//! 3. Copy the library, register its COM class and the processing object,
+//!    create the shared block, and set the switch for unsigned effects if
+//!    the user asked for it, now or the last time.
 //! 4. Attach the object to one slot of the microphone, start the audio
 //!    services, and run the self-test. If the audio engine did not run the
 //!    object, take the slot back and try the next
 //!    ([`crate::plan::order`]). If the microphone does not open at all any
 //!    more, that says nothing about the slot, and no other one is tried.
-//! 5. If no slot works, or anything fails on the way, take everything
-//!    back.
+//! 5. If the object runs, the installation is whole, and the library and
+//!    the block of the one before go.
+//! 6. If no slot works, or anything fails on the way, take everything
+//!    back. If there was an installation before, attach that one again, by
+//!    the same steps 3 and 4.
+//!
+//! So there are never two installations in the registry, and between the
+//! two there is none: the originals are read when the older one is taken
+//! back, and never mistaken for its values.
 //!
 //! Every registry change goes through the [`Journal`], which writes it to
 //! the backup file first. The file is there before the sound stops for the
-//! first time and goes after everything else is done, and it says that an
+//! first time and goes after everything else is done; one that is there
+//! already is carried on and not removed in between. It says that an
 //! installation is whole only while nothing is being done to it. So
-//! whatever ends the program half-way, the next one knows that it did.
+//! whatever ends the program half-way, the next one knows that it did:
+//! `uninstall` takes back what the file lists, and `install` does the same
+//! and goes on from there.
 //!
 //! Taking back has one rule above the others: the effect is removed whole
 //! or not at all. If a value cannot be put back, the microphone may still
@@ -41,17 +54,19 @@ use std::io;
 use std::path::Path;
 
 use deinklang_service::attach::{Outcome, Reach, Stage};
-use deinklang_windows::Mode;
 use deinklang_windows::identity::{
-    APO_FLAGS, COPYRIGHT, FRIENDLY_NAME, IID_AUDIO_PROCESSING_OBJECT, MAJOR_VERSION, MINOR_VERSION,
-    guid_string,
+    APO_FLAGS, BLOCK_FILE, COPYRIGHT, FRIENDLY_NAME, IID_AUDIO_PROCESSING_OBJECT, MAJOR_VERSION,
+    MINOR_VERSION, guid_string,
 };
+use deinklang_windows::{Control, Mode};
 
+use crate::chain_settings;
 use crate::endpoint::{self, Endpoint, FxState, Unselected, is_ours, is_registered};
-use crate::journal::{self, Journal, Undo, Undone};
+use crate::journal::{self, Backup, Journal, Previous, Undo, Undone};
 use crate::names;
 use crate::plan::{self, Slot};
-use crate::registry::{Registry, Value};
+use crate::registry::{Registry, Value, same_name};
+use crate::replace::{self, PROGRAM, is_newer};
 use crate::selftest::{self, Judgement, ModeResult, Reaches, StreamFault};
 use crate::text;
 
@@ -81,18 +96,30 @@ pub trait System: Registry {
     /// returns that path.
     fn install_library(&mut self) -> io::Result<String>;
 
-    /// Removes the copies of every build; a missing one is not an error.
-    fn remove_library(&mut self) -> io::Result<()>;
+    /// Whether there is one of these copies at this path. Anything that lies
+    /// elsewhere is not ours to register.
+    fn has_library(&self, path: &str) -> bool;
 
-    /// Creates the shared block if there is none and sets the mode.
-    fn prepare_block(&mut self, mode: Mode) -> io::Result<()>;
+    /// Removes the copies of every build but the one at the path `keep`; a
+    /// missing one is not an error.
+    fn remove_libraries(&mut self, keep: Option<&str>) -> io::Result<()>;
 
-    /// Removes the shared block; a missing one is not an error.
-    fn remove_block(&mut self) -> io::Result<()>;
+    /// What the shared block in the file of this name holds; none if there
+    /// is none, or none this program can read.
+    fn read_block(&self, file: &str) -> Option<Control>;
+
+    /// Creates the shared block of this version ([`BLOCK_FILE`]) if there is
+    /// none, and writes this into it.
+    fn prepare_block(&mut self, control: &Control) -> io::Result<()>;
+
+    /// Removes the shared blocks of every version but the file named
+    /// `keep`; a missing one is not an error.
+    fn remove_blocks(&mut self, keep: Option<&str>) -> io::Result<()>;
 
     /// Opens the microphone in every kind of stream and reports whether the
-    /// object ran. Fails if that cannot be watched.
-    fn self_test(&mut self, endpoint: &str) -> io::Result<Vec<ModeResult>>;
+    /// object ran, going by the shared block in the file named `block`.
+    /// Fails if that cannot be watched.
+    fn self_test(&mut self, endpoint: &str, block: &str) -> io::Result<Vec<ModeResult>>;
 
     /// Notes how far the work is.
     fn stage(&mut self, stage: Stage);
@@ -104,17 +131,23 @@ pub trait System: Registry {
 /// What the user asked for.
 #[derive(Clone, Debug)]
 pub struct Request<'a> {
-    /// The microphone, as the user put it ([`endpoint::select`]).
-    pub microphone: &'a str,
+    /// The microphone, as the user put it ([`endpoint::select`]). None for
+    /// the one the effect is on already.
+    pub microphone: Option<&'a str>,
     /// Set the switch that lets the audio engine load unsigned effects.
     pub allow_unsigned: bool,
-    /// The mode the object starts in.
-    pub mode: Mode,
+    /// The mode the object starts in. None for the one it is in already,
+    /// and for the probe where there is none yet.
+    pub mode: Option<Mode>,
     /// Use this slot and no other.
     pub slot: Option<Slot>,
     /// Run the self-test and act on it. Without it the first slot stays
     /// whatever happens, for machines that want a reboot in between.
     pub verify: bool,
+    /// Install anew even if everything is in place.
+    pub replace: bool,
+    /// Also in the place of a newer version.
+    pub downgrade: bool,
 }
 
 /// The values that register the library as a COM class and as an audio
@@ -175,63 +208,112 @@ pub fn sweep(registry: &mut dyn Registry) -> io::Result<Vec<String>> {
     Ok(notes)
 }
 
-/// Everything the checks before the first change found.
+/// Everything the checks before the first change found, and the backup that
+/// says from here on that something is under way.
 struct Ready {
-    endpoint: Endpoint,
-    /// What the microphone's key holds before anything is touched.
-    original: FxState,
     journal: Journal,
+    /// Whether the backup is that of an earlier installation, whose changes
+    /// have to be taken back first.
+    found: bool,
+    /// The slot of that one, if it was whole.
+    whole: Option<String>,
+    job: Job,
+    /// What the shared block of the earlier installation held.
+    before: Option<Control>,
+}
+
+/// One installation to bring about.
+struct Job {
+    /// The microphone, as the audio API names it, and for the user.
+    endpoint: String,
+    endpoint_name: String,
+    /// The slot to use and no other.
+    only: Option<Slot>,
+    /// The slot to try first.
+    first: Option<Slot>,
+    unsigned: bool,
+    verify: bool,
+    /// What the shared block is to hold; none to leave it alone.
+    control: Option<Control>,
+    /// The library that is there already, for an installation that is put
+    /// back. It ran before, so only the proof that it does not run any more
+    /// speaks against it. None to install the one at hand.
+    previous: Option<Previous>,
 }
 
 /// Why the installation did not begin: the outcome, and the reason in
 /// words.
 type Refusal = (Outcome, String);
 
-/// Refuses if the backup, which was looked for at `path`, tells of an
-/// installation, or may do so.
-fn nothing_installed(backup: &io::Result<Option<Journal>>, path: &Path) -> Result<(), Refusal> {
-    match backup {
-        Ok(None) => Ok(()),
-        // Replacing an installation would begin here.
-        Ok(Some(journal)) if journal.backup.slot.is_some() => Err((
-            Outcome::AlreadyThere,
-            format!(
-                "Deinklang is installed already (there is a backup at {}). Run `uninstall` first.",
-                path.display()
-            ),
-        )),
-        Ok(Some(_)) => Err((Outcome::Failed, text::UNFINISHED.to_owned())),
-        Err(error) => Err((
+fn failed(reason: String) -> Refusal {
+    (Outcome::Failed, reason)
+}
+
+/// The earlier installation, if there is one.
+fn found(backup: io::Result<Option<Journal>>) -> Result<Option<Journal>, Refusal> {
+    backup.map_err(|error| {
+        (
             Outcome::Unreadable,
             format!(
                 "There is a backup of an earlier installation that cannot be read: {}",
-                text::reason(error)
+                text::reason(&error)
             ),
+        )
+    })
+}
+
+/// Refuses to put an older effect in the place of a newer one.
+fn not_older(there: &Backup) -> Result<(), Refusal> {
+    let previous = there.previous.as_ref();
+    let programs = [
+        there.program.as_deref(),
+        previous.and_then(|previous| previous.program.as_deref()),
+    ];
+    match programs
+        .into_iter()
+        .flatten()
+        .find(|program| is_newer(program, PROGRAM))
+    {
+        Some(program) => Err((
+            Outcome::NewerInstalled,
+            text::newer_installed(program, PROGRAM),
         )),
+        None => Ok(()),
     }
 }
 
-/// Checks everything that can be known without a change to the machine,
-/// and starts the backup. The sound runs all the while.
-fn prepare(system: &mut dyn System, backup: &Path, request: &Request) -> Result<Ready, Refusal> {
-    let failed = |reason: String| (Outcome::Failed, reason);
-    nothing_installed(&Journal::load(backup), backup)?;
-    system
-        .library()
-        .map_err(|reason| (Outcome::PartMissing, reason))?;
-
+/// The microphone to install on: the one the user names, or else the one
+/// the effect is on already.
+fn choose(
+    system: &mut dyn System,
+    request: &Request,
+    there: Option<&Backup>,
+) -> Result<Endpoint, Refusal> {
     let endpoints = system.endpoints().map_err(|error| {
         failed(format!(
             "Cannot list the microphones: {error}. {}",
             text::WITHOUT_SOUND
         ))
     })?;
+    let wanted = match (request.microphone, there) {
+        (Some(wanted), _) => wanted,
+        (None, Some(there)) => there.endpoint_guid(),
+        (None, None) => {
+            return Err((
+                Outcome::NoSuchMicrophone,
+                text::NO_MICROPHONE_NAMED.to_owned(),
+            ));
+        }
+    };
     let endpoint =
-        endpoint::select(&endpoints, request.microphone).map_err(|refused| match refused {
-            Unselected::Unknown(reason) => (Outcome::NoSuchMicrophone, reason),
-            Unselected::NotActive(reason) => (Outcome::MicrophoneUnavailable, reason),
+        endpoint::select(&endpoints, wanted).map_err(|refused| match (refused, there) {
+            (Unselected::NotActive(reason), _) => (Outcome::MicrophoneUnavailable, reason),
+            (Unselected::Unknown(_), Some(there)) if request.microphone.is_none() => (
+                Outcome::NoSuchMicrophone,
+                text::microphone_gone(&there.endpoint_name),
+            ),
+            (Unselected::Unknown(reason), _) => (Outcome::NoSuchMicrophone, reason),
         })?;
-    let unreadable = |error: io::Error| failed(format!("Cannot read the registry: {error}."));
     if !is_registered(system, endpoint.guid()).map_err(unreadable)? {
         return Err(failed(format!(
             r"The registry has no key for {} where Windows keeps its microphones ({}\{}). \
@@ -241,66 +323,248 @@ fn prepare(system: &mut dyn System, backup: &Path, request: &Request) -> Result<
             endpoint.guid()
         )));
     }
-    let original = FxState::read(system, endpoint.guid()).map_err(unreadable)?;
+    Ok(endpoint.clone())
+}
+
+fn unreadable(error: io::Error) -> Refusal {
+    failed(format!("Cannot read the registry: {error}."))
+}
+
+/// Refuses if the microphone cannot be recorded from: then nothing could be
+/// tested on it.
+fn can_be_tested(system: &mut dyn System, endpoint: &Endpoint, there: bool) -> Result<(), Refusal> {
+    let name = &endpoint.name;
+    let (outcome, reason) = match system.try_microphone(&endpoint.id) {
+        Ok(()) => return Ok(()),
+        Err(StreamFault::Denied(reason)) => (
+            Outcome::MicrophoneDenied,
+            format!("{name} cannot be recorded from: {reason}."),
+        ),
+        Err(StreamFault::Unavailable(reason)) => (
+            Outcome::MicrophoneUnavailable,
+            format!("{name} cannot be tested: {reason}."),
+        ),
+    };
+    let helps = if there { text::SILENT_SINCE } else { "" };
+    Err((outcome, format!("{reason}{helps}")))
+}
+
+/// Why the installation that is there is replaced, or the refusal if there
+/// is nothing to do: everything is in place, and the audio engine runs it.
+fn replacing(
+    system: &mut dyn System,
+    there: &Backup,
+    request: &Request,
+    endpoint: &Endpoint,
+    build: u64,
+    block: Option<&Control>,
+) -> Result<String, Refusal> {
+    let reason =
+        replace::why_replace(system, there, request, endpoint, build, block).map_err(unreadable)?;
+    if let Some(reason) = reason {
+        return Ok(reason);
+    }
     if request.verify {
-        system
-            .try_microphone(&endpoint.id)
-            .map_err(|fault| match fault {
-                StreamFault::Denied(reason) => (
-                    Outcome::MicrophoneDenied,
-                    format!("{} cannot be recorded from: {reason}.", endpoint.name),
-                ),
-                StreamFault::Unavailable(reason) => (
+        system.say("Everything is in place. Testing whether it runs.");
+        system.stage(Stage::Testing);
+        let results = match system.self_test(&endpoint.id, there.block_file()) {
+            Ok(results) => results,
+            Err(error) => return Ok(format!("it cannot be tested ({error})")),
+        };
+        for line in selftest::table(&results) {
+            system.say(&line);
+        }
+        match selftest::judge(&results) {
+            Judgement::Loaded => {}
+            Judgement::NotLoaded => return Ok("the audio engine does not run it".to_owned()),
+            Judgement::Untestable => {
+                return Err((
                     Outcome::MicrophoneUnavailable,
-                    format!("{} cannot be tested: {reason}.", endpoint.name),
-                ),
-            })?;
+                    format!(
+                        "{} cannot be tested at the moment, so it is not known whether the \
+                         effect runs.",
+                        endpoint.name
+                    ),
+                ));
+            }
+        }
+    }
+    Err((Outcome::AlreadyThere, text::ALREADY_THERE.to_owned()))
+}
+
+/// Checks everything that can be known without a change to the machine,
+/// and starts the backup, or notes in the one that is there that the
+/// installation it tells of is being replaced. The sound runs all the
+/// while.
+fn prepare(system: &mut dyn System, backup: &Path, request: &Request) -> Result<Ready, Refusal> {
+    let mut there = found(Journal::load(backup))?;
+    let build = system
+        .library()
+        .map_err(|reason| (Outcome::PartMissing, reason))?;
+    if let Some(journal) = &there {
+        if !request.downgrade {
+            not_older(&journal.backup)?;
+        }
+        if journal.backup.slot.is_none() {
+            system.say(text::GOING_ON);
+            // Whatever was interrupted may have left the machine without
+            // it, and then no microphone can be found or tried.
+            if !start_audio(system) {
+                return Err((
+                    Outcome::SoundNotStarted,
+                    "Without them nothing can be installed.".to_owned(),
+                ));
+            }
+        }
+    }
+    let there_already = there.as_ref().map(|journal| &journal.backup);
+    let endpoint = choose(system, request, there_already)?;
+    if request.verify {
+        can_be_tested(system, &endpoint, there_already.is_some())?;
     }
 
-    let enhancements = original.get(names::DISABLE_EFFECTS);
-    let journal =
-        Journal::create(backup, &endpoint.id, &endpoint.name, enhancements).map_err(|error| {
-            failed(format!(
-                "Cannot write the backup to {}: {error}.",
-                backup.display()
-            ))
-        })?;
+    let before = block_before(system, there_already);
+    let control = Control {
+        // A block without an installation is a leftover: its settings are
+        // as good as any, but nobody chose a mode for this one.
+        mode: request
+            .mode
+            .or_else(|| there_already.and(before).map(|before| before.mode))
+            .unwrap_or(Mode::Probe),
+        settings: match before {
+            Some(before) => before.settings,
+            None => chain_settings(None).map_err(failed)?,
+        },
+    };
+    let mut job = Job {
+        endpoint: endpoint.id.clone(),
+        endpoint_name: endpoint.name.clone(),
+        only: request.slot,
+        first: None,
+        unsigned: request.allow_unsigned,
+        verify: request.verify,
+        control: Some(control),
+        previous: None,
+    };
+
+    let whole = there_already.and_then(|there| there.slot.clone());
+    if let Some(journal) = &mut there {
+        let reason = replacing(
+            system,
+            &journal.backup,
+            request,
+            &endpoint,
+            build,
+            before.as_ref(),
+        )?;
+        job.unsigned |= journal.backup.sets_switch();
+        journal
+            .supersede(before.map(|before| before.mode.name()))
+            .map_err(|error| failed(text::not_updated(&error)))?;
+        if let Some(previous) = &journal.backup.previous {
+            system.say(&format!(
+                "Installed on {} now: {}. In its place comes {}, because {reason}.",
+                previous.endpoint_name,
+                replace::described(previous.program.as_deref(), previous.build.as_deref()),
+                replace::described(Some(PROGRAM), Some(&replace::build_name(build))),
+            ));
+            if before.is_none() {
+                system.say(text::SETTINGS_LOST);
+            }
+            job.unsigned |= previous.unsigned;
+            if same_name(&previous.endpoint, &endpoint.id) {
+                job.first = Slot::from_name(&previous.slot);
+            }
+        }
+    }
+    let found = there.is_some();
+    let journal = match there {
+        Some(journal) => journal,
+        None => {
+            let original = FxState::read(system, endpoint.guid()).map_err(unreadable)?;
+            let enhancements = original.get(names::DISABLE_EFFECTS);
+            Journal::create(backup, &endpoint.id, &endpoint.name, enhancements).map_err(
+                |error| {
+                    failed(format!(
+                        "Cannot write the backup to {}: {error}.",
+                        backup.display()
+                    ))
+                },
+            )?
+        }
+    };
     Ok(Ready {
-        endpoint: endpoint.clone(),
-        original,
         journal,
+        found,
+        whole,
+        job,
+        before,
     })
 }
 
-/// Attaches the object to the microphone. Unless it is installed in the
-/// end, everything is as it was before, or the outcome says that it is
-/// not.
+/// What the shared block holds that the effect has worked with so far, if
+/// this program can read it. An installation that was interrupted may have
+/// begun a new one or not.
+fn block_before(system: &dyn System, there: Option<&Backup>) -> Option<Control> {
+    let previous = there.and_then(|there| there.previous.as_ref());
+    let own = there.map_or(BLOCK_FILE, Backup::block_file);
+    [Some(own), previous.map(|previous| previous.block.as_str())]
+        .into_iter()
+        .flatten()
+        .find_map(|file| system.read_block(file))
+}
+
+/// Attaches the object to the microphone, in the place of an installation
+/// that is there. In the end either this one is installed, or the one
+/// before is again, or the microphone is as it was without either, and the
+/// outcome says which; or something could not be put back, and it says
+/// that.
 pub fn install(system: &mut dyn System, backup: &Path, request: &Request) -> Outcome {
     system.stage(Stage::Preparing);
-    let ready = match prepare(system, backup, request) {
+    let Ready {
+        mut journal,
+        found,
+        whole,
+        job,
+        before,
+    } = match prepare(system, backup, request) {
         Ok(ready) => ready,
         Err((outcome, reason)) => {
             system.say(&format!("{reason} Nothing was changed."));
             return outcome;
         }
     };
-    let Ready {
-        endpoint,
-        original,
-        mut journal,
-    } = ready;
     system.say(&format!(
         "Installing on {} {}.",
-        endpoint.name,
-        endpoint.guid()
+        job.endpoint_name,
+        journal::guid_of(&job.endpoint)
     ));
     system.say(text::KEEP_OPEN);
 
-    let ended = match attach(system, &mut journal, request, &endpoint, &original) {
+    let stopped = system.stop_audio();
+    if found {
+        if let Err(error) = stopped {
+            return leave_as_it_is(system, journal, whole, &error);
+        }
+        system.say(&format!(
+            "Taking back what the installation on {} changed.",
+            journal.backup.endpoint_name
+        ));
+        if !take_back(system, &mut journal, Undo::Untouched) {
+            return left_incomplete(system);
+        }
+    }
+
+    let mut original = None;
+    let attempt = stopped.and_then(|()| attach(system, &mut journal, &job, &mut original));
+    let ended = match attempt {
         Ok(Attempt::Installed(slot)) => {
+            tidy(system, &journal);
             system.say(&format!("Installed as {}.", slot.title()));
             system.say(slot.limits());
-            system.say(text::after_install(request.mode));
+            if let Some(control) = job.control {
+                system.say(text::after_install(control.mode));
+            }
             let reaches = journal.backup.reaches;
             return Outcome::Done {
                 reach: reaches.map_or(Reach::NotEvery, |reaches| reaches.reach()),
@@ -322,15 +586,132 @@ pub fn install(system: &mut dyn System, backup: &Path, request: &Request) -> Out
             Outcome::Failed
         }
     };
-    let back = roll_back(system, journal, &original);
+
+    let replaced = journal.backup.previous.is_some();
+    if replaced && let Some(outcome) = go_back(system, &mut journal, before, &mut original, ended) {
+        return outcome;
+    }
+    let back = roll_back(system, journal, original.as_ref(), replaced);
     if let Outcome::NothingLoaded { consent } = ended {
         system.say(text::nothing_loaded(consent));
     }
     back.unwrap_or(ended)
 }
 
+/// The audio services did not stop, so nothing of the installation that is
+/// there was touched: it is whole, if it was before.
+fn leave_as_it_is(
+    system: &mut dyn System,
+    mut journal: Journal,
+    whole: Option<String>,
+    error: &io::Error,
+) -> Outcome {
+    system.say(&format!("Stopping the audio services failed: {error}"));
+    let started = start_audio(system);
+    match whole.map(|slot| journal.finish(system, &slot)) {
+        Some(Ok(())) => system.say("Nothing was changed."),
+        Some(Err(error)) => system.say(&text::not_updated(&error)),
+        None => system.say(text::UNFINISHED),
+    }
+    if started {
+        Outcome::Failed
+    } else {
+        Outcome::SoundNotStarted
+    }
+}
+
+/// Puts back the installation that was to be replaced, whose library and
+/// block are still there. `ended` is what came of the new one. None if the
+/// one before cannot be had either; then there is only taking everything
+/// back.
+fn go_back(
+    system: &mut dyn System,
+    journal: &mut Journal,
+    before: Option<Control>,
+    original: &mut Option<FxState>,
+    ended: Outcome,
+) -> Option<Outcome> {
+    system.stage(Stage::PuttingBack);
+    let Some(job) = way_back(system, journal, before) else {
+        system.say(text::NO_WAY_BACK);
+        return None;
+    };
+    system.say(&format!(
+        "Putting the effect that was there before back on {}.",
+        job.endpoint_name
+    ));
+    if let Err(error) = system.stop_audio() {
+        report(system, "Stopping the audio services", Err(error));
+        return None;
+    }
+    if !take_back(system, journal, Undo::Everything) {
+        return Some(left_incomplete(system));
+    }
+    match attach(system, journal, &job, original) {
+        Ok(Attempt::Installed(_)) => {
+            tidy(system, journal);
+            system.say(text::came_to(Outcome::WentBack));
+            Some(match ended {
+                // Nothing speaks against the new one.
+                Outcome::MicrophoneUnavailable => ended,
+                _ => Outcome::WentBack,
+            })
+        }
+        Ok(_) => {
+            system.say("The effect that was there before does not run any more either.");
+            None
+        }
+        Err(error) => {
+            system.say(&format!("Putting it back failed: {error}"));
+            None
+        }
+    }
+}
+
+/// How to put back the installation that is being replaced, if everything
+/// for it is still there. `before` is what its shared block held.
+fn way_back(system: &dyn System, journal: &Journal, before: Option<Control>) -> Option<Job> {
+    let previous = journal.backup.previous.clone()?;
+    let slot = Slot::from_name(&previous.slot)?;
+    let guid = journal::guid_of(&previous.endpoint);
+    if !system.has_library(previous.library.as_deref()?) || !is_registered(system, guid).ok()? {
+        return None;
+    }
+    let mode = previous.mode.as_deref().and_then(Mode::from_name);
+    // The block of another version was not touched.
+    let control = (previous.block == BLOCK_FILE)
+        .then_some(before)
+        .flatten()
+        .map(|before| Control {
+            mode: mode.unwrap_or(before.mode),
+            ..before
+        });
+    Some(Job {
+        endpoint: previous.endpoint.clone(),
+        endpoint_name: previous.endpoint_name.clone(),
+        only: Some(slot),
+        first: None,
+        unsigned: previous.unsigned,
+        verify: true,
+        control,
+        previous: Some(previous),
+    })
+}
+
+/// Removes the libraries and blocks of other builds, now that an
+/// installation is whole. One that Windows does not let go of does no harm.
+fn tidy(system: &mut dyn System, journal: &Journal) {
+    let libraries = system.remove_libraries(journal.backup.library.as_deref());
+    let blocks = system.remove_blocks(Some(journal.backup.block_file()));
+    for (what, removed) in [("library", libraries), ("shared block", blocks)] {
+        if let Err(error) = removed {
+            system.say(&text::older_file_stays(what, &error));
+        }
+    }
+}
+
 /// Whether the audio engine is let load effects that are not signed.
-fn switch_is_set(system: &dyn System) -> bool {
+pub fn switch_is_set(system: &dyn System) -> bool {
     let value = system.get(names::AUDIO, names::SWITCH).ok().flatten();
     value.and_then(|value| value.as_dword()) == Some(1)
 }
@@ -372,23 +753,47 @@ enum Attempt {
     Untestable,
 }
 
-/// Steps 1 to 4. `original` is what the microphone's key held before the
-/// installation.
+/// The slots to try for a job on a microphone in this state, in order.
+fn slots(job: &Job, original: &FxState) -> Vec<Slot> {
+    if let Some(slot) = job.only {
+        return vec![slot];
+    }
+    let mut slots = plan::order(original).to_vec();
+    // Stable: the others keep their order.
+    slots.sort_by_key(|slot| Some(*slot) != job.first);
+    slots
+}
+
+/// Steps 3 to 5, with the audio services stopped and nothing of Deinklang
+/// in the registry that is on record. `original` becomes what the
+/// microphone's key held before, as soon as that is known.
 fn attach(
     system: &mut dyn System,
     journal: &mut Journal,
-    request: &Request,
-    endpoint: &Endpoint,
-    original: &FxState,
+    job: &Job,
+    original: &mut Option<FxState>,
 ) -> io::Result<Attempt> {
-    system.stop_audio()?;
     for note in sweep(system)? {
         system.say(&note);
     }
+    let guid = journal::guid_of(&job.endpoint);
+    let original: &FxState = original.insert(FxState::read(system, guid)?);
+    let enhancements = original.get(names::DISABLE_EFFECTS);
+    journal.renew(&job.endpoint, &job.endpoint_name, enhancements)?;
 
-    let build = system.library().map_err(io::Error::other)?;
-    let library = system.install_library()?;
-    journal.backup.build = Some(format!("{build:016x}"));
+    let library = match &job.previous {
+        Some(previous) => {
+            journal.backup.build.clone_from(&previous.build);
+            journal.backup.program.clone_from(&previous.program);
+            journal.backup.block = Some(previous.block.clone());
+            previous.library.clone().unwrap_or_default()
+        }
+        None => {
+            let build = system.library().map_err(io::Error::other)?;
+            journal.backup.build = Some(replace::build_name(build));
+            system.install_library()?
+        }
+    };
     journal.backup.library = Some(library.clone());
     journal.save()?;
     journal.create_key(system, &names::class_key(), true)?;
@@ -398,11 +803,13 @@ fn attach(
         system.set(&key, name, &value)?;
     }
     system.say(&format!("Registered {library}."));
-    system.prepare_block(request.mode)?;
+    if let Some(control) = &job.control {
+        system.prepare_block(control)?;
+    }
 
     if switch_is_set(system) {
         system.say(text::SWITCH_ALREADY_SET);
-    } else if request.allow_unsigned {
+    } else if job.unsigned {
         journal.create_key(system, names::AUDIO, false)?;
         journal.set(system, names::AUDIO, names::SWITCH, Some(&Value::dword(1)))?;
         system.say(text::SWITCH_SET);
@@ -410,11 +817,8 @@ fn attach(
         system.say(text::SWITCH_EXPLAINED);
     }
 
-    let fx_key = names::fx_key(endpoint.guid());
-    let slots = match request.slot {
-        Some(slot) => vec![slot],
-        None => plan::order(original).to_vec(),
-    };
+    let fx_key = names::fx_key(guid);
+    let slots = slots(job, original);
     let of = slots.len() as u32;
     for (n, slot) in (1..).zip(slots) {
         system.stage(Stage::Trying { n, of });
@@ -431,19 +835,7 @@ fn attach(
         }
         system.start_audio()?;
 
-        let judgement = if request.verify {
-            system.stage(Stage::Testing);
-            let results = system.self_test(&endpoint.id)?;
-            for line in selftest::table(&results) {
-                system.say(&line);
-            }
-            journal.backup.reaches = Some(Reaches::of(&results));
-            selftest::judge(&results)
-        } else {
-            system.say("Not tested, as asked. Run `selftest` to see whether it works.");
-            Judgement::Loaded
-        };
-        match judgement {
+        match test(system, journal, job)? {
             Judgement::Loaded => {
                 journal.finish(system, slot.name())?;
                 return Ok(Attempt::Installed(slot));
@@ -452,10 +844,39 @@ fn attach(
             Judgement::NotLoaded => {}
         }
         system.stop_audio()?;
-        restore_enhancements(system, &fx_key, original.get(names::DISABLE_EFFECTS))?;
+        restore_enhancements(system, &fx_key, enhancements)?;
         journal.undo_to(system, mark)?;
     }
     Ok(Attempt::NotLoaded)
+}
+
+/// Runs the self-test, if the job asks for it, and notes down what it saw.
+fn test(system: &mut dyn System, journal: &mut Journal, job: &Job) -> io::Result<Judgement> {
+    if !job.verify {
+        system.say("Not tested, as asked. Run `selftest` to see whether it works.");
+        return Ok(Judgement::Loaded);
+    }
+    system.stage(Stage::Testing);
+    let block = journal.backup.block_file().to_owned();
+    let judgement = system.self_test(&job.endpoint, &block).map(|results| {
+        for line in selftest::table(&results) {
+            system.say(&line);
+        }
+        journal.backup.reaches = Some(Reaches::of(&results));
+        selftest::judge(&results)
+    });
+    let Some(previous) = &job.previous else {
+        return judgement;
+    };
+    match judgement {
+        Ok(Judgement::Untestable) => {}
+        // The block of another version, for one, cannot be watched.
+        Err(error) => system.say(&format!("It cannot be tested: {error}")),
+        judged => return judged,
+    }
+    system.say(text::BACK_UNTESTED);
+    journal.backup.reaches = previous.reaches;
+    Ok(Judgement::Loaded)
 }
 
 /// Puts the registry back to what the backup recorded. Returns whether
@@ -482,11 +903,17 @@ fn take_back(system: &mut dyn System, journal: &mut Journal, how: Undo) -> bool 
     tell(system, &undone)
 }
 
-/// Step 5: puts everything back, whatever state the installation is in.
-/// `original` is what the microphone's key held before. Returns what is
-/// worse than what led here, if anything is: no sound, or something that
-/// could not be put back.
-fn roll_back(system: &mut dyn System, mut journal: Journal, original: &FxState) -> Option<Outcome> {
+/// Step 6: puts everything back, whatever state the installation is in.
+/// `original` is what the microphone's key held before, if it came to that;
+/// `replaced` is whether there was an installation before this one, which is
+/// gone too then. Returns what is worse than what led here, if anything is:
+/// no sound, or something that could not be put back.
+fn roll_back(
+    system: &mut dyn System,
+    mut journal: Journal,
+    original: Option<&FxState>,
+    replaced: bool,
+) -> Option<Outcome> {
     system.stage(Stage::PuttingBack);
     system.say("Taking everything back.");
     let stopped = system.stop_audio();
@@ -494,19 +921,23 @@ fn roll_back(system: &mut dyn System, mut journal: Journal, original: &FxState) 
     if !take_back(system, &mut journal, Undo::Everything) {
         return Some(left_incomplete(system));
     }
-    let library = system.remove_library();
+    let library = system.remove_libraries(None);
     report(system, "Removing the library", library);
-    let block = system.remove_block();
+    let block = system.remove_blocks(None);
     report(system, "Removing the shared block", block);
     let started = start_audio(system);
 
     let guid = journal.backup.endpoint_guid().to_owned();
     discard(system, journal);
     // Windows may have written to the key while the effect was tried.
-    let differences = match FxState::read(system, &guid) {
-        Ok(now) => original.differences(&now),
-        Err(error) => vec![format!("it cannot be read: {error}")],
+    let differences = match (original, FxState::read(system, &guid)) {
+        (None, _) => Vec::new(),
+        (Some(original), Ok(now)) => original.differences(&now),
+        (Some(_), Err(error)) => vec![format!("it cannot be read: {error}")],
     };
+    if replaced {
+        system.say(text::NONE_LEFT);
+    }
     if !differences.is_empty() {
         system.say(&format!(
             "The installation's own changes are taken back, but the microphone's effect \
@@ -605,7 +1036,10 @@ pub fn uninstall(system: &mut dyn System, backup: &Path) -> Outcome {
     if let Some(journal) = &mut journal
         && let Err(error) = journal.reopen()
     {
-        system.say(&text::not_updated(&error));
+        system.say(&format!(
+            "{} Nothing was changed. Run `uninstall` to try again.",
+            text::not_updated(&error)
+        ));
         return Outcome::Failed;
     }
     system.say(text::KEEP_OPEN);
@@ -644,9 +1078,9 @@ pub fn uninstall(system: &mut dyn System, backup: &Path) -> Outcome {
             for note in notes {
                 system.say(note);
             }
-            let library = system.remove_library();
+            let library = system.remove_libraries(None);
             report(system, "Removing the library", library);
-            let block = system.remove_block();
+            let block = system.remove_blocks(None);
             report(system, "Removing the shared block", block);
             true
         }
@@ -689,6 +1123,9 @@ pub(crate) mod tests {
     use crate::report::{Snapshot, status};
     use crate::selftest::tests::results;
     use crate::selftest::{StreamMode, Verdict};
+    use crate::shared_block::Installation;
+    use deinklang_windows::identity::library_name;
+    use std::collections::{BTreeMap, BTreeSet};
     use std::path::PathBuf;
 
     /// A machine that records what is done to it, and in which the audio
@@ -717,8 +1154,15 @@ pub(crate) mod tests {
         pub said: Vec<String>,
         pub stages: Vec<Stage>,
         pub audio_running: bool,
-        pub library: bool,
-        pub block: Option<Mode>,
+        /// The paths of the libraries that are there.
+        pub libraries: BTreeSet<String>,
+        /// The files with shared blocks. One of another version is there,
+        /// and cannot be read.
+        pub blocks: BTreeMap<String, Option<Control>>,
+        /// The build of the library to install.
+        pub carries: u64,
+        /// Builds the audio engine does not run, in no slot.
+        pub broken: Vec<u64>,
         /// How often the self-test ran.
         pub tests: usize,
         /// What Windows itself writes into the microphone's effects key
@@ -752,6 +1196,7 @@ pub(crate) mod tests {
                     .collect(),
                 audio_running: true,
                 endpoints: vec![microphone()],
+                carries: BUILD,
                 ..Self::default()
             }
         }
@@ -775,18 +1220,34 @@ pub(crate) mod tests {
 
         /// What has to hold whatever happened: if the microphone names the
         /// effect, Windows finds it.
-        fn assert_no_dangling_effect(&self, when: &str) {
-            if self.attached(&microphone().id).is_empty() {
+        pub fn assert_no_dangling_effect(&self, when: &str) {
+            if self
+                .endpoints
+                .iter()
+                .all(|microphone| self.attached(&microphone.id).is_empty())
+            {
                 return;
             }
-            assert!(self.library, "{when}: no library");
-            for (key, name, value) in registration(LIBRARY) {
+            let library = self.registered().expect(when);
+            assert!(self.libraries.contains(&library), "{when}: no library");
+            for (key, name, value) in registration(&library) {
                 assert_eq!(
                     self.registry.get(&key, name).unwrap(),
                     Some(value),
                     "{when}: {key} {name}"
                 );
             }
+        }
+
+        /// The library the audio engine loads.
+        pub fn registered(&self) -> Option<String> {
+            let library = self.registry.get(&names::server_key(), "").unwrap();
+            library.and_then(|value| value.as_string())
+        }
+
+        /// The mode in the shared block of this version.
+        pub fn mode(&self) -> Option<Mode> {
+            self.read_block(BLOCK_FILE).map(|control| control.mode)
         }
 
         /// Forgets what happened so far, for the next act.
@@ -812,7 +1273,7 @@ pub(crate) mod tests {
         }
 
         /// The slots that hold the object right now.
-        fn attached(&self, endpoint: &str) -> Vec<Slot> {
+        pub fn attached(&self, endpoint: &str) -> Vec<Slot> {
             let guid = endpoint.rsplit('.').next().unwrap();
             let state = FxState::read(&self.registry, guid).unwrap();
             Slot::ALL
@@ -914,7 +1375,7 @@ pub(crate) mod tests {
 
         fn try_microphone(&mut self, endpoint: &str) -> Result<(), StreamFault> {
             assert!(self.audio_running, "nothing to record without audio");
-            assert_eq!(endpoint, microphone().id);
+            assert!(self.endpoints.iter().any(|known| known.id == endpoint));
             self.microphone_fault.clone().map_or(Ok(()), Err)
         }
 
@@ -922,37 +1383,50 @@ pub(crate) mod tests {
             if self.library_missing {
                 Err(text::NO_LIBRARY.to_owned())
             } else {
-                Ok(BUILD)
+                Ok(self.carries)
             }
         }
 
         fn install_library(&mut self) -> io::Result<String> {
             assert!(!self.audio_running, "the engine may hold the library");
             self.step("install library")?;
-            self.library = true;
-            Ok(LIBRARY.to_owned())
+            let library = library_of(self.carries);
+            self.libraries.insert(library.clone());
+            Ok(library)
         }
 
-        fn remove_library(&mut self) -> io::Result<()> {
-            self.step("remove library")?;
-            self.library = false;
+        fn has_library(&self, path: &str) -> bool {
+            self.libraries.contains(path)
+        }
+
+        fn remove_libraries(&mut self, keep: Option<&str>) -> io::Result<()> {
+            self.step("remove libraries")?;
+            self.libraries
+                .retain(|library| Some(library.as_str()) == keep);
             Ok(())
         }
 
-        fn prepare_block(&mut self, mode: Mode) -> io::Result<()> {
+        fn read_block(&self, file: &str) -> Option<Control> {
+            self.blocks.get(file).copied().flatten()
+        }
+
+        fn prepare_block(&mut self, control: &Control) -> io::Result<()> {
             self.step("prepare block")?;
-            self.block = Some(mode);
+            self.blocks.insert(BLOCK_FILE.to_owned(), Some(*control));
             Ok(())
         }
 
-        fn remove_block(&mut self) -> io::Result<()> {
-            self.step("remove block")?;
-            self.block = None;
+        fn remove_blocks(&mut self, keep: Option<&str>) -> io::Result<()> {
+            self.step("remove blocks")?;
+            self.blocks.retain(|file, _| Some(file.as_str()) == keep);
             Ok(())
         }
 
-        fn self_test(&mut self, endpoint: &str) -> io::Result<Vec<ModeResult>> {
+        fn self_test(&mut self, endpoint: &str, block: &str) -> io::Result<Vec<ModeResult>> {
             assert!(self.audio_running, "nothing to test without audio");
+            if self.read_block(block).is_none() {
+                return Err(io::Error::other(format!("{block} is of another version")));
+            }
             if self.failing.contains(&"self-test") {
                 return Err(io::Error::other("the shared block cannot be opened"));
             }
@@ -968,7 +1442,12 @@ pub(crate) mod tests {
                 .and_then(|slot| self.working.iter().find(|(working, _)| working == slot))
                 .map(|(_, modes)| modes.clone())
                 .unwrap_or_default();
-            let mut results = results(&ran);
+            let library = self.registered().unwrap_or_default();
+            let broken = self
+                .broken
+                .iter()
+                .any(|build| library_of(*build) == library);
+            let mut results = results(if broken { &[] } else { &ran });
             if self.busy {
                 results[0].verdict = Verdict::Busy;
             }
@@ -1004,24 +1483,31 @@ pub(crate) mod tests {
         endpoint(1, "Microphone (Scarlett 2i2 USB)", Presence::Active)
     }
 
-    const BUILD: u64 = 0xAB;
+    /// Where the library of a build is installed.
+    pub fn library_of(build: u64) -> String {
+        format!(r"C:\Program Files\Deinklang\{}", library_name(build))
+    }
+
+    pub const BUILD: u64 = 0xAB;
     const LIBRARY: &str = r"C:\Program Files\Deinklang\deinklang_apo-00000000000000ab.dll";
 
     pub fn installed(system: &mut FakeSystem, backup: &Path, request: &Request) -> bool {
         matches!(install(system, backup, request), Outcome::Done { .. })
     }
 
-    fn removed(system: &mut FakeSystem, backup: &Path) -> bool {
+    pub fn removed(system: &mut FakeSystem, backup: &Path) -> bool {
         uninstall(system, backup) == Outcome::FINISHED
     }
 
-    fn request(microphone: &Endpoint) -> Request<'_> {
+    pub fn request(microphone: &Endpoint) -> Request<'_> {
         Request {
-            microphone: microphone.guid(),
+            microphone: Some(microphone.guid()),
             allow_unsigned: false,
-            mode: Mode::Probe,
+            mode: None,
             slot: None,
             verify: true,
+            replace: false,
+            downgrade: false,
         }
     }
 
@@ -1036,7 +1522,7 @@ pub(crate) mod tests {
 
     /// A machine whose microphone has effects of its driver in three
     /// slots, and enhancements switched off.
-    fn vendor_machine() -> MemoryRegistry {
+    pub fn vendor_machine() -> MemoryRegistry {
         bare_machine().with(
             &names::fx_key(GUID),
             &[
@@ -1052,15 +1538,15 @@ pub(crate) mod tests {
         )
     }
 
-    fn slot_value(system: &FakeSystem, pid: u32) -> Option<String> {
+    pub fn slot_value(system: &FakeSystem, pid: u32) -> Option<String> {
         system
             .get(&names::fx_key(GUID), &names::fx(pid))
             .unwrap()
             .and_then(|value| value.as_string())
     }
 
-    const OURS: &str = "{00FC2DDE-A6EB-4EA6-AD32-98820846177C}";
-    const EVERY_STREAM: &[StreamMode] = &StreamMode::ALL;
+    pub const OURS: &str = "{00FC2DDE-A6EB-4EA6-AD32-98820846177C}";
+    pub const EVERY_STREAM: &[StreamMode] = &StreamMode::ALL;
 
     #[test]
     fn the_endpoint_effect_is_used_where_it_works() {
@@ -1080,11 +1566,13 @@ pub(crate) mod tests {
                 "install library",
                 "prepare block",
                 "start audio",
-                "self-test"
+                "self-test",
+                "remove libraries",
+                "remove blocks"
             ]
         );
         assert!(system.audio_running);
-        assert_eq!(system.block, Some(Mode::Probe));
+        assert_eq!(system.mode(), Some(Mode::Probe));
         assert_eq!(slot_value(&system, pid::ENDPOINT).as_deref(), Some(OURS));
         assert_eq!(
             system
@@ -1185,7 +1673,9 @@ pub(crate) mod tests {
                 "self-test",
                 "stop audio",
                 "start audio",
-                "self-test"
+                "self-test",
+                "remove libraries",
+                "remove blocks"
             ]
         );
         assert_eq!(slot_value(&system, pid::PRE_MIX).as_deref(), Some(OURS));
@@ -1218,8 +1708,8 @@ pub(crate) mod tests {
             assert_eq!(system.registry.contents(), machine.contents());
             assert_eq!(system.tests, 4, "all four slots were tried");
             assert!(system.audio_running);
-            assert!(!system.library);
-            assert_eq!(system.block, None);
+            assert!(system.libraries.is_empty());
+            assert_eq!(system.mode(), None);
             assert!(!scratch.file().exists());
             assert!(system.said("did not run the effect in any slot"));
             assert!(system.said("Everything is as it was before."));
@@ -1324,8 +1814,8 @@ pub(crate) mod tests {
             system.steps,
             [
                 "stop audio",
-                "remove library",
-                "remove block",
+                "remove libraries",
+                "remove blocks",
                 "start audio"
             ]
         );
@@ -1387,29 +1877,6 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_second_installation_is_refused_without_touching_anything() {
-        let scratch = Scratch::new();
-        let mut system = FakeSystem::new(bare_machine(), &[(Slot::Endpoint, EVERY_STREAM)]);
-        let microphone = microphone();
-        assert!(installed(
-            &mut system,
-            &scratch.file(),
-            &request(&microphone)
-        ));
-        let there = system.registry.contents();
-
-        system.fresh();
-        assert!(!installed(
-            &mut system,
-            &scratch.file(),
-            &request(&microphone)
-        ));
-        assert!(system.steps.is_empty());
-        assert!(system.said("installed already"));
-        assert_eq!(system.registry.contents(), there);
-    }
-
-    #[test]
     fn a_step_that_fails_takes_the_installation_back() {
         for failing in ["install library", "prepare block", "start audio"] {
             let scratch = Scratch::new();
@@ -1424,7 +1891,7 @@ pub(crate) mod tests {
             ));
             assert!(system.said(&format!("The installation failed: {failing} went wrong")));
             assert_eq!(system.registry.contents(), machine.contents(), "{failing}");
-            assert!(!system.library);
+            assert!(system.libraries.is_empty());
             assert!(!scratch.file().exists());
             if failing == "start audio" {
                 // The registry is back, but that is not "everything".
@@ -1471,7 +1938,7 @@ pub(crate) mod tests {
         let mut system = FakeSystem::new(bare_machine(), &[]);
         system.endpoints = vec![odd.clone()];
         let mut request = request(&odd);
-        request.microphone = "1";
+        request.microphone = Some("1");
         assert_eq!(
             install(&mut system, &scratch.file(), &request),
             Outcome::Failed
@@ -1663,7 +2130,7 @@ pub(crate) mod tests {
         )));
         assert!(system.said("backup was kept"));
         assert_eq!(system.registry.contents(), there);
-        assert!(system.library);
+        assert!(!system.libraries.is_empty());
         assert!(system.audio_running);
 
         system.failing.clear();
@@ -1742,14 +2209,14 @@ pub(crate) mod tests {
         // there to be found: registered, with its library.
         assert_eq!(slot_value(&system, pid::STREAM).as_deref(), Some(OURS));
         assert_eq!(system.registry.contents(), there);
-        assert!(system.library);
-        assert_eq!(system.block, Some(Mode::Probe));
+        assert!(!system.libraries.is_empty());
+        assert_eq!(system.mode(), Some(Mode::Probe));
         assert_eq!(system.steps, ["stop audio", "start audio"]);
 
         system.registry.refuse.clear();
         assert!(removed(&mut system, &scratch.file()));
         assert_eq!(system.registry.contents(), bare_machine().contents());
-        assert!(!system.library);
+        assert!(system.libraries.is_empty());
     }
 
     #[test]
@@ -1776,7 +2243,7 @@ pub(crate) mod tests {
             Some(OURS),
             "still ours, for the next run to replace"
         );
-        assert!(system.library);
+        assert!(!system.libraries.is_empty());
         assert!(scratch.file().exists());
 
         system.failing.clear();
@@ -1807,7 +2274,10 @@ pub(crate) mod tests {
         assert!(system.said("backup was kept"));
         assert!(!system.said("as it was before"));
         assert_eq!(slot_value(&system, pid::ENDPOINT).as_deref(), Some(OURS));
-        assert!(system.library, "the library stays with its registration");
+        assert!(
+            !system.libraries.is_empty(),
+            "the library stays with its registration"
+        );
         assert!(system.key_exists(&names::class_key()).unwrap());
         assert!(system.key_exists(&names::apo_key()).unwrap());
         assert!(scratch.file().exists());
@@ -1817,7 +2287,7 @@ pub(crate) mod tests {
         system.fresh();
         assert!(removed(&mut system, &scratch.file()));
         assert_eq!(system.registry.contents(), machine.contents());
-        assert!(!system.library);
+        assert!(system.libraries.is_empty());
     }
 
     #[test]
@@ -1828,11 +2298,11 @@ pub(crate) mod tests {
         let mut request = request(&microphone);
         request.slot = Some(Slot::Mode);
         request.verify = false;
-        request.mode = Mode::Chain;
+        request.mode = Some(Mode::Chain);
         assert!(installed(&mut system, &scratch.file(), &request));
         assert_eq!(system.tests, 0);
         assert_eq!(slot_value(&system, pid::MODE).as_deref(), Some(OURS));
-        assert_eq!(system.block, Some(Mode::Chain));
+        assert_eq!(system.mode(), Some(Mode::Chain));
         assert!(system.said("Not tested, as asked."));
         assert!(system.said("voice chain"));
 
@@ -1939,11 +2409,11 @@ pub(crate) mod tests {
 
     #[test]
     fn a_backup_somebody_has_open_stops_the_installation_and_says_what_to_do() {
-        let refused = |error| nothing_installed(&Err(error), Path::new("backup.toml"));
-        let (outcome, reason) = refused(io::ErrorKind::ResourceBusy.into()).unwrap_err();
+        let refused = |error| found(Err(error)).err().unwrap();
+        let (outcome, reason) = refused(io::ErrorKind::ResourceBusy.into());
         assert_eq!(outcome, Outcome::Unreadable);
         assert!(reason.ends_with(text::IN_USE), "{reason}");
-        let (outcome, reason) = refused(io::Error::other("broken")).unwrap_err();
+        let (outcome, reason) = refused(io::Error::other("broken"));
         assert_eq!(outcome, Outcome::Unreadable);
         assert!(reason.ends_with("cannot be read: broken."), "{reason}");
     }
@@ -1971,7 +2441,7 @@ pub(crate) mod tests {
         ));
 
         system.fresh();
-        system.failing = vec!["stop audio", "remove library", "remove block"];
+        system.failing = vec!["stop audio", "remove libraries", "remove blocks"];
         assert!(removed(&mut system, &scratch.file()));
         assert!(system.said("Stopping the audio services failed: stop audio went wrong"));
         assert!(system.said("Removing the library failed"));
@@ -1981,11 +2451,11 @@ pub(crate) mod tests {
         // A registry that cannot even be searched is not "removed", and
         // what a microphone might still name stays.
         system.fresh();
-        system.library = true;
+        system.libraries.insert(LIBRARY.to_owned());
         system.failing = vec!["list keys"];
         assert!(!removed(&mut system, &scratch.file()));
         assert!(system.said("Looking for leftovers failed: cannot list keys"));
-        assert!(system.library);
+        assert!(!system.libraries.is_empty());
         assert!(system.audio_running);
         assert!(!system.said("is removed"));
     }
@@ -1996,7 +2466,7 @@ pub(crate) mod tests {
         let scratch = Scratch::new();
         let machine = system.registry.contents();
         let request = Request {
-            microphone: wanted,
+            microphone: Some(wanted),
             ..request(&microphone())
         };
         assert_eq!(install(&mut system, &scratch.file(), &request), outcome);
@@ -2128,28 +2598,6 @@ pub(crate) mod tests {
         assert_eq!(run(every, false, true), Outcome::SoundNotStarted);
     }
 
-    #[test]
-    fn an_installation_that_is_there_is_told_from_one_that_was_interrupted() {
-        let scratch = Scratch::new();
-        let mut system = FakeSystem::new(bare_machine(), &[(Slot::Endpoint, EVERY_STREAM)]);
-        let microphone = microphone();
-        let request = request(&microphone);
-        assert!(installed(&mut system, &scratch.file(), &request));
-        assert_eq!(
-            install(&mut system, &scratch.file(), &request),
-            Outcome::AlreadyThere
-        );
-
-        let mut journal = Journal::load(&scratch.file()).unwrap().unwrap();
-        journal.backup.slot = None;
-        journal.save().unwrap();
-        assert_eq!(
-            install(&mut system, &scratch.file(), &request),
-            Outcome::Failed
-        );
-        assert!(system.said(text::UNFINISHED));
-    }
-
     /// What a power failure in the moment the installation was done has left
     /// behind: the file as it was before the last change, its copy with the
     /// change, and an empty next version.
@@ -2168,9 +2616,8 @@ pub(crate) mod tests {
         std::fs::write(&next, "").unwrap();
 
         system.fresh();
-        assert_eq!(install(&mut system, &file, &request), Outcome::Failed);
-        assert!(system.said(text::UNFINISHED));
-        assert!(system.steps.is_empty());
+        let loaded = Journal::load(&file);
+        assert_eq!(Installation::of(&loaded), Installation::Unfinished);
         assert!(removed(&mut system, &file));
         assert_eq!(system.registry.contents(), vendor_machine().contents());
         assert!([file, copy, next].iter().all(|file| !file.exists()));
@@ -2337,8 +2784,10 @@ pub(crate) mod tests {
                 );
                 system.assert_no_dangling_effect(&when);
                 // Either everything is back, or what is left is on record.
+                // What fails after that is only the tidying.
                 let back = system.registry.contents() == vendor_machine().contents();
-                let recorded = outcome == Outcome::UndoIncomplete && scratch.file().exists();
+                let recorded = scratch.file().exists()
+                    && matches!(outcome, Outcome::UndoIncomplete | Outcome::Done { .. });
                 assert!(back || recorded, "{when}");
 
                 // Whatever it was, a removal afterwards puts it right.
@@ -2369,7 +2818,7 @@ pub(crate) mod tests {
 
                 assert!(removed(&mut system, &scratch.file()), "{when}");
                 assert!(system.audio_running, "{when}");
-                assert!(!system.library, "{when}");
+                assert!(system.libraries.is_empty(), "{when}");
                 assert_eq!(
                     system.registry.contents(),
                     vendor_machine().contents(),
@@ -2382,7 +2831,7 @@ pub(crate) mod tests {
     /// Runs `act` until the program is ended before the change that is `at`
     /// changes away, or to its end if it makes fewer. Returns whether it was
     /// ended.
-    fn ended(system: &mut FakeSystem, at: usize, act: impl FnOnce(&mut FakeSystem)) -> bool {
+    pub fn ended(system: &mut FakeSystem, at: usize, act: impl FnOnce(&mut FakeSystem)) -> bool {
         system.end_at = Some(system.changes + at);
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| act(system))).is_err()
     }
@@ -2455,6 +2904,11 @@ pub(crate) mod tests {
         for removing in [false, true] {
             wherever_it_ends(removing, |mut system, backup, when| {
                 let journal = Journal::load(backup).unwrap().expect(when);
+                if journal.backup.slot.is_some() {
+                    // Ended while it tidied up, when all else was done.
+                    assert!(!removing && !system.attached(&microphone().id).is_empty());
+                    return;
+                }
                 let snapshot = Snapshot {
                     backup: Ok(Some(&journal)),
                     carried: None,
@@ -2465,10 +2919,6 @@ pub(crate) mod tests {
                 assert!(shown[0].contains(text::UNFINISHED), "{when}: {}", shown[0]);
 
                 system.fresh();
-                let outcome = install_all(&mut system, backup, None);
-                assert_eq!(outcome, Outcome::Failed, "{when}");
-                assert!(system.said(text::UNFINISHED), "{when}");
-                assert!(system.steps.is_empty(), "{when}");
                 assert_put_right(&mut system, backup, when);
             });
         }
@@ -2539,7 +2989,7 @@ pub(crate) mod tests {
                 let back = system.registry.contents() == vendor_machine().contents();
                 let whole = matches!(outcome, Outcome::Done { .. }) && !removing;
                 assert_eq!(back, !whole, "{when}");
-                assert_eq!(system.library, whole, "{when}");
+                assert_eq!(!system.libraries.is_empty(), whole, "{when}");
                 assert_ne!(outcome, Outcome::UndoIncomplete, "{when}");
                 assert!(!system.said("stays registered"), "{when}");
 

@@ -84,9 +84,9 @@ pub fn explained(error: &io::Error, installation: Installation) -> String {
     let nothing = installation == Installation::Nothing;
     match (trouble, nothing) {
         (Trouble::Missing, true) => "there is none, as nothing is installed.".to_owned(),
-        (Trouble::Missing, false) => format!(
-            "IT IS MISSING. {UNTIL_THEN} Run `uninstall` and then `install`: that makes a new one."
-        ),
+        (Trouble::Missing, false) => {
+            format!("IT IS MISSING. {UNTIL_THEN} Run `install`: that makes a new one.")
+        }
         (Trouble::Damaged, false) => format!(
             "IT IS DAMAGED ({error}), which a power failure can do. {UNTIL_THEN} \
              `deinklang-apo-setup mode chain` makes it anew and switches to the voice chain."
@@ -96,7 +96,7 @@ pub fn explained(error: &io::Error, installation: Installation) -> String {
         }
         (Trouble::OtherVersion, _) => format!(
             "IT IS NOT OF THIS VERSION ({error}). Use the setup it was installed with, or run \
-             `uninstall` and then `install` with this one."
+             `install` with this one, which replaces the effect."
         ),
         (Trouble::Unreachable, _) => format!(
             "it cannot be opened: {error}. Try again in a terminal that was started as \
@@ -214,18 +214,14 @@ mod tests {
         let missing = || io::Error::from(io::ErrorKind::NotFound);
         let refused = || io::Error::from(io::ErrorKind::PermissionDenied);
         for (error, installed, helps) in [
-            (missing(), true, "Run `uninstall` and then `install`"),
+            (missing(), true, "Run `install`"),
             (
                 error(Mismatch::NotABlock),
                 true,
                 "mode chain` makes it anew",
             ),
             (error(Mismatch::NotABlock), false, "`uninstall` removes it"),
-            (
-                error(Mismatch::Version(1)),
-                true,
-                "`uninstall` and then `install`",
-            ),
+            (error(Mismatch::Version(1)), true, "`install` with this one"),
             (error(Mismatch::Version(9)), false, "version 9"),
             (refused(), true, "as administrator"),
             (refused(), false, "as administrator"),
