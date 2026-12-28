@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use deinklang_dsp::{SAMPLE_RATES, VoiceChain};
 use deinklang_engine::{InputDevice, Names, SAMPLE_RATE};
-use deinklang_service::audio::{Audio, System};
+use deinklang_service::audio::Audio;
 use deinklang_service::client::{self, Order, Patience, Quit, establish, nobody};
 use deinklang_service::config::Config;
 use deinklang_service::core::{Core, Report};
@@ -21,7 +21,7 @@ use deinklang_service::proto::{AudioState, Lifetime, Live, Notice, Role};
 use deinklang_service::server::{Ended, Limits, Note, Stop, serve};
 use deinklang_text::{Column, Message, OrList, Texts};
 
-use crate::{explain, line};
+use crate::{explain, line, native};
 
 /// How often `headless` prints the meters.
 const REPORT_INTERVAL: Duration = Duration::from_secs(1);
@@ -34,7 +34,7 @@ fn say(out: &mut dyn Write, line: &str) -> bool {
 }
 
 pub fn devices(texts: Texts, out: &mut dyn Write) -> Result<(), String> {
-    let inputs = deinklang_engine::inputs().map_err(|e| explain::audio(texts, &e))?;
+    let inputs = native::inputs().map_err(|e| explain::audio(texts, &e))?;
     list(texts, &inputs, out);
     Ok(())
 }
@@ -63,7 +63,7 @@ pub fn headless(
 ) -> Result<(), String> {
     let microphone = names.microphone.clone();
     headless_on(
-        System::new(names),
+        native::audio(names),
         REPORT_INTERVAL,
         texts,
         &microphone,

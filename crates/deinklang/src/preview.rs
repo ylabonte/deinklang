@@ -256,6 +256,10 @@ fn views(language: Language) -> Vec<(&'static str, App)> {
     );
     failed.config.input = Some("alsa_input.gone".into());
 
+    // A system on which the window has no way to the sound yet.
+    let unsupported = Status::Failed(deinklang_engine::Error::Unsupported);
+    let without_sound = App::preview(speaks(language), unsupported);
+
     // What takes the most room in the top bar: no audio yet.
     let connecting = App::preview(speaks(language), Status::Connecting);
 
@@ -301,6 +305,7 @@ fn views(language: Language) -> Vec<(&'static str, App)> {
         ("bypassed", bypassed),
         ("stages-off", switched),
         ("failed", failed),
+        ("no-sound-yet", without_sound),
         ("connecting", connecting),
         ("not-saved", unsaved),
         ("left-behind", left_behind),
@@ -2609,6 +2614,51 @@ fn the_language_that_was_set_is_kept_with_the_configuration() {
     // Nothing else was touched.
     assert_eq!(Config::load(&path).unwrap(), speaks(Language::De));
     std::fs::remove_file(&path).unwrap();
+}
+
+#[test]
+fn a_window_without_a_way_to_the_sound_says_so_and_does_not_look_broken() {
+    for language in Language::ALL {
+        let unsupported = Status::Failed(deinklang_engine::Error::Unsupported);
+        let app = App::preview(speaks(language), unsupported);
+        let mut harness = harness(app, false);
+        settle(&mut harness);
+        let shows = |harness: &Harness<'_, App>, message: Message<'_>| {
+            let words = said(harness, message);
+            painted(harness).iter().any(|(text, _)| *text == words)
+        };
+        assert!(shows(&harness, Message::NoSoundYet));
+        assert!(shows(&harness, Message::StatusNoSoundYet));
+        // Nothing that speaks of a fault, and nothing to try in vain.
+        assert!(!shows(&harness, Message::StatusFailed));
+        assert!(!shows(&harness, Message::Reconnect));
+
+        // What needs a microphone cannot be used.
+        for message in [Message::Calibrate, Message::HearOriginal] {
+            let label = said(&harness, message);
+            let button = harness.get_by_label(&label);
+            assert!(button.accesskit_node().is_disabled(), "{label}");
+            button.click();
+        }
+        settle(&mut harness);
+        assert!(harness.state().wizard.is_none() && !harness.state().bypass);
+        // The settings can, and a problem with them is still a problem.
+        harness
+            .get_by_label(&said(&harness, Message::Expert))
+            .click();
+        settle(&mut harness);
+        assert!(harness.state().config.expert);
+        let error = ConfigError {
+            path: "config.toml".into(),
+            fault: Fault::System("disk full".into()),
+        };
+        let texts = harness.state().texts;
+        let reason = explain::configuration(texts, &error);
+        harness.state_mut().notice = Some(Notice::NotSaved(error));
+        settle(&mut harness);
+        assert!(shows(&harness, Message::NotSaved { reason: &reason }));
+        assert!(!shows(&harness, Message::NoSoundYet));
+    }
 }
 
 #[test]

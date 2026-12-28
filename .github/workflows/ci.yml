@@ -49,29 +49,36 @@ jobs:
   windows:
     name: Windows audio effect
     runs-on: windows-2025
-    env:
-      # The crates that have a Windows side. The rest of the workspace
-      # needs PipeWire.
-      CRATES: --package deinklang-windows --package deinklang-apo --package deinklang-apo-setup
-      # The part of the service that is the same on every system, which
-      # Windows is to reuse as it is: it and its tests have to build here.
-      SHARED: --package deinklang-service
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - run: cargo clippy $CRATES $SHARED --all-targets --locked -- --deny warnings
+      # Everything, also the window and the service: what of them is the
+      # same on every system has to work here as well.
+      - run: cargo clippy --workspace --all-targets --locked -- --deny warnings
       # Builds the library and loads it the way the audio engine does
       # (crates/deinklang-apo/tests/host.rs). Nothing is installed. The
-      # ignored tests are the ones that need administrator rights, which
-      # the runner has: owners and links in the setup's directory
-      # (crates/deinklang-windows/tests/directory.rs).
+      # second command runs the tests that need administrator rights, which
+      # the runner has: owners and links in the setup's directory.
       - name: Tests
         run: |
-          cargo test $CRATES --locked -- --include-ignored 2>&1 | tee "$RUNNER_TEMP/tests.log" && status=0 || status=$?
+          {
+            cargo test --workspace --locked &&
+              cargo test --locked --package deinklang-windows --test directory -- --ignored
+          } 2>&1 | tee "$RUNNER_TEMP/tests.log" && status=0 || status=$?
           { echo "## Tests on Windows"; python ci/report.py tests "$RUNNER_TEMP/tests.log"; } >> "$GITHUB_STEP_SUMMARY"
           exit "$status"
+      # Every view of the window as Windows draws it, for looking at. The
+      # runner has no graphics card; Windows draws on the processor then.
+      - name: Draw the views
+        run: cargo test --locked --package deinklang --bin deinklang render_views -- --ignored
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: views-on-windows
+          path: target/preview
+          if-no-files-found: error
+          retention-days: 7
       # The same once more with the library as it is passed on: the
       # optimised build is the one that runs in the audio engine.
       - run: cargo build --release --locked --package deinklang-apo
@@ -139,6 +146,20 @@ jobs:
       # Only its help: anything else would look at the runner's own sound.
       - name: The setup starts
         run: dist/windows/deinklang-apo-setup.exe help
+      # Windows opens no console for the program of the window. Whoever
+      # redirects its output gets it all the same, and how it ended.
+      - name: The program of the window answers
+        run: |
+          cd dist/windows
+          ./deinklang.exe --help > "$RUNNER_TEMP/help.txt"
+          cat "$RUNNER_TEMP/help.txt"
+          grep --quiet '^Usage: deinklang ' "$RUNNER_TEMP/help.txt"
+          # There is no service on Windows yet, and it says so.
+          code=0
+          ./deinklang.exe status 2> "$RUNNER_TEMP/status.txt" || code=$?
+          cat "$RUNNER_TEMP/status.txt"
+          test "$code" = 1
+          grep --quiet '^deinklang: the service is not supported' "$RUNNER_TEMP/status.txt"
       - name: Tests with the library of the package
         env:
           DEINKLANG_APO_DLL: ${{ github.workspace }}\dist\windows\deinklang_apo.dll
@@ -150,7 +171,7 @@ jobs:
             echo
             echo "SHA-256 of the files tested:"
             echo '```'
-            (cd dist/windows && sha256sum deinklang_apo.dll deinklang-apo-setup.exe)
+            (cd dist/windows && sha256sum deinklang.exe deinklang_apo.dll deinklang-apo-setup.exe)
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
           exit "$status"

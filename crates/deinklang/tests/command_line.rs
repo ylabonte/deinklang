@@ -3,9 +3,9 @@
 //!
 //! Nothing here may reach a sound system or open a window. Every program is
 //! started with an empty environment in which all places it looks at are
-//! private and empty (see [`Sandbox::program`]). That environment names no
-//! language either, whatever the machine the tests run on speaks: the
-//! program speaks English unless a test says otherwise.
+//! private and empty (see [`Sandbox::program`]). That environment asks for
+//! no language it speaks either, whatever the machine the tests run on
+//! does: the program speaks English unless a test says otherwise.
 
 use std::f32::consts::TAU;
 use std::ffi::OsStr;
@@ -17,8 +17,24 @@ use hound::{SampleFormat, WavReader, WavSpec, WavWriter};
 
 const RATE: u32 = 48_000;
 
-/// What a German desktop sets `LANG` to.
-const GERMAN: &str = "de_DE.UTF-8";
+/// How the program is told that its user wants German: as a German desktop
+/// says it on Linux, and on Windows, which goes by no variable, in the
+/// place of what Windows would answer.
+const GERMAN: (&str, &str) = if cfg!(windows) {
+    (SYSTEM_LANGUAGES, "de-DE,en-US")
+} else {
+    ("LANG", "de_DE.UTF-8")
+};
+
+/// The variable that takes the place of what the system says.
+const SYSTEM_LANGUAGES: &str = "DEINKLANG_SYSTEM_LANGUAGES";
+
+/// Where the program looks for its configuration in a [`Sandbox`].
+const CONFIG: &str = if cfg!(windows) {
+    "config/deinklang/config/config.toml"
+} else {
+    "config/deinklang/config.toml"
+};
 
 /// A configuration in which no stage is on, so that only the input gain
 /// changes the level.
@@ -56,7 +72,9 @@ impl Sandbox {
     }
 
     fn path(&self, name: &str) -> PathBuf {
-        self.0.join(name)
+        // Part by part, so that it reads the way the system writes paths.
+        name.split('/')
+            .fold(self.0.clone(), |path, part| path.join(part))
     }
 
     /// Writes a text file, with the directories it needs.
@@ -93,6 +111,16 @@ impl Sandbox {
             .env("PIPEWIRE_DEBUG", "0")
             .env("DBUS_SESSION_BUS_ADDRESS", &no_bus)
             .env("DBUS_SYSTEM_BUS_ADDRESS", &no_bus);
+        if cfg!(windows) {
+            program
+                .env("APPDATA", self.path("config"))
+                .env("LOCALAPPDATA", self.path("state"))
+                .env(SYSTEM_LANGUAGES, "en-US");
+            // Libraries of the system look for their parts through this.
+            if let Some(system) = std::env::var_os("SystemRoot") {
+                program.env("SystemRoot", system);
+            }
+        }
         program
     }
 
@@ -103,7 +131,7 @@ impl Sandbox {
     /// Runs the program on a system that is set to German.
     fn run_in_german<S: AsRef<OsStr>>(&self, arguments: &[S]) -> Output {
         self.program()
-            .env("LANG", GERMAN)
+            .env(GERMAN.0, GERMAN.1)
             .args(arguments)
             .output()
             .unwrap()
@@ -255,7 +283,7 @@ fn assert_close(actual: f32, expected: f32, tolerance: f32) {
 fn help_names_every_command_and_option() {
     let sandbox = Sandbox::new();
     // Help wins over whatever else is there, a broken configuration included.
-    sandbox.write("config/deinklang/config.toml", "macros = 3");
+    sandbox.write(CONFIG, "macros = 3");
     let help = sandbox.run(&["--help"]);
     succeeded(&help);
     let text = stdout(&help);
@@ -410,7 +438,7 @@ fn the_result_lines_up_with_the_original() {
 #[test]
 fn every_common_sample_format_is_read_as_the_same_signal() {
     let sandbox = Sandbox::new();
-    sandbox.write("config/deinklang/config.toml", NOTHING_ON);
+    sandbox.write(CONFIG, NOTHING_ON);
     let signal = tone(0.5, 24_000);
     let expected = sandbox.process(&[], &signal);
     // As close as the steps of the format allow.
@@ -441,7 +469,7 @@ fn every_common_sample_format_is_read_as_the_same_signal() {
 #[test]
 fn several_channels_become_their_average() {
     let sandbox = Sandbox::new();
-    sandbox.write("config/deinklang/config.toml", NOTHING_ON);
+    sandbox.write(CONFIG, NOTHING_ON);
     let spec = WavSpec {
         channels: 2,
         ..MONO
@@ -808,7 +836,7 @@ fn the_configuration_is_found_where_it_belongs() {
     let signal = tone(0.1, 24_000);
     write_wav(&sandbox.path("in.wav"), &signal);
     sandbox.write("home/.config/deinklang/config.toml", &only_gain(-10.0));
-    sandbox.write("config/deinklang/config.toml", &only_gain(-20.0));
+    sandbox.write(CONFIG, &only_gain(-20.0));
     sandbox.write("named.toml", &only_gain(-30.0));
 
     let gain = |prepare: &dyn Fn(&mut Command)| {
@@ -843,7 +871,7 @@ fn the_configuration_is_found_where_it_belongs() {
 #[test]
 fn the_microphone_option_takes_the_next_argument_with_it() {
     let sandbox = Sandbox::new();
-    sandbox.write("config/deinklang/config.toml", &only_gain(-20.0));
+    sandbox.write(CONFIG, &only_gain(-20.0));
     let signal = tone(0.1, 24_000);
     // Neither is the ID mistaken for the command, nor does it matter to a
     // command without a microphone.
@@ -885,7 +913,7 @@ fn a_broken_configuration_is_named_and_left_alone() {
             "settings.input_gain_db is not a number that can be used",
         ),
     ] {
-        let path = sandbox.write("config/deinklang/config.toml", text);
+        let path = sandbox.write(CONFIG, text);
         let message = failed(&sandbox.run(&["process", "in.wav", "out.wav"]));
         assert!(
             message.starts_with(&format!("{}: ", path.display())),
@@ -942,9 +970,21 @@ fn the_help_is_in_the_language_of_the_system() {
         assert!(text.contains(word), "{word} is missing in {text}");
     }
     assert_ne!(text, stdout(&sandbox.run(&["--help"])));
+    // What takes the place of the system's answer takes it everywhere.
+    let help = sandbox
+        .program()
+        .env(SYSTEM_LANGUAGES, "fr,de-AT,en")
+        .arg("-h")
+        .output();
+    assert_eq!(stdout(&help.unwrap()), text);
+}
 
-    // The variables of a Unix system in their order, in the forms they
-    // come in.
+/// The variables of a Unix system in their order, in the forms they come
+/// in.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_variables_of_the_desktop_decide_the_language() {
+    let sandbox = Sandbox::new();
     for (variables, expected) in [
         (&[("LANG", "de_DE.UTF-8")][..], GERMAN_HELP),
         (&[("LANG", "de_AT@euro")], GERMAN_HELP),
@@ -999,20 +1039,20 @@ fn the_language_that_was_set_wins_over_the_system() {
     let german_help = stdout(&sandbox.run_in_german(&["--help"]));
 
     // German on a system that does not say, English on a German one.
-    sandbox.write("config/deinklang/config.toml", "language = \"de\"\n");
+    sandbox.write(CONFIG, "language = \"de\"\n");
     assert_eq!(stdout(&sandbox.run(&["--help"])), german_help);
     assert_eq!(
         failed(&sandbox.run(&["dance"])).trim_end(),
         format!("unbekannter Befehl dance\n\n{german_help}").trim_end()
     );
-    sandbox.write("config/deinklang/config.toml", "language = \"en\"\n");
+    sandbox.write(CONFIG, "language = \"en\"\n");
     assert_eq!(stdout(&sandbox.run_in_german(&["--help"])), english_help);
     assert_eq!(
         failed(&sandbox.run_in_german(&["--loud"])).trim_end(),
         format!("unknown option --loud\n\n{english_help}").trim_end()
     );
     // Asked to follow the system, it does.
-    sandbox.write("config/deinklang/config.toml", "language = \"system\"\n");
+    sandbox.write(CONFIG, "language = \"system\"\n");
     assert_eq!(stdout(&sandbox.run_in_german(&["--help"])), german_help);
     assert_eq!(stdout(&sandbox.run(&["--help"])), english_help);
 
@@ -1039,7 +1079,7 @@ fn the_language_that_was_set_wins_over_the_system() {
 fn a_language_the_program_does_not_speak_is_not_taken_for_another() {
     let sandbox = Sandbox::new();
     write_wav(&sandbox.path("in.wav"), &tone(0.1, 480));
-    let path = sandbox.write("config/deinklang/config.toml", "language = \"fr\"\n");
+    let path = sandbox.write(CONFIG, "language = \"fr\"\n");
     let message = failed(&sandbox.run(&["process", "in.wav", "out.wav"]));
     assert!(
         message.starts_with(&format!("{}: ", path.display())),
@@ -1061,7 +1101,7 @@ fn a_configuration_from_before_there_were_languages_still_works() {
     let sandbox = Sandbox::new();
     let signal = tone(0.1, 24_000);
     // Written by a version that knew of no language.
-    sandbox.write("config/deinklang/config.toml", &only_gain(-20.0));
+    sandbox.write(CONFIG, &only_gain(-20.0));
     let output = sandbox.process(&[], &signal);
     assert_close(gain_db(&signal, &output), -20.0, 0.05);
     // It leaves the language to the system.
@@ -1117,10 +1157,7 @@ fn what_goes_wrong_with_a_file_is_said_in_german() {
     assert!(german.starts_with("missing.wav: "), "{german}");
     assert_eq!(german, english);
 
-    let path = sandbox.write(
-        "config/deinklang/config.toml",
-        "[settings]\ninput_gain_db = nan",
-    );
+    let path = sandbox.write(CONFIG, "[settings]\ninput_gain_db = nan");
     assert_eq!(
         failed(&sandbox.run_in_german(&["process", "in.wav", "out.wav"])),
         format!(
@@ -1197,6 +1234,44 @@ fn what_makes_no_sense_with_the_service_is_said_before_anything_is_started() {
     );
     let entries = std::fs::read_dir(sandbox.path("runtime")).unwrap();
     assert_eq!(entries.count(), 0);
+}
+
+/// What the program does on Windows as long as it has no service there: it
+/// says so to whoever reads its output, although Windows opens no console
+/// for it, and keeps a log where nobody would read what it says.
+#[cfg(windows)]
+#[test]
+fn on_windows_a_program_for_the_desktop_answers_all_the_same() {
+    let sandbox = Sandbox::new();
+    for (output, message) in [
+        (
+            sandbox.run(&["status"]),
+            "the service is not supported on this platform yet\n",
+        ),
+        (
+            sandbox.run_in_german(&["status"]),
+            "auf diesem System wird der Dienst noch nicht unterstützt\n",
+        ),
+        (
+            sandbox.run(&["devices"]),
+            "audio is not supported on this platform yet\n",
+        ),
+    ] {
+        assert_eq!(failed(&output), message);
+    }
+    assert!(!sandbox.path("state").exists());
+
+    // A window that does not get as far as opening.
+    let config = sandbox.write(CONFIG, "macros = 3");
+    let complaint = failed(&sandbox.run::<&str>(&[]));
+    assert!(complaint.starts_with(&config.display().to_string()));
+    let log = std::fs::read_to_string(sandbox.path("state/deinklang/window.log")).unwrap();
+    let facts = concat!("Deinklang ", env!("CARGO_PKG_VERSION"), ", build ");
+    assert!(
+        log.contains(facts) && log.contains(", on Windows 10.0."),
+        "{log}"
+    );
+    assert!(log.contains(complaint.lines().next().unwrap()), "{log}");
 }
 
 /// The service as a user meets it, without a sound system: it runs, and
@@ -1286,7 +1361,7 @@ mod service {
 
         fn run_in_german(&self, arguments: &[&str]) -> Output {
             let mut program = self.program();
-            program.env("LANG", GERMAN);
+            program.env(GERMAN.0, GERMAN.1);
             program.args(arguments).output().unwrap()
         }
 
@@ -1451,7 +1526,7 @@ mod service {
         assert!(said[2].starts_with("Sound: none (PipeWire: "), "{said:?}");
         assert_eq!(said[3], "Processing: on");
         assert_eq!(said[4], "Ends: when it is told to (`quit`)");
-        let file = place.sandbox.path("config/deinklang/config.toml");
+        let file = place.sandbox.path(CONFIG);
         assert_eq!(said[5], format!("Configuration: {}", file.display()));
         assert_eq!(said.len(), 6);
         let german = place.run_in_german(&["status"]);
@@ -1521,7 +1596,7 @@ mod service {
             assert_eq!(seen, config);
             // Too soon for it to have been written, on any machine that
             // is not kept from its work for the better part of a second.
-            let file = place.sandbox.path("config/deinklang/config.toml");
+            let file = place.sandbox.path(CONFIG);
 
             // What a session that ends sends comes in quick succession,
             // and is one request to end.
@@ -1658,7 +1733,7 @@ mod service {
             let relative = sandbox
                 .program()
                 .env("XDG_RUNTIME_DIR", "runtime")
-                .env("LANG", GERMAN)
+                .env(GERMAN.0, GERMAN.1)
                 .arg(command)
                 .output()
                 .unwrap();

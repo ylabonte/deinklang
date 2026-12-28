@@ -6,8 +6,9 @@ the first trial with real hardware. It is to answer two questions:
 1. Does Windows load the effect on your microphone?
 2. Do your voice chat and your games get the processed voice?
 
-"No" is as useful an answer as "yes". There is no window yet: everything
-here is typed into a terminal. Half an hour is enough. **Not during a call,
+"No" is as useful an answer as "yes". Everything here is typed into a
+terminal: the window that is in the package too does not work with the
+effect yet, and is not needed. Half an hour is enough. **Not during a call,
 a recording or a game**: setting up and removing interrupt all sound.
 
 ## 1. Look up first
@@ -41,7 +42,7 @@ on a Windows server.
 
 1. Windows marks what comes from the internet. Right-click the zip file >
    Properties > Unblock, if that is offered.
-2. Extract the whole zip file into a folder. The two program files have to
+2. Extract the whole zip file into a folder. The setup and the effect have to
    stay next to each other; starting the setup from inside the zip file
    does not work.
 3. Right-click into the folder > Open in Terminal. Every command below is
@@ -51,6 +52,7 @@ on a Windows server.
 | --- | --- |
 | `deinklang-apo-setup.exe` | The setup, a program for the terminal |
 | `deinklang_apo.dll` | The effect, which the setup installs |
+| `deinklang.exe` | The window, to look at: it has no sound on Windows yet |
 | `windows-trial.txt` | This sheet; its last line names the source |
 | `LICENSE.txt` | The licence of Deinklang |
 | `third-party-licences.txt` | Those of what is built into it |

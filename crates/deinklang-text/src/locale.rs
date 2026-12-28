@@ -83,12 +83,57 @@ fn tag(locale: &str) -> Option<String> {
     Some(tag)
 }
 
-/// STAND-IN for Windows and macOS, to be replaced when Deinklang gets a
-/// window there: nobody is asked, and the answer is "not known", which
-/// makes the program speak its fallback language. Windows has
-/// `GetUserPreferredUILanguages` for the question, macOS the preferred
-/// languages of `NSLocale`; the environment says nothing reliable on
-/// either.
+/// Windows: the languages the user has put in order in the settings, for
+/// what the system and its programs show. The function asks for them and
+/// answers as Windows does: each tag followed by a zero, and another zero
+/// at the end; nothing if Windows does not say.
+///
+/// Not the environment: `LANG` and its kin are set there only by programs
+/// from the world of Unix, and say nothing about Windows.
+pub struct Windows<Ask>(pub Ask);
+
+impl<Ask: Fn() -> Option<Vec<u16>>> Locale for Windows<Ask> {
+    fn languages(&self) -> Vec<String> {
+        let list = (self.0)().unwrap_or_default();
+        list.split(|&unit| unit == 0)
+            // What follows two zeros is not a part of the answer.
+            .take_while(|tag| !tag.is_empty())
+            .map(String::from_utf16_lossy)
+            .collect()
+    }
+}
+
+/// What Windows answers when it is asked for the languages of the user.
+#[cfg(windows)]
+fn preferred_languages() -> Option<Vec<u16>> {
+    use windows::Win32::Globalization::{GetUserPreferredUILanguages, MUI_LANGUAGE_NAME};
+    use windows::core::PWSTR;
+
+    let mut count = 0;
+    let mut length = 0;
+    // SAFETY: Without a buffer Windows only says how long one has to be.
+    unsafe { GetUserPreferredUILanguages(MUI_LANGUAGE_NAME, &mut count, None, &mut length) }
+        .ok()?;
+    let mut list = vec![0; length as usize];
+    let buffer = Some(PWSTR(list.as_mut_ptr()));
+    // SAFETY: The buffer is as long as `length` says. If the list has
+    // grown since, Windows refuses and writes nothing.
+    unsafe { GetUserPreferredUILanguages(MUI_LANGUAGE_NAME, &mut count, buffer, &mut length) }
+        .ok()?;
+    Some(list)
+}
+
+/// There is no Windows to ask here.
+#[cfg(not(windows))]
+fn preferred_languages() -> Option<Vec<u16>> {
+    None
+}
+
+/// STAND-IN for macOS, to be replaced when Deinklang gets a window there:
+/// nobody is asked, and the answer is "not known", which makes the program
+/// speak its fallback language. macOS has the preferred languages of
+/// `NSLocale` for the question; the environment says nothing reliable
+/// there.
 pub struct NotAskedYet;
 
 impl Locale for NotAskedYet {
@@ -132,7 +177,8 @@ impl Platform {
 
     fn locale(self) -> Box<dyn Locale> {
         match self {
-            Self::Windows | Self::MacOs => Box::new(NotAskedYet),
+            Self::Windows => Box::new(Windows(preferred_languages)),
+            Self::MacOs => Box::new(NotAskedYet),
             Self::Posix => Box::new(Posix(|name: &str| std::env::var_os(name))),
         }
     }
@@ -288,10 +334,43 @@ mod tests {
         }
     }
 
+    /// What Windows answers with this list.
+    fn windows(list: &str) -> Vec<String> {
+        Windows(|| Some(list.encode_utf16().collect())).languages()
+    }
+
     #[test]
-    fn windows_and_macos_are_not_asked_yet() {
+    fn windows_answers_with_a_list_in_the_order_of_the_user() {
+        assert_eq!(windows("de-DE\0en-US\0\0"), ["de-DE", "en-US"]);
+        assert_eq!(windows("en-GB\0\0"), ["en-GB"]);
+        // Nothing, or what stands behind the end, is no language.
+        for list in ["", "\0", "\0\0"] {
+            assert_eq!(windows(list), [""; 0], "{list:?}");
+        }
+        assert_eq!(windows("de-AT\0\0left over\0"), ["de-AT"]);
+        // A list without its end is still a list.
+        assert_eq!(windows("de-AT\0en"), ["de-AT", "en"]);
+        assert_eq!(Windows(|| None).languages(), [""; 0]);
+
+        assert_eq!(Language::choose(&windows("de-CH\0fr-CH\0\0")), Language::De);
+        assert_eq!(Language::choose(&windows("fr-CH\0de-CH\0\0")), Language::De);
+        assert_eq!(Language::choose(&windows("fr-FR\0\0")), Language::En);
+    }
+
+    #[test]
+    fn a_windows_that_can_be_asked_names_a_language() {
+        let languages = Platform::Windows.locale().languages();
+        // Every installation has at least the one it was set up in.
+        assert_eq!(languages.is_empty(), cfg!(not(windows)), "{languages:?}");
+        let fits = |c: char| c.is_ascii_alphanumeric() || c == '-';
+        let well_formed = |tag: &String| tag.len() >= 2 && tag.chars().all(fits);
+        let and_known = [languages, windows("de-DE\0\0")].concat();
+        assert!(and_known.iter().all(well_formed), "{and_known:?}");
+    }
+
+    #[test]
+    fn macos_is_not_asked_yet() {
         assert_eq!(NotAskedYet.languages(), [""; 0]);
-        assert_eq!(Platform::Windows.locale().languages(), [""; 0]);
         assert_eq!(Platform::MacOs.locale().languages(), [""; 0]);
         assert_eq!(Language::choose(&NotAskedYet.languages()), Language::En);
     }

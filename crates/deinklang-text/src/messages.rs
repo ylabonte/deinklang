@@ -135,6 +135,11 @@ messages! {
         en: "Error",
         de: "Fehler",
     }
+    /// The window has no way to the sound of this system yet.
+    StatusNoSoundYet => {
+        en: "No sound yet",
+        de: "Noch ohne Ton",
+    }
     /// Shown on the status while audio is flowing. `microphone` is the name
     /// under which other programs list the virtual microphone.
     StatusHint { microphone: &'a str } => {
@@ -181,6 +186,15 @@ messages! {
     NoSound { reason: &'a str } => {
         en: "No sound: {reason}",
         de: "Kein Ton: {reason}",
+    }
+    /// Shown in place of [`Self::NoSound`] on a system on which the window
+    /// cannot work with the microphone yet. That is no fault, and nothing
+    /// the user could do anything about.
+    NoSoundYet => {
+        en: "On this system the window cannot process sound yet. Have a look \
+             around; what you set is saved.",
+        de: "Auf diesem System kann das Fenster noch keinen Ton bearbeiten. \
+             Sieh dich gern um; was du einstellst, wird gespeichert.",
     }
     /// The button next to [`Self::NoSound`].
     Reconnect => {
@@ -946,6 +960,19 @@ Optionen:
     NoWindow { detail: &'a str } => {
         en: "could not open the window: {detail}",
         de: "das Fenster ließ sich nicht öffnen: {detail}",
+    }
+    /// Why the window could not be opened, on a computer without a graphics
+    /// adapter it can be drawn with.
+    NoGraphics => {
+        en: "Windows offers no graphics adapter that can draw it. A current \
+             driver for the graphics card may help.",
+        de: "Windows bietet keinen Grafikadapter an, der es zeichnen kann. \
+             Ein aktueller Treiber für die Grafikkarte hilft vielleicht.",
+    }
+    /// Where to read more about a failure: the name of the log.
+    Details { log: &'a str } => {
+        en: "Details: {log}",
+        de: "Einzelheiten: {log}",
     }
     NoMicrophones => {
         en: "No microphones found.",

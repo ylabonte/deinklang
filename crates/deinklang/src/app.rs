@@ -18,7 +18,7 @@ use crate::config::Config;
 use crate::spectrum::Spectrum;
 use crate::widgets::{self, ButtonKind};
 use crate::wizard::{Phase, Wizard};
-use crate::{explain, names, panels, theme};
+use crate::{explain, icon, logbook, names, native, panels, theme};
 
 /// Space around and between the cards.
 pub const GAP: f32 = 14.0;
@@ -420,6 +420,12 @@ impl App {
         }
     }
 
+    /// Whether the window has no way to the sound of this system yet: not a
+    /// fault, so it does not look like one.
+    pub fn without_sound(&self) -> bool {
+        self.status() == Status::Failed(deinklang_engine::Error::Unsupported)
+    }
+
     /// Delay the processing adds with the stages that are switched on, in
     /// milliseconds.
     pub fn latency_ms(&self) -> f32 {
@@ -725,14 +731,16 @@ impl App {
             (Status::Offline(outage), _) => Some(texts.say(Message::NoConnection {
                 reason: &explain::outage(texts, &outage),
             })),
-            (Status::Failed(error), _) => Some(texts.say(Message::NoSound {
-                reason: &explain::audio(texts, &error),
-            })),
+            (Status::Failed(error), _) if !self.without_sound() => {
+                Some(texts.say(Message::NoSound {
+                    reason: &explain::audio(texts, &error),
+                }))
+            }
             (_, Some(Notice::NotSaved(error))) => Some(texts.say(Message::NotSaved {
                 reason: &explain::configuration(texts, error),
             })),
             (_, None) if self.left_behind => Some(texts.say(Message::LeftBehind)),
-            (_, None) => None,
+            (_, None) => self.without_sound().then(|| texts.say(Message::NoSoundYet)),
         };
         if let Some(problem) = problem {
             let (banner, below) = split_top(rest, 40.0);
@@ -782,19 +790,10 @@ impl App {
         let texts = self.texts;
         let painter = ui.painter();
 
-        // Mark: a rounded square with a little waveform.
-        let mark = Rect::from_min_size(pos2(rect.left(), rect.center().y - 15.0), vec2(30.0, 30.0));
-        painter.rect_filled(mark, 9.0, theme::ACCENT);
-        for (index, height) in [8.0_f32, 16.0, 11.0, 5.0].into_iter().enumerate() {
-            let x = mark.left() + 8.0 + 4.7 * index as f32;
-            painter.rect_filled(
-                Rect::from_center_size(pos2(x, mark.center().y), vec2(2.6, height)),
-                1.3,
-                egui::Color32::from_rgb(0x24, 0x16, 0x06),
-            );
-        }
+        let mark = pos2(rect.left(), rect.center().y - icon::SIDE / 2.0);
+        icon::paint(painter, mark);
         let title = painter.text(
-            pos2(mark.right() + 11.0, rect.center().y),
+            pos2(mark.x + icon::SIDE + 11.0, rect.center().y),
             Align2::LEFT_CENTER,
             NAME,
             theme::semibold(18.5),
@@ -812,6 +811,11 @@ impl App {
                 ui.scope(|ui| {
                     self.withhold(ui);
                     self.language_selector(ui);
+                    // Without sound there is no microphone to choose or to
+                    // measure.
+                    if self.without_sound() {
+                        ui.disable();
+                    }
                     // The selector has no body, so it wants a little more
                     // air.
                     ui.add_space(4.0);
@@ -928,6 +932,9 @@ impl App {
                 },
             ),
             Status::Connecting => (theme::WARN, Message::StatusConnecting),
+            Status::Failed(_) if self.without_sound() => {
+                (theme::TEXT_MUTED, Message::StatusNoSoundYet)
+            }
             Status::Failed(_) | Status::Offline(_) => (theme::BAD, Message::StatusFailed),
         };
         let galley =
@@ -951,11 +958,17 @@ impl App {
 
     fn banner(&mut self, ui: &mut Ui, message: &str) {
         let rect = ui.max_rect().shrink2(vec2(0.0, 3.0));
+        // What is no fault is not said in red, unless there is a fault too.
+        let color = if self.without_sound() && self.notice.is_none() {
+            theme::TEXT_DIM
+        } else {
+            theme::BAD
+        };
         ui.painter().rect(
             rect,
             10.0,
-            theme::fade(theme::BAD, 0.12),
-            egui::Stroke::new(1.0, theme::fade(theme::BAD, 0.5)),
+            theme::fade(color, 0.12),
+            egui::Stroke::new(1.0, theme::fade(color, 0.5)),
             egui::StrokeKind::Inside,
         );
         // What can be done about it, if anything.
@@ -964,6 +977,7 @@ impl App {
             Status::Offline(outage) if explain::replaceable(outage) => {
                 Some(Message::RestartService)
             }
+            Status::Failed(_) if self.without_sound() => None,
             Status::Offline(_) | Status::Failed(_) => Some(Message::Reconnect),
             Status::Running | Status::Connecting => None,
         };
@@ -1035,7 +1049,7 @@ impl eframe::App for App {
 
     fn on_exit(&mut self) {
         // What it has to say goes where complaints go.
-        self.leave(&mut std::io::stderr());
+        self.leave(&mut logbook::pen());
     }
 }
 
@@ -1066,6 +1080,7 @@ fn viewport() -> egui::ViewportBuilder {
     egui::ViewportBuilder::default()
         .with_title(NAME)
         .with_app_id(ID)
+        .with_icon(icon::of_the_window())
         .with_inner_size(WINDOW_SIZE)
         .with_min_inner_size(MIN_WINDOW_SIZE)
 }
@@ -1084,21 +1099,32 @@ pub fn run(
     input: Option<String>,
     wanted: Vec<String>,
 ) -> Result<(), String> {
-    let options = eframe::NativeOptions {
+    let mut options = eframe::NativeOptions {
         viewport: viewport(),
         ..Default::default()
     };
+    native::prepare(&mut options, Texts::new(config.language.resolve(&wanted)));
     eframe::run_native(
         NAME,
         options,
         Box::new(move |context| {
-            theme::install(&context.egui_ctx);
-            let window = context.egui_ctx.clone();
-            let link = line(std::sync::Arc::new(move || window.request_repaint()));
+            let link = furnished(context, line);
             Ok(Box::new(App::new(link, config, file, input, wanted)))
         }),
     )
     .map_err(|e| e.to_string())
+}
+
+/// Makes the window that was opened look the way it is to look, and the
+/// line that tells it when there is something new to show.
+fn furnished(
+    context: &eframe::CreationContext<'_>,
+    line: impl FnOnce(Notify) -> Box<dyn Link>,
+) -> Box<dyn Link> {
+    native::opened(context);
+    theme::install(&context.egui_ctx);
+    let window = context.egui_ctx.clone();
+    line(std::sync::Arc::new(move || window.request_repaint()))
 }
 
 #[cfg(test)]
@@ -1252,6 +1278,27 @@ mod tests {
 
     fn set(config: &Config) -> Request {
         Request::SetConfig(Box::new(config.clone()))
+    }
+
+    #[test]
+    fn whoever_is_on_the_line_can_have_the_window_drawn_again() {
+        let context = eframe::CreationContext::_new_kittest(egui::Context::default());
+        let window = context.egui_ctx.clone();
+        let kept: Rc<RefCell<Option<Notify>>> = Rc::default();
+        let keeper = kept.clone();
+        let _link = furnished(&context, move |notify| {
+            *keeper.borrow_mut() = Some(notify);
+            Box::new(Played::new(Line::Connecting))
+        });
+        // A new window draws a few frames in any case. Nothing here shows
+        // the pictures they are made of.
+        for _ in 0..5 {
+            let mut frame = window.run_ui(egui::RawInput::default(), |_| {});
+            frame.textures_delta.clear();
+        }
+        assert!(!window.has_requested_repaint());
+        kept.borrow().as_ref().unwrap()();
+        assert!(window.has_requested_repaint());
     }
 
     #[test]

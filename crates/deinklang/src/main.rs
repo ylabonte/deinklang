@@ -1,5 +1,8 @@
 //! Deinklang: makes a microphone sound good in voice chats.
 
+// A program for the desktop, for which Windows opens no console. What a
+// command prints appears at the prompt all the same (`native::console`).
+#![cfg_attr(not(test), windows_subsystem = "windows")]
 // Whatever the program prints is said by the message tables and written
 // to an output that is handed around. A `println!` would go past both.
 #![deny(clippy::print_stdout, clippy::print_stderr)]
@@ -7,8 +10,11 @@
 mod app;
 mod cli;
 mod explain;
+mod icon;
 mod line;
+mod logbook;
 mod names;
+mod native;
 mod panels;
 #[cfg(test)]
 mod preview;
@@ -19,20 +25,24 @@ mod wizard;
 
 use std::ffi::OsString;
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use deinklang_engine::identity::ID;
-use deinklang_service::audio::System;
+use deinklang_engine::identity::{ID, NAME};
 use deinklang_service::config;
 use deinklang_service::config::Config;
 use deinklang_service::host::{Host, Native, NativeLauncher, this_program};
+use deinklang_service::paths;
 use deinklang_service::proto::Lifetime;
 use deinklang_text::{Message, Preference, Texts, locale};
 
 /// What `status` ends with when no service is running, for scripts that
 /// ask. A failure ends with 1, like everywhere.
 const NO_SERVICE: u8 = 3;
+
+/// Which build this is, if it was built to be passed on: the commit it is
+/// made from. The script that builds the package says so.
+const BUILD: Option<&str> = option_env!("DEINKLANG_BUILD");
 
 /// The help text.
 fn usage(texts: Texts) -> String {
@@ -145,6 +155,34 @@ fn language_so_far(wanted: &[String]) -> Texts {
     Texts::new(setting.resolve(wanted))
 }
 
+/// The variable that takes the place of what the system says about the
+/// languages its user wants: language tags, separated by commas. It is for
+/// tests that run the program as it is, on a system that goes by no
+/// variable; users have the setting in the window.
+const SYSTEM_LANGUAGES: &str = "DEINKLANG_SYSTEM_LANGUAGES";
+
+/// The languages the user wants, the most wanted first: the list that
+/// takes the place of the system's answer, or that answer.
+fn wanted_languages(in_place: Option<OsString>) -> Vec<String> {
+    match in_place.as_ref().and_then(|list| list.to_str()) {
+        Some(list) => list.split(',').map(str::to_owned).collect(),
+        None => locale::system().languages(),
+    }
+}
+
+/// `path` without the mark that Windows puts in front of a path it has
+/// looked up (`\\?\C:\...`), which no user has ever typed. Where the path
+/// is too long to go without, or no drive is named, the mark stays.
+fn plain(path: PathBuf) -> PathBuf {
+    const LONGEST: usize = 259;
+    let unmarked = path
+        .to_str()
+        .and_then(|text| text.strip_prefix(r"\\?\"))
+        .filter(|rest| rest.as_bytes().get(1) == Some(&b':') && rest.len() <= LONGEST)
+        .map(PathBuf::from);
+    unmarked.unwrap_or(path)
+}
+
 /// The same file under one name, however it was named: the service says
 /// which file it keeps, and a window that was told which one to use
 /// compares.
@@ -152,7 +190,7 @@ fn settled(path: PathBuf) -> PathBuf {
     let full = std::path::absolute(&path).unwrap_or(path);
     let directory = full.parent().and_then(|parent| parent.canonicalize().ok());
     match (directory, full.file_name()) {
-        (Some(directory), Some(name)) => directory.join(name),
+        (Some(directory), Some(name)) => plain(directory.join(name)),
         _ => full,
     }
 }
@@ -167,22 +205,22 @@ fn window(start: line::Start, input: Option<String>) -> Result<(), String> {
     let launcher = NativeLauncher::new(line::starting(this_program, &start));
     let launcher = Box::new(launcher);
     // What the line has to say goes where complaints go.
-    let line = line::maker(place, launcher, System::new, start, std::io::stderr());
+    let line = line::maker(place, launcher, native::audio, start, logbook::pen());
     app::run(line, config, read, input, wanted)
         .map_err(|detail| texts.say(Message::NoWindow { detail: &detail }))
 }
 
 /// Does what the arguments ask for, and says what the program ends with.
 /// A failure comes back as what to tell the user about it.
-fn run(arguments: Arguments, wanted: Vec<String>) -> Result<ExitCode, String> {
+fn run(arguments: Arguments, wanted: Vec<String>) -> Result<ExitCode, Complaint> {
     let told = arguments.config.is_some();
     let path = arguments.config.or_else(Config::path);
     let mut config = match &path {
         Some(path) => Config::load(path).map_err(|error| {
             let texts = language_so_far(&wanted);
-            complaint(
+            Complaint::new(
                 texts,
-                &Failure::Failed(explain::configuration(texts, &error)),
+                Failure::Failed(explain::configuration(texts, &error)),
             )
         })?,
         None => Config::default(),
@@ -191,7 +229,7 @@ fn run(arguments: Arguments, wanted: Vec<String>) -> Result<ExitCode, String> {
     // gave it. From here on it goes by one name.
     let path = path.map(settled);
     let texts = Texts::new(config.language.resolve(&wanted));
-    let failed = |problem: String| complaint(texts, &Failure::Failed(problem));
+    let failed = |problem: String| Complaint::new(texts, Failure::Failed(problem));
     if let Some(input) = &arguments.input {
         // Nothing that could not name a microphone gets as far as the
         // audio system.
@@ -208,7 +246,7 @@ fn run(arguments: Arguments, wanted: Vec<String>) -> Result<ExitCode, String> {
     let command = arguments.command.as_deref();
     if arguments.for_window && command != Some("service") {
         let mistake = Mistake::UnexpectedArgument("--for-window".into());
-        return Err(complaint(texts, &Failure::Misused(mistake)));
+        return Err(Complaint::new(texts, Failure::Misused(mistake)));
     }
     if command.is_none() {
         // Whatever comes first that is no option is the command, so
@@ -244,8 +282,9 @@ fn run(arguments: Arguments, wanted: Vec<String>) -> Result<ExitCode, String> {
             };
             // What a service has to say goes where its complaints go:
             // nothing reads what it prints.
-            let log = &mut std::io::stderr();
-            native().and_then(|host| cli::service(texts, &host, || System::new(names), start, log))
+            let log = &mut logbook::pen();
+            native()
+                .and_then(|host| cli::service(texts, &host, || native::audio(names), start, log))
         }
         (Some("status"), []) => {
             let running = native().and_then(|host| cli::status(texts, &host, out));
@@ -273,52 +312,122 @@ fn run(arguments: Arguments, wanted: Vec<String>) -> Result<ExitCode, String> {
                 }
                 _ => Mistake::UnknownCommand(command.to_owned()),
             };
-            return Err(complaint(texts, &Failure::Misused(mistake)));
+            return Err(Complaint::new(texts, Failure::Misused(mistake)));
         }
     };
     outcome.map(|()| ExitCode::SUCCESS).map_err(failed)
 }
 
-/// What the program says when it fails: who is speaking and what is
-/// wrong, and for arguments that make no sense the help.
-fn complaint(texts: Texts, failure: &Failure) -> String {
-    let complaint = |problem: &str| {
-        texts.say(Message::Complaint {
+/// What the program says when it fails.
+struct Complaint {
+    texts: Texts,
+    failure: Failure,
+}
+
+impl Complaint {
+    fn new(texts: Texts, failure: Failure) -> Self {
+        Self { texts, failure }
+    }
+
+    /// What is wrong, in one sentence.
+    fn problem(&self) -> String {
+        match &self.failure {
+            Failure::Misused(mistake) => mistake.words(self.texts),
+            Failure::Failed(problem) => problem.clone(),
+        }
+    }
+
+    /// For the error output: who is speaking and what is wrong, and for
+    /// arguments that make no sense the help.
+    fn printed(&self) -> String {
+        let problem = &self.problem();
+        let complaint = self.texts.say(Message::Complaint {
             program: ID,
             problem,
-        })
-    };
-    match failure {
-        Failure::Misused(mistake) => {
-            format!("{}\n\n{}", complaint(&mistake.words(texts)), usage(texts))
+        });
+        match self.failure {
+            Failure::Misused(_) => format!("{complaint}\n\n{}", usage(self.texts)),
+            Failure::Failed(_) => complaint,
         }
-        Failure::Failed(problem) => complaint(problem),
+    }
+
+    /// For a dialog, whose title says who is speaking: what is wrong, and
+    /// where there is more to read about it, if there is.
+    fn shown(&self, log: Option<&Path>) -> String {
+        let problem = self.problem();
+        match log.map(|log| log.display().to_string()) {
+            Some(log) => {
+                let details = self.texts.say(Message::Details { log: &log });
+                format!("{problem}\n\n{details}")
+            }
+            None => problem,
+        }
+    }
+
+    /// Tells the user, through `dialog` if nobody can read `errors`, and
+    /// the logbook in any case.
+    fn tell(&self, dialog: Option<native::Dialog>, errors: &mut dyn Write) {
+        logbook::note(&self.printed());
+        match dialog {
+            Some(show) => show(&self.shown(logbook::file())),
+            // If nobody reads it there is nothing to do about that.
+            None => drop(writeln!(errors, "{}", self.printed())),
+        }
     }
 }
 
+/// The name of the logbook a run with these arguments keeps where the
+/// error output of such a program is not read. A command has a prompt.
+fn logbook_of(arguments: &Arguments) -> Option<&'static str> {
+    match arguments.command.as_deref() {
+        None => Some("window"),
+        Some("service") => Some("service"),
+        Some(_) => None,
+    }
+}
+
+/// What a report about a problem has to say about the program.
+fn facts() -> String {
+    format!(
+        "{NAME} {}, build {}, process {}, on {}",
+        env!("CARGO_PKG_VERSION"),
+        BUILD.unwrap_or("unknown"),
+        std::process::id(),
+        native::version()
+    )
+}
+
 fn main() -> ExitCode {
-    let wanted = locale::system().languages();
-    let outcome = match parse(std::env::args_os()) {
-        Ok(Some(arguments)) => run(arguments, wanted.clone()),
+    let wanted = wanted_languages(std::env::var_os(SYSTEM_LANGUAGES));
+    let parsed = parse(std::env::args_os());
+    // A window has nothing to print. Left at the prompt it was started at,
+    // it would end with it.
+    let opens_a_window = matches!(&parsed, Ok(Some(arguments)) if arguments.command.is_none());
+    if !opens_a_window {
+        native::console();
+    }
+    let outcome = match parsed {
+        Ok(Some(arguments)) => {
+            if let Some(name) = logbook_of(&arguments) {
+                logbook::keep(paths::state_dir(), name, &facts());
+            }
+            run(arguments, wanted)
+        }
         Ok(None) => {
             let help = usage(language_so_far(&wanted));
             // If nobody reads the help there is nothing to do about it.
             let _ = std::io::stdout().write_all(help.as_bytes());
             Ok(ExitCode::SUCCESS)
         }
-        Err(mistake) => Err(complaint(
-            language_so_far(&wanted),
-            &Failure::Misused(mistake),
-        )),
-    };
-    match outcome {
-        Ok(code) => code,
-        Err(complaint) => {
-            // Nor about a complaint that nobody reads.
-            let _ = writeln!(std::io::stderr(), "{complaint}");
-            ExitCode::FAILURE
+        Err(mistake) => {
+            let texts = language_so_far(&wanted);
+            Err(Complaint::new(texts, Failure::Misused(mistake)))
         }
-    }
+    };
+    outcome.unwrap_or_else(|complaint| {
+        complaint.tell(native::dialog(), &mut std::io::stderr());
+        ExitCode::FAILURE
+    })
 }
 
 #[cfg(test)]
@@ -401,12 +510,37 @@ mod tests {
         assert!(direct.is_absolute() && direct.ends_with("config.toml"));
         // A name without a directory is one in the directory at hand.
         let here = std::env::current_dir().unwrap().canonicalize().unwrap();
-        assert_eq!(settled("config.toml".into()), here.join("config.toml"));
+        let there = plain(here.join("config.toml"));
+        assert_eq!(settled("config.toml".into()), there);
         // Where there is nothing to look up, the name stays as it is.
         let nowhere = directory.join("missing").join("config.toml");
         assert_eq!(settled(nowhere.clone()), nowhere);
-        assert_eq!(settled("/".into()), PathBuf::from("/"));
+        let root = std::path::absolute("/").unwrap();
+        assert_eq!(settled("/".into()), root);
         std::fs::remove_dir_all(&directory).unwrap();
+    }
+
+    #[test]
+    fn a_path_is_shown_the_way_users_write_it() {
+        let shown = |path: &str| plain(path.into()).display().to_string();
+        assert_eq!(shown(r"\\?\C:\Users\Anna\a.toml"), r"C:\Users\Anna\a.toml");
+        let long = format!(r"\\?\C:\{}", "x".repeat(300));
+        for path in [
+            r"C:\a.toml",
+            r"\\?\UNC\server\share\a.toml",
+            r"\\server\share\a.toml",
+            "/home/anna/a.toml",
+            &long,
+        ] {
+            assert_eq!(shown(path), path);
+        }
+    }
+
+    #[test]
+    fn what_stands_in_place_of_the_system_is_asked_instead_of_it() {
+        assert_eq!(wanted_languages(Some("fr,de-AT".into())), ["fr", "de-AT"]);
+        assert_eq!(wanted_languages(Some("".into())), [""]);
+        assert_eq!(wanted_languages(None), locale::system().languages());
     }
 
     #[test]
@@ -447,9 +581,10 @@ mod tests {
     fn a_complaint_says_who_is_speaking_and_explains_what_makes_no_sense() {
         let german = Texts::new(Language::De);
         let failed = Failure::Failed("in.wav: zu kurz".into());
-        assert_eq!(complaint(german, &failed), "deinklang: in.wav: zu kurz");
+        let printed = |failure| Complaint::new(german, failure).printed();
+        assert_eq!(printed(failed), "deinklang: in.wav: zu kurz");
         let misused = Failure::Misused(Mistake::UnknownCommand("tanzen".into()));
-        let complaint = complaint(german, &misused);
+        let complaint = printed(misused);
         let (first, help) = complaint.split_once("\n\n").unwrap();
         assert_eq!(first, "deinklang: unbekannter Befehl tanzen");
         assert_eq!(help, usage(german));
@@ -461,6 +596,54 @@ mod tests {
     }
 
     #[test]
+    fn a_dialog_says_what_is_wrong_and_where_there_is_more_to_read() {
+        let german = Texts::new(Language::De);
+        let failed = Complaint::new(german, Failure::Failed("so nicht".into()));
+        assert_eq!(failed.shown(None), "so nicht");
+        assert_eq!(
+            failed.shown(Some(Path::new("/logs/window.log"))),
+            "so nicht\n\nEinzelheiten: /logs/window.log"
+        );
+        // The help is made for a terminal, and would be a wall of text.
+        let misused = Failure::Misused(Mistake::UnknownCommand("tanzen".into()));
+        let misused = Complaint::new(german, misused);
+        assert_eq!(misused.shown(None), "unbekannter Befehl tanzen");
+    }
+
+    #[test]
+    fn a_failure_is_shown_where_the_user_can_see_it() {
+        let complaint = Complaint::new(
+            Texts::new(Language::En),
+            Failure::Failed("this will not do".into()),
+        );
+        let mut errors = Vec::new();
+        complaint.tell(None, &mut errors);
+        assert_eq!(errors, b"deinklang: this will not do\n");
+
+        thread_local!(static SHOWN: std::cell::Cell<usize> = const { std::cell::Cell::new(0) });
+        fn show(text: &str) {
+            assert!(text.starts_with("this will not do"), "{text}");
+            SHOWN.set(SHOWN.get() + 1);
+        }
+        errors.clear();
+        complaint.tell(Some(show), &mut errors);
+        assert_eq!((SHOWN.get(), errors.len()), (1, 0));
+    }
+
+    #[test]
+    fn the_window_and_the_service_keep_a_logbook_and_the_commands_do_not() {
+        let of = |line| logbook_of(&parse(arguments(line)).ok().flatten().unwrap());
+        assert_eq!(of("--config here.toml"), Some("window"));
+        assert_eq!(of("service --for-window"), Some("service"));
+        for command in ["status", "quit", "devices", "headless", "process a b"] {
+            assert_eq!(of(command), None, "{command}");
+        }
+        let facts = facts();
+        assert!(facts.starts_with(concat!("Deinklang ", env!("CARGO_PKG_VERSION"), ", build ")));
+        assert!(facts.ends_with(&native::version()), "{facts}");
+    }
+
+    #[test]
     fn everything_said_about_the_arguments_comes_from_the_message_tables() {
         for language in Language::ALL {
             let texts = Texts::proof(language);
@@ -468,7 +651,7 @@ mod tests {
             assert_eq!(proof::stray_besides(&usage(texts), &[ID]), None);
             for mistake in mistakes() {
                 let typed = mistake.typed().to_owned();
-                let complaint = complaint(texts, &Failure::Misused(mistake));
+                let complaint = Complaint::new(texts, Failure::Misused(mistake)).printed();
                 let stray = proof::stray_besides(&complaint, &[ID, &typed]);
                 assert_eq!(stray, None, "{complaint}");
                 // What was typed is all that is excused.
@@ -476,9 +659,12 @@ mod tests {
                     assert!(proof::stray_besides(&complaint, &[ID]).is_some());
                 }
             }
+            let failed = Complaint::new(texts, Failure::Failed(String::new()));
+            let shown = failed.shown(Some(Path::new("window.log")));
+            assert_eq!(proof::stray_besides(&shown, &["window.log"]), None);
             // A problem that was put into words anywhere else stands out.
             let elsewhere = Failure::Failed("in.wav is too short".into());
-            let complaint = complaint(texts, &elsewhere);
+            let complaint = Complaint::new(texts, elsewhere).printed();
             let stray = proof::stray_besides(&complaint, &[ID]);
             assert_eq!(stray.as_deref(), Some("in"), "{complaint}");
         }

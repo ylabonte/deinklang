@@ -53,6 +53,9 @@ pub fn meters(app: &mut App, ui: &mut Ui) {
     };
     let pressed = crate::app::place(ui, button, |ui| {
         app.withhold(ui);
+        if app.without_sound() {
+            ui.disable();
+        }
         widgets::button(ui, button, &texts.say(text), kind)
             .on_hover_text(texts.say(Message::OriginalHint))
             .clicked()
