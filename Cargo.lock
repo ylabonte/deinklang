@@ -828,6 +828,7 @@ dependencies = [
  "png",
  "serde",
  "toml",
+ "wgpu",
  "windows 0.101.0",
  "winit",
  "winresource",

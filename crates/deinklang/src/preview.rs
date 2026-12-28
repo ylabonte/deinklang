@@ -1,6 +1,8 @@
 //! Runs the interface without a window, audio or disk: as a smoke test of
 //! every view, and to render pictures of them for looking at.
 
+use std::cell::Cell;
+use std::rc::Rc;
 use std::time::Duration;
 
 use deinklang_dsp::calibration::{self, Hints, Report};
@@ -515,6 +517,37 @@ fn a_window_without_sound_is_not_drawn_again_until_something_happens() {
         assert_eq!(app.script().settings, app.config.effective_settings());
         assert_ne!(app.script().settings, settings);
     }
+}
+
+#[test]
+fn what_is_set_in_a_frame_is_handed_on_without_waiting_for_the_user_to_move() {
+    let unsupported = Status::Failed(deinklang_engine::Error::Unsupported);
+    let app = App::preview(Config::default(), unsupported);
+    // Set while a frame is drawn, as by a control, and not by anything
+    // for which egui draws another frame in any case.
+    let set = Rc::new(Cell::new(None));
+    let setting = set.clone();
+    let mut harness = builder(WINDOW_SIZE).build_ui_state(
+        move |ui, app: &mut App| {
+            let now = ui.input(|i| i.time);
+            app.clock = Box::new(move || now);
+            let mut frame = eframe::Frame::_new_kittest();
+            eframe::App::logic(app, ui.ctx(), &mut frame);
+            if let Some(warmth) = setting.take() {
+                app.config.macros.warmth = warmth;
+            }
+            eframe::App::ui(app, ui, &mut frame);
+        },
+        app,
+    );
+    frames_until_it_rests(&mut harness);
+    set.set(Some(0.8));
+    harness.step();
+    assert_eq!(next_frame(&harness), Duration::ZERO);
+    frames_until_it_rests(&mut harness);
+    let app = harness.state();
+    assert_eq!(app.config.macros.warmth, 0.8);
+    assert_eq!(app.script().settings, app.config.effective_settings());
 }
 
 #[test]
@@ -2153,6 +2186,51 @@ fn layout_faults(harness: &Harness<'_, App>) -> Vec<String> {
     faults
 }
 
+/// The least height at which the curve can still be read as one. Where it
+/// is tightest, in the smallest window with a banner, it has 68.
+const LEAST_CURVE_HEIGHT: f32 = 65.0;
+
+/// Where the tone curve is.
+fn curve(harness: &Harness<'_, App>) -> Rect {
+    // Its ground is by far the widest of the sunken ones.
+    let grounds = shapes(harness).into_iter().filter_map(|shape| match shape {
+        Shape::Rect(ground) if ground.fill == theme::WELL => Some(ground.rect),
+        _ => None,
+    });
+    grounds
+        .max_by(|a, b| a.width().total_cmp(&b.width()))
+        .unwrap()
+}
+
+/// Everything that is wrong with the tone curve in the frame on display.
+fn curve_faults(harness: &Harness<'_, App>) -> Vec<String> {
+    let mut faults = Vec::new();
+    let curve = curve(harness);
+    if curve.height() < LEAST_CURVE_HEIGHT {
+        faults.push(format!("the tone curve is squashed: {curve}"));
+    }
+    let numbers: Vec<Painted> = all_painted(harness)
+        .into_iter()
+        .filter(|painted| painted.clip == curve && painted.text.ends_with("dB"))
+        .collect();
+    let lines = harness.output().shapes.iter().filter_map(|clipped| {
+        let Shape::LineSegment { points, stroke } = &clipped.shape else {
+            return None;
+        };
+        let line = Rect::from_two_pos(points[0], points[1]);
+        (clipped.clip_rect == curve).then(|| line.expand(stroke.width / 2.0))
+    });
+    let lines: Vec<Rect> = lines.collect();
+    // The check sees something.
+    assert!(numbers.len() >= 3 && lines.len() >= 3);
+    for Painted { text, rect, .. } in &numbers {
+        if let Some(line) = lines.iter().find(|line| line.intersects(*rect)) {
+            faults.push(format!("a line runs through {text:?}: {line} and {rect}"));
+        }
+    }
+    faults
+}
+
 /// Whether `shape` paints a surface that `area` lies on.
 fn carries(shape: &Shape, area: Rect) -> bool {
     match shape {
@@ -2192,7 +2270,9 @@ fn nothing_is_cut_off_or_overlaps_in_either_language() {
         scenes(language, false, |name, harness| {
             // The check sees something: the views are full of text.
             assert!(all_painted(harness).len() > 20, "{name}");
-            found.push((name.to_owned(), layout_faults(harness)));
+            let mut faults = layout_faults(harness);
+            faults.extend(curve_faults(harness));
+            found.push((name.to_owned(), faults));
         });
     }
     // Every scene has a picture of its own.
@@ -2292,6 +2372,39 @@ fn the_layout_check_finds_what_it_is_there_for() {
     assert_eq!(surfaces(&harness).len(), 1);
     assert!(controls(&harness).iter().any(|control| control.on_top));
     assert_eq!(layout_faults(&harness), [""; 0]);
+}
+
+#[test]
+fn the_check_of_the_tone_curve_finds_what_it_is_there_for() {
+    // Lower than the window can be made.
+    let mut low = sized_harness(speaking(Config::default()), false, [1060.0, 540.0]);
+    settle(&mut low);
+    let faults = curve_faults(&low);
+    assert!(faults[0].contains("squashed"), "{faults:?}");
+
+    // The window as it is, with a line across everything on its curve.
+    let mut whole = started();
+    settle(&mut whole);
+    assert_eq!(curve_faults(&whole), [""; 0]);
+    let curve = curve(&whole);
+    let number = Amount::decibels(12.0, 0).signed();
+    let number = whole.state().texts.amount(number);
+    let number = find_painted(&whole, &number).unwrap();
+    let mut harness = builder(WINDOW_SIZE).build_ui_state(
+        move |ui, app: &mut App| {
+            frame(app, ui);
+            ui.painter().with_clip_rect(curve).hline(
+                curve.x_range(),
+                number.center().y,
+                egui::Stroke::new(1.0, theme::BORDER),
+            );
+        },
+        speaking(Config::default()),
+    );
+    settle(&mut harness);
+    let faults = curve_faults(&harness);
+    assert_eq!(faults.len(), 1, "{faults:?}");
+    assert!(faults[0].contains("a line runs through"), "{faults:?}");
 }
 
 #[test]
@@ -3366,6 +3479,33 @@ mod with_a_service {
             (told && app.status() == Status::Running).then_some(())
         });
         assert!(window.query_by_label(&reconnect).is_none());
+    }
+
+    #[test]
+    fn a_window_notices_a_service_that_hangs_also_while_its_microphone_has_failed() {
+        let host = Memory::new();
+        let gone = deinklang_engine::Error::Backend("gone".into());
+        let failed = AudioState::Failed(gone.clone());
+        let service = Serving::start_with(&host, english(), Lifetime::Stays, None, failed);
+        let patience = Patience {
+            welcome: PATIENCE,
+            silence: Duration::from_millis(500),
+            ..Patience::default()
+        };
+        let hello = line::hello(Role::Window);
+        let link = Remote::new(host.clone(), None, hello, None, patience, nobody());
+        let app = App::on_line(Box::new(link), Config::default(), None, None, unheard());
+        let mut window = harness(app, false);
+        frames_until(&mut window, "the failure", |app| {
+            (app.status() == Status::Failed(gone.clone())).then_some(())
+        });
+        // The service gets stuck where it looks after its microphone.
+        let stuck = service.audio.clone();
+        let stuck = stuck.script();
+        frames_until(&mut window, "the window to say so", |app| {
+            (app.status() == Status::Offline(Outage::Silent)).then_some(())
+        });
+        drop(stuck);
     }
 
     /// What the service on `host` tells a command that looks in: asked

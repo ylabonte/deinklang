@@ -132,6 +132,20 @@ pub const IN_USE: &str = " \
 Another program has the file open, an editor for instance: close it and try \
 again.";
 
+/// Why a file cannot be read or written, as a sentence's end, and what to do
+/// if that is another program.
+pub fn reason(error: &io::Error) -> String {
+    format!("{error}.{}", if in_use(error) { IN_USE } else { "" })
+}
+
+/// Said by `uninstall` when it cannot note down that it begins.
+pub fn not_updated(error: &io::Error) -> String {
+    format!(
+        "The backup cannot be updated: {} Nothing was changed. Run `uninstall` to try again.",
+        reason(error)
+    )
+}
+
 /// What to do about a backup that `error` keeps from being read.
 pub fn way_out(error: &io::Error) -> &'static str {
     if in_use(error) {
@@ -337,6 +351,12 @@ mod tests {
         assert!(IN_USE.contains("close it and try again"));
         assert!(says(io::ErrorKind::InvalidData).contains("by hand"));
         assert_eq!(says(io::ErrorKind::Unsupported), "");
+        assert!(not_updated(&io::ErrorKind::ResourceBusy.into()).contains(IN_USE));
+        let full = not_updated(&io::Error::other("the disk is full"));
+        assert!(
+            full.contains("updated: the disk is full. Nothing"),
+            "{full}"
+        );
     }
 
     #[test]

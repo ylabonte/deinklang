@@ -393,7 +393,8 @@ What is set is saved whether the window can be seen or not.
 
 While there is sound, the window is drawn some thirty times a second, and
 ten times if the processor has to draw it for want of a graphics card.
-Without sound it is drawn when something changes, and not otherwise.
+Without sound it is drawn when something changes, and once a second while
+the microphone has failed: by that it knows that the service still works.
 
 A window that comes to another service than the one it was on shows what
 that service has: a service knows best what is in its file. In two cases
@@ -604,7 +605,8 @@ If something goes wrong on the way:
   before the setup says that it is done. Should it be damaged all the
   same, the effect turns the microphone down by 12 dB and does nothing
   else. `status` says so, and `mode chain` makes the file anew. If it is
-  missing, `uninstall` and `install` do.
+  missing, `uninstall` and `install` do. If the installation was
+  interrupted as well, `uninstall` is what helps.
 * **A value cannot be put back.** Then nothing else is removed either:
   the effect stays registered and its library stays in place, because a
   microphone that names an effect Windows cannot find loses all its

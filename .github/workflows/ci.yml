@@ -63,10 +63,15 @@ jobs:
       # the runner has: owners and links in the setup's directory, and who
       # can take its lock (crates/deinklang-windows/tests/directory.rs).
       #
-      # Left out are the three sweeps of the voice chain that take longest,
-      # more minutes here than all the other tests together. They only
-      # calculate, with the same code as on Linux, and there each of them
-      # runs on every pull request.
+      # Left out are the three longest sweeps of the voice chain, which are
+      # about half the work of that crate's tests; all of them together took
+      # 103 seconds here. They only calculate, with the same code as on
+      # Linux, and there each of them runs on every pull request.
+      #
+      # Most of the time goes into compiling, though. So the commands here
+      # and in the next step pick from the whole workspace: for a single
+      # package, cargo would build its dependencies with the features of
+      # that one alone, and so a second time.
       - name: Tests
         run: |
           {
@@ -74,14 +79,14 @@ jobs:
               --skip leveller_in_chain::a_steady_sound_alone_is_never_turned_up \
               --skip leveller_in_chain::a_noise_the_suppression_lets_through_by_turns_is_not_turned_up \
               --skip leveller_in_chain::a_voice_is_followed_while_it_stands_10_db_above_the_noise_of_the_room &&
-              cargo test --locked --package deinklang-windows --test directory -- --ignored
+              cargo test --workspace --locked --test directory -- --ignored
           } 2>&1 | tee "$RUNNER_TEMP/tests.log" && status=0 || status=$?
           { echo "## Tests on Windows"; python ci/report.py tests "$RUNNER_TEMP/tests.log"; } >> "$GITHUB_STEP_SUMMARY"
           exit "$status"
       # Every view of the window as Windows draws it, for looking at. The
       # runner has no graphics card; Windows draws on the processor then.
       - name: Draw the views
-        run: cargo test --locked --package deinklang --bin deinklang render_views -- --ignored
+        run: cargo test --workspace --locked --bin deinklang render_views -- --ignored
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: views-on-windows

@@ -52,7 +52,6 @@ use crate::journal::{self, Journal, Undo, Undone};
 use crate::names;
 use crate::plan::{self, Slot};
 use crate::registry::{Registry, Value};
-use crate::retry::in_use;
 use crate::selftest::{self, Judgement, ModeResult, Reaches, StreamFault};
 use crate::text;
 
@@ -188,37 +187,35 @@ struct Ready {
 /// words.
 type Refusal = (Outcome, String);
 
+/// Refuses if the backup, which was looked for at `path`, tells of an
+/// installation, or may do so.
+fn nothing_installed(backup: &io::Result<Option<Journal>>, path: &Path) -> Result<(), Refusal> {
+    match backup {
+        Ok(None) => Ok(()),
+        // Replacing an installation would begin here.
+        Ok(Some(journal)) if journal.backup.slot.is_some() => Err((
+            Outcome::AlreadyThere,
+            format!(
+                "Deinklang is installed already (there is a backup at {}). Run `uninstall` first.",
+                path.display()
+            ),
+        )),
+        Ok(Some(_)) => Err((Outcome::Failed, text::UNFINISHED.to_owned())),
+        Err(error) => Err((
+            Outcome::Unreadable,
+            format!(
+                "There is a backup of an earlier installation that cannot be read: {}",
+                text::reason(error)
+            ),
+        )),
+    }
+}
+
 /// Checks everything that can be known without a change to the machine,
 /// and starts the backup. The sound runs all the while.
 fn prepare(system: &mut dyn System, backup: &Path, request: &Request) -> Result<Ready, Refusal> {
     let failed = |reason: String| (Outcome::Failed, reason);
-    match Journal::load(backup) {
-        Ok(None) => {}
-        Ok(Some(journal)) => {
-            // Replacing an installation would begin here.
-            return Err(if journal.backup.slot.is_some() {
-                (
-                    Outcome::AlreadyThere,
-                    format!(
-                        "Deinklang is installed already (there is a backup at {}). Run \
-                         `uninstall` first.",
-                        backup.display()
-                    ),
-                )
-            } else {
-                failed(text::UNFINISHED.to_owned())
-            });
-        }
-        Err(error) => {
-            return Err((
-                Outcome::Unreadable,
-                format!(
-                    "There is a backup of an earlier installation that cannot be read: {error}.{}",
-                    if in_use(&error) { text::IN_USE } else { "" }
-                ),
-            ));
-        }
-    }
+    nothing_installed(&Journal::load(backup), backup)?;
     system
         .library()
         .map_err(|reason| (Outcome::PartMissing, reason))?;
@@ -608,11 +605,7 @@ pub fn uninstall(system: &mut dyn System, backup: &Path) -> Outcome {
     if let Some(journal) = &mut journal
         && let Err(error) = journal.reopen()
     {
-        system.say(&format!(
-            "The backup cannot be updated: {error}. Nothing was changed.{} Run `uninstall` to try \
-             again.",
-            if in_use(&error) { text::IN_USE } else { "" }
-        ));
+        system.say(&text::not_updated(&error));
         return Outcome::Failed;
     }
     system.say(text::KEEP_OPEN);
@@ -1942,6 +1935,17 @@ pub(crate) mod tests {
             &request(&microphone)
         ));
         assert!(system.steps.is_empty());
+    }
+
+    #[test]
+    fn a_backup_somebody_has_open_stops_the_installation_and_says_what_to_do() {
+        let refused = |error| nothing_installed(&Err(error), Path::new("backup.toml"));
+        let (outcome, reason) = refused(io::ErrorKind::ResourceBusy.into()).unwrap_err();
+        assert_eq!(outcome, Outcome::Unreadable);
+        assert!(reason.ends_with(text::IN_USE), "{reason}");
+        let (outcome, reason) = refused(io::Error::other("broken")).unwrap_err();
+        assert_eq!(outcome, Outcome::Unreadable);
+        assert!(reason.ends_with("cannot be read: broken."), "{reason}");
     }
 
     #[test]

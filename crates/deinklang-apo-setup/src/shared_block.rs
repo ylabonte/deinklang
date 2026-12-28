@@ -5,30 +5,93 @@ use std::io;
 
 use deinklang_windows::block::Trouble;
 
+use crate::journal::Journal;
+use crate::retry::in_use;
+
+/// What the backup says about the installation. Only if there is no backup
+/// is it certain that no microphone has the effect.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Installation {
+    Whole,
+    /// There is none.
+    Nothing,
+    /// One that was interrupted, or a removal that was: the effect may be
+    /// attached.
+    Unfinished,
+    /// Not known, because another program has the backup open.
+    InUse,
+    /// Not known, because the backup cannot be read for another reason.
+    Unreadable,
+}
+
+impl Installation {
+    /// By what loading the backup came to.
+    pub fn of(backup: &io::Result<Option<Journal>>) -> Self {
+        match backup {
+            Ok(Some(journal)) if journal.backup.slot.is_some() => Self::Whole,
+            Ok(Some(_)) => Self::Unfinished,
+            Ok(None) => Self::Nothing,
+            Err(error) if in_use(error) => Self::InUse,
+            Err(_) => Self::Unreadable,
+        }
+    }
+
+    /// Why it is not certain what is installed, and what to do about that.
+    fn doubt(self) -> Option<(&'static str, &'static str)> {
+        match self {
+            Self::Whole | Self::Nothing => None,
+            Self::Unfinished => Some((
+                "the installation is not whole",
+                "Run `uninstall`: it puts back what was changed.",
+            )),
+            Self::InUse => Some((
+                "whether Deinklang is installed is not known, because another program has the \
+                 backup open",
+                "Close that program and run `status`: it then says what helps.",
+            )),
+            Self::Unreadable => Some((
+                "whether Deinklang is installed is not known, because the backup cannot be read",
+                "Run `uninstall`: it takes everything back, or says what is in the way.",
+            )),
+        }
+    }
+}
+
 /// Whether `mode` may make the block anew. Only for an installation that
 /// is whole: without one there is no effect to talk to, and what is at the
 /// block's place may be anybody's. And only one that is damaged: a missing
 /// one takes administrator rights to create, and that of another version
 /// may be in use.
-pub fn can_be_made_anew(trouble: Trouble, installed: bool) -> bool {
-    installed && trouble == Trouble::Damaged
+pub fn can_be_made_anew(trouble: Trouble, installation: Installation) -> bool {
+    installation == Installation::Whole && trouble == Trouble::Damaged
 }
 
 /// What `error`, for which the block could not be used, means, and what to
-/// do about it. `installed` says whether the backup tells of a whole
-/// installation.
-pub fn explained(error: &io::Error, installed: bool) -> String {
+/// do about it.
+pub fn explained(error: &io::Error, installation: Installation) -> String {
     let trouble = Trouble::of(error);
-    match (trouble, installed) {
-        (Trouble::Missing, false) => "there is none, as nothing is installed.".to_owned(),
-        (Trouble::Missing, true) => format!(
+    if let Some((doubt, helps)) = installation.doubt() {
+        match trouble {
+            Trouble::Missing => {
+                return format!("IT IS MISSING, and {doubt}. {IF_ATTACHED} {helps}");
+            }
+            Trouble::Damaged => {
+                return format!("IT IS DAMAGED ({error}), and {doubt}. {IF_ATTACHED} {helps}");
+            }
+            Trouble::OtherVersion | Trouble::Unreachable => {}
+        }
+    }
+    let nothing = installation == Installation::Nothing;
+    match (trouble, nothing) {
+        (Trouble::Missing, true) => "there is none, as nothing is installed.".to_owned(),
+        (Trouble::Missing, false) => format!(
             "IT IS MISSING. {UNTIL_THEN} Run `uninstall` and then `install`: that makes a new one."
         ),
-        (Trouble::Damaged, true) => format!(
+        (Trouble::Damaged, false) => format!(
             "IT IS DAMAGED ({error}), which a power failure can do. {UNTIL_THEN} \
              `deinklang-apo-setup mode chain` makes it anew and switches to the voice chain."
         ),
-        (Trouble::Damaged, false) => {
+        (Trouble::Damaged, true) => {
             format!("damaged ({error}), and nothing is installed. `uninstall` removes it.")
         }
         (Trouble::OtherVersion, _) => format!(
@@ -45,6 +108,10 @@ pub fn explained(error: &io::Error, installed: bool) -> String {
 const UNTIL_THEN: &str = "\
 Until it is there again, the effect turns the microphone down by 12 dB and \
 does nothing else.";
+
+const IF_ATTACHED: &str = "\
+If the effect is attached to a microphone, it turns it down by 12 dB and does \
+nothing else.";
 
 /// Said by `mode` when it made the block anew.
 pub const MADE_ANEW: &str = "\
@@ -69,10 +136,58 @@ pub fn not_on_the_disk(error: &io::Error) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::install::tests::{bare_machine, microphone};
+    use crate::journal::{self, tests::Scratch};
     use deinklang_windows::block::Mismatch;
 
     fn error(mismatch: Mismatch) -> io::Error {
         io::Error::new(io::ErrorKind::InvalidData, mismatch)
+    }
+
+    const DOUBTFUL: [Installation; 3] = [
+        Installation::Unfinished,
+        Installation::InUse,
+        Installation::Unreadable,
+    ];
+
+    #[test]
+    fn only_a_backup_that_is_not_there_says_that_nothing_is_installed() {
+        let scratch = Scratch::new();
+        let load = || Installation::of(&Journal::load(&scratch.file()));
+        assert_eq!(load(), Installation::Nothing);
+        let mut journal =
+            Journal::create(&scratch.file(), &microphone().id, "Microphone", None).unwrap();
+        assert_eq!(load(), Installation::Unfinished);
+        journal.finish(&mut bare_machine(), "efx").unwrap();
+        assert_eq!(load(), Installation::Whole);
+        // As at the beginning of a removal.
+        journal.reopen().unwrap();
+        assert_eq!(load(), Installation::Unfinished);
+        for file in journal::files(&scratch.file()) {
+            std::fs::write(file, "not a backup").unwrap();
+        }
+        assert_eq!(load(), Installation::Unreadable);
+        let busy = Err(io::ErrorKind::ResourceBusy.into());
+        assert_eq!(Installation::of(&busy), Installation::InUse);
+    }
+
+    #[test]
+    fn where_the_effect_may_be_attached_nobody_says_that_nothing_is_installed() {
+        for installation in DOUBTFUL {
+            for error in [
+                io::Error::from(io::ErrorKind::NotFound),
+                error(Mismatch::NotABlock),
+            ] {
+                let said = explained(&error, installation);
+                assert!(!said.contains("nothing is installed"), "{said}");
+                assert!(said.contains("by 12 dB"), "{said}");
+                // Which `mode` would refuse.
+                assert!(!said.contains("mode chain"), "{said}");
+                let busy = installation == Installation::InUse;
+                assert_eq!(said.contains("Close that program"), busy, "{said}");
+                assert_eq!(said.contains("Run `uninstall`"), !busy, "{said}");
+            }
+        }
     }
 
     #[test]
@@ -84,11 +199,13 @@ mod tests {
             Trouble::Unreachable,
         ] {
             assert_eq!(
-                can_be_made_anew(trouble, true),
+                can_be_made_anew(trouble, Installation::Whole),
                 trouble == Trouble::Damaged,
                 "{trouble:?}"
             );
-            assert!(!can_be_made_anew(trouble, false), "{trouble:?}");
+            for other in DOUBTFUL.into_iter().chain([Installation::Nothing]) {
+                assert!(!can_be_made_anew(trouble, other), "{trouble:?} {other:?}");
+            }
         }
     }
 
@@ -113,14 +230,19 @@ mod tests {
             (refused(), true, "as administrator"),
             (refused(), false, "as administrator"),
         ] {
-            let said = explained(&error, installed);
+            let installation = if installed {
+                Installation::Whole
+            } else {
+                Installation::Nothing
+            };
+            let said = explained(&error, installation);
             assert!(said.contains(helps), "{said}");
             // What the user hears meanwhile, where there is an effect.
             let quiet = matches!(Trouble::of(&error), Trouble::Missing | Trouble::Damaged);
             assert_eq!(said.contains("12 dB"), installed && quiet, "{said}");
         }
         assert_eq!(
-            explained(&missing(), false),
+            explained(&missing(), Installation::Nothing),
             "there is none, as nothing is installed."
         );
         assert!(not_on_the_disk(&io::Error::other("full")).contains("(full)"));

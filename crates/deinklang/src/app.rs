@@ -889,11 +889,13 @@ impl App {
         link.min(dimming).max(self.pace.interval)
     }
 
-    /// Tells the service whether to measure for the displays: only while
-    /// somebody can see them, and there can be something to measure. A
-    /// service whose microphone works again says so.
+    /// Tells the service whether to report what the displays show: only
+    /// while somebody can see them. Also with a failed microphone, when
+    /// the service has little to say: from what it does say the window
+    /// knows that it is not stuck. Only a system without sound for this
+    /// program, where the window is on its own, will never have any.
     fn watch(&mut self, seen: bool) {
-        let watch = seen && !matches!(self.audio, AudioState::Failed(_));
+        let watch = seen && !self.without_sound();
         if self.welcomed && self.watching != watch && self.link.send(Request::Watch(watch)) {
             self.watching = watch;
         }
@@ -1458,6 +1460,15 @@ pub fn furnished(
     line: impl FnOnce(Notify) -> Box<dyn Link>,
 ) -> Furnishing {
     let pace = Pace::new(native::drawn_by_the_processor(context));
+    furnished_at(pace, context, line)
+}
+
+/// The same for a window that is drawn at `pace`.
+fn furnished_at(
+    pace: Pace,
+    context: &eframe::CreationContext<'_>,
+    line: impl FnOnce(Notify) -> Box<dyn Link>,
+) -> Furnishing {
     native::opened(context);
     theme::install(&context.egui_ctx);
     let (window, paced) = (context.egui_ctx.clone(), pace.clone());
@@ -1685,6 +1696,99 @@ mod tests {
         assert!(!window.has_requested_repaint());
         kept.borrow().as_ref().unwrap()();
         assert!(window.has_requested_repaint());
+    }
+
+    #[test]
+    fn news_from_the_service_waits_for_the_frame_that_is_due_at_the_pace_of_the_window() {
+        let context = eframe::CreationContext::_new_kittest(egui::Context::default());
+        let ctx = context.egui_ctx.clone();
+        let asked = Arc::new(Mutex::new(None));
+        let asking = asked.clone();
+        ctx.set_repaint_observer(move |info| *asking.lock().unwrap() = Some(info.delay));
+        // So long that no machine is too slow for it.
+        let pace = Pace {
+            interval: Duration::from_secs(3600),
+            passed: Arc::default(),
+        };
+        let kept: Rc<RefCell<Option<Notify>>> = Rc::default();
+        let keeper = kept.clone();
+        let line = Played::new(Line::Up);
+        line.say(welcome(&Config::default(), None, true));
+        let link = Box::new(line.clone());
+        let furnishing = furnished_at(pace, &context, move |notify| {
+            *keeper.borrow_mut() = Some(notify);
+            link
+        });
+        let mut app = furnishing.window(Config::default(), None, None, Vec::new());
+        let news = || {
+            kept.borrow().as_ref().unwrap()();
+            asked.lock().unwrap().take()
+        };
+        // Nothing was drawn yet, so nothing is due that could be waited for.
+        assert_eq!(news(), Some(Duration::ZERO));
+        app.tick(&ctx);
+        // The window has sound: its next frame is due by its own pace ...
+        let due = asked.lock().unwrap().take();
+        assert_eq!(due, Some(Duration::from_secs(3600)));
+        // ... and the news comes with that frame, not on top of it.
+        let waits = news().unwrap();
+        assert!(waits > Duration::ZERO && waits <= Duration::from_secs(3600));
+    }
+
+    #[test]
+    fn a_window_is_furnished_with_the_pace_of_the_adapter_that_draws_it() {
+        use egui_kittest::wgpu::create_render_state;
+        use wgpu::{Backends, NoopBackendOptions};
+        // An adapter that draws nothing, and passes for the processor.
+        let mut setup = eframe::egui_wgpu::WgpuSetupCreateNew::without_display_handle();
+        setup.instance_descriptor.backends = Backends::NOOP;
+        setup.instance_descriptor.backend_options.noop = NoopBackendOptions {
+            enable: true,
+            ..Default::default()
+        };
+        let state = create_render_state(setup.into(), Default::default());
+        let mut context = eframe::CreationContext::_new_kittest(egui::Context::default());
+        for (drawn_by, interval) in [(None, FRAME_INTERVAL), (Some(state), SLOW_FRAME_INTERVAL)] {
+            context.wgpu_render_state = drawn_by;
+            let furnishing = furnished(&context, |_| Box::new(Played::new(Line::Connecting)));
+            let app = furnishing.window(Config::default(), None, None, Vec::new());
+            assert_eq!(app.pace.interval, interval);
+        }
+    }
+
+    #[test]
+    fn a_window_listens_to_a_service_whose_microphone_failed_but_not_where_there_is_no_sound() {
+        use deinklang_engine::Error;
+        let gone = Error::Backend("gone".into());
+        for (error, listens) in [(gone, &[true][..]), (Error::Unsupported, &[])] {
+            let (mut app, line) = window(&Config::default());
+            line.say(Event::Status(deinklang_service::proto::Status {
+                audio: AudioState::Failed(error.clone()),
+                bypass: false,
+            }));
+            line.0.borrow_mut().line = Line::Up;
+            line.0
+                .borrow_mut()
+                .events
+                .push_front(welcome(&Config::default(), None, true));
+            app.tick(&egui::Context::default());
+            assert_eq!(app.status(), Status::Failed(error));
+            assert_eq!(line.watched(), listens);
+        }
+    }
+
+    #[test]
+    fn the_spectrum_falls_to_its_end_also_after_the_meters() {
+        let (mut app, _line) = window_on(&Config::default(), None);
+        app.audio = AudioState::Failed(deinklang_engine::Error::Backend("gone".into()));
+        assert_ne!(app.due_in(true), FRAME_INTERVAL);
+        app.spectrum
+            .set_bands([-20.0; deinklang_service::analysis::POINTS]);
+        app.spectrum.update(0.1);
+        assert!(app.meters.at_rest());
+        assert_eq!(app.due_in(true), FRAME_INTERVAL);
+        app.spectrum.update(60.0);
+        assert_ne!(app.due_in(true), FRAME_INTERVAL);
     }
 
     #[test]
@@ -2325,14 +2429,8 @@ mod tests {
         unseen(&mut app, &ctx, minimised());
         assert_eq!(app.status(), Status::Failed(gone));
 
-        // Back on the screen there is nothing to measure as long as that
-        // lasts. When the microphone works again, the displays are.
+        // Back on the screen, the displays are measured again.
         time.set(3.1);
-        app.tick(&egui::Context::default());
-        assert_eq!(readings(&app), before);
-        app.script().state = AudioState::Running;
-        app.tick(&egui::Context::default());
-        time.set(3.2);
         app.tick(&egui::Context::default());
         assert!(readings(&app) > before);
         std::fs::remove_file(file).unwrap();

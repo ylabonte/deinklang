@@ -55,6 +55,9 @@ workspace = true
 
 [dev-dependencies]
 egui_kittest = { version = "0.38.1", features = ["wgpu", "snapshot"] }
+# The version eframe uses, with a graphics adapter that draws nothing and
+# is there on every machine.
+wgpu = { version = "30.0.2", default-features = false, features = ["noop"] }
 # Reads and writes the largest picture in the icon of the program file. The
 # window toolkit uses it as well.
 png = "0.18.1"

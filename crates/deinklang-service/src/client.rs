@@ -46,7 +46,9 @@ pub struct Patience {
     /// to get through to one that turns away whoever asks it to end.
     pub quit: Duration,
     /// How long a service that is watched may say nothing before it is
-    /// taken for stuck. The displays are reported thirty times a second.
+    /// taken for stuck. The displays are reported thirty times a second,
+    /// and once a second while a failed microphone leaves them nothing to
+    /// show.
     pub silence: Duration,
     /// How long a service that was started in place of one that went
     /// without a word has to last, for the next one to be started

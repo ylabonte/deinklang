@@ -46,6 +46,10 @@ updates:
       # step on its own would bring.
       - dependency-name: winit
         update-types: ["version-update:semver-minor", "version-update:semver-major"]
+      # The same for wgpu, which is listed there for a test: with another
+      # one than eframe uses, that test does not compile.
+      - dependency-name: wgpu
+        update-types: ["version-update:semver-major"]
     groups:
       # Crates that are released together and only work together go in
       # one pull request each. The first group that matches takes a crate.

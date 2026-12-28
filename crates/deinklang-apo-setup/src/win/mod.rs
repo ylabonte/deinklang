@@ -48,7 +48,8 @@ use crate::registry::{Registry, Value};
 use crate::report::{self, BlockReport, Snapshot};
 use crate::selftest::{self, ModeResult, StreamFault};
 use crate::services::AudioServices;
-use crate::{chain_settings, exit_code, lock, names, retry, shared_block, text};
+use crate::shared_block::{self, Installation};
+use crate::{chain_settings, exit_code, lock, names, retry, text};
 
 /// See `crate::console_width`. One less than there is room for: after a
 /// line that is full Windows' older console begins the next one by itself,
@@ -373,7 +374,9 @@ impl System for Machine<'_> {
 
     fn self_test(&mut self, endpoint: &str) -> io::Result<Vec<ModeResult>> {
         self.record("self-test");
-        self_test(endpoint, &self.paths.block)
+        // What is wrong with the block now is wrong with this attempt, and
+        // goes with it.
+        self_test(endpoint, &self.paths.block, io::Error::to_string)
     }
 
     fn stage(&mut self, stage: Stage) {
@@ -393,14 +396,14 @@ fn clone_error(error: &io::Error) -> io::Error {
     io::Error::new(error.kind(), error.to_string())
 }
 
-fn self_test(endpoint: &str, block: &Path) -> io::Result<Vec<ModeResult>> {
-    // Only for an installation, or in the middle of one.
-    let block = mapping::open(block).map_err(|error| {
-        io::Error::other(format!(
-            "the shared block: {}",
-            shared_block::explained(&error, true)
-        ))
-    })?;
+/// `why` says what it means that the block cannot be used.
+fn self_test(
+    endpoint: &str,
+    block: &Path,
+    why: impl Fn(&io::Error) -> String,
+) -> io::Result<Vec<ModeResult>> {
+    let block = mapping::open(block)
+        .map_err(|error| io::Error::other(format!("the shared block: {}", why(&error))))?;
     Ok(streams::test(endpoint, block))
 }
 
@@ -441,7 +444,7 @@ fn list(out: &mut dyn Write) -> Looked {
 fn status(out: &mut dyn Write) -> Looked {
     let paths = explained("Paths", Paths::new())?;
     let journal = Journal::load(&paths.backup);
-    let installed = installed(&journal);
+    let installation = Installation::of(&journal);
     let block = mapping::open(&paths.block)
         .map(|block| {
             let earlier = block.status();
@@ -453,7 +456,7 @@ fn status(out: &mut dyn Write) -> Looked {
                 levels: block.peek_levels(),
             }
         })
-        .map_err(|error| shared_block::explained(&error, installed));
+        .map_err(|error| shared_block::explained(&error, installation));
     let registry = WindowsRegistry::machine();
     let registered = explained(
         "Reading the registry",
@@ -463,8 +466,7 @@ fn status(out: &mut dyn Write) -> Looked {
     let snapshot = Snapshot {
         backup: match &journal {
             Ok(journal) => Ok(journal.as_ref()),
-            Err(error) if retry::in_use(error) => Err(format!("{error}.{}", text::IN_USE)),
-            Err(error) => Err(error.to_string()),
+            Err(error) => Err(text::reason(error)),
         },
         carried: library::BUILD,
         library_present: registered.is_some_and(|library| Path::new(&library).is_file()),
@@ -475,24 +477,19 @@ fn status(out: &mut dyn Write) -> Looked {
     Ok(true)
 }
 
-/// Whether the backup tells of an installation that is whole.
-fn installed(journal: &io::Result<Option<Journal>>) -> bool {
-    matches!(journal, Ok(Some(journal)) if journal.backup.slot.is_some())
-}
-
 fn set_mode(out: &mut dyn Write, mode: Mode, config: Option<&Path>) -> Looked {
     let paths = explained("Paths", Paths::new())?;
     let (block, made_anew) = match mapping::open(&paths.block) {
         Ok(block) => (block, false),
         Err(error) => {
-            let installed = installed(&Journal::load(&paths.backup));
+            let installation = Installation::of(&Journal::load(&paths.backup));
             let why = |error: &io::Error| {
                 format!(
                     "Shared block: {}",
-                    shared_block::explained(error, installed)
+                    shared_block::explained(error, installation)
                 )
             };
-            if !shared_block::can_be_made_anew(Trouble::of(&error), installed) {
+            if !shared_block::can_be_made_anew(Trouble::of(&error), installation) {
                 return Err(why(&error));
             }
             let control = Control {
@@ -524,12 +521,17 @@ fn set_mode(out: &mut dyn Write, mode: Mode, config: Option<&Path>) -> Looked {
 
 fn run_self_test(out: &mut dyn Write) -> Looked {
     let paths = explained("Paths", Paths::new())?;
-    let journal = explained("The backup", Journal::load(&paths.backup))?
+    let backup = Journal::load(&paths.backup);
+    let installation = Installation::of(&backup);
+    let journal = backup
+        .map_err(|error| format!("The backup cannot be read: {}", text::reason(&error)))?
         .ok_or("The effect is not installed (there is no backup).")?;
     explained("COM", endpoints::initialize_com())?;
     let results = explained(
         "The self-test",
-        self_test(&journal.backup.endpoint, &paths.block),
+        self_test(&journal.backup.endpoint, &paths.block, |error| {
+            shared_block::explained(error, installation)
+        }),
     )?;
     print(out, selftest::table(&results));
     let note =
