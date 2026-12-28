@@ -312,8 +312,8 @@ impl<A: Audio> Hub<A> {
     /// waited long enough to be written; a little longer than that rate
     /// while something is about to happen without anybody asking; a second
     /// otherwise, also for displays that a failed microphone, or none that
-    /// was set up, leaves with nothing to show. Where the system has no sound for this program and
-    /// nobody looks, nothing is due.
+    /// was set up, leaves with nothing to show. Where the system has no
+    /// sound for this program and nobody looks, nothing is due.
     pub fn due_in(&self) -> Duration {
         let waiting_to_end = self.lifetime == Lifetime::WithWindows && self.windows() == 0;
         let watched = self.clients.values().any(|client| client.watching);
@@ -1077,7 +1077,7 @@ mod tests {
     fn changes_are_written_also_when_nobody_is_connected_any_more() {
         let path = temporary_file("saved.toml");
         let audio = Scripted::new(AudioState::Running);
-        let core = Core::new(audio, Config::default(), Some(path.clone()));
+        let core = Core::new(audio.clone(), Config::default(), Some(path.clone()));
         let file = Some(path.display().to_string());
         let mut hub = Hub::new(core, file.clone(), Lifetime::Stays);
         let window = hub.connect(Role::Window);
@@ -1101,8 +1101,13 @@ mod tests {
         // What is still waiting at the end is written at the end.
         let window = hub.connect(Role::Window);
         hub.handle(window, set(&warmer(0.6)));
+        audio.script().watched_file = Some(path.clone());
         hub.close(Leaving::Asked);
         assert_eq!(Config::load(&path).unwrap(), warmer(0.6));
+        // By the time the audio side hears of the end, it is on the disk.
+        let written = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(audio.script().leavings, [Leaving::Asked]);
+        assert_eq!(audio.script().file_at_leaving, Some(written));
         assert_eq!(hub.notice(), None);
         std::fs::remove_file(&path).unwrap();
     }

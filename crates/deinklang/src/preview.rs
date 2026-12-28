@@ -280,11 +280,21 @@ fn in_place(language: Language, state: AudioState) -> App {
     App::preview_in_place(speaks(language), state, microphone, Reach::Every)
 }
 
+/// What the banner says where none is set up.
+const NOT_SET_UP: Message<'_> = Message::NotSetUp {
+    setup: explain::SETUP,
+};
+
 /// Every view of such a window.
 fn views_in_place(language: Language) -> Vec<(&'static str, App)> {
     let some = |state| {
         let microphone = Some(headset());
         App::preview_in_place(speaks(language), state, microphone, Reach::NotEvery)
+    };
+    let original = |state| {
+        let mut app = in_place(language, state);
+        app.set_bypass(true);
+        app
     };
     let failed = |error| {
         let mut app = in_place(language, AudioState::Ready);
@@ -298,6 +308,8 @@ fn views_in_place(language: Language) -> Vec<(&'static str, App)> {
         ("in-place-ready", in_place(language, AudioState::Ready)),
         ("in-place-active-some", some(AudioState::Running)),
         ("in-place-ready-some", some(AudioState::Ready)),
+        ("in-place-active-original", original(AudioState::Running)),
+        ("in-place-ready-original", original(AudioState::Ready)),
         (
             "in-place-not-set-up",
             in_place(language, AudioState::NotAttached),
@@ -549,6 +561,7 @@ fn scenes(language: Language, render: bool, mut show: impl FnMut(&str, &mut Harn
             // The hint on the status, which has the most to say there.
             if matches!(name, "in-place-active" | "in-place-ready")
                 || matches!(name, "in-place-active-some" | "in-place-ready-some")
+                || matches!(name, "in-place-active-original" | "in-place-ready-original")
             {
                 point_at_the_status(&mut harness);
                 animate(&mut harness, 3, moment);
@@ -775,6 +788,9 @@ struct Painted {
     clip: Rect,
     /// Its place in the order of painting: later is further up.
     order: usize,
+    /// Whether it ends in an ellipsis for want of room: `text` is all of
+    /// it either way.
+    shortened: bool,
 }
 
 impl Painted {
@@ -796,6 +812,7 @@ fn collect_texts(shape: &Shape, clip: Rect, order: usize, into: &mut Vec<Painted
             rect: text.visual_bounding_rect(),
             clip,
             order,
+            shortened: text.galley.elided,
         }),
         Shape::Vec(shapes) => {
             for shape in shapes {
@@ -830,6 +847,12 @@ fn find_painted(harness: &Harness<'_, App>, part: &str) -> Option<Rect> {
     painted(harness)
         .into_iter()
         .find_map(|(text, rect)| text.contains(part).then_some(rect))
+}
+
+/// Whether exactly `text` is on display, all of it.
+fn shows_whole(harness: &Harness<'_, App>, text: &str) -> bool {
+    let all = all_painted(harness);
+    all.iter().any(|it| it.text == text && !it.shortened)
 }
 
 /// Every shape painted in the last frame, in the order of painting. None
@@ -2684,7 +2707,7 @@ fn on_display(harness: &Harness<'_, App>) -> Vec<String> {
 /// said it about. They are known by their value from what the window was
 /// given, not from a list of texts.
 fn names_from_outside(app: &App) -> Vec<String> {
-    let mut names = vec![NAME.to_owned()];
+    let mut names = vec![NAME.to_owned(), explain::SETUP.to_owned()];
     if let Delivery::Virtual { name } = &app.delivery {
         names.push(name.clone());
     }
@@ -2853,7 +2876,7 @@ fn every_text_on_display_comes_from_the_message_tables() {
             Message::NotConnected {
                 id: "alsa_input.gone",
             },
-            Message::NotSetUp { name: NAME },
+            NOT_SET_UP,
             Message::InPlaceNone,
             Message::InPlaceSetUpOn {
                 name: NAME,
@@ -3273,9 +3296,11 @@ fn a_window_without_a_way_to_the_sound_says_so_and_does_not_look_broken() {
 #[test]
 fn a_window_without_a_microphone_set_up_says_so_calmly_and_offers_nothing_in_vain() {
     for language in Language::ALL {
-        let mut harness = harness(in_place(language, AudioState::NotAttached), false);
+        let app = in_place(language, AudioState::NotAttached);
+        let mut harness = sized_harness(app, false, MIN_WINDOW_SIZE);
         settle(&mut harness);
-        let note = said(&harness, Message::NotSetUp { name: NAME });
+        let note = said(&harness, NOT_SET_UP);
+        assert!(shows_whole(&harness, &note), "{language:?}: {note}");
         assert_eq!(banner_around(&harness, &note), banner_in(theme::TEXT_DIM));
         let status = said(&harness, Message::StatusNotSetUp);
         assert_eq!(dot_beside(&harness, &status), theme::TEXT_MUTED);
@@ -3315,12 +3340,8 @@ fn what_is_wrong_with_a_microphone_processed_in_place_fits_the_smallest_window()
             let mut harness = sized_harness(app, false, MIN_WINDOW_SIZE);
             settle(&mut harness);
             let words = explain::processor(harness.state().texts, &trouble, Some(&scarlett()));
-            let whole = |harness: &Harness<'_, App>| {
-                let all = painted(harness);
-                all.iter().any(|(text, _)| *text == words)
-            };
             // Not shortened, and red.
-            assert!(whole(&harness), "{language:?}, {name}");
+            assert!(shows_whole(&harness, &words), "{language:?}: {words}");
             assert_eq!(banner_around(&harness, &words), banner_in(theme::BAD));
             // Opening the microphone again would change nothing.
             let reconnect = said(&harness, Message::Reconnect);
@@ -3331,7 +3352,7 @@ fn what_is_wrong_with_a_microphone_processed_in_place_fits_the_smallest_window()
             harness.drag_at(banner.left_center() + vec2(5.0, 0.0));
             harness.drop_at(banner.left_center() + vec2(5.0, 0.0));
             settle(&mut harness);
-            assert!(whole(&harness), "{language:?}, {name}");
+            assert!(shows_whole(&harness, &words), "{language:?}, {name}");
             assert!(harness.state().left_behind);
         }
     }
@@ -3363,9 +3384,10 @@ fn nothing_is_explained_on_the_status_of_a_virtual_microphone_that_nobody_record
 
 #[test]
 fn the_hint_on_the_status_says_who_gets_the_processed_voice_and_what_to_do() {
-    let hint = |state, reach| {
+    let with = |state, reach, original| {
         let microphone = Some(scarlett());
-        let app = App::preview_in_place(speaks(Language::En), state, microphone, reach);
+        let mut app = App::preview_in_place(speaks(Language::En), state, microphone, reach);
+        app.set_bypass(original);
         let mut harness = harness(app, false);
         settle(&mut harness);
         point_at_the_status(&mut harness);
@@ -3374,32 +3396,57 @@ fn the_hint_on_the_status_says_who_gets_the_processed_voice_and_what_to_do() {
         let hint = all.iter().find(|(text, _)| text.contains("Keep this"));
         hint.expect("no hint").0.clone()
     };
+    let hint = |state, reach| with(state, reach, false);
+    let keep = "Keep this microphone selected in your voice chat; you do not need another one \
+                there.";
+    let delay = "The number is the delay the processing adds; it depends on which stages of the \
+                 chain are switched on.";
+    let every = "“Mikrofon (Scarlett 2i2 USB)” is processed for every program.";
     assert_eq!(
         hint(AudioState::Running, Reach::Every),
-        "“Mikrofon (Scarlett 2i2 USB)” is processed for every program.\n\
-         Keep this microphone selected in your voice chat; there is nothing to switch.\n\
-         The number is the delay the processing adds; it depends on which stages of the \
-         chain are switched on."
+        format!("{every}\n{keep}\n{delay}")
     );
-    let some = "Some programs ask Windows for the untouched signal and may get “Mikrofon \
-                (Scarlett 2i2 USB)” unprocessed. Chrome, Edge and programs built on them can \
-                be among them.\n";
-    let not_every = hint(AudioState::Running, Reach::NotEvery);
-    assert!(not_every.starts_with(some), "{not_every}");
-    assert!(!not_every.contains("every program"), "{not_every}");
+    let some = "“Mikrofon (Scarlett 2i2 USB)” is processed, but some programs ask Windows for \
+                the untouched signal and may get it unprocessed. Chrome, Edge and programs \
+                built on them can be among them.";
+    assert_eq!(
+        hint(AudioState::Running, Reach::NotEvery),
+        format!("{some}\n{keep}\n{delay}")
+    );
 
     // Before anybody records there is no number to explain.
     let set_up = "“Mikrofon (Scarlett 2i2 USB)” is set up. No other program is recording \
-                  right now; as soon as one does, your voice is processed.\n";
-    let keep = "Keep this microphone selected in your voice chat; there is nothing to switch.";
+                  right now.";
+    let soon = "As soon as one does, your voice is processed.";
     assert_eq!(
         hint(AudioState::Ready, Reach::Every),
-        format!("{set_up}{keep}")
+        format!("{set_up}\n{soon}\n{keep}")
     );
+    let but = "Some programs ask Windows for the untouched signal, though, and may get it \
+               unprocessed. Chrome, Edge and programs built on them can be among them.";
     assert_eq!(
         hint(AudioState::Ready, Reach::NotEvery),
-        format!("{set_up}{some}{keep}")
+        format!("{set_up}\n{soon} {but}\n{keep}")
     );
+
+    // While the original is on nobody gets it processed, and the hint does
+    // not say otherwise.
+    for reach in [Reach::Every, Reach::NotEvery] {
+        assert_eq!(
+            with(AudioState::Running, reach, true),
+            format!(
+                "The original is on: other programs get “Mikrofon (Scarlett 2i2 USB)” \
+                 unprocessed until you switch it off.\n{keep}\n{delay}"
+            )
+        );
+        assert_eq!(
+            with(AudioState::Ready, reach, true),
+            format!(
+                "{set_up}\nThe original is on: one that does gets your voice unprocessed \
+                 until you switch it off.\n{keep}"
+            )
+        );
+    }
 }
 
 #[test]

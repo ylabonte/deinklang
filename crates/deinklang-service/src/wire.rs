@@ -850,8 +850,8 @@ fn processor_trouble(reason: ReasonShape) -> Result<ProcessorTrouble, Violation>
 
 fn input_of(shape: InputShape) -> InputDevice {
     InputDevice {
-        id: shape.id,
-        name: shape.name,
+        id: cut(&shape.id, MAX_TEXT),
+        name: cut(&shape.name, MAX_TEXT),
     }
 }
 
@@ -2037,6 +2037,27 @@ stages.highpass stages.leveller stages.limiter";
             let decoded = decode_service(&line);
             assert_eq!(decoded, Err(Violation::Malformed), "{}", text(&line));
         }
+
+        // A name that is too long is cut on arrival as well, whoever sent
+        // it: this side has to live with it.
+        let long = "x".repeat(MAX_TEXT + 1);
+        let named = |line: Vec<u8>| {
+            let decoded = decode_service(&line);
+            let Ok(FromService::Event(Event::Welcome(welcome))) = decoded else {
+                panic!("{decoded:?}");
+            };
+            welcome
+        };
+        let name = "x".repeat(MAX_TEXT);
+        let virtual_one = named(welcome_with("Deinklang Mikrofon", &long));
+        assert_eq!(
+            virtual_one.delivery,
+            Delivery::Virtual { name: name.clone() }
+        );
+        let processed = format!("\"processed\":{{\"id\":\"{long}\",\"name\":\"{long}\"}}");
+        let in_place = named(welcome_with("\"processed\":null", &processed));
+        let id = name.clone();
+        assert_eq!(in_place.status.processed, Some(InputDevice { id, name }));
 
         // A reason of a kind that is not known here is shown by its
         // name, or by the words that came with it.

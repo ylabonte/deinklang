@@ -1214,7 +1214,9 @@ impl App {
                 (theme::BAD, texts.say(Message::LeftBehind), Help::PutAway)
             }
             (Status::NotAttached, None) => {
-                let words = texts.say(Message::NotSetUp { name: NAME });
+                let words = texts.say(Message::NotSetUp {
+                    setup: explain::SETUP,
+                });
                 (theme::TEXT_DIM, words, Help::Nothing)
             }
             (Status::Failed(_), None) => {
@@ -1370,7 +1372,7 @@ impl App {
     fn processed_microphone(&self, ui: &mut Ui) {
         let texts = self.texts;
         let (color, name) = match (&self.processed, self.status()) {
-            (Some(device), _) => (theme::TEXT, device.name.clone()),
+            (Some(_), _) => (theme::TEXT, self.name_of_processed()),
             (None, Status::NotAttached) => (theme::TEXT_MUTED, texts.say(Message::InPlaceNone)),
             // Not known, or not yet.
             (None, _) => return,
@@ -1459,16 +1461,20 @@ impl App {
             return active.then(|| texts.say(Message::StatusHint { microphone: name }));
         }
         let microphone = &self.name_of_processed();
+        let who = match (active, self.reach) {
+            // Whoever could be left out: nobody gets it processed now.
+            (true, _) if self.bypass => Message::InPlaceOriginal { microphone },
+            (true, Reach::Every) => Message::InPlaceForAll { microphone },
+            (true, Reach::NotEvery) => Message::InPlaceNotForAll { microphone },
+            (false, _) if self.bypass => Message::InPlaceReadyOriginal,
+            (false, Reach::Every) => Message::InPlaceReadyForAll,
+            (false, Reach::NotEvery) => Message::InPlaceReadyNotForAll,
+        };
         let mut lines = Vec::new();
         if !active {
             lines.push(Message::InPlaceReady { microphone });
         }
-        match self.reach {
-            Reach::NotEvery => lines.push(Message::InPlaceNotForAll { microphone }),
-            Reach::Every if active => lines.push(Message::InPlaceForAll { microphone }),
-            Reach::Every => {}
-        }
-        lines.push(Message::InPlaceKeep);
+        lines.extend([who, Message::InPlaceKeep]);
         if active {
             lines.push(Message::InPlaceDelay);
         }
@@ -2061,6 +2067,21 @@ mod tests {
         assert_eq!(app.due_in(true), FRAME_INTERVAL);
         app.spectrum.update(60.0);
         assert_ne!(app.due_in(true), FRAME_INTERVAL);
+    }
+
+    #[test]
+    fn a_window_looks_for_sound_at_the_rate_of_the_displays_while_there_can_be_some() {
+        let (mut app, _line) = window_on(&Config::default(), None);
+        for (audio, moves) in [
+            (AudioState::Running, true),
+            // Also in a silence: the first sound shows at once.
+            (AudioState::Ready, true),
+            (AudioState::NotAttached, false),
+        ] {
+            app.audio = audio;
+            assert!(app.meters.at_rest() && app.spectrum.at_rest());
+            assert_eq!(app.due_in(true) == FRAME_INTERVAL, moves, "{:?}", app.audio);
+        }
     }
 
     #[test]

@@ -173,28 +173,59 @@ messages! {
         en: "“{microphone}” is processed for every program.",
         de: "„{microphone}“ wird für alle Programme bearbeitet.",
     }
-    /// In its place, and next to [`Self::InPlaceReady`], where not every
-    /// kind of recording was seen to go through the processing.
+    /// In its place where not every kind of recording was seen to go through
+    /// the processing.
     InPlaceNotForAll { microphone: &'a str } => {
-        en: "Some programs ask Windows for the untouched signal and may get \
-             “{microphone}” unprocessed. Chrome, Edge and programs built on \
-             them can be among them.",
-        de: "Manche Programme verlangen von Windows das unveränderte Signal \
-             und bekommen „{microphone}“ womöglich unbearbeitet. Dazu können \
-             Chrome, Edge und darauf aufbauende Programme gehören.",
+        en: "“{microphone}” is processed, but some programs ask Windows for \
+             the untouched signal and may get it unprocessed. Chrome, Edge \
+             and programs built on them can be among them.",
+        de: "„{microphone}“ wird bearbeitet. Manche Programme verlangen von \
+             Windows aber das unveränderte Signal und bekommen es womöglich \
+             unbearbeitet. Dazu können Chrome, Edge und darauf aufbauende \
+             Programme gehören.",
     }
+    /// In place of both while the original is passed on.
+    InPlaceOriginal { microphone: &'a str } => {
+        en: "The original is on: other programs get “{microphone}” \
+             unprocessed until you switch it off.",
+        de: "Das Original ist aktiv: Andere Programme bekommen \
+             „{microphone}“ unbearbeitet, bis du es ausschaltest.",
+    }
+    /// While no other program records. One of the three below follows.
     InPlaceReady { microphone: &'a str } => {
         en: "“{microphone}” is set up. No other program is recording right \
-             now; as soon as one does, your voice is processed.",
+             now.",
         de: "„{microphone}“ ist eingerichtet. Gerade nimmt kein anderes \
-             Programm auf; sobald eines aufnimmt, wird deine Stimme \
-             bearbeitet.",
+             Programm auf.",
+    }
+    InPlaceReadyForAll => {
+        en: "As soon as one does, your voice is processed.",
+        de: "Sobald eines aufnimmt, wird deine Stimme bearbeitet.",
+    }
+    /// Where not every kind of recording was seen to go through the
+    /// processing.
+    InPlaceReadyNotForAll => {
+        en: "As soon as one does, your voice is processed. Some programs ask \
+             Windows for the untouched signal, though, and may get it \
+             unprocessed. Chrome, Edge and programs built on them can be \
+             among them.",
+        de: "Sobald eines aufnimmt, wird deine Stimme bearbeitet. Manche \
+             Programme verlangen von Windows aber das unveränderte Signal \
+             und bekommen es womöglich unbearbeitet. Dazu können Chrome, \
+             Edge und darauf aufbauende Programme gehören.",
+    }
+    /// While the original is passed on.
+    InPlaceReadyOriginal => {
+        en: "The original is on: one that does gets your voice unprocessed \
+             until you switch it off.",
+        de: "Das Original ist aktiv: Nimmt eines auf, bekommt es deine \
+             Stimme unbearbeitet, bis du es ausschaltest.",
     }
     InPlaceKeep => {
-        en: "Keep this microphone selected in your voice chat; there is \
-             nothing to switch.",
-        de: "Lass dieses Mikrofon im Voice-Chat ausgewählt; umstellen musst du \
-             nichts.",
+        en: "Keep this microphone selected in your voice chat; you do not \
+             need another one there.",
+        de: "Lass dieses Mikrofon im Voice-Chat ausgewählt; ein anderes \
+             brauchst du dort nicht.",
     }
     InPlaceDelay => {
         en: "The number is the delay the processing adds; it depends on which \
@@ -288,55 +319,66 @@ messages! {
         de: "das Audioformat ließ sich nicht beschreiben",
     }
     /// Shown while no microphone has been set up for being processed in
-    /// place. That is how everybody starts, and no fault.
-    NotSetUp { name: &'a str } => {
-        en: "{name} is not set up on any microphone yet. Others hear you \
-             unprocessed; what you set is saved.",
-        de: "{name} ist noch für kein Mikrofon eingerichtet. Andere hören \
-             dich unbearbeitet; was du einstellst, wird gespeichert.",
+    /// place. That is how everybody starts, and no fault. `setup` is the
+    /// program that does it.
+    NotSetUp { setup: &'a str } => {
+        en: "No microphone is set up yet; others hear you unprocessed. \
+             “{setup} list” numbers them, “{setup} install --endpoint 1” \
+             sets up the first",
+        de: "Kein Mikrofon eingerichtet; andere hören dich unbearbeitet. \
+             „{setup} list“ zählt sie auf, „{setup} install --endpoint 1“ \
+             nimmt das erste",
     }
-    /// The same as a reason.
-    NoMicrophoneSetUp => {
-        en: "no microphone is set up yet",
-        de: "es ist noch kein Mikrofon eingerichtet",
+    /// The same as a reason, on a terminal.
+    NoMicrophoneSetUp { setup: &'a str } => {
+        en: "no microphone is set up yet; \"{setup} install\" does that",
+        de: "es ist noch kein Mikrofon eingerichtet; das macht „{setup} \
+             install“",
     }
 
     // What can be wrong with a microphone that is processed in place, which
     // only Windows does so far. Whole sentences that stand for themselves,
     // on the banner of the window and in what `status` prints. The banner
     // has one line, so they have to fit the smallest window. `name` is the
-    // program's name.
+    // program's name. `setup` is the program that sets the microphone up: until
+    // the window can do that itself, what helps is said by its commands.
 
-    ProcessorOutdated { name: &'a str } => {
-        en: "This microphone was set up with another version of {name}; \
-             what you set here does not reach it",
-        de: "Dieses Mikrofon wurde mit einer anderen Version von {name} \
-             eingerichtet; was du hier einstellst, kommt dort nicht an",
+    ProcessorOutdated { name: &'a str, setup: &'a str } => {
+        en: "This microphone was set up with another version of {name}, which \
+             your settings do not reach. Run {setup} uninstall, then set it \
+             up again",
+        de: "Das Mikrofon wurde mit einer anderen Version von {name} \
+             eingerichtet; Einstellungen wirken nicht. Hilfe: {setup} \
+             uninstall, dann neu einrichten",
     }
-    ProcessorIncomplete { name: &'a str } => {
-        en: "{name} is no longer completely set up on this microphone; an \
-             interruption or a driver update can cause that",
-        de: "{name} ist an diesem Mikrofon nicht mehr vollständig \
-             eingerichtet; Ursache kann eine Unterbrechung oder ein \
-             Treiber-Update sein",
+    ProcessorIncomplete { name: &'a str, setup: &'a str } => {
+        en: "{name} is only partly set up on this microphone, so others may \
+             hear you unprocessed. Run {setup} uninstall, then set it up \
+             again",
+        de: "{name} ist an diesem Mikrofon nur teilweise eingerichtet; \
+             andere hören dich womöglich unbearbeitet. Hilfe: {setup} \
+             uninstall, dann neu einrichten",
     }
-    ProcessorUnreadable { name: &'a str } => {
-        en: "The record of how the microphone was set up cannot be read; \
-             without it {name} cannot work with the microphone",
-        de: "Die Aufzeichnung über die Einrichtung des Mikrofons ist nicht \
-             lesbar; ohne sie kann {name} nicht damit arbeiten",
+    ProcessorUnreadable { name: &'a str, setup: &'a str } => {
+        en: "{name} cannot read how this microphone was set up. Run {setup} \
+             uninstall: it takes everything back or says what is in the way",
+        de: "{name} kann nicht lesen, wie dieses Mikrofon eingerichtet wurde. \
+             {setup} uninstall nimmt alles zurück oder nennt das Hindernis",
     }
-    ProcessorSwitchedOff { name: &'a str } => {
-        en: "Windows has switched off the audio enhancements of this \
-             microphone, and {name} is one of them",
-        de: "Windows hat die Audioverbesserungen dieses Mikrofons \
-             ausgeschaltet, und {name} gehört dazu",
+    /// Undone by hand and not by the setup: that is one switch and leaves
+    /// the sound running.
+    ProcessorSwitchedOff => {
+        en: "The audio enhancements of this microphone are off, so others \
+             hear you unprocessed. Switch them on in Windows' sound settings",
+        de: "Die Audioverbesserungen dieses Mikrofons sind aus; andere hören \
+             dich unbearbeitet. Schalte sie in den Soundeinstellungen von \
+             Windows ein",
     }
-    ProcessorNotRunning { name: &'a str } => {
-        en: "Windows does not run {name} on this microphone; others hear \
-             you unprocessed",
-        de: "Windows führt {name} an diesem Mikrofon nicht aus; andere \
-             hören dich unbearbeitet",
+    ProcessorNotRunning { name: &'a str, setup: &'a str } => {
+        en: "Windows does not run {name} on this microphone, so others hear \
+             you unprocessed. Run {setup} uninstall, then set it up again",
+        de: "Windows führt {name} an diesem Mikrofon nicht aus; andere hören \
+             dich unbearbeitet. Hilfe: {setup} uninstall, dann neu einrichten",
     }
     /// `rate` is what the microphone is set to.
     ProcessorWrongRate { name: &'a str, rate: Amount } => {
@@ -380,9 +422,11 @@ messages! {
         de: "Es gibt ein Problem mit dem Mikrofon: {detail}",
     }
     /// The same where nothing more is known.
-    ProcessorUnknownProblem => {
-        en: "There is a problem with the microphone",
-        de: "Es gibt ein Problem mit dem Mikrofon",
+    ProcessorUnknownProblem { setup: &'a str } => {
+        en: "There is a problem with the microphone. {setup} status may say \
+             more",
+        de: "Es gibt ein Problem mit dem Mikrofon. Mehr sagt vielleicht \
+             {setup} status",
     }
     /// The configuration could not be written. `reason` is one of the two
     /// below.

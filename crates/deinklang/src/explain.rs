@@ -15,6 +15,10 @@ use deinklang_service::proto::Trouble;
 use deinklang_service::wire::PROTOCOL;
 use deinklang_text::{Amount, Message, Texts};
 
+/// The program that sets up a microphone for being processed in place, as
+/// it is called on a command line.
+pub const SETUP: &str = "deinklang-apo-setup";
+
 /// Why there is no audio.
 pub fn audio(texts: Texts, error: &AudioError) -> String {
     match error {
@@ -33,11 +37,11 @@ pub fn audio(texts: Texts, error: &AudioError) -> String {
 
 /// What a microphone that is processed in place is called.
 pub fn processed(texts: Texts, microphone: Option<&InputDevice>) -> String {
-    microphone.map_or_else(
+    microphone
+        .map(|device| device.name.clone())
+        .filter(|name| !name.trim().is_empty())
         // Known by no name, and still the microphone.
-        || texts.say(Message::Microphone),
-        |device| device.name.clone(),
-    )
+        .unwrap_or_else(|| texts.say(Message::Microphone))
 }
 
 /// What is wrong with a `microphone` that is processed in place: a
@@ -47,13 +51,13 @@ pub fn processor(
     trouble: &ProcessorTrouble,
     microphone: Option<&InputDevice>,
 ) -> String {
-    let name = NAME;
+    let (name, setup) = (NAME, SETUP);
     match trouble {
-        ProcessorTrouble::Outdated => texts.say(Message::ProcessorOutdated { name }),
-        ProcessorTrouble::Incomplete => texts.say(Message::ProcessorIncomplete { name }),
-        ProcessorTrouble::Unreadable => texts.say(Message::ProcessorUnreadable { name }),
-        ProcessorTrouble::SwitchedOff => texts.say(Message::ProcessorSwitchedOff { name }),
-        ProcessorTrouble::NotRunning => texts.say(Message::ProcessorNotRunning { name }),
+        ProcessorTrouble::Outdated => texts.say(Message::ProcessorOutdated { name, setup }),
+        ProcessorTrouble::Incomplete => texts.say(Message::ProcessorIncomplete { name, setup }),
+        ProcessorTrouble::Unreadable => texts.say(Message::ProcessorUnreadable { name, setup }),
+        ProcessorTrouble::SwitchedOff => texts.say(Message::ProcessorSwitchedOff),
+        ProcessorTrouble::NotRunning => texts.say(Message::ProcessorNotRunning { name, setup }),
         ProcessorTrouble::WrongRate(rate) => {
             let rate = Amount::frequency(*rate as f32);
             texts.say(Message::ProcessorWrongRate { name, rate })
@@ -67,7 +71,7 @@ pub fn processor(
         }
         ProcessorTrouble::OtherUser => texts.say(Message::ProcessorOtherUser),
         ProcessorTrouble::System(words) if words.is_empty() => {
-            texts.say(Message::ProcessorUnknownProblem)
+            texts.say(Message::ProcessorUnknownProblem { setup })
         }
         ProcessorTrouble::System(detail) => texts.say(Message::ProcessorProblem { detail }),
     }
@@ -451,16 +455,18 @@ mod tests {
         assert_eq!(
             said(Language::En, Some(&microphone)),
             [
-                "This microphone was set up with another version of Deinklang; what you \
-                 set here does not reach it",
-                "Deinklang is no longer completely set up on this microphone; an \
-                 interruption or a driver update can cause that",
-                "The record of how the microphone was set up cannot be read; without it \
-                 Deinklang cannot work with the microphone",
-                "Windows has switched off the audio enhancements of this microphone, and \
-                 Deinklang is one of them",
-                "Windows does not run Deinklang on this microphone; others hear you \
-                 unprocessed",
+                "This microphone was set up with another version of Deinklang, which your \
+                 settings do not reach. Run deinklang-apo-setup uninstall, then set it up \
+                 again",
+                "Deinklang is only partly set up on this microphone, so others may hear you \
+                 unprocessed. Run deinklang-apo-setup uninstall, then set it up again",
+                "Deinklang cannot read how this microphone was set up. Run \
+                 deinklang-apo-setup uninstall: it takes everything back or says what is in \
+                 the way",
+                "The audio enhancements of this microphone are off, so others hear you \
+                 unprocessed. Switch them on in Windows' sound settings",
+                "Windows does not run Deinklang on this microphone, so others hear you \
+                 unprocessed. Run deinklang-apo-setup uninstall, then set it up again",
                 "The microphone runs at 384\u{a0}kHz, which Deinklang cannot process; choose \
                  48\u{a0}kHz in Windows' sound settings",
                 "The processing has failed for one of your programs; it sends your voice \
@@ -473,11 +479,18 @@ mod tests {
                 "Another user of this computer is active; their settings apply to the \
                  microphone",
                 "There is a problem with the microphone: Element not found. (0x80070490)",
-                "There is a problem with the microphone",
+                "There is a problem with the microphone. deinklang-apo-setup status may say \
+                 more",
             ]
         );
-        // One without a name is still the microphone.
+        // One without a name is still the microphone, also if the system
+        // gives an empty one.
+        let blank = InputDevice {
+            id: "{0.0.1}".into(),
+            name: " ".into(),
+        };
         let nameless = |language| said(language, None).swap_remove(9);
+        assert_eq!(said(Language::En, Some(&blank)), said(Language::En, None));
         assert_eq!(
             nameless(Language::En),
             "Not connected or switched off: Microphone"
@@ -491,11 +504,17 @@ mod tests {
             for (_, trouble) in processor_troubles() {
                 let words = processor(texts, &trouble, Some(&microphone));
                 let theirs = words_of_the_system(&trouble.into()).map(str::to_owned);
-                let mut names = vec![NAME.to_owned(), microphone.name.clone()];
+                let mut names = vec![NAME.to_owned(), SETUP.to_owned(), microphone.name.clone()];
                 names.extend(theirs);
                 assert_eq!(proof::stray_besides(&words, &names), None, "{words}");
             }
         }
+    }
+
+    #[test]
+    fn the_setup_is_called_what_it_is_built_as() {
+        let manifest = include_str!("../../deinklang-apo-setup/Cargo.toml");
+        assert!(manifest.contains(&format!("name = \"{SETUP}\"\n")));
     }
 
     #[test]

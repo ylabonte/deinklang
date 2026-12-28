@@ -1,6 +1,7 @@
 //! The audio side as the service sees it, so that everything above it can
 //! run without a sound system.
 
+use std::path::PathBuf;
 use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
@@ -59,8 +60,9 @@ pub trait Audio {
     fn processed(&self) -> Option<InputDevice>;
     /// Whether every program gets the processed voice.
     fn reach(&self) -> Reach;
-    /// Called once, before this audio side goes. One whose processing goes
-    /// with it has nothing to do for that.
+    /// Called once, before this audio side goes, unless the program is ended
+    /// by force. One whose processing goes with it has nothing to do for
+    /// that.
     fn leave(&mut self, _why: Leaving) {}
 }
 
@@ -237,6 +239,10 @@ pub struct Script {
     pub reach: Reach,
     /// Everything that was said about why this audio side goes.
     pub leavings: Vec<Leaving>,
+    /// A file that somebody else writes, and what was in it when the last
+    /// of these was said: shows which of the two came first.
+    pub watched_file: Option<PathBuf>,
+    pub file_at_leaving: Option<String>,
     /// The device asked for at every opening of the microphone.
     pub starts: Vec<Option<String>>,
     /// The parameters in force, and how often they were changed while the
@@ -290,6 +296,8 @@ impl Scripted {
             processed: None,
             reach: Reach::Every,
             leavings: Vec::new(),
+            watched_file: None,
+            file_at_leaving: None,
             starts: Vec::new(),
             settings: Settings::default(),
             settings_changes: 0,
@@ -389,7 +397,10 @@ impl Audio for Scripted {
     }
 
     fn leave(&mut self, why: Leaving) {
-        self.script().leavings.push(why);
+        let mut script = self.script();
+        script.leavings.push(why);
+        let file = script.watched_file.as_ref();
+        script.file_at_leaving = file.and_then(|file| std::fs::read_to_string(file).ok());
     }
 }
 
