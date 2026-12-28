@@ -76,10 +76,9 @@ pub fn local<A: Audio + 'static>(
     wanted: &[String],
 ) -> Local<A> {
     let names = names::in_the_language_of_the_system(wanted);
-    let microphone = names.microphone.clone();
     let core = Core::new(audio(names), config.clone(), path);
     // Nothing ends it but the window going.
-    let hub = Hub::new(core, microphone, None, Lifetime::Stays);
+    let hub = Hub::new(core, None, Lifetime::Stays);
     Local::new(hub)
 }
 
@@ -133,7 +132,7 @@ pub fn of_a_window<D: Dialer, A: Audio + 'static>(
             // Where the window has no way to the sound either, nobody does
             // the processing. The window says that itself, and it is no
             // news for a log that is read when something is wrong.
-            if link.audio() != AudioState::Failed(Error::Unsupported) {
+            if link.audio() != AudioState::Failed(Error::Unsupported.into()) {
                 let reason = &explain::place(texts, &fault);
                 let problem = &texts.say(Message::WithoutService { reason });
                 let complaint = texts.say(Message::Complaint {
@@ -329,8 +328,8 @@ mod tests {
     #[test]
     fn a_window_that_has_no_way_to_the_sound_does_not_claim_to_process_it() {
         let fault = || Fault::NoPlace(NoPlace::Unsupported);
-        let on = |error| {
-            let audio = Scripted::new(AudioState::Failed(error));
+        let on = |error: Error| {
+            let audio = Scripted::new(AudioState::Failed(error.into()));
             line_of(Err(fault()), &audio, start(Language::En, false)).1
         };
         assert_eq!(on(Error::Unsupported), "");

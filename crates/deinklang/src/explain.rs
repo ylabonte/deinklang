@@ -4,13 +4,20 @@
 //! user's language. That is here, for the window and the command line
 //! alike.
 
-use deinklang_engine::Error as AudioError;
 use deinklang_engine::identity::NAME;
+use deinklang_engine::{Error as AudioError, InputDevice};
 use deinklang_service::config::{Error as ConfigError, Fault};
 use deinklang_service::host::{Fault as HostFault, NoPlace};
 use deinklang_service::link::Outage;
+use deinklang_service::proto::ProcessorTrouble;
+#[cfg(test)]
+use deinklang_service::proto::Trouble;
 use deinklang_service::wire::PROTOCOL;
-use deinklang_text::{Message, Texts};
+use deinklang_text::{Amount, Message, Texts};
+
+/// The program that sets up a microphone for being processed in place, as
+/// it is called on a command line.
+pub const SETUP: &str = "deinklang-apo-setup";
 
 /// Why there is no audio.
 pub fn audio(texts: Texts, error: &AudioError) -> String {
@@ -25,6 +32,48 @@ pub fn audio(texts: Texts, error: &AudioError) -> String {
         AudioError::Format => texts.say(Message::AudioFormat),
         // The words of the audio system: there is nothing to translate.
         AudioError::Backend(words) => words.clone(),
+    }
+}
+
+/// What a microphone that is processed in place is called.
+pub fn processed(texts: Texts, microphone: Option<&InputDevice>) -> String {
+    microphone
+        .map(|device| device.name.clone())
+        .filter(|name| !name.trim().is_empty())
+        // Known by no name, and still the microphone.
+        .unwrap_or_else(|| texts.say(Message::Microphone))
+}
+
+/// What is wrong with a `microphone` that is processed in place: a
+/// sentence that stands for itself.
+pub fn processor(
+    texts: Texts,
+    trouble: &ProcessorTrouble,
+    microphone: Option<&InputDevice>,
+) -> String {
+    let (name, setup) = (NAME, SETUP);
+    match trouble {
+        ProcessorTrouble::Outdated => texts.say(Message::ProcessorOutdated { name, setup }),
+        ProcessorTrouble::Incomplete => texts.say(Message::ProcessorIncomplete { name, setup }),
+        ProcessorTrouble::Unreadable => texts.say(Message::ProcessorUnreadable { name, setup }),
+        ProcessorTrouble::SwitchedOff => texts.say(Message::ProcessorSwitchedOff),
+        ProcessorTrouble::NotRunning => texts.say(Message::ProcessorNotRunning { name, setup }),
+        ProcessorTrouble::WrongRate(rate) => {
+            let rate = Amount::frequency(*rate as f32);
+            texts.say(Message::ProcessorWrongRate { name, rate })
+        }
+        ProcessorTrouble::Faulted => texts.say(Message::ProcessorFaulted),
+        ProcessorTrouble::AccessDenied => texts.say(Message::ProcessorAccessDenied),
+        ProcessorTrouble::ExclusiveUse => texts.say(Message::ProcessorExclusiveUse { name }),
+        ProcessorTrouble::MicrophoneGone => {
+            let microphone = &processed(texts, microphone);
+            texts.say(Message::ProcessorMicrophoneGone { microphone })
+        }
+        ProcessorTrouble::OtherUser => texts.say(Message::ProcessorOtherUser),
+        ProcessorTrouble::System(words) if words.is_empty() => {
+            texts.say(Message::ProcessorUnknownProblem { setup })
+        }
+        ProcessorTrouble::System(detail) => texts.say(Message::ProcessorProblem { detail }),
     }
 }
 
@@ -97,17 +146,44 @@ pub fn outage(texts: Texts, outage: &Outage) -> String {
     }
 }
 
-/// What of an audio error is in the words of a system and not in ours: the
+/// One of everything that can be wrong with a microphone that is processed
+/// in place, with the name of its picture for each. A new one does not build in
+/// [`processor`] until it is listed there, and belongs here then.
+#[cfg(test)]
+pub fn processor_troubles() -> Vec<(&'static str, ProcessorTrouble)> {
+    vec![
+        ("trouble-outdated", ProcessorTrouble::Outdated),
+        ("trouble-incomplete", ProcessorTrouble::Incomplete),
+        ("trouble-unreadable", ProcessorTrouble::Unreadable),
+        ("trouble-switched-off", ProcessorTrouble::SwitchedOff),
+        ("trouble-not-running", ProcessorTrouble::NotRunning),
+        ("trouble-wrong-rate", ProcessorTrouble::WrongRate(384_000)),
+        ("trouble-faulted", ProcessorTrouble::Faulted),
+        ("trouble-access-denied", ProcessorTrouble::AccessDenied),
+        ("trouble-exclusive-use", ProcessorTrouble::ExclusiveUse),
+        ("trouble-microphone-gone", ProcessorTrouble::MicrophoneGone),
+        ("trouble-other-user", ProcessorTrouble::OtherUser),
+        (
+            "trouble-system-problem",
+            ProcessorTrouble::System("Element not found. (0x80070490)".into()),
+        ),
+        (
+            "trouble-unknown-problem",
+            ProcessorTrouble::System(String::new()),
+        ),
+    ]
+}
+
+/// What of a trouble is in the words of a system and not in ours: the
 /// same in every language.
 #[cfg(test)]
-pub fn words_of_the_system(error: &AudioError) -> Option<&str> {
-    match error {
-        AudioError::ThreadNotStarted(words) | AudioError::Backend(words) => Some(words),
-        AudioError::Unsupported
-        | AudioError::AlreadyRunning
-        | AudioError::NoAnswer
-        | AudioError::ThreadEnded
-        | AudioError::Format => None,
+pub fn words_of_the_system(trouble: &Trouble) -> Option<&str> {
+    match trouble {
+        Trouble::Engine(AudioError::ThreadNotStarted(words) | AudioError::Backend(words))
+        | Trouble::Processor(ProcessorTrouble::System(words)) => {
+            Some(words.as_str()).filter(|words| !words.is_empty())
+        }
+        Trouble::Engine(_) | Trouble::Processor(_) => None,
     }
 }
 
@@ -364,6 +440,86 @@ mod tests {
     }
 
     #[test]
+    fn what_is_wrong_with_a_microphone_processed_in_place_is_said_in_whole_sentences() {
+        let microphone = InputDevice {
+            id: "{0.0.1}".into(),
+            name: "Mikrofon (Scarlett 2i2 USB)".into(),
+        };
+        let said = |language, microphone| -> Vec<String> {
+            let texts = Texts::new(language);
+            let all = processor_troubles();
+            all.iter()
+                .map(|(_, trouble)| processor(texts, trouble, microphone))
+                .collect()
+        };
+        assert_eq!(
+            said(Language::En, Some(&microphone)),
+            [
+                "This microphone was set up with another version of Deinklang, which your \
+                 settings do not reach. Run deinklang-apo-setup uninstall, then set it up \
+                 again",
+                "Deinklang is only partly set up on this microphone, so others may hear you \
+                 unprocessed. Run deinklang-apo-setup uninstall, then set it up again",
+                "Deinklang cannot read how this microphone was set up. Run \
+                 deinklang-apo-setup uninstall: it takes everything back or says what is in \
+                 the way",
+                "The audio enhancements of this microphone are off, so others hear you \
+                 unprocessed. Switch them on in Windows' sound settings",
+                "Windows does not run Deinklang on this microphone, so others hear you \
+                 unprocessed. Run deinklang-apo-setup uninstall, then set it up again",
+                "The microphone runs at 384\u{a0}kHz, which Deinklang cannot process; choose \
+                 48\u{a0}kHz in Windows' sound settings",
+                "The processing has failed for one of your programs; it sends your voice \
+                 unprocessed until you restart it",
+                "Windows does not let desktop apps use the microphone; you can allow it in \
+                 Windows' privacy settings",
+                "Another program uses the microphone exclusively, which bypasses Deinklang. \
+                 Switch off exclusive mode in that program",
+                "Not connected or switched off: Mikrofon (Scarlett 2i2 USB)",
+                "Another user of this computer is active; their settings apply to the \
+                 microphone",
+                "There is a problem with the microphone: Element not found. (0x80070490)",
+                "There is a problem with the microphone. deinklang-apo-setup status may say \
+                 more",
+            ]
+        );
+        // One without a name is still the microphone, also if the system
+        // gives an empty one.
+        let blank = InputDevice {
+            id: "{0.0.1}".into(),
+            name: " ".into(),
+        };
+        let nameless = |language| said(language, None).swap_remove(9);
+        assert_eq!(said(Language::En, Some(&blank)), said(Language::En, None));
+        assert_eq!(
+            nameless(Language::En),
+            "Not connected or switched off: Microphone"
+        );
+        assert_eq!(
+            nameless(Language::De),
+            "Nicht angeschlossen oder ausgeschaltet: Mikrofon"
+        );
+        for language in Language::ALL {
+            let texts = Texts::proof(language);
+            for (_, trouble) in processor_troubles() {
+                let words = processor(texts, &trouble, Some(&microphone));
+                let theirs = words_of_the_system(&trouble.into()).map(str::to_owned);
+                let mut names = vec![NAME.to_owned(), SETUP.to_owned(), microphone.name.clone()];
+                names.extend(theirs);
+                assert_eq!(proof::stray_besides(&words, &names), None, "{words}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_setup_is_called_what_it_is_built_as() {
+        let manifest = include_str!("../../deinklang-apo-setup/Cargo.toml");
+        // By lines: a checkout on Windows ends them in its own way.
+        let name = format!("name = \"{SETUP}\"");
+        assert!(manifest.lines().any(|line| line == name));
+    }
+
+    #[test]
     fn what_a_system_said_is_passed_on_word_for_word() {
         for language in Language::ALL {
             let texts = Texts::new(language);
@@ -387,9 +543,10 @@ mod tests {
             let texts = Texts::proof(language);
             for error in audio_errors() {
                 let words = audio(texts, &error);
+                let trouble = Trouble::Engine(error.clone());
                 // Only the program's name and what a system said are not
                 // from the tables ...
-                let system = words_of_the_system(&error).unwrap_or_default();
+                let system = words_of_the_system(&trouble).unwrap_or_default();
                 let stray = proof::stray_besides(&words, &[NAME, system]);
                 assert_eq!(stray, None, "{error:?}: {words}");
                 // ... and what a system said is not taken for ours.

@@ -1001,7 +1001,7 @@ mod tests {
                 move || {
                     let audio = Scripted::new(AudioState::Running);
                     let core = Core::new(audio, Config::default(), None);
-                    let hub = Hub::new(core, "Microphone".into(), None, Lifetime::Stays);
+                    let hub = Hub::new(core, None, Lifetime::Stays);
                     serve(hub, listener, claim, &stop, Limits::default(), &mut |_| {})
                 }
             });

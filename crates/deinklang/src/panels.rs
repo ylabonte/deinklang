@@ -8,6 +8,7 @@ use deinklang_dsp::leveller::{MAX_BASS_DB, MAX_GAIN_DB};
 use deinklang_dsp::settings::levelling_limit_db;
 use deinklang_dsp::{Macros, Settings, Stage};
 use deinklang_engine::identity::NAME;
+use deinklang_service::proto::Delivery;
 use deinklang_text::{Amount, Message, Texts, Unit};
 use eframe::egui::{
     self, Align, Align2, Color32, CursorIcon, Layout, Pos2, Rect, RichText, Role, Sense, Shape,
@@ -52,7 +53,7 @@ pub fn meters(app: &mut App, ui: &mut Ui) {
     };
     let pressed = crate::app::place(ui, button, |ui| {
         app.withhold(ui);
-        if app.without_sound() {
+        if app.without_microphone() {
             ui.disable();
         }
         widgets::button(ui, button, &texts.say(text), kind)
@@ -1394,7 +1395,7 @@ pub fn calibration(app: &mut App, ctx: &egui::Context) {
     let phase = wizard.phase().clone();
     let progress = wizard.progress();
     let texts = app.texts;
-    let say = |message| texts.say(message);
+    let say = |message: Message<'_>| texts.say(message);
     let mut decision = Decision::None;
 
     let frame = egui::Frame::new()
@@ -1489,9 +1490,17 @@ pub fn calibration(app: &mut App, ctx: &egui::Context) {
                 }
                 Phase::Finished(Err(error)) => {
                     title(ui, &say(Message::FailedTitle));
+                    let microphone = &app.name_of_processed();
+                    let in_place = app.delivery == Delivery::Direct;
                     body(
                         ui,
                         &say(match error {
+                            CalibrationError::NoSpeech if in_place => {
+                                Message::NoSpeechInPlace { microphone }
+                            }
+                            CalibrationError::NoSignal if in_place => {
+                                Message::NoSignalInPlace { microphone }
+                            }
                             CalibrationError::NoSpeech => Message::NoSpeech,
                             CalibrationError::NoSignal => Message::NoSignal,
                             CalibrationError::TooShort => Message::TooShort,
