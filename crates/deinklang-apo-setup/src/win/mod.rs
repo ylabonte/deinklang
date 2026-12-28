@@ -385,6 +385,13 @@ impl System for Machine<'_> {
         self.record(&format!("stage: {stage:?}"));
     }
 
+    fn keep_log(&mut self) {
+        if let Some(log) = &self.log {
+            // As for writing it: nothing depends on it.
+            let _ = log.sync_all();
+        }
+    }
+
     fn say(&mut self, line: &str) {
         // Nothing to do about a console that is gone.
         let _ = writeln!(self.out, "{line}");
@@ -421,10 +428,7 @@ impl Drop for Machine<'_> {
         if std::thread::panicking() && self.services.down() {
             let _ = self.start_audio();
         }
-        if let Some(log) = &self.log {
-            // As for writing it: nothing depends on it.
-            let _ = log.sync_all();
-        }
+        self.keep_log();
     }
 }
 

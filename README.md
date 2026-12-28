@@ -571,7 +571,8 @@ sound does not stop. Then it
    voice chat does, "raw", and both) to see whether the audio engine
    really runs the effect,
 5. tries the next slot if not, and takes everything back if no slot
-   works, or if the microphone does not open any more.
+   works, or if the microphone does not open any more or hardly delivers
+   any audio, which says nothing about the slot.
 
 A microphone has four slots for effects, and none works with every driver.
 The setup starts with the one Windows applies to every stream and says
