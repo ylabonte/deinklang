@@ -267,9 +267,10 @@ impl Mode {
 pub struct Control {
     pub mode: Mode,
     /// Whether the user wants to hear the microphone as it is for a moment,
-    /// with the chain running on unheard. It is meant to count only while
-    /// the service's beat moves ([`Block::service_beat`]). The object does
-    /// not act on it yet, and nothing sets it.
+    /// with the chain running on unheard: the first channel, on all of them.
+    /// It matters only in [`Mode::Chain`], and counts only while the
+    /// service's beat moves ([`Block::beat_as_service`]). No program of this
+    /// workspace sets it yet.
     pub original: bool,
     pub settings: Settings,
 }
@@ -691,7 +692,9 @@ impl<'m> Block<'m> {
         self.read_control().is_some()
     }
 
-    /// Says that the service is there. To be called at least once a second.
+    /// Says that the service is there. To be called at least once a second: if
+    /// it stops for five, streams go back from the original
+    /// ([`Control::original`]) to the chain.
     pub fn beat_as_service(&self) {
         self.words[AT_SERVICE_BEAT].fetch_add(1, Ordering::Relaxed);
     }

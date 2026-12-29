@@ -297,6 +297,53 @@ fn switching_the_leveller_on_in_a_running_stream_does_not_allocate() {
     }
 }
 
+/// Every way between chain, probe, the untouched audio and the original,
+/// also in the middle of a fade: starting the chain anew must not allocate,
+/// and that is what a stage of it that gets memory of its own would do.
+#[test]
+fn switching_modes_in_a_running_stream_does_not_allocate() {
+    for rate in [8_000.0_f32, 44_100.0, 48_000.0, 192_000.0] {
+        std::thread::spawn(move || {
+            let with = |mode, original| Control {
+                mode,
+                original,
+                ..levelled(true)
+            };
+            let block = Block::in_memory(&with(Mode::Bypass, false));
+            let mut core = Core::new(Some(block));
+            let frames = rate as u32 / 100;
+            core.lock(&Format { rate, ..STEREO_48K }, frames, 1)
+                .unwrap();
+            let mut buffer = vec![0.0_f32; frames as usize * 2];
+            allocations_while_processing(&mut core, &mut buffer, 1);
+            for (step, (mode, original, blocks)) in [
+                (Mode::Chain, false, 60),
+                (Mode::Bypass, false, 1),
+                (Mode::Chain, false, 60),
+                (Mode::Bypass, false, 10),
+                (Mode::Chain, true, 60),
+                (Mode::Probe, true, 10),
+                (Mode::Chain, true, 600),
+                (Mode::Chain, false, 10),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                assert!(block.write_control(&with(mode, original)));
+                block.beat_as_service();
+                assert_eq!(
+                    allocations_while_processing(&mut core, &mut buffer, blocks),
+                    0,
+                    "{rate} Hz, step {step}"
+                );
+            }
+            assert_eq!(block.status().state, State::Chain);
+        })
+        .join()
+        .unwrap();
+    }
+}
+
 #[test]
 fn measuring_frames_for_the_calibration_never_allocates() {
     use deinklang_dsp::calibration::FrameMeter;

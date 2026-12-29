@@ -21,6 +21,19 @@
 //!   audio of a stream that begins passes untouched: whatever went wrong,
 //!   nobody's voice gets quieter over it. A stream that has settings already
 //!   goes on with them. The probe only runs when the block asks for it.
+//! * Between the chain and [`Mode::Bypass`] nothing jumps. The stream fades
+//!   from the chain's output to each channel's own input, which nothing
+//!   delays, and says that it runs the chain until that is over: the audio
+//!   engine then goes on taking what the chain still lets out if the
+//!   microphone falls silent meanwhile. On the way back the chain starts
+//!   anew, and runs unheard until it is ready
+//!   ([`VoiceChain::warmup_samples`]). The bypass the chain has itself does
+//!   not do for this, because it writes the first channel to all of them. The
+//!   probe is a measurement, and comes and goes at once.
+//! * To hear the original ([`Control::original`]) is a matter of a moment,
+//!   for comparing, with the chain going on unheard: that is the chain's own
+//!   bypass, with its fade. It counts only while the service's beat moves,
+//!   and a stream that begins waits until it has seen that.
 //! * What the calibration needs to know is measured here, on the first
 //!   channel in front of the chain and in every mode, because no program
 //!   gets to hear the microphone as it is while the object runs.
@@ -37,12 +50,14 @@
 //!   write. So the result is checked before it leaves: a block with
 //!   anything in it that is not a number is not passed on (the audio goes
 //!   through as it came, and the stream counts as failed), and no sample
-//!   leaves louder than [`OUTPUT_LIMIT`].
+//!   leaves louder than [`OUTPUT_LIMIT`]. While the chain runs this goes for
+//!   the original it is blended with as well.
 
 use std::cell::Cell;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use deinklang_dsp::calibration::FrameMeter;
+use deinklang_dsp::chain::{Insert, taken_in};
 use deinklang_dsp::denoise::{self, DenoiseSettings, Denoiser};
 use deinklang_dsp::{Meters, Settings, VoiceChain};
 use deinklang_windows::block::{Counter, PROBE_GAIN};
@@ -65,6 +80,15 @@ const USUAL_RATE: u32 = 48_000;
 /// is what keeps settings that amplify by a hundred decibels from reaching
 /// other programs as numbers they cannot take.
 pub const OUTPUT_LIMIT: f32 = deinklang_dsp::chain::INPUT_LIMIT;
+
+/// Time over which the stream fades between the chain and the untouched
+/// audio: as long as the chain takes for its own bypass.
+const FADE_S: f32 = 0.02;
+
+/// How long the service's beat may stand still before nobody is there any
+/// more who would switch the original off again. The service beats at least
+/// once a second; this leaves room for a computer that is busy.
+const SERVICE_PATIENCE_S: u32 = 5;
 
 /// A format of uncompressed audio, as the audio engine describes it.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -237,6 +261,50 @@ impl Drop for NoDenormals {
     }
 }
 
+/// Whether the service is there, by its beat in the shared block.
+///
+/// The wish to hear the original must not outlive whoever would take it back:
+/// after a crash, or at the end of the session, everybody would go on hearing
+/// the untreated voice with no window to say so. So it counts only while the
+/// beat moves.
+///
+/// The time is that of the stream's own audio, the only clock there is on the
+/// realtime thread.
+struct Service {
+    beat: u32,
+    /// Frames since the beat was last seen to move, and how many are too
+    /// many.
+    still_for: u32,
+    patience: u32,
+}
+
+impl Service {
+    /// For a stream that begins with the beat at `beat`. Until that moves the
+    /// service counts as gone: the wish may be one a crash has left behind,
+    /// and every new recording would begin with some seconds of the original.
+    /// The price is that a recording which begins while the original is
+    /// wanted has the chain for up to a second.
+    fn new(beat: u32, rate: u32) -> Self {
+        let patience = rate * SERVICE_PATIENCE_S;
+        Self {
+            beat,
+            still_for: patience,
+            patience,
+        }
+    }
+
+    /// Whether it is there at the beginning of a block of `frames` frames.
+    fn is_there(&mut self, beat: u32, frames: u32) -> bool {
+        if beat != self.beat {
+            self.beat = beat;
+            self.still_for = 0;
+        }
+        let there = self.still_for < self.patience;
+        self.still_for = self.still_for.saturating_add(frames);
+        there
+    }
+}
+
 /// What exists between lock and unlock.
 struct Stream<'m> {
     /// The shared block there was when the stream began, if there was one.
@@ -250,6 +318,10 @@ struct Stream<'m> {
     max_frames: usize,
     /// The chain, where the rate allows it.
     chain: Option<VoiceChain>,
+    /// The chain's way into and out of the audio. While it is out the chain
+    /// does not run.
+    path: Insert,
+    service: Service,
     /// A noise suppression that is never heard, at the rate of its network:
     /// one frame through it makes a thread ready for the real one (see
     /// [`WARM`]).
@@ -320,6 +392,16 @@ impl Stream<'_> {
         });
     }
 
+    /// Whether the original is to be heard in the next `frames` frames.
+    fn hear_original(&mut self, frames: u32) {
+        let there = self
+            .block
+            .is_some_and(|block| self.service.is_there(block.service_beat(), frames));
+        if let Some(chain) = &mut self.chain {
+            chain.set_bypass(self.control.original && there);
+        }
+    }
+
     /// Processes one block in place and says what it did.
     fn run(&mut self, buffer: &mut [f32]) -> State {
         if let Some(warmup) = &mut self.warmup
@@ -336,55 +418,83 @@ impl Stream<'_> {
             panic!("a failure for the test");
         }
 
-        match self.control.mode {
-            Mode::Bypass => {
-                self.publish(buffer, 1.0);
-                State::Bypassed
-            }
-            Mode::Probe => {
+        match (self.control.mode, &mut self.chain) {
+            (Mode::Probe, _) => {
+                // Nothing of the chain is to be in what is measured.
+                self.path.set(false);
+                self.path.settle();
                 self.publish(buffer, PROBE_GAIN);
                 for sample in buffer.iter_mut() {
                     *sample *= PROBE_GAIN;
                 }
-                State::Probe
+                return State::Probe;
             }
-            Mode::Chain => {
-                let Some(chain) = &mut self.chain else {
-                    self.publish(buffer, 1.0);
-                    return State::WrongRate;
-                };
-                // A block is never longer than announced at lock; if one
-                // is, it goes through in pieces.
-                for frames in buffer.chunks_mut(self.max_frames * self.channels) {
-                    let count = frames.len() / self.channels;
-                    let input = &mut self.input[..count];
-                    let output = &mut self.output[..count];
-                    for (mono, frame) in input.iter_mut().zip(frames.chunks(self.channels)) {
-                        *mono = frame[0];
-                    }
-                    let mut meters = chain.process(input, output);
-                    #[cfg(test)]
-                    if std::mem::take(&mut self.spoil_next) {
-                        output[count / 2] = f32::NAN;
-                    }
-                    // Not a number anywhere: the chain's state is beyond
-                    // repair, and nothing of this block is passed on. The
-                    // frames still hold what came in.
-                    if !output.iter().all(|sample| sample.is_finite()) {
-                        return State::Faulted;
-                    }
-                    for (mono, frame) in output.iter().zip(frames.chunks_mut(self.channels)) {
-                        frame.fill(mono.clamp(-OUTPUT_LIMIT, OUTPUT_LIMIT));
-                    }
-                    if let Some(instance) = &self.instance {
-                        meters.output_peak = meters.output_peak.min(OUTPUT_LIMIT);
-                        meters.output_power = meters.output_power.min(OUTPUT_LIMIT * OUTPUT_LIMIT);
-                        instance.publish(&meters);
-                    }
+            (Mode::Chain, None) => {
+                self.publish(buffer, 1.0);
+                return State::WrongRate;
+            }
+            (Mode::Chain, Some(chain)) => {
+                if self.path.set(true) {
+                    chain.restart();
                 }
-                State::Chain
+            }
+            (Mode::Bypass, _) => {
+                self.path.set(false);
             }
         }
+        if self.path.active() {
+            self.run_chain(buffer)
+        } else {
+            self.publish(buffer, 1.0);
+            State::Bypassed
+        }
+    }
+
+    /// Puts one block through the chain, and blends what comes out with what
+    /// came in as far as the chain is on its way in or out.
+    fn run_chain(&mut self, buffer: &mut [f32]) -> State {
+        let Some(chain) = &mut self.chain else {
+            return State::WrongRate;
+        };
+        // A block is never longer than announced at lock; if one is, it goes
+        // through in pieces.
+        for frames in buffer.chunks_mut(self.max_frames * self.channels) {
+            let count = frames.len() / self.channels;
+            let input = &mut self.input[..count];
+            let output = &mut self.output[..count];
+            for (mono, frame) in input.iter_mut().zip(frames.chunks(self.channels)) {
+                *mono = frame[0];
+            }
+            let mut meters = chain.process(input, output);
+            #[cfg(test)]
+            if std::mem::take(&mut self.spoil_next) {
+                output[count / 2] = f32::NAN;
+            }
+            // Not a number anywhere: the chain's state is beyond repair, and
+            // nothing of this block is passed on. The frames still hold what
+            // came in.
+            if !output.iter().all(|sample| sample.is_finite()) {
+                return State::Faulted;
+            }
+            // The meters show what leaves, and that need not be what the
+            // chain has made.
+            let (mut peak, mut energy) = (0.0_f32, 0.0_f32);
+            for (mono, frame) in output.iter().zip(frames.chunks_mut(self.channels)) {
+                let processed = mono.clamp(-OUTPUT_LIMIT, OUTPUT_LIMIT);
+                self.path.advance();
+                for sample in frame.iter_mut() {
+                    *sample = self.path.blended(taken_in(*sample), processed);
+                }
+                peak = peak.max(frame[0].abs());
+                energy += frame[0] * frame[0];
+            }
+            if let Some(instance) = &self.instance {
+                meters.output_peak = peak;
+                meters.output_power = energy / count as f32;
+                instance.publish(&meters);
+            }
+        }
+        State::Chain
     }
 }
 
@@ -449,17 +559,29 @@ impl<'m> Core<'m> {
 
         let read = self.block.and_then(|block| block.read_control());
         let control = read.map_or_else(without_settings, |(_, control)| control);
-        let runs_chain = deinklang_dsp::supports(format.rate);
+        let chain = deinklang_dsp::supports(format.rate)
+            .then(|| VoiceChain::new(format.rate, &control.settings));
+        // A stream that begins with the chain has it from the first sample:
+        // there is nothing yet that could jump, and nothing old in it.
+        let path = Insert::new(
+            chain.is_some() && control.mode == Mode::Chain,
+            chain.as_ref().map_or(0, VoiceChain::warmup_samples),
+            FADE_S,
+            format.rate,
+        );
+        let beat = self.block.map_or(0, |block| block.service_beat());
         let mut stream = Stream {
             block: self.block,
             instance: None,
             meter: FrameMeter::new(format.rate),
             channels: format.channels as usize,
             max_frames: frames,
-            chain: runs_chain.then(|| VoiceChain::new(format.rate, &control.settings)),
-            warmup: runs_chain
-                .then(|| Denoiser::new(denoise::SAMPLE_RATE, &DenoiseSettings::default()))
-                .flatten(),
+            warmup: chain
+                .as_ref()
+                .and_then(|_| Denoiser::new(denoise::SAMPLE_RATE, &DenoiseSettings::default())),
+            chain,
+            path,
+            service: Service::new(beat, format.rate as u32),
             input: scratch()?,
             output: scratch()?,
             control,
@@ -517,6 +639,7 @@ impl<'m> Core<'m> {
                 stream.apply(control);
             }
         }
+        stream.hear_original(frames);
 
         let _no_denormals = NoDenormals::new();
         if let Some(instance) = &mut stream.instance {

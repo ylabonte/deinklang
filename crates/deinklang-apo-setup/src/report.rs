@@ -4,7 +4,7 @@ use std::io;
 
 use deinklang_dsp::util::lin_to_db;
 use deinklang_windows::block::{Counter, Levels};
-use deinklang_windows::{Control, State, Status};
+use deinklang_windows::{Control, Mode, State, Status};
 
 use crate::endpoint::{Endpoint, FxState};
 use crate::journal::Journal;
@@ -174,6 +174,14 @@ fn block(report: &BlockReport, lines: &mut Vec<String>) {
         Some(control) => format!("Shared block: mode {}", control.mode.name()),
         None => format!("Shared block: {NOT_WHOLE}"),
     });
+    // The effect says "the voice chain" then too, because that runs on.
+    if control.is_some_and(|control| control.mode == Mode::Chain && control.original) {
+        lines.push(
+            "  The original is asked for: it is what programs get, on every channel, while the \
+             program that asked for it goes on running."
+                .to_owned(),
+        );
+    }
 
     let calls = now.calls_since(earlier);
     if calls == 0 {
@@ -495,6 +503,22 @@ mod tests {
                  0 format(s) refused, 0 failure(s)",
             ]
         );
+
+        // The wish for the original is said, where it means something.
+        for (mode, original, says) in [
+            (Mode::Chain, true, true),
+            (Mode::Chain, false, false),
+            (Mode::Bypass, true, false),
+        ] {
+            let mut report = report;
+            report.control = report.control.map(|control| Control {
+                mode,
+                original,
+                ..control
+            });
+            let said = lines(&report)[1].contains("The original is asked for");
+            assert_eq!(said, says, "{mode:?}, {original}");
+        }
 
         for (state, says) in [
             (State::Idle, "starting"),
