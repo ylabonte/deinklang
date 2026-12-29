@@ -47,7 +47,7 @@ use deinklang_windows::security::{self, Access, Descriptor};
 use windows::Win32::Foundation::{
     ERROR_ACCESS_DENIED, ERROR_BROKEN_PIPE, ERROR_FILE_NOT_FOUND, ERROR_IO_PENDING, ERROR_NO_DATA,
     ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, GENERIC_READ, GENERIC_WRITE, HANDLE,
-    INVALID_HANDLE_VALUE, WAIT_OBJECT_0, WAIT_TIMEOUT, WIN32_ERROR,
+    INVALID_HANDLE_VALUE, WAIT_EVENT, WAIT_OBJECT_0, WAIT_TIMEOUT, WIN32_ERROR,
 };
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, FILE_FLAG_OVERLAPPED, FILE_SHARE_NONE, FILE_SHARE_READ, FILE_SHARE_WRITE,
@@ -56,8 +56,9 @@ use windows::Win32::Storage::FileSystem::{
 };
 use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 use windows::Win32::System::Pipes::{
-    ConnectNamedPipe, CreateNamedPipeW, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS,
-    PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT, WaitNamedPipeW,
+    ConnectNamedPipe, CreateNamedPipeW, NAMED_PIPE_MODE, PIPE_READMODE_BYTE,
+    PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
+    WaitNamedPipeW,
 };
 use windows::Win32::System::Threading::{
     CreateEventW, DETACHED_PROCESS, INFINITE, SetEvent, WaitForMultipleObjects, WaitForSingleObject,
@@ -73,9 +74,16 @@ const LOCK: &str = "service.lock";
 
 /// How long to wait before something that may pass is tried again.
 const PAUSE: Duration = Duration::from_millis(50);
-/// How long a client waits for a service that lives and has no instance
-/// free at this moment.
-const BUSY_PATIENCE: Duration = Duration::from_secs(1);
+/// How long a client waits for a service that holds its lock and has no
+/// instance free. Mostly it is about to make the next one. But it may be
+/// ending: then it no longer listens, its connections keep the pipe there,
+/// and it holds the lock until it has let go of the microphone. So this is as
+/// long as a service is given to end ([`crate::client::Patience::quit`]).
+const BUSY_PATIENCE: Duration = Duration::from_secs(5);
+/// What kind of pipe it is: one of bytes, and not for other machines.
+const KIND: NAMED_PIPE_MODE = NAMED_PIPE_MODE(
+    PIPE_TYPE_BYTE.0 | PIPE_READMODE_BYTE.0 | PIPE_WAIT.0 | PIPE_REJECT_REMOTE_CLIENTS.0,
+);
 /// How much a pipe holds in each direction: the longest line of the
 /// protocol, so that one can be said without waiting.
 const BUFFER: u32 = 64 * 1024;
@@ -142,9 +150,31 @@ impl Event {
     }
 }
 
+/// Rounded up, so that whoever waits for the rest of a time does not ask for
+/// none of it over and over.
 fn milliseconds(patience: Duration) -> u32 {
+    let time = patience.as_nanos().div_ceil(1_000_000);
     // The highest number means for ever.
-    u32::try_from(patience.as_millis()).map_or(INFINITE - 1, |time| time.min(INFINITE - 1))
+    u32::try_from(time).map_or(INFINITE - 1, |time| time.min(INFINITE - 1))
+}
+
+/// Has `wait` wait for this many milliseconds until something came of it or
+/// `patience` has really run out; without patience for as long as it takes.
+/// Windows counts such a wait in ticks of its clock, usually 15.6 ms long, and
+/// may end it up to one of them early.
+fn wait_out(patience: Option<Duration>, mut wait: impl FnMut(u32) -> WAIT_EVENT) -> WAIT_EVENT {
+    let Some(patience) = patience else {
+        return wait(INFINITE);
+    };
+    let started = Instant::now();
+    let mut left = patience;
+    loop {
+        let woken = wait(milliseconds(left));
+        left = patience.saturating_sub(started.elapsed());
+        if woken != WAIT_TIMEOUT || left.is_zero() {
+            return woken;
+        }
+    }
 }
 
 /// What came of an operation on a pipe.
@@ -188,9 +218,9 @@ fn perform(
         }
         // The operation first: if both are set, it is the one that counts.
         let either = [done.handle(), stop.handle()];
-        let patience = patience.map_or(INFINITE, milliseconds);
         // SAFETY: both events are open for the duration of the call.
-        let woken = unsafe { WaitForMultipleObjects(&either, false, patience) };
+        let wait = |time| unsafe { WaitForMultipleObjects(&either, false, time) };
+        let woken = wait_out(patience, wait);
         if woken != WAIT_OBJECT_0 {
             let late = woken == WAIT_TIMEOUT;
             given_up = Some(if late {
@@ -253,8 +283,9 @@ impl Pipe {
     }
 
     fn fault(&self, error: &std::io::Error) -> Fault {
-        // Whoever has the name does not let us in: it is not ours.
-        if is(error, ERROR_ACCESS_DENIED) {
+        // Whoever has the name does not let us in, or has made a pipe of so
+        // many instances and no more. Ours has no such limit: it is not ours.
+        if is(error, ERROR_ACCESS_DENIED) || is(error, ERROR_PIPE_BUSY) {
             return self.not_ours();
         }
         system(&self.path, error)
@@ -286,6 +317,12 @@ impl Pipe {
 
     /// One more instance, of whatever pipe has the name.
     fn create(&self) -> Result<OwnedHandle, Fault> {
+        self.create_as(KIND, PIPE_UNLIMITED_INSTANCES)
+    }
+
+    /// The same with the kind and the greatest number of instances said,
+    /// which differ from ours in tests only.
+    fn create_as(&self, kind: NAMED_PIPE_MODE, most: u32) -> Result<OwnedHandle, Fault> {
         let access = Descriptor::new(&self.access).map_err(|error| self.fault(&error))?;
         // All instances of a pipe have to agree on its kind, their number
         // and the time-out, those of an older service that are still there
@@ -296,8 +333,8 @@ impl Pipe {
             CreateNamedPipeW(
                 &self.name,
                 PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED,
-                PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
-                PIPE_UNLIMITED_INSTANCES,
+                kind,
+                most,
                 BUFFER,
                 BUFFER,
                 0,
@@ -910,6 +947,69 @@ mod tests {
     }
 
     #[test]
+    fn a_pipe_with_no_room_for_an_instance_of_ours_is_somebody_else_s() {
+        let place = Place::new();
+        let host = place.host();
+        let claim = host.claim().unwrap();
+        // Whoever made it uses the only instance there may be.
+        let service = host.pipe.create_as(KIND, 1).unwrap();
+        let _held = (service, host.pipe.open().unwrap());
+        assert_eq!(host.listen(&claim).err(), not_ours(&host));
+    }
+
+    #[test]
+    fn a_pipe_is_open_to_this_user_on_this_machine_and_to_nobody_else() {
+        // What SECURITY.md promises, written out once more: whoever changes
+        // the description has to change it here, and look there.
+        let user = security::own_sid().unwrap();
+        let promised = format!("O:{user}D:P(D;;FA;;;NU)(A;;FA;;;{user})S:(ML;;NWNR;;;ME)");
+        let promised = Descriptor::new(&promised).unwrap().access().unwrap();
+        let host = Windows::for_this_user().unwrap();
+        // Under a name of the test's own: the user's service may be running.
+        let pipe = Pipe {
+            access: host.pipe.access,
+            ..Place::new().host().pipe
+        };
+        let made = pipe.instance().unwrap();
+        assert_eq!(Access::to(made.as_handle()).unwrap(), promised);
+        // A handle does not tell this, so it is asked of what it is made with.
+        assert!(KIND.contains(PIPE_REJECT_REMOTE_CLIENTS));
+    }
+
+    /// Goes to this machine by way of the network. That needs Windows' file
+    /// server, which not every machine runs: where a pipe that is open to the
+    /// network is not found either, this says so and shows nothing.
+    #[test]
+    fn a_pipe_is_not_opened_through_the_network() {
+        let user = security::own_sid().unwrap();
+        let through_the_network = |kind| {
+            // The access list would let the network in: it is the kind
+            // of the pipe that is looked at here.
+            let near = Pipe {
+                access: format!("O:{user}D:P(A;;FA;;;{user})"),
+                ..Place::new().host().pipe
+            };
+            let _waiting = near.create_as(kind, PIPE_UNLIMITED_INSTANCES).unwrap();
+            let far = near.path.to_str().unwrap().replacen('.', "127.0.0.1", 1);
+            let far = Pipe {
+                name: HSTRING::from(far),
+                ..near
+            };
+            far.open().map(drop)
+        };
+        let open_to_it = NAMED_PIPE_MODE(KIND.0 & !PIPE_REJECT_REMOTE_CLIENTS.0);
+        let said = match through_the_network(open_to_it) {
+            Ok(()) => {
+                assert!(through_the_network(KIND).is_err());
+                "tried, and refused".to_owned()
+            }
+            Err(error) => format!("not tried, there is no way through it here: {error}"),
+        };
+        // Not with `eprintln!`, which nobody sees of a test that passes.
+        let _ = writeln!(std::io::stderr(), "a pipe through the network: {said}");
+    }
+
+    #[test]
     fn a_pipe_that_somebody_else_made_is_not_listened_at() {
         let place = Place::new();
         let host = place.host();
@@ -1009,6 +1109,22 @@ mod tests {
         assert_eq!(power_over_the_client(&service), SecurityIdentification);
     }
 
+    /// What the other end would make of it is in `contract.rs`, and shows on
+    /// Windows itself but not under Wine.
+    #[test]
+    fn a_write_of_nothing_never_gets_as_far_as_the_pipe() {
+        let place = Place::new();
+        let host = place.host();
+        let claim = host.claim().unwrap();
+        let listener = host.listen(&claim).unwrap();
+        let (mut client, _service) = connected(&host, &listener);
+        // There is no pipe any more, which a write of something finds out.
+        (client.hang_up)();
+        let refused = client.writer.write(b"x").unwrap_err();
+        assert_eq!(refused.kind(), ErrorKind::BrokenPipe);
+        assert_eq!(client.writer.write(b"").unwrap(), 0);
+    }
+
     #[test]
     fn a_long_line_goes_in_pieces_that_a_slow_reader_gets_through_in_time() {
         let place = Place::new();
@@ -1073,6 +1189,24 @@ mod tests {
         let _next = host.pipe.instance().unwrap();
         assert!(ended(dialing));
         drop(held);
+    }
+
+    #[test]
+    fn a_service_that_is_ending_is_waited_for_until_it_has_gone() {
+        let place = Place::new();
+        let host = place.host();
+        // It listens no more, has a connection left and holds the lock still.
+        let _held = left_over(&host);
+        let claim = host.claim().unwrap();
+        let mut dialer = host.dialer().unwrap();
+        // An ordinary client waits for as long as one may take to end.
+        let to_end = crate::client::Patience::default().quit;
+        assert!(dialer.patience >= to_end, "{:?}", dialer.patience);
+        dialer.patience = PATIENCE;
+        let dialing = std::thread::spawn(move || dialer.dial().err());
+        std::thread::sleep(PAUSE);
+        drop(claim);
+        assert_eq!(ended(dialing), Some(Dial::Nobody));
     }
 
     #[test]
@@ -1162,6 +1296,40 @@ mod tests {
     fn no_patience_is_taken_for_one_without_an_end() {
         assert_eq!(milliseconds(Duration::ZERO), 0);
         assert_eq!(milliseconds(STALL), 10_000);
+        assert_eq!(milliseconds(Duration::from_micros(1)), 1);
         assert!(milliseconds(Duration::MAX) < INFINITE);
+    }
+
+    #[test]
+    fn a_wait_that_windows_ends_too_early_goes_on() {
+        let patience = Duration::from_millis(40);
+        let started = Instant::now();
+        let mut asked = Vec::new();
+        let early = |time: u32| {
+            asked.push(time);
+            std::thread::sleep(Duration::from_millis(u64::from(time / 2)));
+            WAIT_TIMEOUT
+        };
+        assert_eq!(wait_out(Some(patience), early), WAIT_TIMEOUT);
+        assert!(started.elapsed() >= patience);
+        // For what was left of the time, and never for nothing at all.
+        assert_eq!(asked[0], 40);
+        assert!(
+            asked[1..].iter().all(|time| (1..=20).contains(time)),
+            "{asked:?}"
+        );
+
+        // What came of it ends it, and so does having no patience.
+        let mut asked = Vec::new();
+        let mut once = |patience, woken| {
+            wait_out(patience, |time| {
+                asked.push(time);
+                woken
+            })
+        };
+        assert_eq!(once(Some(patience), WAIT_OBJECT_0), WAIT_OBJECT_0);
+        assert_eq!(once(Some(Duration::ZERO), WAIT_TIMEOUT), WAIT_TIMEOUT);
+        assert_eq!(once(None, WAIT_OBJECT_0), WAIT_OBJECT_0);
+        assert_eq!(asked, [40, 0, INFINITE]);
     }
 }

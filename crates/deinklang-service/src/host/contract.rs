@@ -58,6 +58,7 @@ macro_rules! every_host {
             one_service_at_a_time_holds_the_claim,
             nobody_answers_where_no_service_listens,
             lines_cross_in_both_directions_and_every_client_has_its_own,
+            saying_nothing_is_not_the_end_of_the_line,
             what_was_said_before_hanging_up_arrives_and_a_reader_is_woken,
             what_a_client_said_that_has_gone_again_arrives,
             a_write_that_waits_is_ended_by_hanging_up,
@@ -204,6 +205,29 @@ pub fn lines_cross_in_both_directions_and_every_client_has_its_own<P: Place>() {
     // The end of one is not the end of the other.
     (service.hang_up)();
     say(&mut other_client, &mut other_service, b"still here\n");
+}
+
+pub fn saying_nothing_is_not_the_end_of_the_line<P: Place>() {
+    let place = P::new();
+    let host = place.host();
+    let claim = host.claim().unwrap();
+    let listener = host.listen(&claim).unwrap();
+    let (mut client, mut service) = connected(&host, &listener);
+    // Nobody reads yet.
+    assert_eq!(client.writer.write(b"").unwrap(), 0);
+    say(&mut client, &mut service, b"hello\n");
+    // Somebody waits for something to read, mostly.
+    let mut reader = service.reader;
+    let waiting = std::thread::spawn(move || {
+        let mut heard = [0; 4];
+        let count = reader.read(&mut heard).unwrap();
+        heard[..count].to_vec()
+    });
+    std::thread::sleep(Duration::from_millis(50));
+    assert_eq!(client.writer.write(b"").unwrap(), 0);
+    std::thread::sleep(Duration::from_millis(50));
+    client.writer.write_all(b"now\n").unwrap();
+    assert_eq!(ended(waiting), b"now\n");
 }
 
 pub fn what_was_said_before_hanging_up_arrives_and_a_reader_is_woken<P: Place>() {

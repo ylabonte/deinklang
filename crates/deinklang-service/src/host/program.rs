@@ -60,13 +60,23 @@ impl Launcher for ProgramLauncher {
 mod tests {
     use std::io::{Read, Write};
     use std::path::PathBuf;
+    use std::time::{Duration, Instant};
 
     use super::*;
     use crate::proto::Lifetime;
-    use crate::server::testing::eventually;
+    use crate::server::testing::{PATIENCE, eventually};
 
-    /// Names the file for the program that is started to write to.
+    /// Names the file for the program that is started to write to. It stays
+    /// until that file has gone.
     const REPORT_VARIABLE: &str = "DEINKLANG_TEST_REPORT";
+
+    /// This test program, to run the test `name` of this module and no other.
+    fn only(name: &str) -> Command {
+        let (_, module) = module_path!().split_once("::").unwrap();
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command.args(["--exact", &format!("{module}::{name}")]);
+        command
+    }
 
     /// Whether this program has a console, whose end would be its own.
     #[cfg(windows)]
@@ -82,8 +92,37 @@ mod tests {
         false
     }
 
+    /// Runs the test `name` once more in a program that has a console, if
+    /// this one has none: without one, a program that is started could not
+    /// have got it from here. Whether it did so.
+    #[cfg(windows)]
+    fn ran_on_a_console(name: &str) -> bool {
+        use std::os::windows::process::CommandExt;
+        use windows::Win32::System::Threading::CREATE_NO_WINDOW;
+
+        const AGAIN: &str = "DEINKLANG_TEST_ON_A_CONSOLE";
+        if on_a_console() {
+            return false;
+        }
+        assert!(std::env::var_os(AGAIN).is_none(), "still without a console");
+        let mut again = only(name);
+        // It is the window that it does not get; it has a console.
+        again.env(AGAIN, "1").creation_flags(CREATE_NO_WINDOW.0);
+        let ran = again.output().unwrap();
+        assert!(
+            ran.status.success(),
+            "{}",
+            String::from_utf8_lossy(&ran.stdout)
+        );
+        true
+    }
+
     #[test]
     fn a_program_is_started_as_ordered_and_waited_for() {
+        #[cfg(windows)]
+        if ran_on_a_console("a_program_is_started_as_ordered_and_waited_for") {
+            return;
+        }
         // Something to read, which must not get to the program. The input
         // of the test itself may be empty, and would show nothing.
         let (typed, mut typing) = std::io::pipe().unwrap();
@@ -91,12 +130,12 @@ mod tests {
         drop(typing);
         let name = format!("deinklang-started-{}", std::process::id());
         let report = std::env::temp_dir().join(name);
+        // One that an earlier run was stopped at.
+        let _ = std::fs::remove_file(&report);
         let launcher = ProgramLauncher::new({
             let report = report.clone();
             move |order| {
-                let mut command = Command::new(std::env::current_exe().unwrap());
-                let (_, module) = module_path!().split_once("::").unwrap();
-                command.args(["--exact", &format!("{module}::the_program_that_is_started")]);
+                let mut command = only("the_program_that_is_started");
                 command.stdin(typed.try_clone().unwrap());
                 command.env(REPORT_VARIABLE, &report);
                 command.env("ORDERED", order.config_file.as_ref().unwrap());
@@ -108,10 +147,19 @@ mod tests {
             config_file: Some("podcast.toml".into()),
         };
         let mut launched = launcher.launch(&order).unwrap();
+        let whole = || {
+            let said = std::fs::read_to_string(&report).ok();
+            said.filter(|said| said.ends_with('.'))
+        };
+        let said = eventually("the program to say something", whole);
+        // It is still there, and is not taken for one that has ended. Whoever
+        // does not wait for it has said so by now.
+        std::thread::sleep(Duration::from_millis(50));
+        let ended_early = launched.ended();
+        std::fs::remove_file(&report).unwrap();
+        assert!(!ended_early);
+        assert_eq!(said, "podcast.toml, input \"\", console false.");
         eventually("the program to end", || launched.ended().then_some(()));
-        let said = std::fs::read_to_string(&report);
-        let _ = std::fs::remove_file(&report);
-        assert_eq!(said.unwrap(), "podcast.toml, input \"\", console false");
     }
 
     /// Nothing as a test of its own; started by the test above.
@@ -124,8 +172,12 @@ mod tests {
         std::io::stdin().read_to_string(&mut input).unwrap();
         let ordered = std::env::var("ORDERED").unwrap();
         let console = on_a_console();
-        let said = format!("{ordered}, input {input:?}, console {console}");
-        std::fs::write(report, said).unwrap();
+        let said = format!("{ordered}, input {input:?}, console {console}.");
+        std::fs::write(&report, said).unwrap();
+        let give_up = Instant::now() + PATIENCE;
+        while report.exists() && Instant::now() < give_up {
+            std::thread::sleep(Duration::from_millis(2));
+        }
     }
 
     #[test]

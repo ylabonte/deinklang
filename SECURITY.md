@@ -29,56 +29,56 @@ Deinklang sits between a microphone and the programs that record from it, and
 on Windows part of it runs inside the audio engine. So these matter most:
 
 * the places where Deinklang takes something from other programs on the
-  machine. On Linux that is the socket of the service,
-  `$XDG_RUNTIME_DIR/deinklang/service.sock`, which is for the programs of
-  the same user and nobody else: the directory and the socket admit only
-  that user, the runtime directory above them has to be that user's
-  alone, and each end of a connection checks that the other is a process
-  of the same user. Through it a program can do what the window can:
-  change the settings, switch the processing off, choose the microphone,
-  read the levels and the spectrum display, and end the service. It gets
-  no audio. Nothing that arrives is trusted: a line that is too long or
-  is not the protocol ends that connection and no other, numbers are
-  brought within their limits before they reach the chain, and a client
-  that does not read is let go of, not waited for. What counts is
-  getting more out of it than that: reaching it as another user, crashing
-  or stalling the service or the sound, settings beyond their limits, a
-  file written somewhere else than the configuration file, or audio.
-  Keeping others out of it does not count, see below. On
-  Windows the service will listen at a named pipe,
-  `\\.\pipe\deinklang-` and the user's identifier (SID). No program opens
-  it yet, but the code is there and tested
-  (`crates/deinklang-service/src/host/windows.rs`), and it is to promise the
-  same: Windows lets only that user open it, nobody through the network and
-  no program below the ordinary integrity level. The service listens only at
-  a pipe with exactly the owner, the access list and the integrity level it
-  gives one itself, and a client says nothing before it has seen that all
-  three are so. Two things differ from Linux. The service leaves it to that
-  access list to keep others out and does not ask once more who a client is.
-  And the names of pipes are common to all users of the machine, so while no
-  service runs another user, or a program below the ordinary level, can take
-  this one. That keeps the service from starting for as long as they hold it,
-  and gets them nothing else: a client that reaches such a pipe treats it as
-  a stranger. If the pipe is busy, a client cannot look at it and takes it
-  for one that is left over, so it reports that no service runs, or starts
-  one, which then refuses the pipe. What is in use on Windows is the shared
-  memory block between the effect and the tools: every user logged on to the machine can write it and
-  so change the settings, or keep others from changing them by writing without
-  a pause,
-  and can read numbers about the sound: with every block of audio (usually
-  100 times a second, and more often where Windows works with shorter blocks)
-  how loud the microphone is before and after the processing, how likely it
-  is that somebody speaks, and how much each stage turns down or up.
-  No audio is in it. While the audio engine has not opened the block's file
-  yet, a user can also hold up the start of a recording (about ten seconds in
-  a trial, and 50 seconds in the worst try together with a damaged file) or
-  leave a recording unprocessed. All of that is by design, and nothing read
-  from it is trusted. What counts
-  is getting more out of it than that: crashing or taking over the audio
-  engine, settings beyond their limits, or audio that reaches somebody it
-  was not meant for. The registry values the setup writes and the directory
-  it keeps its backup in are different: only administrators should be able
-  to change those;
+  machine:
+  * On Linux, the socket of the service,
+    `$XDG_RUNTIME_DIR/deinklang/service.sock`, which is for the programs of
+    the same user and nobody else: the directory and the socket admit only
+    that user, the runtime directory above them has to be that user's alone,
+    and each end of a connection checks that the other is a process of the
+    same user. Through it a program can do what the window can: change the
+    settings, switch the processing off, choose the microphone, read the
+    levels and the spectrum display, and end the service. It gets no audio.
+    Nothing that arrives is trusted: a line that is too long or is not the
+    protocol ends that connection and no other, numbers are brought within
+    their limits before they reach the chain, and a client that does not read
+    is let go of, not waited for. What counts is getting more out of it than
+    that: reaching it as another user, crashing or stalling the service or the
+    sound, settings beyond their limits, a file written somewhere else than
+    the configuration file, or audio. Keeping others out of it does not count,
+    see below.
+  * On Windows, the shared memory block between the effect and the tools:
+    every user logged on to the machine can write it and so change the
+    settings, or keep others from changing them by writing without a pause,
+    and can read numbers about the sound: with every block of audio (usually
+    100 times a second, and more often where Windows works with shorter
+    blocks) how loud the microphone is before and after the processing, how
+    likely it is that somebody speaks, and how much each stage turns down or
+    up. No audio is in it. While the audio engine has not opened the block's
+    file yet, a user can also hold up the start of a recording (about ten
+    seconds in a trial, and 50 seconds in the worst try together with a
+    damaged file) or leave a recording unprocessed. All of that is by design,
+    and nothing read from it is trusted. What counts is getting more out of it
+    than that: crashing or taking over the audio engine, settings beyond their
+    limits, or audio that reaches somebody it was not meant for. The registry
+    values the setup writes and the directory it keeps its backup in are
+    different: only administrators should be able to change those.
+  * On Windows later, a named pipe at which the service will listen,
+    `\\.\pipe\deinklang-` and the user's identifier (SID). No program opens it
+    yet, but the code is there and tested
+    (`crates/deinklang-service/src/host/windows.rs`), and it is to promise
+    what the socket does: Windows lets only that user open it, nobody through
+    the network and no program below the ordinary integrity level. The service
+    listens only at a pipe with exactly the owner, the access list and the
+    integrity level it gives one itself, and a client says nothing before it
+    has seen that all three are so. Two things differ from Linux. The service
+    leaves it to that access list to keep others out and does not ask once
+    more who a client is. And the names of pipes are common to all users of
+    the machine, so while no service runs another user, or a program below the
+    ordinary level, can take this one. That keeps the service from starting
+    for as long as they hold it, and gets them nothing else: a client that
+    reaches such a pipe treats it as a stranger. If the pipe is busy, a client
+    cannot look at it and takes it for one that is left over, so it reports
+    that no service runs, or starts one, which then refuses the pipe;
 * memory safety of the Windows effect, which Windows loads into its audio
   engine, and of everything else that uses `unsafe`;
 * the Windows setup tool, which runs with administrator rights: what it
