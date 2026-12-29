@@ -39,6 +39,12 @@ pub fn sample_rate_list() -> String {
 const FADE_S: f32 = 0.02;
 /// Time over which a stage with a delay is faded into or out of the path.
 const SWITCH_FADE_S: f32 = 0.01;
+/// How long the chain runs unheard after a [`VoiceChain::restart`], beyond
+/// its delay: until the network of the noise suppression has forgotten what
+/// it heard before the pause (it takes [`denoise::warmup_samples`]), and until
+/// the detectors of gate and compressor, which begin anew, have found the
+/// level of the signal.
+const RESTART_S: f32 = 0.2;
 
 /// The loudest sample the chain takes in: 36 dB over full scale, which no
 /// microphone delivers. Far above it the stages stop computing with numbers
@@ -46,10 +52,25 @@ const SWITCH_FADE_S: f32 = 0.01;
 /// back from that by themselves.
 pub const INPUT_LIMIT: f32 = 64.0;
 
+/// A sample from outside as the chain takes it in. A broken driver must not
+/// poison the filter states for good: what is not a number counts as silence,
+/// and what is absurdly loud is cut off.
+#[inline]
+pub fn taken_in(raw: f32) -> f32 {
+    if raw.is_finite() {
+        raw.clamp(-INPUT_LIMIT, INPUT_LIMIT)
+    } else {
+        0.0
+    }
+}
+
 /// Takes a stage that delays the signal into and out of the path. While the
 /// stage is off it does not run and the signal passes without its delay;
 /// switching is a short crossfade between the two paths.
-struct Insert {
+///
+/// The chain has one for each of its own stages with a delay, and the Windows
+/// effect one for the whole chain.
+pub struct Insert {
     on: bool,
     /// 0 = around the stage, 1 = through it.
     mix: f32,
@@ -61,11 +82,13 @@ struct Insert {
 }
 
 impl Insert {
-    fn new(on: bool, warmup: usize, sample_rate: f32) -> Self {
+    /// `warmup` is in samples, `fade_s` the length of the crossfade in
+    /// seconds.
+    pub fn new(on: bool, warmup: usize, fade_s: f32, sample_rate: f32) -> Self {
         Self {
             on,
             mix: if on { 1.0 } else { 0.0 },
-            step: 1.0 / (SWITCH_FADE_S * sample_rate).max(1.0),
+            step: 1.0 / (fade_s * sample_rate).max(1.0),
             warmup,
             warming: 0,
         }
@@ -73,7 +96,7 @@ impl Insert {
 
     /// Returns whether the stage starts again after a pause, which is the
     /// moment to clear what it still holds.
-    fn set(&mut self, on: bool) -> bool {
+    pub fn set(&mut self, on: bool) -> bool {
         // A stage that is still fading out has run all along and needs no
         // warm-up.
         let restart = on && !self.on && self.mix == 0.0;
@@ -84,14 +107,27 @@ impl Insert {
         restart
     }
 
+    /// Is where it is going at once, without warm-up and fade: for when
+    /// nobody hears the signal, or the stage is not to be heard any more.
+    pub fn settle(&mut self) {
+        self.mix = if self.on { 1.0 } else { 0.0 };
+        self.warming = 0;
+    }
+
     /// Whether the stage has to process the current sample.
-    fn active(&self) -> bool {
+    pub fn active(&self) -> bool {
         self.on || self.mix > 0.0
     }
 
     /// Advances the fade by one sample and blends the signal before the
     /// stage (`direct`) with the signal after it (`staged`).
     fn blend(&mut self, direct: f32, staged: f32) -> f32 {
+        self.advance();
+        self.blended(direct, staged)
+    }
+
+    /// Advances the fade by one sample.
+    pub fn advance(&mut self) {
         if !self.on {
             self.mix = (self.mix - self.step).max(0.0);
         } else if self.warming > 0 {
@@ -99,11 +135,10 @@ impl Insert {
         } else {
             self.mix = (self.mix + self.step).min(1.0);
         }
-        self.blended(direct, staged)
     }
 
     /// The blend of the two as the fade stands, without advancing it.
-    fn blended(&self, direct: f32, staged: f32) -> f32 {
+    pub fn blended(&self, direct: f32, staged: f32) -> f32 {
         // The ends exactly, so that a stage that is fully in the path is
         // not altered by rounding (the limiter's ceiling must hold).
         if self.mix >= 1.0 {
@@ -174,6 +209,7 @@ impl VoiceChain {
             denoiser_insert: Insert::new(
                 s.denoise.enabled,
                 denoise::warmup_samples(sample_rate),
+                SWITCH_FADE_S,
                 sample_rate,
             ),
             leveller: Leveller::new(sample_rate, &s.leveller, s.gate.threshold_db),
@@ -182,7 +218,12 @@ impl VoiceChain {
             compressor: Compressor::new(sample_rate, &s.compressor),
             deesser: DeEsser::new(sample_rate, &s.deesser),
             output_gain: Smoothed::new(db_to_lin(s.output_gain_db), FADE_S, sample_rate),
-            limiter_insert: Insert::new(s.limiter.enabled, limiter.warmup_samples(), sample_rate),
+            limiter_insert: Insert::new(
+                s.limiter.enabled,
+                limiter.warmup_samples(),
+                SWITCH_FADE_S,
+                sample_rate,
+            ),
             limiter,
             bypass: Smoothed::new(0.0, FADE_S, sample_rate),
         }
@@ -229,6 +270,40 @@ impl VoiceChain {
         self.bypass.set(if bypass { 1.0 } else { 0.0 });
     }
 
+    /// For going on after a pause in which the chain was not given the
+    /// signal: forgets what it heard before, as far as it can. Safe to call
+    /// on the audio thread. The settings stay, and are in force at once.
+    ///
+    /// The network of the noise suppression, with what waits around it,
+    /// cannot be cleared without allocating it anew. So the chain has to run
+    /// unheard for [`Self::warmup_samples`] before it is as good as new.
+    pub fn restart(&mut self) {
+        let (rate, s) = (self.sample_rate, &self.settings);
+        // None of the stages made anew here has memory of its own to
+        // allocate.
+        self.input_gain.settle();
+        self.highpass = Highpass::new(rate, &s.highpass);
+        self.denoiser_insert.settle();
+        self.leveller = Leveller::new(rate, &s.leveller, s.gate.threshold_db);
+        self.gate = Expander::new(rate, &s.gate);
+        self.eq = Equalizer::new(rate, &s.eq);
+        self.compressor = Compressor::new(rate, &s.compressor);
+        self.deesser = DeEsser::new(rate, &s.deesser);
+        self.output_gain.settle();
+        self.limiter.reset();
+        self.limiter_insert.settle();
+        self.bypass.settle();
+    }
+
+    /// How many samples the chain has to run unheard after a
+    /// [`Self::restart`]. That does not depend on the settings: it is enough
+    /// with every stage switched on that delays the signal.
+    pub fn warmup_samples(&self) -> usize {
+        denoise::latency_samples(self.sample_rate)
+            + self.limiter.latency_samples()
+            + (RESTART_S * self.sample_rate) as usize
+    }
+
     /// Delay between input and output in samples with the current settings:
     /// what the stages that are switched on add up to.
     pub fn latency_samples(&self) -> usize {
@@ -244,14 +319,7 @@ impl VoiceChain {
         }
 
         for (&raw, out) in input.iter().zip(output.iter_mut()) {
-            // A broken driver must not poison the filter states for good:
-            // what is not a number counts as silence, and what is absurdly
-            // loud is cut off.
-            let raw = if raw.is_finite() {
-                raw.clamp(-INPUT_LIMIT, INPUT_LIMIT)
-            } else {
-                0.0
-            };
+            let raw = taken_in(raw);
             meters.input_peak = meters.input_peak.max(raw.abs());
             meters.input_power += raw * raw;
 
@@ -750,6 +818,123 @@ mod tests {
         let output = run(&mut chain, &input, 256);
         for n in 24_000..48_000 {
             assert!((output[n] - input[n]).abs() < 1e-5);
+        }
+    }
+
+    /// A chain that has just heard something loud, which leaves its mark in
+    /// every stage.
+    fn ruffled(settings: &Settings, rate: f32) -> VoiceChain {
+        let mut chain = VoiceChain::new(rate, settings);
+        run(&mut chain, &noise(0.9, 20_011, 8), 256);
+        chain
+    }
+
+    /// Without the network, which cannot be cleared, a chain that starts
+    /// anew is a new chain, to the last bit and in its first sample.
+    #[test]
+    fn a_restart_leaves_nothing_of_the_past_in_any_stage() {
+        let mut settings = Macros {
+            density: 1.0,
+            presence: 1.0,
+            air: 1.0,
+            warmth: 1.0,
+            ..Macros::default()
+        }
+        .to_settings(&Calibration::default());
+        settings.input_gain_db = 24.0;
+        settings.denoise.enabled = false;
+        for stage in Stage::ALL {
+            assert_eq!(
+                settings.stage_enabled(stage),
+                !matches!(stage, Stage::Denoise | Stage::Leveller),
+                "{stage:?}"
+            );
+        }
+        let after = noise(0.05, 24_000, 9);
+        let new = run(&mut VoiceChain::new(FS, &settings), &after, 256);
+
+        let mut chain = ruffled(&settings, FS);
+        chain.restart();
+        assert_eq!(run(&mut chain, &after, 256), new);
+
+        // The gate is what a loud end leaves open, so once more after a
+        // quiet one.
+        run(&mut chain, &noise(1e-5, 48_000, 4), 256);
+        chain.restart();
+        assert_eq!(run(&mut chain, &after, 256), new);
+
+        // Also if everything was set just before: nothing glides there, and
+        // no stage is on its way in or out.
+        let before = Settings {
+            input_gain_db: -20.0,
+            output_gain_db: -20.0,
+            denoise: DELAY_ONLY,
+            ..transparent()
+        };
+        let mut chain = ruffled(&before, FS);
+        chain.set_bypass(true);
+        run(&mut chain, &after, 256);
+        chain.set_bypass(false);
+        chain.set_settings(&settings);
+        chain.restart();
+        assert_eq!(run(&mut chain, &after, 256), new);
+
+        // And if the original is wanted, that is there from the first sample.
+        chain.set_bypass(true);
+        chain.restart();
+        let original = run(&mut chain, &after, 256);
+        assert!(
+            original
+                .iter()
+                .zip(&after)
+                .all(|(x, y)| (x - y).abs() < 1e-6)
+        );
+    }
+
+    /// The same for the leveller, which only turns up where the network hears
+    /// a voice: so it has to have turned up before.
+    #[test]
+    fn a_restart_forgets_where_the_speaker_was() {
+        let mut settings = Macros::default().to_settings(&Calibration::default());
+        settings.leveller.enabled = true;
+        let mut chain = VoiceChain::new(FS, &settings);
+        let far_away = crate::leveller::test_util::talk(FS, 12.0, 7).at(12.0);
+        run(&mut chain, &far_away, 480);
+        assert!(chain.leveller().gain_db() > 3.0);
+        chain.restart();
+        assert_eq!(chain.leveller().gain_db(), 0.0);
+    }
+
+    /// After the warm-up the noise suppression has forgotten as well, at
+    /// every rate: also if it was off when the pause began.
+    #[test]
+    fn after_a_restart_and_its_warm_up_two_pasts_sound_the_same() {
+        for rate in SAMPLE_RATES.map(|rate| rate as f32) {
+            let mut settings = Settings::default();
+            settings.denoise.reduction_db = 30.0;
+            let len = rate as usize / 2;
+            let after = voice_of(140.0, rate, 0.1, len, 3);
+            let mut run_after = |before: &[f32], on: bool| {
+                settings.denoise.enabled = true;
+                let mut chain = VoiceChain::new(rate, &settings);
+                run(&mut chain, before, 256);
+                if !on {
+                    settings.denoise.enabled = false;
+                    chain.set_settings(&settings);
+                    run(&mut chain, before, 256);
+                    settings.denoise.enabled = true;
+                    chain.set_settings(&settings);
+                }
+                chain.restart();
+                let warmup = chain.warmup_samples();
+                run(&mut chain, &after, 256).split_off(warmup)
+            };
+            let one = run_after(&voice_of(95.0, rate, 0.3, 2 * len, 1), true);
+            let other = run_after(&voice_of(260.0, rate, 0.03, 2 * len, 2), false);
+            assert!(rms(&one) > 0.005, "{rate} Hz: there is a voice");
+            let difference: Vec<f32> = one.iter().zip(&other).map(|(x, y)| x - y).collect();
+            let left = lin_to_db(rms(&difference) / rms(&one));
+            assert!(left < -20.0, "{rate} Hz: {left} dB");
         }
     }
 

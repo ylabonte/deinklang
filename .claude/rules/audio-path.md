@@ -21,6 +21,11 @@ Which functions that are, and what they must not do:
   `block.rs`, `TRIES` in `instance.rs`). `fetch_max` has none, so nothing uses
   it on the block. The engine may: its meters are in its own memory, which
   no other program writes.
+- Added a stage to the chain, or state to one? `VoiceChain::restart` has to
+  forget it: [A new stage](../../docs/architecture.md#where-a-change-belongs).
+- Changed when the effect says `State::Chain`? `com.rs` hands on the end of the
+  chain's sound by it:
+  [the effect](../../docs/architecture.md#the-windows-effect-and-its-setup).
 - Changed the leveller? Look at the
   [figures in the README](../../README.md#speaking-from-further-away).
 - Renamed a test of `leveller_in_chain.rs`? See whether `ci.yml`

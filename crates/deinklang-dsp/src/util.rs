@@ -63,6 +63,11 @@ impl Smoothed {
         self.target = target;
     }
 
+    /// Is at the target at once.
+    pub fn settle(&mut self) {
+        self.current = self.target;
+    }
+
     /// Advances by one sample and returns the new value.
     #[inline]
     pub fn tick(&mut self) -> f32 {

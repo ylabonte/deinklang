@@ -1,11 +1,12 @@
 //! What `list` and `status` print.
 
 use std::io;
+use std::time::Duration;
 
 use deinklang_dsp::util::lin_to_db;
 use deinklang_service::attach::Outcome;
-use deinklang_windows::block::{Counter, Levels};
-use deinklang_windows::{Control, State, Status};
+use deinklang_windows::block::{Counter, Levels, SERVICE_PATIENCE_S};
+use deinklang_windows::{Block, Control, Mode, State, Status};
 
 use crate::args::Command;
 use crate::endpoint::{Endpoint, FxState};
@@ -107,6 +108,13 @@ pub fn in_the_first_terminal(
         .collect()
 }
 
+/// The time between the two readings of the block.
+const MOMENT: Duration = Duration::from_millis(300);
+
+/// For how many seconds the service's beat is waited for: twice as long as
+/// it may take, because a busy computer can be late.
+const BEAT_WAIT_S: u32 = 2;
+
 /// The shared block, read twice a moment apart.
 #[derive(Clone, Copy, Debug)]
 pub struct BlockReport {
@@ -117,6 +125,44 @@ pub struct BlockReport {
     /// Read without starting them afresh: somebody else may be showing
     /// them.
     pub levels: Levels,
+    /// Whether the service's beat moved while the block was looked at. Only
+    /// where the original is asked for was it looked at for long enough that
+    /// a "no" means something ([`BlockReport::read`]).
+    pub service: bool,
+}
+
+impl BlockReport {
+    /// Reads the block, with `wait` to let time pass.
+    pub fn read(block: &Block, mut wait: impl FnMut(Duration)) -> Self {
+        let beat = block.service_beat();
+        let earlier = block.status();
+        wait(MOMENT);
+        let mut report = Self {
+            control: block.read_control().map(|(_, control)| control),
+            earlier,
+            now: block.status(),
+            levels: block.peek_levels(),
+            service: block.service_beat() != beat,
+        };
+        // The wish counts only while the beat moves, and that may take longer
+        // than a moment. Nothing else here is worth the wait.
+        let mut waited = MOMENT;
+        while report.wants_original()
+            && !report.service
+            && waited < Duration::from_secs(BEAT_WAIT_S.into())
+        {
+            wait(MOMENT);
+            waited += MOMENT;
+            report.service = block.service_beat() != beat;
+        }
+        report
+    }
+
+    /// Whether the original is asked for where that means something.
+    fn wants_original(&self) -> bool {
+        self.control
+            .is_some_and(|control| control.mode == Mode::Chain && control.original)
+    }
 }
 
 impl BlockReport {
@@ -242,11 +288,28 @@ fn block(report: &BlockReport, lines: &mut Vec<String>) {
         earlier,
         now,
         levels,
+        service,
     } = report;
     lines.push(match control {
         Some(control) => format!("Shared block: mode {}", control.mode.name()),
         None => format!("Shared block: {NOT_WHOLE}"),
     });
+    // The effect says "the voice chain" then too, because that runs on. No
+    // stream says whether it follows the wish, so this says what that goes by.
+    if report.wants_original() {
+        lines.push(if *service {
+            "  The original is asked for, and the program that looks after the settings is \
+             running: a stream with the voice chain lets the first channel through as it came, \
+             on every channel, from about a second after its beginning."
+                .to_owned()
+        } else {
+            format!(
+                "  The original is asked for, but the program that looks after the settings gave \
+                 no sign of life for {BEAT_WAIT_S} seconds. After {SERVICE_PATIENCE_S} without \
+                 one the wish does not count, and a stream with the voice chain is processed."
+            )
+        });
+    }
 
     if report.calls() == 0 {
         lines.push(
@@ -346,8 +409,8 @@ mod tests {
     use crate::selftest::tests::{no_library, results};
     use crate::selftest::{StreamMode, Verdict, not_opened};
     use deinklang_dsp::{Meters, Settings};
+    use deinklang_windows::Instance;
     use deinklang_windows::instance::Stream;
-    use deinklang_windows::{Block, Instance, Mode};
 
     #[test]
     fn after_a_self_test_nothing_contradicts_its_table() {
@@ -441,6 +504,7 @@ mod tests {
             earlier: block.status(),
             now: block.status(),
             levels: block.peek_levels(),
+            service: false,
         }
     }
 
@@ -466,6 +530,7 @@ mod tests {
             earlier,
             now: block.status(),
             levels: block.peek_levels(),
+            service: false,
         }
     }
 
@@ -611,6 +676,7 @@ mod tests {
             earlier,
             now: block.status(),
             levels: block.peek_levels(),
+            service: false,
         };
         let mut lines = Vec::new();
         super::block(&waiting, &mut lines);
@@ -634,6 +700,7 @@ mod tests {
             earlier,
             now: block.status(),
             levels: block.peek_levels(),
+            service: false,
         };
         let lines = |report: &BlockReport| {
             let snapshot = Snapshot {
@@ -658,6 +725,35 @@ mod tests {
                  0 format(s) refused, 0 failure(s)",
             ]
         );
+
+        // The wish for the original is said where it means something, and
+        // with whether anybody is there who keeps it up.
+        let running = Some("and the program that looks after the settings is running");
+        let gone = Some("gave no sign of life for 2 seconds. After 5 without one");
+        for (mode, original, service, says) in [
+            (Mode::Chain, true, true, running),
+            (Mode::Chain, true, false, gone),
+            (Mode::Chain, false, true, None),
+            (Mode::Bypass, true, true, None),
+        ] {
+            let mut report = report;
+            report.service = service;
+            report.control = report.control.map(|control| Control {
+                mode,
+                original,
+                ..control
+            });
+            let lines = lines(&report);
+            let wish: Vec<_> = lines
+                .iter()
+                .filter(|line| line.contains("The original is asked for"))
+                .collect();
+            assert_eq!(wish.len(), usize::from(says.is_some()), "{mode:?}");
+            if let Some(says) = says {
+                assert_eq!(wish[0], &lines[1]);
+                assert!(wish[0].contains(says), "{}", wish[0]);
+            }
+        }
 
         for (state, says) in [
             (State::Idle, "starting"),
@@ -720,6 +816,75 @@ mod tests {
         let lines = lines(&report);
         assert_eq!(lines[0], format!("Shared block: {NOT_WHOLE}"));
         assert_eq!(lines.last().unwrap(), "  Last error: 0x887D0003");
+    }
+
+    /// What `status` reads from a block in which `original` is wanted or not
+    /// and the service beats after `beat_after` waits, and how long it took.
+    fn read_with(mode: Mode, original: bool, beat_after: Option<u32>) -> (BlockReport, Duration) {
+        let block = Block::in_memory(&Control {
+            mode,
+            original,
+            settings: Settings::default(),
+        });
+        // One from before, which says nothing about now.
+        block.beat_as_service();
+        let mut waits = 0;
+        let mut took = Duration::ZERO;
+        let report = BlockReport::read(&block, |time| {
+            waits += 1;
+            took += time;
+            if beat_after == Some(waits) {
+                block.beat_as_service();
+            }
+        });
+        (report, took)
+    }
+
+    #[test]
+    fn the_service_is_waited_for_only_where_the_original_is_asked_for() {
+        // Nobody is there: after longer than a beat may take, that is certain.
+        let (report, took) = read_with(Mode::Chain, true, None);
+        assert!(!report.service);
+        let wait = Duration::from_secs(BEAT_WAIT_S.into());
+        assert!((wait..wait + MOMENT).contains(&took), "{took:?}");
+
+        // It beats once a second: seen in the fourth moment, and no longer
+        // waited for.
+        let (report, took) = read_with(Mode::Chain, true, Some(4));
+        assert!(report.service);
+        assert_eq!(took, 4 * MOMENT);
+
+        for (mode, original) in [(Mode::Chain, false), (Mode::Bypass, true)] {
+            let (report, took) = read_with(mode, original, None);
+            assert!(!report.service);
+            assert_eq!(took, MOMENT, "{mode:?}, {original}");
+        }
+    }
+
+    #[test]
+    fn waiting_for_the_service_does_not_count_as_time_for_the_streams() {
+        let block = Block::in_memory(&Control {
+            mode: Mode::Chain,
+            original: true,
+            settings: Settings::default(),
+        });
+        let stream = Stream {
+            process: 4242,
+            rate: 48_000,
+            channels: 2,
+            max_frames: 480,
+        };
+        let mut instance = Instance::join(block, stream);
+        let mut waits = 0;
+        // A block of audio in every wait. Counted over all of them, a stream
+        // that ended long before the last would still pass for a running one.
+        let report = BlockReport::read(&block, |_| {
+            waits += 1;
+            instance.finish(480, State::Chain);
+        });
+        assert!(waits > 1);
+        assert_eq!(report.now.calls_since(&report.earlier), 1);
+        assert_eq!(report.control.map(|control| control.original), Some(true));
     }
 
     #[test]
