@@ -10,8 +10,8 @@ through the same chain with `deinklang process`.
 ![The main window](docs/screenshot.png)
 
 Working title. The window and the command line speak English and German.
-They follow the language of the system, and the globe at the top right of
-the window sets another one.
+They follow the language of the system, and the settings behind the gear at
+the top right of the window have the other one.
 
 ## What happens to the voice
 
@@ -329,11 +329,15 @@ which has the virtual microphone. The window is a client of it: it shows
 what the service is doing and changes it, and a second window shows and
 changes the same. If no service is running, the window starts one for
 itself. That one ends a moment after its last window has closed, and the
-virtual microphone with it.
+virtual microphone with it: nothing goes on that you could not see. (An
+icon in the tray, with which the program can stay without a window, is to
+come. The setting for it is [there already](#what-closing-the-window-does).)
 
 To keep the microphone without a window, start the service yourself:
 `deinklang service` runs until `deinklang quit`, Ctrl+C or the end of the
-session, whatever windows come and go meanwhile. It uses the settings
+session, whatever windows come and go meanwhile, unless you have
+[set](#what-closing-the-window-does) that closing the window ends the
+program. It uses the settings
 made in a window, and a window changes them while it runs. `deinklang
 status` says whether a service is running, its process, how many windows
 are connected, whether it has sound, and what ends it. It ends with 0 if
@@ -344,7 +348,8 @@ still there, it says why and ends with 1, so that `deinklang quit &&
 
 ```
 deinklang                     open the window
-deinklang service             run the service until it is told to end
+deinklang service             run the service until it is told to end, or, with
+                              on_close = "quit", until its last window closes
 deinklang status              say whether the service is running, and how
 deinklang quit                end the service
 deinklang devices             list the microphones
@@ -453,6 +458,30 @@ system (on Linux the variables `LANGUAGE`, `LC_ALL`, `LC_MESSAGES` and
 `"en"` and `"de"` set it. Anything but German is answered in English. A
 service speaks the language that was set when it started.
 
+### What closing the window does
+
+`on_close` in the configuration says what becomes of the program when its
+last window is closed. A service looks at it three seconds after that, so
+that a window that is opened again at once finds everything as it was:
+
+| `on_close` | What happens |
+| --- | --- |
+| `"background"` (as it comes) | The program is to go on, visible as an icon in the tray. There is no such icon yet. Without one, a service that a window started ends, and one that was started with `deinklang service` goes on |
+| `"quit"` | The program ends, also a service that was started with `deinklang service` |
+
+A service that no window has connected to does not ask what is set here. Nor
+does it matter to it how a window went: one that crashed is gone like one
+that was closed. A window that does the processing itself, for want of a
+service, takes the program with it in either case.
+
+The settings in the window will offer this choice as soon as there is an
+icon in the tray. Until then only the file has it, and the window does not
+show that `"quit"` is set: without the icon the choice makes a difference
+only to a service that was started with `deinklang service`. `deinklang
+status` says what ends the service that is running. To change it, end the
+service first (`deinklang quit`), which writes the file and does not read
+it again.
+
 ## Windows (experimental)
 
 On Windows there are two parts that do not work together yet. The voice
@@ -493,7 +522,10 @@ kept in `%APPDATA%\deinklang\config\config.toml`.
 * What Linux gets on the error output is in
   `%LOCALAPPDATA%\deinklang\window.log`: the version, Windows' build, the
   graphics adapter, warnings, and where the program crashed if it did. The
-  log of the run before is next to it as `window.old.log`. A window that
+  log of the run before is next to it as `window.old.log`. The settings
+  behind the gear have an entry that opens this folder, also while nothing
+  can be set for want of a service. If Windows does not open it, the window
+  says so and names the folder. A window that
   cannot open says why in a dialog, and one that crashes says so in a
   dialog that names the log.
 * It is drawn through Direct3D 12, or OpenGL where there is no adapter for

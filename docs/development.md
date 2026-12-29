@@ -110,13 +110,16 @@ interface code, or handed to a message as a word), the other goes through
 the scenes the pictures are taken of and fails when a text is cut off,
 overlaps another, stands too close to one or does not fit its control. The
 views are listed in `crates/deinklang/src/preview.rs` (`views`,
-`views_in_place`). A new state of the window that is not entered there is
-seen by neither.
+`views_in_place`, and `lists` for what opens from the top bar). A new state
+of the window that is not entered there is seen by neither.
 
 **The service and its protocol** are tested without a sound system: on
 connections in memory, with an audio side that plays a script. So is the
-window on a line to such a service. What Linux adds is tested on sockets in
-a temporary directory, their permissions included, and
+window on a line to such a service. What every system has to do alike is
+written down once as tests, in `crates/deinklang-service/src/host/contract.rs`.
+They run on the stand-in in memory, on sockets on Linux and on pipes on
+Windows, and a new platform layer runs them too. What only Linux has is tested
+on sockets in a temporary directory, their permissions included, and
 `crates/deinklang/tests/command_line.rs` runs `service`, `status` and `quit`
 as the programs they are, with a runtime directory of their own and no
 sound.
@@ -225,9 +228,25 @@ PATH="/path/to/llvm-mingw/bin:$PATH" cargo clippy --workspace --all-targets \
     --locked --target x86_64-pc-windows-gnullvm -- --deny warnings
 ```
 
-The CI runs the lints and the tests of that code on Windows, with Microsoft's
-linker. The package is linked with llvm-mingw, which is why its library is
-loaded on Windows once more.
+The lints do not run anything. Whether the code does what it should is seen on
+Windows, where the CI runs the lints once more and the tests, with Microsoft's
+linker: for the service's layer (`host/windows.rs`) the tests every host has to
+pass, and its own, on real pipes. The package is linked with llvm-mingw, which
+is why its library is loaded on Windows once more.
+
+If you have [Wine](https://www.winehq.org), it can give a first impression of
+the service's layer. This is optional, no check uses it, and it proves nothing
+about Windows. Build the tests with the command above, but with `cargo test
+--package deinklang-service --lib --no-run` in place of `cargo clippy
+--workspace --all-targets` and without what follows the target, and start the
+program it names with the argument `host::` in a `WINEPREFIX` of its own. Wine
+9 does not hold programs to integrity levels, nor to what a client allows
+whoever listens, so these tests fail there with the code as it should be:
+
+* `a_program_below_the_ordinary_level_is_not_let_in`
+* `a_program_below_the_ordinary_level_cannot_even_take_up_room`
+* `whoever_listens_learns_who_a_client_is_and_cannot_act_in_its_name`
+* `somebody_else_is_not_let_in`, now and then
 
 `ci/build-windows.sh` builds the package into `dist/windows` and the library
 alone into `dist/windows-library`, and deletes both folders first; what comes
@@ -268,6 +287,11 @@ its own, apart from the version of the program:
 | The line between window and service | `PROTOCOL` in `crates/deinklang-service/src/wire.rs` | Said there under "Growing"; among others with every new key of the configuration |
 | The shared block of the Windows effect | `VERSION` in `crates/deinklang-windows/src/block.rs` | With every change of the layout: the order or number of the settings' words, a new meter or counter, a word that comes to mean something else |
 | The backup of the Windows setup | `VERSION` in `crates/deinklang-apo-setup/src/journal.rs` | When the format of the file changes; an older setup refuses a higher number. Not for a new word for what the self-test saw of a kind of recording, such as `still-shut`: an older setup reads it as unknown |
+
+The service's pipe on Windows has no number, but who may open it has to be
+exactly the same for both ends (`Pipe::new` in
+`crates/deinklang-service/src/host/windows.rs`). After a change there, programs
+of the versions before and after it take each other for strangers.
 
 The configuration file, `config.toml`, has no number. A new key needs a
 default, so that older files load, and an older program ignores the key and
