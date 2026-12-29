@@ -309,24 +309,23 @@ words that all sides map into memory. The number in its name,
 | `older.rs` | What the blocks of earlier versions hold, so that the setup can carry mode and settings over and see an older effect run |
 | `mapping.rs` | The file: who may do what with it, opening and mending it. On Windows only |
 
-**The setup** (`crates/deinklang-apo-setup`) writes the registry entries
-that attach the effect. The rules, in the heads of `lib.rs` and
-`install.rs`: every change is in the backup file before it is made; the
-audio engine is shown to run the effect by a self-test, and the registry is
-never taken as proof; whatever fails is taken back, together with what Windows
-itself keeps of the microphone's formats and drops when effects change
-(`formats.rs`). What a run sees of each microphone, in whichever of its
-recordings, goes into one list, from which every run says at its end what is not
-plainly good (`seen.rs`). In an update the installation that was there then
-comes back, also if the self-test does not see it run. It is given up only if
-its library, its microphone or its slot is not to be had, or if Windows cannot
-load or start an effect for an ordinary recording with it. If putting it back fails twice, it stays on
-record for the next `install`. All decisions are made
-against the interfaces `Registry`, `System`, `Manager` and `Files`, and only
-`src/win` calls Windows. What to do in what order is therefore tested
-everywhere, against a machine in memory. The backup and the effect's library
-are written by plain code outside `src/win`, which the tests run on
-directories of their own.
+**The setup** (`crates/deinklang-apo-setup`) writes the registry entries that
+attach the effect. The rules, in the heads of `lib.rs` and `install.rs`: every
+change is in the backup file before it is made; the audio engine is shown to
+run the effect by a self-test, and the registry is never taken as proof;
+whatever fails is taken back, together with what Windows itself keeps of the
+microphone's formats and drops when effects change (`formats.rs`). What a run
+sees of each microphone, in whichever of its recordings, goes into one list,
+from which every run says at its end what is not plainly good (`seen.rs`). In
+an update the installation that was there then comes back, also if the
+self-test does not see it run. It is given up only if its library, its
+microphone or its slot is not to be had, or if Windows cannot load or start an
+effect for an ordinary recording with it. If putting it back fails twice, it
+stays on record for the next `install`. All decisions are made against the
+interfaces `Registry`, `System`, `Manager` and `Files`, and only `src/win`
+calls Windows. What to do in what order is therefore tested everywhere, against
+a machine in memory. The backup and the effect's library are written by plain
+code outside `src/win`, which the tests run on directories of their own.
 
 ## The audio side for Windows
 

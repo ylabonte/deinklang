@@ -618,7 +618,8 @@ pub const DROPPED_LATE: &str = "Windows dropped values after the audio services 
 /// Said when Ctrl-C is pressed in the middle of the work.
 pub const NOT_STOPPING: &str = "\
 Not stopping half-way: the audio services may be down and the registry \
-half-changed. This ends by itself within a minute or two.";
+half-changed. This ends by itself, mostly within a minute or two. It takes \
+longer if an effect of the driver does not answer.";
 
 /// Said by the program the user started when the one with administrator
 /// rights is gone without a word.

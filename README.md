@@ -752,7 +752,9 @@ If something goes wrong on the way:
   `uninstall` starts the audio services a second time to see whether the values
   last. So `uninstall`, too, records for a moment; nothing of it is kept. The
   setup looks at the microphone in the same way if an effect stays although one
-  of the four recordings of its test did not open.
+  of the four recordings of its test did not open. That includes an effect that
+  only stays because the services did not stop, or the backup could not be
+  updated, when it was to be replaced.
 
   Once values were missing, the backup only goes after an ordinary recording
   opened with the audio services started since the values were written. If one
@@ -778,7 +780,8 @@ If something goes wrong on the way:
   refuses, finds everything in place, or cannot stop the audio services: then it
   only speaks of those it recorded from, and says nothing of the others. Should
   only one of the two services have stopped, Windows reads the effects anew when
-  it starts again, and nobody looks after that either.
+  it starts again, and nobody looks after that either, unless a recording of the
+  test before that had not opened.
 
   After an installation that is taken back, the setup says that everything is as
   it was before only if all the microphones it knows the effect was on opened

@@ -8,8 +8,9 @@
 //! run, whichever it is, says of every entry what is not plainly good
 //! ([`Seen::tell`]), and what is said of the whole ("everything is as it was
 //! before") goes by the whole list. Some of it is said earlier; what has become
-//! good since is then said to be good. Handed from step to step as a result, the finding about one
-//! microphone took the place of that about another, and nobody heard of it.
+//! good since is then said to be good. Handed from step to step as a result,
+//! the finding about one microphone took the place of that about another, and
+//! nobody heard of it.
 
 use crate::endpoint::NO_NAME;
 use crate::install::System;
@@ -34,6 +35,9 @@ pub struct Microphone {
     pub unlooked: Option<&'static str>,
     /// Why the backup has to keep its formats.
     pub kept: Option<String>,
+    /// Whether some kind of recording did not open in the last self-test: if
+    /// the effect stays, somebody has to look at what that cost.
+    pub failed: bool,
     /// Whether what came of the last recording was said, and the same of the
     /// backup; both no longer once somebody looked again.
     told: bool,

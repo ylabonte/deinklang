@@ -531,10 +531,10 @@ fn replacing(
             system.say(&line);
         }
         let judged = selftest::judge(&results);
-        // Otherwise it is installed anew, and looked at after that.
-        let ends = !matches!(judged, Judgement::LocksOut | Judgement::NotLoaded);
-        if ends && !selftest::all_open(&results) {
-            formats::look_if_there(system, journal, seen, &endpoint.id);
+        // Otherwise it is to be installed anew, and looked at after that, or
+        // where that ends before the first change.
+        if !matches!(judged, Judgement::LocksOut | Judgement::NotLoaded) {
+            look_after_a_failure(system, journal, seen, &endpoint.id);
         }
         match judged {
             Judgement::Loaded => {}
@@ -655,9 +655,10 @@ fn prepare(
             before.as_ref(),
         )?;
         job.unsigned |= journal.backup.sets_switch();
-        journal
-            .supersede(known.map(Mode::name))
-            .map_err(|error| failed(text::not_updated(&error)))?;
+        if let Err(error) = journal.supersede(known.map(Mode::name)) {
+            look_after_a_failure(system, journal, seen, &endpoint.id);
+            return Err(failed(text::not_updated(&error)));
+        }
         if let Some(previous) = &journal.backup.previous {
             system.say(&format!(
                 "Installed on {} now: {}. In its place comes {}, because {reason}.",
@@ -806,7 +807,7 @@ fn install_and_look(
     let stopped = system.stop_audio();
     if found {
         if let Err(error) = stopped {
-            return leave_as_it_is(system, journal, whole, &error);
+            return leave_as_it_is(system, journal, seen, &job.endpoint, whole, &error);
         }
         system.say(&format!(
             "Taking back what the installation on {} changed.",
@@ -872,17 +873,27 @@ fn install_and_look(
 }
 
 /// The audio services did not stop, so nothing of the installation that is
-/// there was touched: it is whole, if it was before.
+/// there was touched: it is whole, if it was before. But the test that led
+/// here may have cost the microphone, the `endpoint`, its formats.
 fn leave_as_it_is(
     system: &mut dyn System,
     mut journal: Journal,
+    seen: &mut Seen,
+    endpoint: &str,
     whole: Option<String>,
     error: &io::Error,
 ) -> Outcome {
     let older_kept = journal.backup.keeps_older();
     system.say(&format!("Stopping the audio services failed: {error}"));
     let started = start_audio(system);
-    match whole.map(|slot| journal.finish(system, &slot, &[])) {
+    let noted = whole.map(|slot| journal.finish(system, &slot, &[]));
+    if seen.of(endpoint).failed {
+        // One of the two services may have stopped, and then Windows takes a
+        // while to offer it.
+        let away = (!started).then_some(text::NO_SOUND);
+        formats::look(system, &mut journal, seen, endpoint, away);
+    }
+    match noted {
         Some(Ok(())) => system.say("Nothing was changed."),
         Some(Err(error)) => system.say(&text::not_updated(&error)),
         None => system.say(&text::unfinished(older_kept)),
@@ -1247,16 +1258,31 @@ fn self_test(
 ) -> io::Result<Vec<ModeResult>> {
     let held = formats::held(system, journal, endpoint);
     let results = system.self_test(endpoint, journal.backup.block_file())?;
-    seen.of(endpoint).tried(selftest::ordinary(&results));
-    if !selftest::all_open(&results) {
+    let microphone = seen.of(endpoint);
+    microphone.tried(selftest::ordinary(&results));
+    microphone.failed = !selftest::all_open(&results);
+    if microphone.failed {
         formats::give_back_held(system, seen, endpoint, &held);
     }
     Ok(results)
 }
 
+/// Looks at a microphone whose effect stays, if some kind of recording did not
+/// open in the last test: that may have cost what Windows keeps of the formats.
+/// The audio services have run all the while.
+fn look_after_a_failure(
+    system: &mut dyn System,
+    journal: &mut Journal,
+    seen: &mut Seen,
+    endpoint: &str,
+) {
+    if seen.of(endpoint).failed {
+        formats::look_if_there(system, journal, seen, endpoint);
+    }
+}
+
 /// Runs the self-test, if the job asks for it, and notes down what it saw. If
-/// the effect may stay although some kind of recording did not open, that may
-/// have cost what Windows keeps of the formats, so there is a look at them.
+/// the effect may stay, a recording that did not open is followed by a look.
 fn test(
     system: &mut dyn System,
     journal: &mut Journal,
@@ -1286,11 +1312,11 @@ fn test(
         }
     };
     let judged = conclude(system, journal, job, &results);
-    if judged == Judgement::Loaded && !selftest::all_open(&results) {
+    if judged == Judgement::Loaded {
         // There was no start since the look before this test, so a second one
         // that finds nothing missing does not show that they last.
         let late = seen.of(&job.endpoint).kept.as_deref() == Some(text::DROPPED_LATE);
-        formats::look_if_there(system, journal, seen, &job.endpoint);
+        look_after_a_failure(system, journal, seen, &job.endpoint);
         if late {
             let kept = &mut seen.of(&job.endpoint).kept;
             kept.get_or_insert_with(|| text::DROPPED_LATE.to_owned());
@@ -2046,6 +2072,12 @@ pub(crate) mod tests {
             StreamMode::ALL
                 .into_iter()
                 .all(|mode| self.without_formats(endpoint, mode).is_none())
+        }
+
+        /// Whether an ordinary recording fails now for want of the formats.
+        pub fn is_dead(&mut self, endpoint: &str) -> bool {
+            self.without_formats(endpoint, StreamMode::Default)
+                .is_some()
         }
 
         /// Notes a change in one of the keys of a microphone.

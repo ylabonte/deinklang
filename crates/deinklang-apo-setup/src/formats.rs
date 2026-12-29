@@ -37,7 +37,9 @@
 //! went with them is written back. That is no record: it does not get into the
 //! backup, and the next step does not know of it. The same goes for the
 //! self-test. If the effect stays after one in which some kind of recording did
-//! not open, there is a look at its microphone too.
+//! not open, there is a look at its microphone too, also if it only stays
+//! because the installation that was to replace it did not get to its first
+//! change.
 //!
 //! The backup may hold the only copy. So it goes only if nothing was
 //! missing, or if the audio services started after the values were written,
@@ -311,12 +313,12 @@ mod tests {
     use crate::registry::memory::MemoryRegistry;
     use crate::selftest::tests::no_library;
     use crate::selftest::{StreamFault, Verdict};
-    use deinklang_service::attach::Outcome;
+    use deinklang_service::attach::{Outcome, Stage};
     use std::path::Path;
 
     const OLDER: u64 = 0x0D;
 
-    /// How many histories the dice play. 300,000 found nothing more; this many
+    /// How many histories the dice play. 1,500,000 found nothing more; this many
     /// take a second or two.
     const HISTORIES: u64 = 4000;
 
@@ -2486,15 +2488,177 @@ mod tests {
         assert!(first.tests > 1);
         assert_eq!(first.recordings, 1 + 2);
 
-        // Nor where the test of what is there leads to a new installation.
+        // Nor where the test of what is there leads to a new installation:
+        // ended at its first change, nobody has looked yet.
         let mut there = system(&faults()[0], LostAgain::Never);
         there.formats = None;
         install(&mut there, &scratch.file(), &request(&microphone()));
         there.fresh();
         shut(&mut there);
-        there.failing_after_test = vec!["stop audio"];
-        install(&mut there, &scratch.file(), &plain());
+        assert!(ended(&mut there, 1, |there| {
+            install(there, &scratch.file(), &plain());
+        }));
         assert_eq!((there.tests, there.recordings), (1, 1));
+
+        // Nor after the next one, if all opened there.
+        let scratch = Scratch::new();
+        let mut second = system(&faults()[0], LostAgain::Never);
+        second.formats = None;
+        second.working = Slot::ALL.map(|slot| (slot, EVERY_STREAM.to_vec())).into();
+        shut(&mut second);
+        second.shut.retain(|(slot, ..)| *slot == Slot::Endpoint);
+        assert!(installed(
+            &mut second,
+            &scratch.file(),
+            &request(&microphone())
+        ));
+        assert_eq!((second.tests, second.recordings), (2, 1));
+    }
+
+    #[test]
+    fn a_test_whose_installation_does_not_begin_does_not_cost_the_microphone_its_values() {
+        // The services do not stop: both go on, or one of them went down and
+        // comes back, and then Windows drops the values at that start too.
+        let ways = [
+            (false, LostAgain::WithTheRecordingThatFails),
+            (true, LostAgain::WithTheRecordingThatFails),
+            (true, LostAgain::AtTheStart),
+        ];
+        for on_record in [true, false] {
+            for (halfway, again) in ways {
+                // Without a record nobody has values from before the start.
+                if !on_record && again == LostAgain::AtTheStart {
+                    continue;
+                }
+                let when = format!("{on_record}, {halfway}, {again:?}");
+                let scratch = Scratch::new();
+                let mut system = system(&faults()[0], LostAgain::Never);
+                install(&mut system, &scratch.file(), &request(&microphone()));
+                if !on_record {
+                    without_a_record(&scratch.file());
+                }
+                system.fresh();
+                next_failure_costs(&mut system);
+                system.formats.as_mut().unwrap().again = again;
+                if again == LostAgain::AtTheStart {
+                    let chats = &[StreamMode::Communications];
+                    system.shut = vec![(Slot::Endpoint, chats, no_library())];
+                }
+                system.failing = vec!["stop audio"];
+                system.stops_halfway = halfway;
+                let outcome = install(&mut system, &scratch.file(), &plain());
+                assert_eq!(outcome, Outcome::Failed, "{when}");
+                assert_eq!(system.tests, 1);
+                assert!(system.said("Nothing was changed."), "{when}");
+                assert_alive(&mut system, &when);
+                assert!(!system.said(&shut(&microphone(), "")), "{when}");
+                assert!(!system.said("Not looked at"), "{when}");
+                // Nobody has seen yet that they last.
+                let stays = system.said(&stays_on_record(&microphone()));
+                assert_eq!(stays, on_record, "{when}: {:?}", system.said);
+                let journal = Journal::load(&scratch.file()).unwrap().unwrap();
+                assert!(journal.backup.slot.is_some(), "{when}");
+                assert_eq!(journal.is_in_doubt(&microphone().id), on_record);
+            }
+        }
+    }
+
+    #[test]
+    fn a_microphone_a_test_left_dead_is_named_if_there_is_no_sound_to_look_at_it() {
+        let scratch = Scratch::new();
+        let mut system = system(&faults()[0], LostAgain::Never);
+        install(&mut system, &scratch.file(), &request(&microphone()));
+        system.fresh();
+        next_failure_costs(&mut system);
+        system.failing = vec!["stop audio", "start audio"];
+        system.stops_halfway = true;
+        let outcome = install(&mut system, &scratch.file(), &plain());
+        assert_eq!(outcome, Outcome::SoundNotStarted);
+        let named = text::not_looked_at(&microphone().name, text::NO_SOUND, true);
+        assert!(system.said(&named), "{:?}", system.said);
+        assert!(system.has_formats(&microphone().id));
+    }
+
+    #[test]
+    fn a_microphone_a_test_left_dead_is_named_if_the_backup_takes_no_note() {
+        // Nor may its values be written then: they are in the backup, and the
+        // next run brings them back.
+        let scratch = Scratch::new();
+        let mut system = system(&faults()[0], LostAgain::Never);
+        install(&mut system, &scratch.file(), &request(&microphone()));
+        system.fresh();
+        next_failure_costs(&mut system);
+        let in_the_way = journal::files(&scratch.file())[2].clone();
+        std::fs::create_dir(&in_the_way).unwrap();
+        let outcome = install(&mut system, &scratch.file(), &plain());
+        assert_eq!(outcome, Outcome::Failed);
+        assert_eq!(system.tests, 1);
+        assert!(system.said("The backup cannot be updated"));
+        for named in [
+            shut(&microphone(), "%1 is not a valid"),
+            stays_on_record(&microphone()),
+        ] {
+            let said = last(&system, &named);
+            let refusal = last(&system, "Nothing was changed.");
+            assert!(said > refusal, "{:?}", system.said);
+        }
+        std::fs::remove_dir(&in_the_way).unwrap();
+        system.formats.as_mut().unwrap().again = LostAgain::Never;
+        assert_eq!(uninstall(&mut system, &scratch.file()), Outcome::FINISHED);
+        assert_alive(&mut system, "afterwards");
+    }
+
+    #[test]
+    fn the_test_of_an_older_effect_that_is_put_back_does_not_cost_the_values_either() {
+        // The voice chat's recording fails every time, and each time that
+        // costs them; the look before that test does not help then.
+        for on_record in [true, false] {
+            let when = format!("{on_record}");
+            let scratch = Scratch::new();
+            let mut system = system(&faults()[0], LostAgain::Never);
+            with_an_older_one(&mut system, &scratch.file());
+            if !on_record {
+                without_a_record(&scratch.file());
+            }
+            next_failure_costs(&mut system);
+            let formats = system.formats.as_mut().unwrap();
+            formats.again = LostAgain::WithEveryRecordingThatFails;
+            formats.lost_in.clear();
+            let outcome = install(&mut system, &scratch.file(), &plain());
+            assert_eq!(outcome, Outcome::WentBack, "{when}: {:?}", system.said);
+            assert!(system.has_formats(&microphone().id), "{when}");
+            assert!(!system.said(&shut(&microphone(), "")), "{when}");
+        }
+    }
+
+    #[test]
+    fn a_microphone_that_stays_shut_does_not_lose_the_reason_to_keep_its_values() {
+        // Shut at the look after an interruption, and at the check after it.
+        let scratch = Scratch::new();
+        let mut system = system(&faults()[0], LostAgain::Never);
+        broken_off(&mut system, &scratch.file());
+        system.shut_whatever = vec![microphone().id];
+        system.failing = vec!["stop audio"];
+        install(&mut system, &scratch.file(), &plain());
+        assert!(system.said(&kept(&microphone())), "{:?}", system.said);
+    }
+
+    #[test]
+    fn values_written_late_are_tried_again_also_if_the_last_recording_fails() {
+        // Dropped at the start; then in use, for one recording.
+        let scratch = Scratch::new();
+        let mut system = system(&faults()[0], LostAgain::AtTheStart);
+        with_an_older_one(&mut system, &scratch.file());
+        let formats = system.formats.as_mut().unwrap();
+        formats.cost.insert(microphone().id);
+        system.microphone_fault = Some(StreamFault::Unavailable("in use".to_owned()));
+        system.fault_ends_after = Some(1);
+        let outcome = uninstall(&mut system, &scratch.file());
+        assert_eq!(outcome, Outcome::FINISHED, "{:?}", system.said);
+        let starts = system.steps.iter().filter(|step| *step == "start audio");
+        assert_eq!(starts.count(), 2);
+        assert!(!scratch.file().exists());
+        assert_untouched(&mut system, "late");
     }
 
     #[test]
@@ -2731,6 +2895,17 @@ mod tests {
             }
             let there = on_record.contains(&microphone.id);
             assert!(stays.is_none() || there, "not in the backup: {when}");
+            // The one way out after which nobody looks, as README says: one of
+            // the two services stopped, and the installation did not begin.
+            let begun = |stage: &Stage| matches!(stage, Stage::Trying { .. } | Stage::PuttingBack);
+            let unread = system.stops_halfway
+                && system.said("Stopping the audio services failed")
+                && !system.stages.iter().any(begun);
+            if (one.changed || one.opened.is_some()) && !unread {
+                let named = shut.or(unlooked).or(stays).is_some() || refused;
+                let dead = system.clone().is_dead(&microphone.id);
+                assert!(named || !dead, "left dead, and not said: {when}");
+            }
             if one.changed || one.opened.is_some() || known.contains(&microphone.id) {
                 all_open &= one.opened == Some(true);
             }

@@ -175,10 +175,11 @@ impl Work {
 
     /// While the machine is being changed, an interrupt is not obeyed: the
     /// audio services may be stopped and the registry half-way, and the
-    /// work ends by itself within a minute or two. Closing cannot be
-    /// refused; `rescue` starts the audio services before the program goes,
-    /// and the backup lets `uninstall` put the rest back. Afterwards there
-    /// is nothing left to protect but the exit code.
+    /// work ends by itself, mostly within a minute or two
+    /// ([`crate::text::NOT_STOPPING`]). Closing cannot be refused; `rescue`
+    /// starts the audio services before the program goes, and the backup lets
+    /// `uninstall` put the rest back. Afterwards there is nothing left to
+    /// protect but the exit code.
     pub fn answer(&self, event: ConsoleEvent, rescue: impl FnOnce()) -> Answer {
         if let Some(code) = self.code() {
             return Answer::End(code);
