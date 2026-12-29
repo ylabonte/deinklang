@@ -22,7 +22,7 @@ use windows::Wdk::System::SystemServices::RtlGetVersion;
 use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory1};
 use windows::Win32::Graphics::Gdi::{
-    GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
+    GetMonitorInfoW, InvalidateRect, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
 };
 use windows::Win32::Storage::FileSystem::{FILE_TYPE_UNKNOWN, GetFileType};
 use windows::Win32::System::Com::{
@@ -296,7 +296,14 @@ unsafe extern "system" fn minding_settings(
         }
         WM_WTSSESSION_CHANGE => match w.0 as u32 {
             WTS_SESSION_LOCK => LOCKED.store(true, Ordering::Relaxed),
-            WTS_SESSION_UNLOCK => LOCKED.store(false, Ordering::Relaxed),
+            WTS_SESSION_UNLOCK => {
+                LOCKED.store(false, Ordering::Relaxed);
+                // Drawn at once: behind the lock it looks only once a second
+                // whether the user is back.
+                // SAFETY: The window is there. If it is not to be had, that
+                // next look does it.
+                let _ = unsafe { InvalidateRect(Some(window), None, false) };
+            }
             _ => {}
         },
         WM_DESTROY => {
@@ -576,6 +583,7 @@ pub const SET_UP_ELSEWHERE: bool = true;
 #[cfg(test)]
 mod tests {
     use windows::Win32::Globalization::GetACP;
+    use windows::Win32::Graphics::Gdi::{GetUpdateRect, ValidateRect};
     use windows::Win32::UI::HiDpi::{
         AreDpiAwarenessContextsEqual, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
         GetThreadDpiAwarenessContext,
@@ -662,6 +670,13 @@ mod tests {
         mind_the_settings(window);
         hear_of_the_lock(window);
         assert!(!locked());
+        // One that is not shown is never to be drawn.
+        // SAFETY: The window is this thread's own and there.
+        let _ = unsafe { ShowWindow(window, SW_SHOWNOACTIVATE) };
+        // SAFETY: As above.
+        let to_be_drawn = || unsafe { GetUpdateRect(window, None, false) }.as_bool();
+        // SAFETY: As above.
+        unsafe { ValidateRect(Some(window), None) }.unwrap();
         let tell = |what: u32| {
             // SAFETY: The window is this thread's own and there.
             unsafe {
@@ -674,8 +689,10 @@ mod tests {
         // Anything else that happens to the session changes nothing.
         tell(WTS_CONSOLE_CONNECT);
         assert!(locked());
+        assert!(!to_be_drawn());
         tell(WTS_SESSION_UNLOCK);
         assert!(!locked());
+        assert!(to_be_drawn(), "at once");
         // SAFETY: As above.
         unsafe { DestroyWindow(window) }.unwrap();
     }

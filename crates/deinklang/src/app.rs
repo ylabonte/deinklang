@@ -49,8 +49,7 @@ const TAGLINE_CLEARANCE: f32 = 24.0;
 /// How wide the name of the microphone in the top bar is.
 const INPUT_WIDTH: f32 = 310.0;
 
-/// How long after one frame the next one comes while there is sound: meters
-/// and spectrum move all the time then.
+/// How long after one frame the next one comes while meters or spectrum move.
 const FRAME_INTERVAL: Duration = Duration::from_millis(33);
 /// The same where the processor draws the window, for want of a graphics
 /// adapter. In the virtual machine this was tried in, one frame took a second
@@ -1170,8 +1169,14 @@ impl App {
             self.measured = NOTHING;
             self.spectrum.set_bands(None);
         }
-        self.meters.update(&extremes.unwrap_or(self.measured), dt);
-        self.spectrum.update(dt);
+        if seen {
+            self.meters.update(&extremes.unwrap_or(self.measured), dt);
+            self.spectrum.update(dt);
+        } else {
+            // Whoever comes back is not shown how loud it was before.
+            self.meters = MeterView::default();
+            self.spectrum = Spectrum::new();
+        }
 
         // The setting may have changed, in this window or in what the
         // service reported. What is drawn from here on is in the language
@@ -3154,6 +3159,52 @@ mod tests {
         app.pass(true, 60.0);
         let fallen = Level::FALL_DB_PER_S * LONGEST_STEP_S as f32;
         assert!((app.meters.input.peak - (-10.0 - fallen)).abs() < 1e-3);
+    }
+
+    #[test]
+    fn whoever_comes_back_does_not_see_how_loud_it_was_before() {
+        let (mut app, line) = window_on(&Config::default(), None);
+        let bands = Some(Box::new([-20.0; deinklang_service::analysis::POINTS]));
+        let meters = Some(MeterSnapshot {
+            input_peak_db: -10.0,
+            compressor_db: 12.0,
+            ..NOTHING
+        });
+        line.say(Event::Live(deinklang_service::proto::Live {
+            meters,
+            bands,
+        }));
+        app.passed_at = Some(0.9);
+        app.pass(true, 1.0);
+        let spectrum = |app: &App| app.spectrum.levels()[0];
+        assert!(!app.meters.shows(&NOTHING) && spectrum(&app) > -30.0);
+        app.pass(false, 1.1);
+        assert!(app.meters.shows(&NOTHING) && spectrum(&app) < -100.0);
+    }
+
+    #[test]
+    fn the_displays_have_arrived_only_when_the_last_of_them_has() {
+        type Measured = fn(&mut MeterSnapshot) -> &mut f32;
+        let gains: [Measured; 5] = [
+            |goal| &mut goal.gate_db,
+            |goal| &mut goal.compressor_db,
+            |goal| &mut goal.deesser_db,
+            |goal| &mut goal.limiter_db,
+            |goal| &mut goal.leveller_db,
+        ];
+        for (number, gain) in gains.into_iter().enumerate() {
+            let mut goal = NOTHING;
+            *gain(&mut goal) = 6.0;
+            let mut meters = MeterView::default();
+            assert!(!meters.shows(&goal), "{number}");
+            meters.update(&goal, 0.1);
+            assert!(meters.shows(&goal), "{number}");
+            // On its way back it is still seen to move.
+            meters.update(&NOTHING, 0.1);
+            assert!(!meters.shows(&NOTHING), "{number}");
+            meters.update(&NOTHING, 1.0);
+            assert!(meters.shows(&NOTHING), "{number}");
+        }
     }
 
     #[test]
