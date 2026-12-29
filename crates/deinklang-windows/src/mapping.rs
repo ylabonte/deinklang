@@ -16,23 +16,17 @@ use std::fs::File;
 use std::io;
 use std::os::windows::io::FromRawHandle;
 use std::path::{Path, PathBuf};
-use std::ptr;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use windows::Win32::Foundation::{
-    CloseHandle, ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, ERROR_SUCCESS,
-    HANDLE, HLOCAL, LocalFree, WIN32_ERROR,
+    CloseHandle, ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, HANDLE,
 };
-use windows::Win32::Security::Authorization::{
-    ConvertStringSecurityDescriptorToSecurityDescriptorW, GetSecurityInfo, SDDL_REVISION_1,
-    SE_FILE_OBJECT, SetSecurityInfo,
-};
+use windows::Win32::Security::Authorization::{SE_FILE_OBJECT, SetSecurityInfo};
 use windows::Win32::Security::{
-    ACL, CreateWellKnownSid, DACL_SECURITY_INFORMATION, GetSecurityDescriptorDacl,
-    GetSecurityDescriptorSacl, IsWellKnownSid, LABEL_SECURITY_INFORMATION,
-    OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
-    SECURITY_ATTRIBUTES, SECURITY_MAX_SID_SIZE, SetTokenInformation, TOKEN_ADJUST_DEFAULT,
-    TOKEN_OWNER, TokenOwner, WinBuiltinAdministratorsSid, WinLocalSystemSid,
+    CreateWellKnownSid, DACL_SECURITY_INFORMATION, IsWellKnownSid, LABEL_SECURITY_INFORMATION,
+    OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION, PSID, SECURITY_MAX_SID_SIZE,
+    SetTokenInformation, TOKEN_ADJUST_DEFAULT, TOKEN_OWNER, TokenOwner,
+    WinBuiltinAdministratorsSid, WinLocalSystemSid,
 };
 use windows::Win32::Storage::FileSystem::{
     BY_HANDLE_FILE_INFORMATION, CreateDirectoryW, CreateFileW, FILE_ATTRIBUTE_DIRECTORY,
@@ -46,11 +40,12 @@ use windows::Win32::System::Memory::{
     MapViewOfFile, PAGE_READWRITE, UnmapViewOfFile,
 };
 use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
-use windows::core::{BOOL, HSTRING, PCWSTR};
+use windows::core::{HSTRING, PCWSTR};
 
 use crate::block::{BYTES, Block, Control, Mismatch, Words};
 use crate::identity::{BLOCK_FILE, BLOCK_PATH_VARIABLE, DIRECTORY};
 use crate::older;
+use crate::security::{Descriptor, done};
 use crate::trust::{self, Expected, Found, Owner, Refusal};
 
 /// The directory: it belongs to the administrators (`O:BA`), who with the
@@ -98,63 +93,21 @@ pub fn block_path() -> Option<PathBuf> {
     }
 }
 
-fn done(code: WIN32_ERROR) -> io::Result<()> {
-    if code == ERROR_SUCCESS {
-        Ok(())
-    } else {
-        Err(io::Error::from_raw_os_error(code.0 as i32))
-    }
-}
-
-/// A security descriptor that Windows allocated, freed when dropped.
-struct Descriptor(PSECURITY_DESCRIPTOR);
-
 impl Descriptor {
-    /// The descriptor a string describes.
-    fn new(sddl: &str) -> io::Result<Self> {
-        let mut descriptor = PSECURITY_DESCRIPTOR::default();
-        // SAFETY: the string is a valid wide string for the duration of the
-        // call, and `descriptor` receives memory we own from here on.
-        unsafe {
-            ConvertStringSecurityDescriptorToSecurityDescriptorW(
-                &HSTRING::from(sddl),
-                SDDL_REVISION_1,
-                &mut descriptor,
-                None,
-            )?;
-        }
-        Ok(Self(descriptor))
-    }
-
-    fn attributes(&self) -> SECURITY_ATTRIBUTES {
-        SECURITY_ATTRIBUTES {
-            nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
-            lpSecurityDescriptor: self.0.0,
-            bInheritHandle: false.into(),
-        }
-    }
-
     /// Puts the descriptor's access list on what `handle` is open on, in
     /// place of the one it has and of what it would inherit, and its label,
     /// if it has one. The handle has to carry `WRITE_DAC`, and for a label
     /// `WRITE_OWNER` (Learn, "SetSecurityInfo").
     fn apply(&self, handle: &Owned) -> io::Result<()> {
-        let mut present = BOOL::default();
-        let mut defaulted = BOOL::default();
-        let mut list: *mut ACL = ptr::null_mut();
-        let mut labelled = BOOL::default();
-        let mut label: *mut ACL = ptr::null_mut();
-        // SAFETY: the descriptor is valid and the places for results are
-        // too. The lists point into the descriptor, which outlives the last
+        let (list, label) = self.lists()?;
+        if list.is_null() {
+            return Err(io::Error::other("the access list is missing"));
+        }
+        let label = (!label.is_null()).then_some(label);
+        // SAFETY: the lists point into the descriptor, which outlives the
         // call.
         unsafe {
-            GetSecurityDescriptorDacl(self.0, &mut present, &mut list, &mut defaulted)?;
-            if !present.as_bool() || list.is_null() {
-                return Err(io::Error::other("the access list is missing"));
-            }
-            GetSecurityDescriptorSacl(self.0, &mut labelled, &mut label, &mut defaulted)?;
             let mut what = DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION;
-            let label = (labelled.as_bool() && !label.is_null()).then_some(label.cast_const());
             if label.is_some() {
                 what |= LABEL_SECURITY_INFORMATION;
             }
@@ -164,19 +117,10 @@ impl Descriptor {
                 what,
                 None,
                 None,
-                Some(list.cast_const()),
+                Some(list),
                 label,
             ))
         }
-    }
-}
-
-impl Drop for Descriptor {
-    fn drop(&mut self) {
-        // SAFETY: allocated by a function that documents `LocalFree` as
-        // the way to release it (the conversion from a string, and
-        // `GetSecurityInfo`).
-        unsafe { LocalFree(Some(HLOCAL(self.0.0))) };
     }
 }
 
@@ -232,32 +176,18 @@ fn has(information: &BY_HANDLE_FILE_INFORMATION, attribute: u32) -> bool {
 /// `READ_CONTROL` and `FILE_READ_ATTRIBUTES`.
 fn inspect(handle: &Owned) -> io::Result<Found> {
     let information = attributes(handle)?;
-    let mut owner = PSID::default();
-    let mut descriptor = PSECURITY_DESCRIPTOR::default();
-    // SAFETY: an open handle and two places for results. The owner points
-    // into the descriptor, which is ours to free and is freed after the
-    // owner was looked at.
-    let owner = unsafe {
-        done(GetSecurityInfo(
-            handle.0,
-            SE_FILE_OBJECT,
-            OWNER_SECURITY_INFORMATION,
-            Some(&mut owner),
-            None,
-            None,
-            None,
-            Some(&mut descriptor),
-        ))?;
-        let _descriptor = Descriptor(descriptor);
-        if owner.0.is_null() {
-            Owner::Other
-        } else if IsWellKnownSid(owner, WinBuiltinAdministratorsSid).as_bool() {
-            Owner::Administrators
-        } else if IsWellKnownSid(owner, WinLocalSystemSid).as_bool() {
-            Owner::System
-        } else {
-            Owner::Other
-        }
+    let found = Descriptor::of(handle.0, SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION)?;
+    let owner = found.owner()?;
+    // SAFETY: the owner is a valid identifier for as long as `found` lives.
+    let is = |known| unsafe { IsWellKnownSid(owner, known) }.as_bool();
+    let owner = if owner.0.is_null() {
+        Owner::Other
+    } else if is(WinBuiltinAdministratorsSid) {
+        Owner::Administrators
+    } else if is(WinLocalSystemSid) {
+        Owner::System
+    } else {
+        Owner::Other
     };
     Ok(Found {
         directory: has(&information, FILE_ATTRIBUTE_DIRECTORY.0),
