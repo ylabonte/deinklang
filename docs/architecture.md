@@ -374,6 +374,27 @@ open, the log of the window says how to learn it. Nothing in the window begins
 a job yet. `crates/deinklang-apo-setup/examples/for_window.rs` does what the
 window will, from a terminal.
 
+For whoever has the window begin jobs, this was seen in a trial on Windows 11
+with that program and is still open:
+
+* **After "Cancel" nobody hears the outcome.** The program that had started the
+  setup was ended about 0.2 seconds after the sign-out began, before the user
+  had chosen, while the setup went on. That was a console program; how the
+  window fares has to be tried. When it starts and finds `progress.toml`
+  with a beat that goes up, a setup is at work that it did not begin, and the
+  backup says afterwards what is installed.
+* **The question for administrator rights may open behind other windows**, as
+  a button in the taskbar only. It then has no time-out (six minutes were
+  seen), and the job stays at `Asking`. In front it is taken for declined
+  after about two minutes. Whether it comes in front with the window as its
+  owner (`Setup::new`) has to be tried.
+* **`MicrophoneUnavailable` can also mean that the older effect is back**,
+  because the new one could not be tested. Only the backup tells that from a
+  microphone without the effect.
+* **`Done` after a removal does not say that a file is left**, because some
+  program has the library open. It does no harm, the log says so, and the
+  next `uninstall` removes it.
+
 ## The audio side for Windows
 
 `Effect` in `crates/deinklang-effect` is to the service what the engine is on
