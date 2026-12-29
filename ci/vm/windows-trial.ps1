@@ -191,7 +191,10 @@ function Invoke-Trial {
         (Wait-Until { Test-Status "processing audio right now: the voice chain" })
     Close-Window "quit"
     Check "quitting gives the microphone back" (Test-Status "Shared block: mode bypass")
-    # Closed before it can have opened anything.
+    # Closed as soon as it is there: it may still be opening the block. That
+    # says chain before, so that somebody has to write what is looked for.
+    Invoke-Setup "mode", "chain" | Out-Null
+    Check "the effect is told to process again" (Test-Status "Shared block: mode chain")
     Start-Window "quit"
     Close-Window "quit"
     Check "so does quitting at once" (Test-Status "Shared block: mode bypass")

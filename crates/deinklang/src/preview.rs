@@ -1704,6 +1704,28 @@ fn the_displays_show_what_the_service_measures() {
     assert!(app.spectrum.levels().iter().all(|&level| level < -100.0));
 }
 
+/// Windows offers a screen reader, and the trial in the virtual machine, no
+/// way to press what is on or off, only to switch it.
+#[test]
+fn a_button_says_that_it_can_be_pressed_and_not_that_it_is_a_switch() {
+    let mut harness = started();
+    for name in [
+        Message::HearOriginal,
+        Message::OriginalOn,
+        Message::Calibrate,
+        Message::StartMeasuring,
+    ] {
+        let name = said(&harness, name);
+        let button = harness.get_by_role_and_label(egui::Role::Button, &name);
+        assert_eq!(button.accesskit_node().toggled(), None, "{name}");
+        button.click();
+        settle(&mut harness);
+    }
+    // Each was pressed: the original is off again, and it measures.
+    let app = harness.state();
+    assert!(!app.bypass && *app.wizard.as_ref().unwrap().phase() == Phase::Silence);
+}
+
 #[test]
 fn calibration_measures_through_the_service() {
     let mut harness = started();

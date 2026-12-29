@@ -536,9 +536,9 @@ pub fn button(ui: &mut Ui, rect: Rect, text: &str, kind: ButtonKind) -> Response
     let response = ui
         .allocate_rect(rect, Sense::click())
         .on_hover_cursor(CursorIcon::PointingHand);
-    response.widget_info(|| {
-        WidgetInfo::selected(Role::Button, true, kind == ButtonKind::Engaged, text)
-    });
+    // Not as a switch, not even while it is engaged: the text says that, and
+    // Windows offers no way to press what is on or off.
+    response.widget_info(|| WidgetInfo::labeled(Role::Button, true, text));
     let hovered = response.hovered();
     let (fill, stroke, color) = match kind {
         ButtonKind::Primary => (
