@@ -855,7 +855,7 @@ mod tests {
             install(&mut system, &scratch.file(), &plain()),
             Outcome::MicrophoneUnavailable
         );
-        assert!(system.said(&text::unclear(true, true)));
+        assert!(system.said(&text::unclear(true, true, false)));
         assert!(!system.said(text::UNTESTABLE));
         assert_installed(&system, &scratch.file(), OLDER, "back");
         assert_no_verdict(&system);
@@ -938,7 +938,7 @@ mod tests {
             install(&mut system, &scratch.file(), &plain()),
             Outcome::MicrophoneUnavailable
         );
-        assert!(system.said(&text::unclear(true, false)));
+        assert!(system.said(&text::unclear(true, false, false)));
         assert!(!system.said("opened before the installation"));
         assert!(system.said(text::BACK_UNCLEAR));
         assert!(!system.said(text::BACK_UNTESTED));
@@ -1289,7 +1289,8 @@ mod tests {
     #[test]
     fn enhancements_that_an_interrupted_update_switched_on_are_spoken_of_after_the_way_back() {
         let mut switched_on = 0;
-        for at in 1.. {
+        // The second run may fail before it has read what was there.
+        for (at, fails) in (1..).flat_map(|at| [(at, false), (at, true)]) {
             let (mut system, scratch) = Older::new(BlockOf::This).another();
             refuse_with(&mut system, &[BUILD], &Slot::ALL, CHATS);
             let (key, name) = (names::fx_key(GUID), names::DISABLE_EFFECTS);
@@ -1307,6 +1308,7 @@ mod tests {
             let on = there.backup.slot.is_none()
                 && system.registry.get(&key, name).unwrap() != Some(off);
             system.fresh();
+            system.failing.extend(fails.then_some("list keys"));
             if update(&mut system) == Outcome::WentBack && on {
                 switched_on += 1;
                 assert!(system.said(text::BACK_WITH_ENHANCEMENTS), "{at}");
@@ -1486,7 +1488,11 @@ mod tests {
                 };
                 assert_eq!(system.said(&maybe), worse, "{verdict:?}");
                 let by_hand = system.said(text::ANOTHER_SLOT_BY_HAND);
-                assert_eq!(by_hand, worse, "{verdict:?}");
+                // For what is lost for certain a search helps.
+                let lost = verdict == Verdict::NotOffered;
+                assert_eq!(by_hand, worse && !lost, "{verdict:?}");
+                let search = system.said(text::other_slots(OtherSlots::Untried));
+                assert_eq!(search, worse && lost, "{verdict:?}");
                 let reached = match &verdict {
                     Verdict::Unclear(_) if !worse => Reached::StillShut,
                     Verdict::NotOffered if !worse => Reached::NotOffered,
@@ -2823,7 +2829,7 @@ mod tests {
             ),
             (
                 not_opened(0x8000_4005, "unspecified".to_owned()),
-                text::unclear(true, true),
+                text::unclear(true, true, false),
             ),
         ] {
             let (mut system, scratch) = Older::new(BlockOf::This).another();
@@ -2967,7 +2973,7 @@ mod tests {
             (Verdict::NoAudio, text::UNTESTABLE.to_owned()),
             (
                 not_opened(0x8000_4005, "unspecified".to_owned()),
-                text::unclear(true, true),
+                text::unclear(true, true, false),
             ),
         ] {
             let (mut system, scratch) = Older::new(BlockOf::This).another();

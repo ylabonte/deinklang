@@ -21,7 +21,7 @@
 //! | refused, or no telling why | refused, and nothing else is wrong | [`Judgement::NoWorse`] |
 //! | anything | no telling why | [`Judgement::GoodEnough`] |
 //! | opened | no audio, or the microphone is away | the same |
-//! | opened | not offered, and nothing else is unclear | [`Judgement::KindLost`] |
+//! | opened, or in the legacy slot not known | not offered, and nothing else is unclear | [`Judgement::KindLost`] |
 //! | anything | opened | [`Judgement::Loaded`], if that is so of every kind |
 //!
 //! What opened and now does not, or delivers nothing, with no telling why, is
@@ -35,6 +35,8 @@ use std::time::Duration;
 
 use deinklang_service::attach::Reach;
 use serde::{Deserialize, Serialize};
+
+use crate::plan::Slot;
 
 /// How a program can ask for a microphone in shared mode.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -250,9 +252,10 @@ pub enum Earlier {
     /// It did not open, because of an effect or for a reason that may be
     /// one.
     Shut,
-    /// Not tried, or the microphone was away or delivered nothing. Also if it
-    /// was not offered: programs then record in another way, and would run
-    /// into it only once it is.
+    /// The microphone does not offer it, and Deinklang is not the cause. Programs
+    /// then record in another way, and would run into it only once it is.
+    NotOffered,
+    /// Not tried, or the microphone was away or delivered nothing.
     #[default]
     Unknown,
 }
@@ -262,7 +265,8 @@ impl Earlier {
         match verdict {
             Verdict::Ran | Verdict::DidNotRun | Verdict::Busy => Self::Opened,
             Verdict::Refused(_) | Verdict::Unclear(_) => Self::Shut,
-            Verdict::NoAudio | Verdict::Unavailable(_) | Verdict::NotOffered => Self::Unknown,
+            Verdict::NotOffered => Self::NotOffered,
+            Verdict::NoAudio | Verdict::Unavailable(_) => Self::Unknown,
         }
     }
 }
@@ -270,7 +274,11 @@ impl Earlier {
 /// The same for every kind, in the order of [`StreamMode::ALL`]: what the
 /// results with the effect are measured by.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Baseline([Earlier; 4]);
+pub struct Baseline {
+    kinds: [Earlier; 4],
+    /// Whether the results to come are from the legacy slot ([`Slot::PreMix`]).
+    legacy: bool,
+}
 
 impl Baseline {
     /// A self-test of what was there.
@@ -290,18 +298,51 @@ impl Baseline {
         baseline
     }
 
+    /// The same for results from this slot.
+    pub fn in_slot(mut self, slot: Slot) -> Self {
+        self.legacy = slot == Slot::PreMix;
+        self
+    }
+
+    /// For what was seen with Deinklang in the legacy slot, which may be why a
+    /// kind is not offered.
+    pub fn doubt_what_is_not_offered(&mut self) {
+        for earlier in &mut self.kinds {
+            if *earlier == Earlier::NotOffered {
+                *earlier = Earlier::Unknown;
+            }
+        }
+    }
+
+    /// Whether the microphone offers this kind without Deinklang. Where nobody
+    /// knows, the legacy slot is suspect: it was seen to cost raw mode every
+    /// time, and no other slot ever did.
+    fn offers(&self, mode: StreamMode) -> bool {
+        match self.earlier(mode) {
+            Earlier::Opened => true,
+            Earlier::Unknown => self.legacy,
+            Earlier::Shut | Earlier::NotOffered => false,
+        }
+    }
+
     /// Adds the kinds that did not open even before the installation that is
     /// there now, by its note, and returns them. What was seen goes before
     /// what is remembered: a kind that opened just now is never among them.
     /// Not even while the microphone's effects are switched off, although the
     /// installation switches them on and may so bring back what shuts it. The
     /// programs that ask for it have the microphone now and would lose it, and
-    /// in another slot they may not.
+    /// in another slot they may not. What it noted as not offered is added too.
     pub fn recall(&mut self, noted: Option<Reaches>) -> Vec<StreamMode> {
-        let mut kinds = noted.unwrap_or_default().still_shut();
-        kinds.retain(|mode| self.earlier(*mode) == Earlier::Unknown);
+        let noted = noted.unwrap_or_default();
+        let mut kinds = noted.still_shut();
+        kinds.retain(|mode| matches!(self.earlier(*mode), Earlier::Unknown | Earlier::NotOffered));
         for mode in &kinds {
             self.note(*mode, Earlier::Shut);
+        }
+        for mode in noted.noted_as(Reached::NotOffered) {
+            if self.earlier(mode) == Earlier::Unknown {
+                self.note(mode, Earlier::NotOffered);
+            }
         }
         kinds
     }
@@ -313,11 +354,11 @@ impl Baseline {
     }
 
     pub fn note(&mut self, mode: StreamMode, earlier: Earlier) {
-        self.0[mode as usize] = earlier;
+        self.kinds[mode as usize] = earlier;
     }
 
     pub fn earlier(&self, mode: StreamMode) -> Earlier {
-        self.0[mode as usize]
+        self.kinds[mode as usize]
     }
 
     /// Whether it does not count that this kind is refused.
@@ -339,16 +380,15 @@ pub enum Judgement {
     NoWorse,
     /// The same, but raw mode, which opened before, is not offered any more.
     /// That is certain, and a loss of the slot: the legacy one was seen to cost
-    /// it every time. A slot to keep only if no other is looked for, or none is
-    /// better.
+    /// it every time, so there it counts also if nothing is known from before.
+    /// A slot to keep only if no other is looked for, or none is better.
     KindLost,
     /// The same, but some other kind of stream does not open, and the error
     /// does not tell whether an effect is to blame. Or it opened before and
-    /// delivers nothing now, or its error is one of
-    /// the microphone, from which an ordinary recording was heard all the
-    /// same. A slot to keep in any case: nobody knows that another one is a
-    /// cure, and one was seen in which nothing opened any more, not even after
-    /// the effect was taken out of it.
+    /// delivers nothing now, or its error is one of the microphone, from which
+    /// an ordinary recording was heard all the same. A slot to keep in any
+    /// case: nobody knows that another one is a cure, and one was seen in which
+    /// nothing opened any more, not even after the effect was taken out of it.
     GoodEnough,
     /// The engine loaded it, but because of an effect some kind of stream
     /// does not open that was not seen shut before: the one that every slot
@@ -465,27 +505,22 @@ pub fn worse<'a>(results: &'a [ModeResult], before: &Baseline) -> Option<(Stream
 /// The kinds of stream that opened before and do not now, or deliver nothing,
 /// for a reason that does not tell whether an effect is to blame.
 pub fn maybe_worse(results: &[ModeResult], before: &Baseline) -> Vec<StreamMode> {
-    lost(results, before, unheard)
-}
-
-/// The kinds of stream that opened before and are not offered any more.
-pub fn not_offered_now(results: &[ModeResult], before: &Baseline) -> Vec<StreamMode> {
-    lost(results, before, |result| {
-        result.verdict == Verdict::NotOffered
+    of_the(results, |result| {
+        unheard(result) && before.earlier(result.mode) == Earlier::Opened
     })
 }
 
-fn lost(
-    results: &[ModeResult],
-    before: &Baseline,
-    how: fn(&ModeResult) -> bool,
-) -> Vec<StreamMode> {
-    results
-        .iter()
-        .filter(|result| how(result))
-        .map(|result| result.mode)
-        .filter(|mode| before.earlier(*mode) == Earlier::Opened)
-        .collect()
+/// The kinds of stream that are not offered any more: they opened before, or
+/// nothing is known of that in the slot that was seen to cost them.
+pub fn not_offered_now(results: &[ModeResult], before: &Baseline) -> Vec<StreamMode> {
+    of_the(results, |result| {
+        result.verdict == Verdict::NotOffered && before.offers(result.mode)
+    })
+}
+
+fn of_the(results: &[ModeResult], which: impl Fn(&ModeResult) -> bool) -> Vec<StreamMode> {
+    let which = results.iter().filter(|result| which(result));
+    which.map(|result| result.mode).collect()
 }
 
 /// Whether the results prove that the audio engine loaded the object at
@@ -540,9 +575,7 @@ impl Reaches {
                     Reached::StillShut
                 }
                 Some(Verdict::DidNotRun | Verdict::Refused(_)) => Reached::DidNotRun,
-                Some(Verdict::NotOffered) if before.earlier(mode) != Earlier::Opened => {
-                    Reached::NotOffered
-                }
+                Some(Verdict::NotOffered) if !before.offers(mode) => Reached::NotOffered,
                 Some(Verdict::Busy) => Reached::Busy,
                 Some(
                     Verdict::NotOffered
@@ -960,7 +993,7 @@ pub(crate) mod tests {
             (unclear(), Earlier::Shut, NoWorse),
             (NoAudio, Earlier::Unknown, LocksOut),
             (gone(), Earlier::Unknown, LocksOut),
-            (NotOffered, Earlier::Unknown, LocksOut),
+            (NotOffered, Earlier::NotOffered, LocksOut),
         ] {
             let baseline = Baseline::of(&results([Ran, Ran, before, Ran]));
             assert_eq!(baseline.earlier(StreamMode::Raw), earlier);
@@ -1043,6 +1076,7 @@ pub(crate) mod tests {
             (Verdict::Ran, false, Reached::Ran),
             (Verdict::DidNotRun, false, Reached::DidNotRun),
             (Verdict::NoAudio, true, Reached::StillShut),
+            (Verdict::NotOffered, true, Reached::StillShut),
             (no_library(), false, Reached::StillShut),
         ] {
             let mut results = results(&[]);

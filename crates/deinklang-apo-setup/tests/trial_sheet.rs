@@ -122,7 +122,7 @@ fn the_sheet_names_what_the_setup_names() {
         ),
         (
             "An ordinary recording opened before the installation and does not open",
-            &text::unclear(false, true),
+            &text::unclear(false, true, false),
         ),
         (
             "Audio enhancements are switched off for this microphone",
@@ -156,6 +156,11 @@ fn the_sheet_names_what_the_setup_names() {
         (
             "Recordings of the kind \"raw\" opened before the first change",
             &text::maybe_locked_out(&[StreamMode::Raw]),
+        ),
+        (
+            "The microphone does not offer recordings of the kind \"raw\" with the effect in this \
+             slot",
+            &text::not_offered_now(&[StreamMode::Raw]),
         ),
         (
             "The test told nothing certain of recordings of the kind \"raw\"",

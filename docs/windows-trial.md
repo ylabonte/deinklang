@@ -146,16 +146,20 @@ Other answers for a kind of stream:
   did not open when this installation was tested`. Note the reason.
 * `could not be tested`, with the reason.
 
-If a kind other than `default` opened before the installation and now could not
-be tested, delivers hardly any audio or is not offered any more, the place is kept
-all the same. The setup then says, for the kind `raw` for instance, `Recordings of
-the kind "raw" opened before the first change`, and that another place can be
-tried by hand: `install --replace --slot` with `efx`, `lfx`, `sfx` or `mfx`. Take
-`mfx` before `sfx`: if a broken effect of the driver sits in the mode slot, `sfx`
-can leave the microphone without any recording ("If something goes wrong"). The
-first window says `The test told nothing certain of recordings of the kind "raw"`, or
-that the microphone does not offer them any more. Note which kind it was, and what
-the line in the table said; it is in `setup.log` too.
+If a kind other than `default` is not offered any more, the place is kept all the
+same. The setup then says `The microphone does not offer recordings of the kind
+"raw" with the effect in this slot`, for the kind `raw` for instance, and that
+`install --replace` tries the other places.
+
+If such a kind opened before the installation and now could not be tested or
+delivers hardly any audio, the place is kept as well. The setup then says
+`Recordings of the kind "raw" opened before the first change`, and that another
+place can be tried by hand: `install --replace --slot` with `efx`, `lfx`, `sfx` or
+`mfx`. Take `mfx` before `sfx`: if a broken effect of the driver sits in the mode
+slot, `sfx` can leave the microphone without any recording ("If something goes
+wrong"). The first window says `The test told nothing certain of recordings of the
+kind "raw"`, or that the microphone does not offer them any more. Note which kind it
+was, and what the line in the table said; it is in `setup.log` too.
 
 The first kind, `default`, is how an ordinary program records. If hardly any
 audio arrived there, or it could not be tested, no further place is tried,

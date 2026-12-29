@@ -253,16 +253,16 @@ pub fn maybe_locked_out(kinds: &[StreamMode]) -> String {
 /// speaks against the slot where there is a choice.
 pub fn not_offered_now(kinds: &[StreamMode]) -> String {
     format!(
-        "Recordings of the kind {} opened before the first change and, with the effect in this \
-         slot, are not offered any more. The legacy slot (LFX) was seen to cost them every time. \
-         Programs that would ask for them have to record in another way.",
+        "The microphone does not offer recordings of the kind {} with the effect in this slot. \
+         They opened before the first change, or nothing is known of that. The legacy slot (LFX) \
+         was seen to cost them every time. Programs that would ask for them have to record in \
+         another way.",
         named(kinds)
     )
 }
 
-/// Said when the effect stays in such a slot. No search is recommended: it
-/// goes by what opens with this effect on the microphone, and ends here again
-/// if some kind stays shut in every slot.
+/// Said when the effect stays in a slot that may have cost a kind of recording,
+/// and a search leaves the others alone or did not get to all of them.
 pub const ANOTHER_SLOT_BY_HAND: &str = "\
 If programs are without the microphone from now on, another slot can be tried \
 by hand: `install --replace --slot SLOT` (efx, lfx, sfx or mfx) tries that one \
@@ -301,10 +301,13 @@ All slots were tried, and in none did the test show that the effect runs and \
 every kind of recording opens. The one that was found good enough is taken if \
 it still is.";
 
-/// Said when an installation stays, or is in place, although some kinds of
-/// recording do not open.
-pub fn kept_though_shut(kinds: &[StreamMode], others: OtherSlots) -> String {
-    let other_slots = match others {
+/// What became of the search for a better slot, or why there was none.
+pub fn other_slots(others: OtherSlots) -> &'static str {
+    match others {
+        OtherSlots::NotNeeded => {
+            "The test showed nothing that speaks against this slot, so the search for one in which \
+             every kind of recording opens ended here."
+        }
         OtherSlots::AllTried => {
             "All slots were tried, and none was found in which the effect runs and all four kinds \
              open."
@@ -324,15 +327,20 @@ pub fn kept_though_shut(kinds: &[StreamMode], others: OtherSlots) -> String {
              broken effect of the driver another slot can leave the microphone without any \
              recording at all."
         }
-    };
+    }
+}
+
+/// Said when an installation stays, or is in place, although some kinds of
+/// recording do not open.
+pub fn kept_though_shut(kinds: &[StreamMode], others: OtherSlots) -> String {
+    let other_slots = other_slots(others);
     format!(
         "Recordings of the kind {} do not open on this microphone, and did not before this \
          installation either. Programs that ask for them are without it as before, and whether \
          they would get the effect cannot be tested. {other_slots} An effect of the driver may \
-         be the cause. {LOOK_AT_THE_DRIVER} If \
-         Deinklang was on the microphone before this installation, it may be the cause as well: \
-         run `uninstall`, and the next `install` says before its first change which kinds do not \
-         open without it.",
+         be the cause. {LOOK_AT_THE_DRIVER} If Deinklang was on the microphone before this \
+         installation, it may be the cause as well: run `uninstall`, and the next `install` says \
+         before its first change which kinds do not open without it.",
         named(kinds)
     )
 }
@@ -369,7 +377,8 @@ pub fn was_busy(kinds: &[StreamMode]) -> String {
 }
 
 /// Said in that terminal of the kinds of which the test of an installation that
-/// stays told nothing certain, or that they are not offered any more. Which is not in the backup, only in the log.
+/// stays told nothing certain, or that they are not offered any more. Which is
+/// not in the backup, only in the log.
 pub fn not_told(kinds: &[StreamMode]) -> String {
     format!(
         "The test told nothing certain of recordings of the kind {}, or that the microphone does \
@@ -377,6 +386,18 @@ pub fn not_told(kinds: &[StreamMode]) -> String {
         named(kinds)
     )
 }
+
+/// Said when a search came back to the slot that was good enough and it is not
+/// any more. Nothing of unsigned effects: this one was loaded.
+pub const NOT_ANY_MORE: &str = "\
+The slot that was found good enough does not work any more now that it was \
+tried again (the lines above say how the search ended, and what the test showed \
+now). So this build stays in none. It ran in that slot a moment before, so \
+Windows does load it. Going through other slots can have cost the microphone \
+what Windows keeps for it: check whether it works in another program once this \
+is done. If it does, run `install` without --replace, which looks for no better \
+slot than the first that will do. If it does not, switch \"Audio enhancements\" \
+off in its Windows sound settings.";
 
 /// Said when all slots were tried and the audio engine ran the effect in
 /// none.
@@ -475,9 +496,13 @@ settings; then run `install` again.";
 
 /// Said when an ordinary recording does not open with the effect, and the
 /// error does not tell why. `switch_set` is whether unsigned effects can
-/// load, `opened_before` whether it opened before the installation.
-pub fn unclear(switch_set: bool, opened_before: bool) -> String {
-    let likely = if switch_set {
+/// load, `opened_before` whether it opened before the installation, `ran`
+/// whether the effect ran in a slot that was tried before this one.
+pub fn unclear(switch_set: bool, opened_before: bool, ran: bool) -> String {
+    let likely = if ran {
+        "It ran in a slot that was tried before, so Windows does load it, but an effect of the \
+         driver may be at odds with it."
+    } else if switch_set {
         "Smart App Control, for one, blocks unsigned libraries and has to be off."
     } else {
         "Windows may refuse it because it is not signed. Then run `install` again with \
@@ -492,7 +517,7 @@ pub fn unclear(switch_set: bool, opened_before: bool) -> String {
     };
     format!(
         "{before} The reason Windows gives, in the lines above, does not tell whether that \
-         is the effect's fault or the microphone's. No other slot is tried, and the \
+         is the effect's fault or the microphone's. No further slot is tried, and the \
          installation does not stay without a test. Check whether the microphone works in \
          another program once this is done. If it does not, it is the microphone. If it does, \
          it is probably the effect: {likely}"
@@ -782,8 +807,9 @@ pub fn came_to(outcome: Outcome) -> &'static str {
         Outcome::Declined => "Administrator rights were not granted. Nothing was changed.",
         Outcome::NothingLoaded { consent: false } => {
             "The audio engine did not run the effect, or some recordings did not open with it, \
-             so it was taken back. Unless Windows named another reason (it is in setup.log \
-             then), the likely one is that it refuses unsigned effects (--allow-unsigned)."
+             so it was taken back. The end of %ProgramData%\\Deinklang\\setup.log says which. If \
+             it ran in no slot and Windows named no other reason, the likely one is that it \
+             refuses unsigned effects (--allow-unsigned)."
         }
         Outcome::NothingLoaded { consent: true } => {
             "The audio engine did not run the effect although unsigned effects can load, or some \
@@ -1038,7 +1064,9 @@ mod tests {
         assert!(ENHANCEMENTS_OFF_BUT_RUNS.contains("nothing to repair"));
         for switch_set in [false, true] {
             for opened_before in [false, true] {
-                let unclear = unclear(switch_set, opened_before);
+                let ran = unclear(switch_set, opened_before, true);
+                assert!(!ran.contains("unsigned") && ran.contains("does load it"));
+                let unclear = unclear(switch_set, opened_before, false);
                 assert!(unclear.contains("does not tell whether"), "{unclear}");
                 assert_eq!(unclear.contains("--allow-unsigned"), !switch_set);
                 assert_eq!(unclear.contains("recording opened before"), opened_before);
@@ -1108,6 +1136,7 @@ mod tests {
             OtherSlots::LeftAlone,
             OtherSlots::CutShort,
             OtherSlots::AllTried,
+            OtherSlots::NotNeeded,
         ] {
             let said = kept_though_shut(kinds, others);
             let helps = matches!(others, OtherSlots::Untried | OtherSlots::CutShort);
