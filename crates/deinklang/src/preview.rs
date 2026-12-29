@@ -1692,7 +1692,10 @@ fn every_control_of_the_simple_view_reaches_the_audio_side_however_quickly_it_is
                     frame(&[moved(at(number as f32 / 5.0))]);
                 }
             }
-            frame(&[moved(at(1.0)), pressed(at(1.0), false)]);
+            // With few frames it is elsewhere again before the next one.
+            let away = center - vec2(0.0, 300.0);
+            let last = if frames < 5 { away } else { at(1.0) };
+            frame(&[moved(at(1.0)), pressed(at(1.0), false), moved(last)]);
             settle(&mut harness);
             let app = harness.state();
             let after = of(&app.config.macros);
