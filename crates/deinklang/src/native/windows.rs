@@ -4,7 +4,7 @@
 
 use std::cell::RefCell;
 use std::ffi::c_void;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicIsize, Ordering};
 
@@ -21,6 +21,9 @@ use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
 };
 use windows::Win32::Storage::FileSystem::{FILE_TYPE_UNKNOWN, GetFileType};
+use windows::Win32::System::Com::{
+    COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoUninitialize,
+};
 use windows::Win32::System::Console::{
     ATTACH_PARENT_PROCESS, AttachConsole, GetStdHandle, STD_ERROR_HANDLE, STD_HANDLE,
     STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, SetStdHandle,
@@ -29,20 +32,25 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::SystemInformation::OSVERSIONINFOW;
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi};
+use windows::Win32::UI::Shell::{
+    SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SHELLEXECUTEINFOW, ShellExecuteExW,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     CallWindowProcW, DefWindowProcW, GCLP_HICON, GCLP_HICONSM, GUI_INMOVESIZE, GUITHREADINFO,
     GWLP_WNDPROC, GetGUIThreadInfo, GetWindowLongPtrW, GetWindowPlacement, GetWindowRect, ICON_BIG,
     ICON_SMALL, IMAGE_ICON, IsIconic, IsWindowVisible, IsZoomed, LR_DEFAULTCOLOR, LoadImageW,
     MB_ICONERROR, MB_OK, MB_SETFOREGROUND, MB_SYSTEMMODAL, MB_TOPMOST, MessageBoxW, PostMessageW,
     PostThreadMessageW, SIZE_MINIMIZED, SM_CXICON, SM_CXSMICON, SPI_SETWORKAREA, SW_HIDE,
-    SW_SHOWMAXIMIZED, SW_SHOWMINNOACTIVE, SW_SHOWNA, SWP_NOACTIVATE, SWP_NOZORDER, SendMessageW,
-    SetClassLongPtrW, SetWindowLongPtrW, SetWindowPlacement, SetWindowPos, WINDOWPLACEMENT, WM_APP,
-    WM_DPICHANGED, WM_NULL, WM_SETICON, WM_SETTINGCHANGE, WM_SIZE, WNDPROC,
+    SW_SHOWMAXIMIZED, SW_SHOWMINNOACTIVE, SW_SHOWNA, SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOZORDER,
+    SendMessageW, SetClassLongPtrW, SetWindowLongPtrW, SetWindowPlacement, SetWindowPos,
+    WINDOWPLACEMENT, WM_APP, WM_DPICHANGED, WM_NULL, WM_SETICON, WM_SETTINGCHANGE, WM_SIZE,
+    WNDPROC,
 };
-use windows::core::{HSTRING, PCWSTR};
+use windows::core::{HSTRING, PCWSTR, w};
 
 use super::placement::{Edges, Refit, Shown, within};
-use super::{Dialog, graphics, paths};
+use super::{Dialog, NotShown, ShowFolder, graphics, paths};
+use crate::logbook;
 
 /// The number of the icon among the resources of the program file, as the
 /// build script puts it there.
@@ -433,6 +441,62 @@ pub fn plain(path: PathBuf) -> PathBuf {
     paths::plain(path)
 }
 
+pub fn folders() -> Option<ShowFolder> {
+    Some(show_folder)
+}
+
+/// On a thread of its own: Windows may take its time, load what other
+/// programs have added to its file manager and hand out messages
+/// meanwhile, and the window is in the middle of a frame.
+fn show_folder(folder: &Path, not_shown: NotShown) {
+    let folder = HSTRING::from(folder);
+    let failed = move |error: &dyn std::fmt::Display| {
+        logbook::note(&format!("The log folder was not shown: {error}"));
+        not_shown();
+    };
+    let there = failed.clone();
+    // Dropped, the thread goes on by itself.
+    let started = std::thread::Builder::new().spawn(move || {
+        if let Err(error) = explore(&folder) {
+            there(&error);
+        }
+    });
+    if let Err(error) = started {
+        failed(&error);
+    }
+}
+
+/// Has the file manager show `folder`, and returns once it has been told.
+fn explore(folder: &HSTRING) -> windows::core::Result<()> {
+    // What the file manager is made of may ask for this.
+    // SAFETY: The thread is ours, and nothing on it has asked for another
+    // kind before. It is given back below if it was granted.
+    let ready = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) };
+    let mut order = SHELLEXECUTEINFOW {
+        cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
+        // The thread ends right after the call and hands out no messages,
+        // so nothing may be left to be done behind its back. And what goes
+        // wrong is said by the window and the log: a box of Windows' own
+        // would come up beside the window, from a thread that knows
+        // nothing of it.
+        fMask: SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI,
+        // Something only folders can do. With "open", Windows could take
+        // the name for that of a program next to the folder.
+        lpVerb: w!("explore"),
+        lpFile: PCWSTR(folder.as_ptr()),
+        nShow: SW_SHOWNORMAL.0,
+        ..Default::default()
+    };
+    // SAFETY: The structure says how long it is, and both texts in it end in
+    // a zero and outlive the call.
+    let told = unsafe { ShellExecuteExW(&mut order) };
+    if ready.is_ok() {
+        // SAFETY: The counterpart of the call above, on the same thread.
+        unsafe { CoUninitialize() };
+    }
+    told
+}
+
 /// Windows and its build. The first number is 10 on Windows 11 as well:
 /// that begins with build 22000.
 pub fn version() -> String {
@@ -469,6 +533,24 @@ mod tests {
         for size in [16, 20, 24, 32, 40, 48, 64, 96, 256] {
             assert!(icon(size).is_some(), "{size}");
         }
+    }
+
+    #[test]
+    fn a_folder_that_is_gone_is_not_taken_for_shown() {
+        let name = format!("deinklang-no-such-folder-{}", std::process::id());
+        let folder = HSTRING::from(std::env::temp_dir().join(name).as_path());
+        let answer = std::thread::spawn(move || explore(&folder));
+        assert!(answer.join().unwrap().is_err());
+    }
+
+    #[test]
+    fn whoever_asked_for_a_folder_that_is_gone_is_told() {
+        let name = format!("deinklang-no-such-folder-{}", std::process::id());
+        let (tell, told) = std::sync::mpsc::channel();
+        let not_shown = Arc::new(move || tell.send(()).unwrap());
+        show_folder(&std::env::temp_dir().join(name), not_shown);
+        let patience = std::time::Duration::from_secs(60);
+        assert_eq!(told.recv_timeout(patience), Ok(()));
     }
 
     /// A window that is never shown, `width` and `height` pixels large, of a

@@ -79,7 +79,9 @@ use crate::wizard::Phase;
 ///    `not_attached`, `trouble` in place of `reason` in the state `failed`,
 ///    `processed` and `reach` in the status, and `delivery` in place of
 ///    `microphone` in the welcome.
-pub const PROTOCOL: u32 = 4;
+/// 5. `on_close` in the configuration, `tray` in the status, and `goes_on`
+///    in the welcome.
+pub const PROTOCOL: u32 = 5;
 /// The longest line, in bytes, the line feed included.
 pub const MAX_LINE: usize = 65_536;
 /// The version of the program, as it is told to the other side.
@@ -225,6 +227,7 @@ enum ServiceLine {
         program: String,
         process: u32,
         lifetime: String,
+        goes_on: bool,
         windows: u32,
         untouched: bool,
         delivery: DeliveryShape,
@@ -285,6 +288,7 @@ struct StatusShape {
     rate: u32,
     processed: Option<InputShape>,
     reach: String,
+    tray: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -538,6 +542,7 @@ fn status_shape(status: &Status, limit: usize) -> StatusShape {
             name: cut(&device.name, limit),
         }),
         reach: reach_word(status.reach).to_owned(),
+        tray: status.tray,
     }
 }
 
@@ -651,6 +656,7 @@ fn service_shape(said: &FromService, limit: usize, devices: usize) -> ServiceLin
             program: cut(&welcome.service.program, MAX_PROGRAM),
             process: welcome.service.process,
             lifetime: lifetime_word(welcome.service.lifetime).to_owned(),
+            goes_on: welcome.service.goes_on,
             windows: welcome.service.windows,
             untouched: welcome.service.untouched,
             delivery: match &welcome.delivery {
@@ -868,6 +874,7 @@ fn status_of(shape: StatusShape) -> Result<Status, Violation> {
             "not_every" => Reach::NotEvery,
             _ => return Err(Violation::Malformed),
         },
+        tray: shape.tray,
     })
 }
 
@@ -1010,6 +1017,7 @@ pub fn decode_service(line: &[u8]) -> Result<FromService, Violation> {
             program,
             process,
             lifetime,
+            goes_on,
             windows,
             untouched,
             delivery,
@@ -1035,6 +1043,7 @@ pub fn decode_service(line: &[u8]) -> Result<FromService, Violation> {
                     "windows" => Lifetime::WithWindows,
                     _ => return Err(Violation::Malformed),
                 },
+                goes_on,
                 windows,
                 config_file: config_file.map(|file| cut(&file, MAX_TEXT)),
                 untouched,
@@ -1173,6 +1182,7 @@ mod tests {
             rate: 44_100,
             processed: None,
             reach: Reach::Every,
+            tray: false,
         }
     }
 
@@ -1185,6 +1195,7 @@ mod tests {
                 rate: 48_000,
                 processed: None,
                 reach: Reach::Every,
+                tray: false,
             },
             notice: None,
             delivery: Delivery::Virtual {
@@ -1194,6 +1205,7 @@ mod tests {
                 process: 4242,
                 program: "0.1.0".into(),
                 lifetime: Lifetime::WithWindows,
+                goes_on: false,
                 windows: 1,
                 config_file: Some("/home/u/.config/deinklang/config.toml".into()),
                 untouched: true,
@@ -1338,6 +1350,7 @@ mod tests {
         busy.delivery = Delivery::Direct;
         busy.status.processed = Some(scarlett());
         busy.status.reach = Reach::NotEvery;
+        busy.status.tray = true;
         all.push(Event::Welcome(Box::new(busy)));
         all.push(Event::Config {
             config: Box::new(Config::default()),
@@ -1370,6 +1383,7 @@ mod tests {
                 rate: 48_000,
                 processed: None,
                 reach: Reach::Every,
+                tray: true,
             }));
         }
 
@@ -1539,7 +1553,7 @@ mod tests {
         );
 
         let line = encode_service(&FromService::Event(Event::Welcome(Box::new(welcome()))));
-        let start = "{\"type\":\"welcome\",\"protocol\":4,\"program\":\"0.1.0\",\"process\":4242,";
+        let start = "{\"type\":\"welcome\",\"protocol\":5,\"program\":\"0.1.0\",\"process\":4242,";
         assert!(text(&line).starts_with(start), "{}", text(&line));
 
         for (closing, line) in [
@@ -1597,7 +1611,7 @@ mod tests {
             r#"{"type":"end_calibration","id":1}"#
         );
         let set = said(Request::SetConfig(Box::default()));
-        let start = r#"{"type":"set_config","config":{"input":null,"expert":false,"language":"system","calibration":{"input_gain_db":0.0,"noise_floor_db":-70.0},"macros":{"#;
+        let start = r#"{"type":"set_config","config":{"input":null,"expert":false,"language":"system","on_close":"background","calibration":{"input_gain_db":0.0,"noise_floor_db":-70.0},"macros":{"#;
         assert!(set.starts_with(start), "{set}");
         let everything = |bypass| Everything {
             config: Config::default(),
@@ -1627,14 +1641,15 @@ mod tests {
                 rate: 48_000,
                 processed: None,
                 reach: Reach::Every,
+                tray: false,
             })),
-            r#"{"type":"status","audio":{"state":"connecting"},"bypass":false,"rate":48000,"processed":null,"reach":"every"}"#
+            r#"{"type":"status","audio":{"state":"connecting"},"bypass":false,"rate":48000,"processed":null,"reach":"every","tray":false}"#
         );
         assert_eq!(
             reported(Event::Status(failed(AudioError::Backend(
                 "PipeWire: connection refused".into()
             )))),
-            r#"{"type":"status","audio":{"state":"failed","trouble":{"engine":{"kind":"backend","words":"PipeWire: connection refused"}}},"bypass":false,"rate":44100,"processed":null,"reach":"every"}"#
+            r#"{"type":"status","audio":{"state":"failed","trouble":{"engine":{"kind":"backend","words":"PipeWire: connection refused"}}},"bypass":false,"rate":44100,"processed":null,"reach":"every","tray":false}"#
         );
         let mut in_place = failed(ProcessorTrouble::WrongRate(384_000));
         in_place.processed = Some(InputDevice {
@@ -1642,9 +1657,10 @@ mod tests {
             name: "Scarlett 2i2".into(),
         });
         in_place.reach = Reach::NotEvery;
+        in_place.tray = true;
         assert_eq!(
             reported(Event::Status(in_place)),
-            r#"{"type":"status","audio":{"state":"failed","trouble":{"processor":{"kind":"wrong_rate","rate":384000}}},"bypass":false,"rate":44100,"processed":{"id":"{0.0.1}","name":"Scarlett 2i2"},"reach":"not_every"}"#
+            r#"{"type":"status","audio":{"state":"failed","trouble":{"processor":{"kind":"wrong_rate","rate":384000}}},"bypass":false,"rate":44100,"processed":{"id":"{0.0.1}","name":"Scarlett 2i2"},"reach":"not_every","tray":true}"#
         );
         assert_eq!(
             reported(Event::Notice(Some(not_saved(Fault::System(
@@ -1723,9 +1739,9 @@ mod tests {
             r#"{"type":"calibration","id":1,"phase":{"at":"intro"},"progress":0.0}"#
         );
         let welcome = reported(Event::Welcome(Box::new(welcome())));
-        let start = r#"{"type":"welcome","protocol":4,"program":"0.1.0","process":4242,"lifetime":"windows","windows":1,"untouched":true,"delivery":{"as":"virtual","name":"Deinklang Mikrofon"},"config_file":"/home/u/.config/deinklang/config.toml","config":{"#;
+        let start = r#"{"type":"welcome","protocol":5,"program":"0.1.0","process":4242,"lifetime":"windows","goes_on":false,"windows":1,"untouched":true,"delivery":{"as":"virtual","name":"Deinklang Mikrofon"},"config_file":"/home/u/.config/deinklang/config.toml","config":{"#;
         assert!(welcome.starts_with(start), "{welcome}");
-        let end = r#"},"status":{"audio":{"state":"running"},"bypass":false,"rate":48000,"processed":null,"reach":"every"},"notice":null}"#;
+        let end = r#"},"status":{"audio":{"state":"running"},"bypass":false,"rate":48000,"processed":null,"reach":"every","tray":false},"notice":null}"#;
         assert!(welcome.ends_with(end), "{welcome}");
     }
 
@@ -1758,7 +1774,7 @@ mod tests {
         let known = "\
 calibration.input_gain_db calibration.noise_floor_db expert input language \
 macros.air macros.deess macros.denoise macros.density macros.levelling_db \
-macros.presence macros.warmth \
+macros.presence macros.warmth on_close \
 settings.compressor.attack_ms settings.compressor.enabled \
 settings.compressor.knee_db settings.compressor.makeup_db \
 settings.compressor.ratio settings.compressor.release_ms \
@@ -1787,7 +1803,7 @@ stages.highpass stages.leveller stages.limiter";
                 PROTOCOL,
                 found.iter().map(String::as_str).collect::<Vec<_>>()
             ),
-            (4, known),
+            (5, known),
             "the keys of the configuration have changed: raise PROTOCOL in \
              wire.rs and bring this list and the number next to it up to date"
         );
@@ -1997,7 +2013,7 @@ stages.highpass stages.leveller stages.limiter";
             b"{\"type\":\"config\",\"answered\":1,\"config\":{\"macros\":{\"air\":1e60}}}".to_vec(),
             welcome_with("\"warmth\":0.0", "\"warmth\":1e60"),
             welcome_with("\"rate\":48000", "\"rate\":0"),
-            b"{\"type\":\"status\",\"audio\":{\"state\":\"running\"},\"bypass\":false,\"rate\":0,\"processed\":null,\"reach\":\"every\"}"
+            b"{\"type\":\"status\",\"audio\":{\"state\":\"running\"},\"bypass\":false,\"rate\":0,\"processed\":null,\"reach\":\"every\",\"tray\":false}"
                 .to_vec(),
         ];
         for line in unusable {
@@ -2008,19 +2024,20 @@ stages.highpass stages.leveller stages.limiter";
         let malformed = [
             live(&meters("null"), "null"),
             live("7", "null"),
+            welcome_with(",\"tray\":false", ""),
             live("null", "[null]"),
             calibration("1", "{\"at\":\"lunch\"}", "0"),
             calibration("1", "{\"at\":\"failed\",\"error\":\"bored\"}", "1"),
             calibration("1", "{\"at\":\"failed\"}", "1"),
             calibration("1", "\"silence\"", "0"),
-            b"{\"type\":\"status\",\"audio\":{\"state\":\"asleep\"},\"bypass\":false,\"rate\":48000,\"reach\":\"every\"}".to_vec(),
-            b"{\"type\":\"status\",\"audio\":{\"state\":\"failed\"},\"bypass\":false,\"rate\":48000,\"reach\":\"every\"}".to_vec(),
-            b"{\"type\":\"status\",\"audio\":{\"state\":\"running\"},\"rate\":48000,\"reach\":\"every\"}".to_vec(),
-            b"{\"type\":\"status\",\"audio\":{\"state\":\"running\"},\"bypass\":false,\"reach\":\"every\"}".to_vec(),
-            b"{\"type\":\"status\",\"audio\":{\"state\":\"running\"},\"bypass\":false,\"rate\":48000}".to_vec(),
-            b"{\"type\":\"status\",\"audio\":{\"state\":\"running\"},\"bypass\":false,\"rate\":48000,\"reach\":\"most\"}".to_vec(),
-            b"{\"type\":\"status\",\"audio\":{\"state\":\"failed\",\"trouble\":{\"processor\":{\"kind\":\"wrong_rate\"}}},\"bypass\":false,\"rate\":48000,\"reach\":\"every\"}".to_vec(),
-            b"{\"type\":\"status\",\"audio\":{\"state\":\"failed\",\"trouble\":{\"driver\":{\"kind\":\"format\"}}},\"bypass\":false,\"rate\":48000,\"reach\":\"every\"}".to_vec(),
+            b"{\"type\":\"status\",\"audio\":{\"state\":\"asleep\"},\"bypass\":false,\"rate\":48000,\"reach\":\"every\",\"tray\":false}".to_vec(),
+            b"{\"type\":\"status\",\"audio\":{\"state\":\"failed\"},\"bypass\":false,\"rate\":48000,\"reach\":\"every\",\"tray\":false}".to_vec(),
+            b"{\"type\":\"status\",\"audio\":{\"state\":\"running\"},\"rate\":48000,\"reach\":\"every\",\"tray\":false}".to_vec(),
+            b"{\"type\":\"status\",\"audio\":{\"state\":\"running\"},\"bypass\":false,\"reach\":\"every\",\"tray\":false}".to_vec(),
+            b"{\"type\":\"status\",\"audio\":{\"state\":\"running\"},\"bypass\":false,\"rate\":48000,\"tray\":false}".to_vec(),
+            b"{\"type\":\"status\",\"audio\":{\"state\":\"running\"},\"bypass\":false,\"rate\":48000,\"reach\":\"most\",\"tray\":false}".to_vec(),
+            b"{\"type\":\"status\",\"audio\":{\"state\":\"failed\",\"trouble\":{\"processor\":{\"kind\":\"wrong_rate\"}}},\"bypass\":false,\"rate\":48000,\"reach\":\"every\",\"tray\":false}".to_vec(),
+            b"{\"type\":\"status\",\"audio\":{\"state\":\"failed\",\"trouble\":{\"driver\":{\"kind\":\"format\"}}},\"bypass\":false,\"rate\":48000,\"reach\":\"every\",\"tray\":false}".to_vec(),
             welcome_with("\"as\":\"virtual\"", "\"as\":\"cable\""),
             welcome_with("\"name\":\"Deinklang Mikrofon\"", "\"nickname\":\"it\""),
             b"{\"type\":\"notice\",\"notice\":{\"kind\":\"unhappy\",\"file\":\"x\",\"fault\":{\"kind\":\"system\"}}}".to_vec(),
@@ -2030,7 +2047,8 @@ stages.highpass stages.leveller stages.limiter";
             b"{\"type\":\"closing\"}".to_vec(),
             b"[\"closing\",\"asked\"]".to_vec(),
             welcome_with("\"lifetime\":\"windows\"", "\"lifetime\":\"forever\""),
-            welcome_with("\"protocol\":4,", ""),
+            welcome_with("\"protocol\":5,", ""),
+            welcome_with("\"goes_on\":false,", ""),
             welcome_with("\"windows\":1,", "\"windows\":-1,"),
         ];
         for line in malformed {
@@ -2063,7 +2081,7 @@ stages.highpass stages.leveller stages.limiter";
         // name, or by the words that came with it.
         let status = |by: &str, reason: &str| {
             let line = format!(
-                "{{\"type\":\"status\",\"audio\":{{\"state\":\"failed\",\"trouble\":{{\"{by}\":{reason}}}}},\"bypass\":false,\"rate\":44100,\"reach\":\"every\"}}"
+                "{{\"type\":\"status\",\"audio\":{{\"state\":\"failed\",\"trouble\":{{\"{by}\":{reason}}}}},\"bypass\":false,\"rate\":44100,\"reach\":\"every\",\"tray\":false}}"
             );
             decode_service(line.as_bytes())
         };

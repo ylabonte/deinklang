@@ -8,7 +8,7 @@ use std::sync::Arc;
 use deinklang_text::Texts;
 use eframe::egui::IconData;
 
-use super::Dialog;
+use super::{Dialog, ShowFolder};
 
 /// What is printed appears where the program was started.
 pub fn console() {}
@@ -28,6 +28,12 @@ pub fn opened(_context: &eframe::CreationContext<'_>) {}
 /// Looking a path up puts nothing in front of it.
 pub fn plain(path: PathBuf) -> PathBuf {
     path
+}
+
+/// What the program says is read where it was started, and it keeps no log
+/// in a folder of its own.
+pub fn folders() -> Option<ShowFolder> {
+    None
 }
 
 pub fn version() -> String {

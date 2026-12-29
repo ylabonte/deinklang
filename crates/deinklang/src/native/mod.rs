@@ -3,7 +3,7 @@
 //! ([`deinklang_service::host`]).
 //!
 //! Each platform that does something in its own way has a file here that
-//! answers the same six questions; every other one shares `other.rs`:
+//! answers the same seven questions; every other one shares `other.rs`:
 //!
 //! * `console()`: makes what a command prints appear at the prompt it was
 //!   typed at.
@@ -13,14 +13,20 @@
 //!   `icon` draws the one for systems that ask the window for it.
 //! * `opened(context)`: what is left to do once the window is there.
 //! * `plain(path)`: a path that was looked up, the way users write it.
+//! * `folders()`: how to show a folder to the user, if this program has any
+//!   to show there.
 //! * `version()`: the system and its version, for a report.
 //!
 //! The rest of the program asks here and does not know which system it is
 //! on.
 
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use deinklang_engine::{Error, InputDevice, Names};
 use deinklang_service::audio::System;
-use eframe::wgpu;
+use eframe::{egui, wgpu};
 
 use crate::logbook;
 
@@ -43,6 +49,70 @@ pub use platform::{console, dialog, plain, prepare, version};
 /// Shows a text to the user in a window of the system's and returns when
 /// they have put it away.
 pub type Dialog = fn(&str);
+
+/// Shows a folder to the user in the system's file manager. Does not wait
+/// for that. What keeps it from happening goes into the log, and
+/// [`NotShown`] is called.
+pub type ShowFolder = fn(&Path, NotShown);
+
+/// Told that the system did not show a folder, from whatever thread.
+pub type NotShown = Arc<dyn Fn() + Send + Sync>;
+
+/// The folder with the logs, and what shows it.
+pub struct Logs {
+    folder: PathBuf,
+    show: ShowFolder,
+    /// Whether the system did not show it when it was last asked to, and
+    /// the user has not put the word about it away.
+    not_shown: Arc<AtomicBool>,
+}
+
+impl Logs {
+    pub fn new(folder: PathBuf, show: ShowFolder) -> Self {
+        Self {
+            folder,
+            show,
+            not_shown: Arc::default(),
+        }
+    }
+
+    pub fn folder(&self) -> &Path {
+        &self.folder
+    }
+
+    /// Has the system show the folder. If it does not, the window of `ctx`
+    /// is drawn anew, to say so: the user has clicked, and would otherwise
+    /// see nothing happen.
+    pub fn open(&self, ctx: &egui::Context) {
+        self.put_away();
+        let (not_shown, ctx) = (self.not_shown.clone(), ctx.clone());
+        let tell = move || {
+            not_shown.store(true, Ordering::Relaxed);
+            ctx.request_repaint();
+        };
+        (self.show)(&self.folder, Arc::new(tell));
+    }
+
+    /// Whether there is something to say about it.
+    pub fn not_shown(&self) -> bool {
+        self.not_shown.load(Ordering::Relaxed)
+    }
+
+    /// The user has read it, or tries once more.
+    pub fn put_away(&self) {
+        self.not_shown.store(false, Ordering::Relaxed);
+    }
+}
+
+/// Where the logs of this program are, if it keeps any.
+pub fn logs() -> Option<Logs> {
+    logs_beside(logbook::file(), platform::folders())
+}
+
+fn logs_beside(file: Option<&Path>, show: Option<ShowFolder>) -> Option<Logs> {
+    let folder = file?.parent()?.to_owned();
+    show.map(|show| Logs::new(folder, show))
+}
 
 /// The audio side of this system, which other programs are to list under
 /// `names`.
@@ -161,6 +231,42 @@ mod tests {
             let adapter = graphics::tests::adapter(name, backend, device_type);
             assert_eq!(is_the_processor(&adapter), is_it, "{name}");
         }
+    }
+
+    #[test]
+    fn the_logs_are_offered_where_there_are_any_and_something_to_show_them_with() {
+        let file = Path::new("logs").join("window.log");
+        let show: ShowFolder = |_, not_shown| not_shown();
+        let logs = logs_beside(Some(&file), Some(show)).unwrap();
+        assert_eq!(logs.folder(), Path::new("logs"));
+        // With that and nothing else.
+        logs.open(&egui::Context::default());
+        assert!(logs.not_shown());
+        assert!(logs_beside(None, Some(show)).is_none());
+        assert!(logs_beside(Some(&file), None).is_none());
+        assert_eq!(platform::folders().is_some(), cfg!(windows));
+    }
+
+    #[test]
+    fn a_window_at_rest_is_drawn_anew_to_say_that_a_folder_was_not_shown() {
+        use std::sync::Mutex;
+        static LATER: Mutex<Option<NotShown>> = Mutex::new(None);
+        let ctx = egui::Context::default();
+        let asked = Arc::new(AtomicBool::new(false));
+        let heard = asked.clone();
+        ctx.set_request_repaint_callback(move |_| heard.store(true, Ordering::Relaxed));
+        let logs = Logs::new("logs".into(), |_, not_shown| {
+            *LATER.lock().unwrap() = Some(not_shown);
+        });
+        logs.open(&ctx);
+        assert!(!logs.not_shown() && !asked.load(Ordering::Relaxed));
+        // The system takes its time to say no.
+        let not_shown = LATER.lock().unwrap().take().unwrap();
+        std::thread::spawn(move || not_shown()).join().unwrap();
+        assert!(logs.not_shown() && asked.load(Ordering::Relaxed));
+        // Asked once more, nothing is known yet.
+        logs.open(&ctx);
+        assert!(!logs.not_shown());
     }
 
     #[test]
