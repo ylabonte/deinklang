@@ -437,19 +437,21 @@ messages! {
 
     ProcessorOutdated { name: &'a str, setup: &'a str } => {
         en: "This microphone was set up with another version of {name}, which \
-             your settings do not reach. Run {setup} uninstall, then set it \
-             up again",
+             your settings do not reach. Run {setup} install: it puts this one \
+             in its place",
         de: "Das Mikrofon wurde mit einer anderen Version von {name} \
              eingerichtet; Einstellungen wirken nicht. Hilfe: {setup} \
-             uninstall, dann neu einrichten",
+             install ersetzt sie durch diese",
     }
+    /// What the setup's `status` says of it as well. Not `uninstall`: if an
+    /// earlier installation was being replaced, that would cost it.
     ProcessorIncomplete { name: &'a str, setup: &'a str } => {
         en: "{name} is only partly set up on this microphone, so others may \
-             hear you unprocessed. Run {setup} uninstall, then set it up \
-             again",
+             hear you unprocessed. Run {setup} install: it finishes or undoes \
+             that",
         de: "{name} ist an diesem Mikrofon nur teilweise eingerichtet; \
              andere hören dich womöglich unbearbeitet. Hilfe: {setup} \
-             uninstall, dann neu einrichten",
+             install",
     }
     ProcessorUnreadable { name: &'a str, setup: &'a str } => {
         en: "{name} cannot read how this microphone was set up. Run {setup} \
@@ -468,9 +470,10 @@ messages! {
     }
     ProcessorNotRunning { name: &'a str, setup: &'a str } => {
         en: "Windows does not run {name} on this microphone, so others hear \
-             you unprocessed. Run {setup} uninstall, then set it up again",
+             you unprocessed. Run {setup} install: it tests and repairs \
+             that",
         de: "Windows führt {name} an diesem Mikrofon nicht aus; andere hören \
-             dich unbearbeitet. Hilfe: {setup} uninstall, dann neu einrichten",
+             dich unbearbeitet. Hilfe: {setup} install prüft und repariert das",
     }
     /// `rate` is what the microphone is set to.
     ProcessorWrongRate { name: &'a str, rate: Amount } => {

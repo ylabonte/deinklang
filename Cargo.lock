@@ -851,6 +851,7 @@ version = "0.1.0"
 dependencies = [
  "deinklang-dsp",
  "deinklang-service",
+ "deinklang-text",
  "deinklang-windows",
  "serde",
  "toml",

@@ -1136,7 +1136,7 @@ mod tests {
             run(Language::De, not_running).1,
             Err(
                 "Windows führt Deinklang an diesem Mikrofon nicht aus; andere hören dich \
-                 unbearbeitet. Hilfe: deinklang-apo-setup uninstall, dann neu einrichten"
+                 unbearbeitet. Hilfe: deinklang-apo-setup install prüft und repariert das"
                     .into()
             )
         );

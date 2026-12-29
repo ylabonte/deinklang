@@ -542,17 +542,18 @@ mod tests {
             said(Language::En, Some(&microphone)),
             [
                 "This microphone was set up with another version of Deinklang, which your \
-                 settings do not reach. Run deinklang-apo-setup uninstall, then set it up \
-                 again",
+                 settings do not reach. Run deinklang-apo-setup install: it puts this one in \
+                 its place",
                 "Deinklang is only partly set up on this microphone, so others may hear you \
-                 unprocessed. Run deinklang-apo-setup uninstall, then set it up again",
+                 unprocessed. Run deinklang-apo-setup install: it finishes or undoes \
+                 that",
                 "Deinklang cannot read how this microphone was set up. Run \
                  deinklang-apo-setup uninstall: it takes everything back or says what is in \
                  the way",
                 "The audio enhancements of this microphone are off, so others hear you \
                  unprocessed. Switch them on in Windows' sound settings",
                 "Windows does not run Deinklang on this microphone, so others hear you \
-                 unprocessed. Run deinklang-apo-setup uninstall, then set it up again",
+                 unprocessed. Run deinklang-apo-setup install: it tests and repairs that",
                 "The microphone runs at 384\u{a0}kHz, which Deinklang cannot process; choose \
                  48\u{a0}kHz in Windows' sound settings",
                 "The processing has failed for one of your programs; it sends your voice \

@@ -86,9 +86,12 @@ pub fn in_the_first_terminal(
     let none_left = matches!(command, Command::Install { .. }) && journal::none_left(before, now);
     // Who wants everything gone is not sent to `install`, even if the
     // removal ended before it could note that down.
-    let older_kept = *command != Command::Uninstall
-        && matches!(now, Ok(Some(journal)) if journal.backup.keeps_older());
-    text::in_the_first_terminal(outcome, Installation::of(now), older_kept, none_left).collect()
+    let way_on = if *command == Command::Uninstall {
+        text::PUT_BACK
+    } else {
+        text::finish(matches!(now, Ok(Some(journal)) if journal.backup.keeps_older()))
+    };
+    text::in_the_first_terminal(outcome, Installation::of(now), way_on, none_left).collect()
 }
 
 /// The time between the two readings of the block.

@@ -92,7 +92,7 @@ pub fn undo_incomplete(older_kept: bool) -> String {
     )
 }
 
-/// What to do about a backup of something that did not finish.
+/// What to do about a backup of something that could not be put back.
 pub const PUT_BACK: &str = "Run `uninstall`: it puts back what was changed.";
 
 /// The same if the backup names an installation that was to be replaced
@@ -101,6 +101,18 @@ pub const OLDER_KEPT: &str = "\
 The installation that was there before is kept. Run `install`: it tries the \
 new build once more and, if that does not stay, brings the one before back if \
 it still can. `uninstall` removes that one too.";
+
+/// What to do about an installation or a removal that did not finish. The
+/// window gives the same advice (`ProcessorIncomplete` in `deinklang-text`):
+/// `install` is right whatever was interrupted, and `uninstall` is for whoever
+/// wants it gone.
+pub const FINISH: &str = "\
+Run `install`: it puts back what was changed and then installs anew. \
+`uninstall` only puts it back.";
+
+pub fn finish(older_kept: bool) -> &'static str {
+    if older_kept { OLDER_KEPT } else { FINISH }
+}
 
 /// What to do if the setup ended before it was done, and the backup tells of
 /// nothing unfinished: it had changed nothing yet, or was done but for the
@@ -275,16 +287,14 @@ are written before every change.";
 /// installation that is whole. `status` cannot tell whether another setup
 /// is at work: that takes administrator rights.
 pub fn unfinished(older_kept: bool) -> String {
-    let or_install = if older_kept {
-        ""
-    } else {
-        " Or run `install`: it does the same and then installs anew."
-    };
+    unfinished_with(finish(older_kept))
+}
+
+fn unfinished_with(way_on: &str) -> String {
     format!(
         "An installation or a removal of Deinklang did not finish: it was interrupted, or \
          something could not be put back, or another window of the setup is still at work. \
-         {}{or_install} {WITHOUT_SOUND}",
-        way_on(older_kept)
+         {way_on} {WITHOUT_SOUND}"
     )
 }
 
@@ -297,16 +307,10 @@ then puts back what was changed and installs anew.";
 /// Said by `install` in that case when it does not go ahead, after the
 /// reason.
 pub fn still_unfinished(older_kept: bool) -> String {
-    let or_install = if older_kept {
-        ""
-    } else {
-        " `install` does the same and then installs, once nothing is in its way."
-    };
     format!(
         "So nothing was installed and nothing put back, and what did not finish is still \
-         unfinished. \
-         {}{or_install} {WITHOUT_SOUND}",
-        way_on(older_kept)
+         unfinished. Once nothing is in the way: {} {WITHOUT_SOUND}",
+        finish(older_kept)
     )
 }
 
@@ -590,16 +594,16 @@ pub fn came_to(outcome: Outcome) -> &'static str {
 }
 
 /// The same with what else there is to know: `installation` is what the
-/// backup says, and `older_kept` whether it
-/// names an installation that was to be replaced. An outcome that says so by
-/// itself only needs what to do about it, and nothing is to be done while
+/// backup says, and `way_on` what to do if something did not finish: [`PUT_BACK`]
+/// for whoever wants everything gone, and [`finish`] otherwise. An outcome that
+/// says so by itself only needs that, and nothing is to be done while
 /// another setup is at work. `none_left` is whether
 /// an installation that was to be replaced is gone too, which no exit code
 /// says ([`crate::journal::none_left`]).
 pub fn in_the_first_terminal(
     outcome: Outcome,
     installation: Installation,
-    older_kept: bool,
+    way_on: &'static str,
     none_left: bool,
 ) -> impl Iterator<Item = String> {
     let unfinished = installation == Installation::Unfinished;
@@ -612,8 +616,10 @@ pub fn in_the_first_terminal(
             }
             .to_owned(),
         ),
-        Outcome::UndoIncomplete | Outcome::Stopped => Some(way_on(older_kept).to_owned()),
-        _ => unfinished.then(|| self::unfinished(older_kept)),
+        // The second window has said so, too: the undoing is to be tried again.
+        Outcome::UndoIncomplete if way_on == FINISH => Some(PUT_BACK.to_owned()),
+        Outcome::UndoIncomplete | Outcome::Stopped => Some(way_on.to_owned()),
+        _ => unfinished.then(|| unfinished_with(way_on)),
     };
     std::iter::once(came_to(outcome).to_owned())
         .chain(none_left.then(|| NONE_LEFT.to_owned()))
@@ -863,16 +869,16 @@ mod tests {
     #[test]
     fn the_first_terminal_hears_of_what_is_unfinished_once() {
         let told = |outcome, installation| -> Vec<_> {
-            in_the_first_terminal(outcome, installation, false, false).collect()
+            in_the_first_terminal(outcome, installation, FINISH, false).collect()
         };
         let (whole, open) = (Installation::Whole, Installation::Unfinished);
         let newer = Outcome::NewerInstalled;
         assert_eq!(told(newer, whole), [came_to(newer)]);
         assert_eq!(told(newer, open), [came_to(newer), &unfinished(false)]);
-        for enough in [Outcome::UndoIncomplete, Outcome::Stopped] {
-            assert_eq!(told(enough, open), [came_to(enough), PUT_BACK]);
-        }
+        let undone = Outcome::UndoIncomplete;
+        assert_eq!(told(undone, open), [came_to(undone), PUT_BACK]);
         let stopped = Outcome::Stopped;
+        assert_eq!(told(stopped, open), [came_to(stopped), FINISH]);
         for certain in [whole, Installation::Nothing] {
             assert_eq!(told(stopped, certain), [came_to(stopped), NOTHING_OPEN]);
         }
@@ -888,7 +894,7 @@ mod tests {
             Outcome::Failed,
             Outcome::SoundNotStarted,
         ] {
-            let lines: Vec<_> = in_the_first_terminal(outcome, whole, false, true).collect();
+            let lines: Vec<_> = in_the_first_terminal(outcome, whole, FINISH, true).collect();
             assert_eq!(lines, [came_to(outcome), NONE_LEFT]);
         }
     }
@@ -903,7 +909,8 @@ mod tests {
             Outcome::MicrophoneUnavailable,
         ] {
             let lines: Vec<_> =
-                in_the_first_terminal(outcome, Installation::Unfinished, true, false).collect();
+                in_the_first_terminal(outcome, Installation::Unfinished, OLDER_KEPT, false)
+                    .collect();
             let said = lines.join("\n");
             assert!(said.contains(OLDER_KEPT), "{said}");
             assert!(!said.contains(PUT_BACK), "{said}");

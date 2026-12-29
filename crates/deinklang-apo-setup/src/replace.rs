@@ -2000,7 +2000,8 @@ mod tests {
             let left = Journal::load(backup).unwrap();
             if left.is_some() {
                 assert!(terminal.contains(text::PUT_BACK), "{when}: {terminal}");
-                assert!(status.contains(text::PUT_BACK), "{when}: {status}");
+                // `status` does not know what was asked for, and names both.
+                assert!(status.contains(text::FINISH), "{when}: {status}");
             }
         };
         for (system, scratch) in interrupted_with_the_new_one_attached() {
