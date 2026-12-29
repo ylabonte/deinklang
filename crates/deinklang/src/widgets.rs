@@ -262,19 +262,30 @@ fn turned(ui: &Ui, response: &Response) -> Option<Vec2> {
     let usable = response.enabled() && response.sense.senses_drag();
 
     // egui ends a drag with the first button that is let go, whichever it is.
-    let released_at = ui.input(|i| {
+    let released = ui.input(|i| {
         i.events.iter().find_map(|event| match event {
             egui::Event::PointerButton {
                 pos,
+                button,
                 pressed: false,
                 ..
-            } => Some(*pos),
+            } => Some((*pos, *button)),
             _ => None,
         })
     });
-    if let Some(released_at) = released_at {
-        // A click is no turn, however little the hand holds still in it.
-        let turns = usable && !response.clicked();
+    if let Some((released_at, button)) = released {
+        // What was pressed again since is let go in the next frame, maybe,
+        // and egui does not say yet that it is held.
+        let again = ui.input(|i| i.pointer.press_origin());
+        if let Some(again) = again.filter(|at| response.interact_rect.contains(*at))
+            && usable
+            && response.contains_pointer()
+        {
+            ui.data_mut(|data| data.insert_temp(place, (frame, again)));
+        }
+        // A click is no turn, with whichever button, however little the hand
+        // holds still in it.
+        let turns = usable && !response.clicked_by(button);
         return before.filter(|_| turns).map(|before| released_at - before);
     }
 
@@ -1075,6 +1086,31 @@ mod tests {
             &[release(end)],
         ];
         assert_shows(after(frames), turned_by(68.0));
+
+        // Also if it is over by the next frame, and after a click.
+        let again = [moved(end), release(end), moved(LEFT), press(LEFT)];
+        let at_once: &[&[Event]] = &[&[press(LEFT)], &again, &[moved(end), release(end)]];
+        assert_shows(after(at_once), turned_by(68.0));
+        let clicked: &[&[Event]] = &[
+            &[press(LEFT)],
+            &[release(LEFT), press(LEFT)],
+            &[moved(end), release(end)],
+        ];
+        assert_shows(after(clicked), turned_by(34.0));
+        // And of two controls each gets its own.
+        let mut elsewhere = again.clone();
+        elsewhere[2..].clone_from_slice(&[moved(RIGHT), press(RIGHT)]);
+        let end = RIGHT + UP;
+        let other: &[&[Event]] = &[&[press(LEFT)], &elsewhere, &[moved(end), release(end)]];
+        let [left, _, below] = turned_by(34.0);
+        assert_shows(after(other), [left, left, below]);
+        // Nor does one get what was pressed beside it, or left at once.
+        let beside = pos2(400.0, 100.0);
+        for (pressed, then) in [(beside, LEFT), (LEFT, beside)] {
+            let second = [release(LEFT), press(pressed), moved(then)];
+            let last = [moved(LEFT + UP), release(LEFT + UP)];
+            assert_shows(after(&[&[press(LEFT)], &second, &last]), turned_by(0.0));
+        }
     }
 
     #[test]
@@ -1135,6 +1171,13 @@ mod tests {
             board.frame(&[release(LEFT + UP * 3.0)]);
             switch(&mut board, true);
             assert_shows(board.frame(&[]), turned_by(34.0));
+
+            // Nor does it take what was pressed while it was disabled.
+            switch(&mut board, false);
+            board.frame(&[press(LEFT), release(LEFT), press(LEFT)]);
+            switch(&mut board, true);
+            let pulled = [moved(LEFT + UP), release(LEFT + UP)];
+            assert_shows(board.frame(&pulled), turned_by(34.0));
 
             // Enabled again before the release, it goes on from there, also
             // if the pointer was outside of the window meanwhile.
@@ -1199,12 +1242,27 @@ mod tests {
     fn a_click_turns_nothing_also_if_the_pointer_leaves_right_after_it() {
         let shaken = LEFT + vec2(0.0, 3.0);
         let away = pos2(400.0, 290.0);
-        for frames in [
-            &[&[press(LEFT)][..], &[moved(shaken)], &[release(shaken)]][..],
-            &[&[press(LEFT)], &[release(shaken), moved(away)]],
-            &[&[press(LEFT), release(LEFT)]],
+        for with in [
+            PointerButton::Primary,
+            PointerButton::Secondary,
+            PointerButton::Middle,
+            PointerButton::Extra1,
+            PointerButton::Extra2,
         ] {
-            assert_shows(after(frames), turned_by(0.0));
+            let press = |pos| button(pos, with, true);
+            let release = |pos| button(pos, with, false);
+            for frames in [
+                &[&[press(LEFT)][..], &[moved(shaken)], &[release(shaken)]][..],
+                &[&[press(LEFT)], &[moved(shaken), release(shaken)]],
+                &[&[press(LEFT)], &[release(shaken), moved(away)]],
+                &[&[press(LEFT), release(LEFT)]],
+            ] {
+                // Not even the few pixels the hand moved.
+                assert_eq!(after(frames), [0.5; 3], "{with:?}");
+            }
+            // Pulled, a control follows any of them.
+            let pulled: &[&[Event]] = &[&[press(LEFT)], &[moved(LEFT + UP), release(LEFT + UP)]];
+            assert_shows(after(pulled), turned_by(34.0));
         }
     }
 }
