@@ -69,8 +69,8 @@ pub use program::ProgramLauncher as NativeLauncher;
 #[cfg(any(target_os = "linux", windows))]
 pub mod program;
 
-/// Complete but for being told to end, and so not yet what the program uses
-/// on Windows.
+/// Complete but for being told to end, and so not yet the program's service on
+/// Windows. A window that does without one uses its lock.
 #[cfg(windows)]
 pub mod windows;
 

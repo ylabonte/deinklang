@@ -18,7 +18,7 @@ this document names the file instead of repeating it.
 | `deinklang-windows` | What the Windows effect and its setup share: names, and the block of memory through which settings go in and meters and measured frames come out; and, for the service as well, who may use a file or a pipe |
 | `deinklang-apo` | The Windows effect: the chain as a library for the Windows audio engine |
 | `deinklang-apo-setup` | Attaches the effect to a microphone and removes it again |
-| `deinklang-effect` | The service's audio side on Windows: looks after the effect in place of an engine of its own. Its decisions only so far; no program uses it yet |
+| `deinklang-effect` | The service's audio side on Windows: looks after the effect in place of an engine of its own |
 
 Two ideas run through all of them:
 
@@ -57,13 +57,16 @@ microphone -> Windows audio engine (audiodg.exe) -> voice chat
                  deinklang-apo (VoiceChain, the microphone's rate)
                                  |
               %ProgramData%\Deinklang\shared-N.bin, mapped memory
-                                 |
-                        deinklang-apo-setup
+                    |                          |
+    deinklang (Effect, Core, window)   deinklang-apo-setup
 ```
 
-The window opens on Windows as well, but has neither a service nor sound
-there yet, and does not talk to the effect. The steps to that are the
-checklist in
+There is no service on Windows yet: the window does its work in its own
+process, on the [audio side for Windows](#the-audio-side-for-windows). Because
+two of them would write each other's settings over, it takes the lock of the
+service first (`arranged` in `crates/deinklang/src/line.rs`), and a second one
+says that the program is open already and ends. It cannot attach the effect
+either; that is the setup's. The steps to both are the checklist in
 [a comment on issue 9](https://github.com/ylabonte/deinklang/issues/9#issuecomment-8139740682).
 
 **The two ways of delivery.** A virtual microphone does not need a driver
@@ -75,8 +78,7 @@ chain on the real microphone instead of offering a second one. The service
 and the window know both ways: the audio side says which one it goes
 (`Delivery` in `crates/deinklang-service/src/proto.rs`), and with it changes
 what the window asks the user to select. The second one, `Direct`, is that of
-the [audio side for Windows](#the-audio-side-for-windows), and runs only in
-the tests so far, because that one has no way to Windows yet.
+the [audio side for Windows](#the-audio-side-for-windows).
 
 ## The voice chain
 
@@ -152,10 +154,10 @@ that was set; the limits (`limits` in
 
 From there, on Linux, the settings go to the audio thread by value through a
 queue without locks, and the newest is applied at the start of the next
-block. For the Windows effect the setup (`install` and `mode`) writes them
-into the [shared block](#the-windows-effect-and-its-setup), always the whole
-set together with the mode, and the effect takes them over at its next block
-of audio.
+block. For the Windows effect the audio side for Windows writes them into the
+[shared block](#the-windows-effect-and-its-setup), as does the setup (`install`
+and `mode`), always the whole set together with the mode, and the effect takes
+them over at its next block of audio.
 
 **The way back.** The engine publishes its meters in atomics
 (`crates/deinklang-engine/src/shared.rs`), and copies the raw and the
@@ -171,7 +173,7 @@ The Windows effect measures meters and frames as well and leaves them in the
 shared block, the frames from in front of the chain and in every mode. The
 setup's `status` shows the meters. The audio side for Windows hands both to
 the service (`FrameReader` in `crates/deinklang-windows/src/block.rs` follows
-the frames), but no program uses it yet.
+the frames).
 
 ## The service
 
@@ -334,9 +336,14 @@ user's settings in the shared block, says how the effect is doing, and hands
 out the meters and frames that are in there.
 
 Everything it wants to know of Windows it asks of `Senses` (`senses.rs`), which
-never waits. So far only the tests have one, on a machine they make up; the one
-for the real Windows is the next step, and until then the program does not use
-this crate.
+does not keep the window waiting. Behind it are threads (`threads.rs`): one looks
+at the machine twice a second (`looking.rs`), one records (`recorder.rs`), and
+the shared block is opened on one of its own each time, because another
+program can hold that up. What they ask of Windows, and nothing else, is in
+`win.rs`, most of it with the code of the setup; the tests put a machine they
+make up in its place. None of it runs on the window's thread, which is lent to
+the part of Windows that the clipboard and dragging need (`OleInitialize`) and
+is refused the audio API.
 
 * **Who may write.** Only the process that has the claim, for the user who is in
   front of the machine, and only while the installation is whole. Everybody
@@ -361,19 +368,22 @@ this crate.
   own among them: while the window records, it can stay that way however many
   calls begin.
 * **At the end** it switches the effect to bypass if somebody asked the program
-  to end, which gives the microphone back. It can do so only if the shared
-  block is open at that moment: it does not wait for one that is still being
-  opened or that failed to open, and the voice then stays processed. So it does
-  if other programs write to the block through all of its last tries. If only
-  the session ends it writes nothing, and the voice stays processed too.
+  to end, which gives the microphone back. If the shared block is still being
+  opened at that moment, or failed to open, it goes on trying for 15 seconds;
+  the window stands still for that long. If the block cannot be had by then, or
+  other programs write to it all the time, the voice stays processed, and the
+  log says so. It writes nothing while a setup is at work, or where there is
+  nothing of its user's to give back. If only the session ends it writes
+  nothing either, and the voice stays processed.
 
 ## The platform layers
 
 | What | Where | Linux | Windows | Others |
 | --- | --- | --- | --- | --- |
 | Microphone in, virtual microphone out | `crates/deinklang-engine/src/backend` | PipeWire | none: the effect takes its place, see [above](#the-audio-side-for-windows) | none |
-| One service per user, the way to it, starting and ending it | `crates/deinklang-service/src/host` | lock file, Unix socket, signals | lock file, named pipe; not told to end yet, and not in use | none |
-| Console, dialog, window options, graphics adapter, showing the folder with the logs | `crates/deinklang/src/native` | shared `other.rs` | `windows.rs` | shared `other.rs` |
+| One service per user, the way to it, starting and ending it | `crates/deinklang-service/src/host` | lock file, Unix socket, signals | lock file, named pipe; not told to end yet, and only the lock in use | none |
+| Console, dialog, window options, graphics adapter, showing the folder with the logs; which audio side it is, and what makes a program without a service the only one | `crates/deinklang/src/native` | shared `other.rs` | `windows.rs` | shared `other.rs` |
+| What Windows says of its microphones, its sessions and its user | `crates/deinklang-effect/src/threads.rs` (`Platform`) | none | `win.rs` | none |
 | Language the user wants | `crates/deinklang-text/src/locale.rs` | variables | Windows' list | variables on Unix, not macOS |
 | Place of the files | `crates/deinklang-service/src/paths.rs` | XDG directories | `%APPDATA%`, `%LOCALAPPDATA%` | macOS its own, else XDG |
 
@@ -393,9 +403,9 @@ is described in the same terms as for the files of the shared block
 (`security.rs` in `deinklang-windows`), and both ends check it before a word
 is said.
 
-The Windows layer is tested, but the program still takes `unsupported.rs`
-there: a service that nobody tells of the end of the session would lose what
-was changed last.
+The Windows layer is tested. But for its lock, though, the program still takes
+`unsupported.rs` there: a service that nobody tells of the end of the session
+would lose what was changed last.
 
 ## Where a change belongs
 

@@ -37,9 +37,10 @@ BASE = {
 }
 # What a window needs in addition: drawing, themes, fonts, the input of
 # scripts with many characters, screen readers, and the graphics adapters.
+# wtsapi32 says whether its user is the one in front of the computer.
 WINDOW = {
     "dwmapi", "dwrite", "dxgi", "gdi32", "imm32", "opengl32", "setupapi",
-    "shlwapi", "uiautomationcore", "userenv", "uxtheme",
+    "shlwapi", "uiautomationcore", "userenv", "uxtheme", "wtsapi32",
 }
 
 GUI, CONSOLE = "WINDOWS_GUI", "WINDOWS_CUI"

@@ -84,7 +84,9 @@ on Windows part of it runs inside the audio engine. So these matter most:
     below the ordinary level, which is enough to lock it or to shut others out
     of it. While no service runs, such a program can do that as well, and that
     too keeps the service from starting for as long as it goes on and gets the
-    program nothing else: there is nothing in the file;
+    program nothing else: there is nothing in the file. The lock is in use
+    already: until there is a service the window takes it, and whoever holds it
+    keeps the window from opening, which then says that Deinklang is open;
 * memory safety of the Windows effect, which Windows loads into its audio
   engine, and of everything else that uses `unsafe`;
 * the Windows setup tool, which runs with administrator rights: what it

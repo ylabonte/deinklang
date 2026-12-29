@@ -2,9 +2,11 @@
 //! local application data, and a named pipe that carries the user's
 //! identifier (SID) in its name.
 //!
-//! The program does not use it yet: on Windows [`super::Native`] is still
+//! The program has no service here yet: on Windows [`super::Native`] is still
 //! the layer that has nothing, because a service there needs to be told of
-//! the end of the session first ([`Host::on_stop`]).
+//! the end of the session first ([`Host::on_stop`]). What it does use is the
+//! lock ([`Host::claim`]): until then a window does the processing itself, and
+//! it has to be the only one, as a service has to be.
 //!
 //! # Who may reach the service
 //!

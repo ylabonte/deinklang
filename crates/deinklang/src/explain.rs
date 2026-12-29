@@ -355,6 +355,26 @@ mod tests {
             .collect()
     }
 
+    /// It finds what it presses and waits for by the words of the window,
+    /// and runs nowhere but in a virtual machine.
+    #[test]
+    fn the_trial_in_the_virtual_machine_looks_for_words_the_window_has() {
+        let script = include_str!("../../../ci/vm/windows-trial.ps1");
+        let texts = Texts::new(Language::En);
+        for message in [
+            Message::Calibrate,
+            Message::StartMeasuring,
+            Message::SpeechTitle,
+            Message::Apply,
+            Message::HearOriginal,
+            Message::OriginalOn,
+            Message::AlreadyOpen { name: NAME },
+        ] {
+            let words = format!("\"{}\"", texts.say(message));
+            assert!(script.contains(&words), "{words}");
+        }
+    }
+
     #[test]
     fn a_program_that_is_started_twice_says_that_it_is_open_already() {
         for (language, words) in [

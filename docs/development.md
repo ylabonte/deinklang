@@ -152,9 +152,19 @@ that is tried in a virtual machine.
 **The audio side for Windows** (`crates/deinklang-effect`) is tested everywhere
 as well, on a machine the tests make up and a shared block in memory: every row
 of the table that says how it is doing, everything the setup's backup can say,
-who may write, and what is written at the end. The backups are written by the
-setup's own code. Nothing of it has met a real Windows, for which it has no
-implementation yet.
+who may write, what is written at the end, and on which thread what is asked.
+The backups are written by the setup's own code. What Windows itself answers
+(`win.rs`) is tested on Windows only: that a thread like the window's gets to
+know the machine, and that the audio API refuses a microphone that is not there
+with words. The computers of the CI have no microphone, so no recording is
+opened there.
+
+**What only a machine with a microphone shows** is in
+`ci/vm/windows-trial.ps1`, for a virtual machine: attaching, the window with its
+controls and a calibration, replacing the effect under it, a second start, what
+closing, quitting and logging off leave behind, and removing. No job runs it.
+Run it with the files of the package before a change to any of that is merged.
+Its head says how, and why never on a computer somebody uses.
 
 **The sheet for a trial**, `docs/windows-trial.md`, is held against the
 setup's own words by `crates/deinklang-apo-setup/tests/trial_sheet.rs`: the
