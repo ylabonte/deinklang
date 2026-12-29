@@ -15,6 +15,8 @@ use std::time::{Duration, Instant};
 use super::{
     Closed, Dial, Dialer, Fault, Halves, Host, Launched, Launcher, Listener, Order, Stream,
 };
+use crate::config::Config;
+use crate::core::Save;
 
 fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
@@ -180,6 +182,10 @@ struct Shared {
     /// told before it claims, so there can be more than the one that
     /// holds the claim.
     tell: Mutex<Vec<Tell>>,
+    /// The numbers of the claims whose services write no more. Whoever
+    /// writes holds this meanwhile: a write is over before a crash, or
+    /// it never happens.
+    barred: Mutex<Vec<u64>>,
     /// Every pipe that was made, for cutting them all.
     pipes: Mutex<Vec<Arc<Pipe>>>,
     capacity: usize,
@@ -213,6 +219,7 @@ impl Memory {
             claims: AtomicU64::new(0),
             door: Mutex::new(None),
             tell: Mutex::new(Vec::new()),
+            barred: Mutex::new(Vec::new()),
             pipes: Mutex::new(Vec::new()),
             capacity,
             stall,
@@ -245,18 +252,32 @@ impl Memory {
         }
     }
 
+    /// From here on nothing that the service which runs now writes gets
+    /// to its file, and it does not notice. A change is written soon
+    /// after it was made: this is for a crash that has to come before
+    /// that, however long a busy machine takes to get to the crash.
+    pub fn lose_what_is_written(&self) {
+        let mut barred = locked(&self.0.barred);
+        barred.push(*locked(&self.0.holder));
+    }
+
     /// What a crash looks like from outside: every connection is cut
-    /// without a word, nobody listens any more, and the claim is free.
-    /// The thread that stood in for the process is then told to end; it
-    /// can tell nobody about it any more.
+    /// without a word, nobody listens any more, the claim is free, and
+    /// what was not written by now never is. The thread that stood in for
+    /// the process is then told to end; it can tell nobody about it any
+    /// more, and writes nothing on its way out.
     ///
     /// The claim, the door and the way to tell the "process" are taken in
     /// one step, before anybody can notice: the first thing a client does
     /// when its line is cut may be to start the next service, and nothing
     /// done here afterwards must hit that one.
     pub fn kill(&self) {
+        // Held until the lines are cut: the one that dies cannot say
+        // either that it has written something.
+        let mut barred = locked(&self.0.barred);
         let (door, tell) = {
             let mut holder = locked(&self.0.holder);
+            barred.push(*holder);
             *holder = 0;
             let tell = std::mem::take(&mut *locked(&self.0.tell));
             (locked(&self.0.door).take(), tell)
@@ -264,6 +285,7 @@ impl Memory {
         for pipe in locked(&self.0.pipes).drain(..) {
             pipe.close();
         }
+        drop(barred);
         if let Some((_, door)) = door {
             let _ = door.send(Knock::Close);
         }
@@ -398,6 +420,17 @@ impl Host for Memory {
         locked(&self.0.tell).push(Arc::from(tell));
         drop(holder);
         Ok(())
+    }
+
+    fn saving(&self, claim: &MemoryClaim) -> Save {
+        let (shared, number) = (self.0.clone(), claim.number);
+        Box::new(move |config: &Config, path| {
+            let barred = locked(&shared.barred);
+            if barred.contains(&number) {
+                return Ok(());
+            }
+            config.save(path)
+        })
     }
 }
 
@@ -671,6 +704,44 @@ mod tests {
         drop((listening, next));
         assert!(!host.claimed());
         assert_eq!(host.dial().err(), Some(Dial::Nobody));
+    }
+
+    #[test]
+    fn a_service_that_crashed_writes_nothing_any_more() {
+        let name = format!("deinklang-memory-test-{}.toml", std::process::id());
+        let file = std::env::temp_dir().join(name);
+        let warmer = |warmth| {
+            let mut config = Config::default();
+            config.macros.warmth = warmth;
+            config
+        };
+        let host = Memory::new();
+        let ended = host.claim().unwrap();
+        let ended_saves = host.saving(&ended);
+        drop(ended);
+        let crashes = host.claim().unwrap();
+        let crashed_saves = host.saving(&crashes);
+        crashed_saves(&warmer(0.1), &file).unwrap();
+        assert_eq!(Config::load(&file).unwrap(), warmer(0.1));
+
+        host.kill();
+        crashed_saves(&warmer(0.2), &file).unwrap();
+        assert_eq!(Config::load(&file).unwrap(), warmer(0.1));
+        // This is about the one that crashed: not about the next one, nor
+        // about one that gave its claim back before.
+        let next = host.claim().unwrap();
+        let next_saves = host.saving(&next);
+        next_saves(&warmer(0.3), &file).unwrap();
+        assert_eq!(Config::load(&file).unwrap(), warmer(0.3));
+        ended_saves(&warmer(0.4), &file).unwrap();
+        assert_eq!(Config::load(&file).unwrap(), warmer(0.4));
+
+        // What is lost before a crash is lost for the one that runs.
+        host.lose_what_is_written();
+        next_saves(&warmer(0.5), &file).unwrap();
+        assert_eq!(Config::load(&file).unwrap(), warmer(0.4));
+        assert!(host.claimed());
+        std::fs::remove_file(file).unwrap();
     }
 
     #[test]

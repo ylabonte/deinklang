@@ -51,6 +51,8 @@ use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::time::Duration;
 
+use crate::config::Config;
+use crate::core::Save;
 use crate::proto::Lifetime;
 
 #[cfg(test)]
@@ -105,6 +107,13 @@ pub trait Host {
     /// itself any more, but for one that is repeated because the end takes
     /// too long.
     fn on_stop(&self, tell: Box<dyn Fn() + Send + Sync>) -> Result<(), Fault>;
+    /// What the service that holds `claim` writes its configuration with.
+    /// A process that has died writes nothing, so there is nothing to see
+    /// to on a real system. It is asked for because of [`memory`], where
+    /// the "process" is a thread and goes on after its crash.
+    fn saving(&self, _claim: &Self::Claim) -> Save {
+        Box::new(Config::save)
+    }
     /// Cuts the process loose from whoever started it, so that it does not
     /// end with them. Nothing where that is not needed.
     fn detach(&self) {}
