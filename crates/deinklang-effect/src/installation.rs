@@ -156,10 +156,19 @@ impl Records {
     }
 
     fn read(&mut self, changed: bool, loaded: io::Result<Option<Journal>>) {
+        // One that was read is damaged or newer until it changes. Whatever kept
+        // it from being read can end without a trace in its date.
+        if let Err(error) = &loaded
+            && !matches!(
+                error.kind(),
+                io::ErrorKind::InvalidData | io::ErrorKind::Unsupported
+            )
+        {
+            self.settled = false;
+        }
         let kind = Kind::of(&loaded);
         if kind == Kind::InUse {
             // What was known holds until it can be read again.
-            self.settled = false;
             self.changes = self.changes.wrapping_add(u32::from(changed));
             return;
         }
@@ -401,6 +410,28 @@ mod tests {
             records.look(at(71.0)),
             Installation::Whole(now) if now.name == "Scarlett!"
         ));
+    }
+
+    #[test]
+    fn a_backup_that_could_not_be_read_is_tried_again_and_a_damaged_one_is_not() {
+        let directory = Directory::new();
+        directory.install(Some("efx"));
+        for (error, again) in [
+            (io::ErrorKind::PermissionDenied, true),
+            (io::ErrorKind::Other, true),
+            (io::ErrorKind::InvalidData, false),
+            (io::ErrorKind::Unsupported, false),
+        ] {
+            let mut records = Records::new(&directory.0);
+            for now in [0.0, 0.5, 1.0] {
+                let state = records.look_with(at(now), |_| Err(error.into()));
+                assert_eq!(state, Installation::Unreadable, "{error:?}");
+            }
+            assert_eq!(records.changes(), 1, "nothing new was found out");
+            // The access list was put right: the file's date stays.
+            let whole = matches!(records.look(at(1.5)), Installation::Whole(_));
+            assert_eq!(whole, again, "{error:?}");
+        }
     }
 
     #[test]

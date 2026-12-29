@@ -2,6 +2,7 @@ use std::cell::RefMut;
 use std::io::ErrorKind;
 use std::sync::atomic::Ordering;
 
+use deinklang_apo_setup::plan::Slot;
 use deinklang_apo_setup::selftest::{Reached, Reaches, StreamMode};
 use deinklang_dsp::calibration::judge;
 use deinklang_dsp::util::lin_to_db;
@@ -13,7 +14,7 @@ use deinklang_windows::block::{State, zeroed};
 use deinklang_windows::instance::{Instance, Stream};
 
 use super::*;
-use crate::scripted::{BUILD, ENDPOINT, Scripted, World, block, endpoint, slots, stream};
+use crate::scripted::{BUILD, ENDPOINT, OURS, Scripted, World, block, endpoint, slots, stream};
 
 /// An audio side in its world, and the test's hand in that.
 struct Bench {
@@ -73,6 +74,9 @@ impl Bench {
         self.world().recorded.last().cloned().flatten()
     }
 }
+
+/// The registry value of the stream slot.
+const STREAM: &str = "{d04e05a6-594b-4fb6-a80d-01af5eed7d1d},5";
 
 /// Something that happens to the machine.
 type Change = fn(&mut Seen);
@@ -208,11 +212,15 @@ fn a_block_that_somebody_spoils_is_opened_anew() {
     bench.world().block = Some(Ok(Block::format(words, &ours)));
     bench.effect.start(None, &settings(3.0));
     words[0].store(0, Ordering::Relaxed);
-    // Found within a second, and mended by whoever opens it.
+    // Found within a second, and mended by whoever opens it, which takes a
+    // moment.
+    bench.world().block = None;
+    assert_eq!(bench.pass(11, |_| {}), AudioState::Connecting);
+    assert!(!bench.world().is_open());
     bench.world().block = Some(Ok(block()));
-    let state = bench.pass(11, |_| {});
+    let state = bench.pass(1, |_| {});
     assert_eq!(state, AudioState::Ready);
-    assert_eq!(bench.world().mapped, [(1, ours), (1, ours)]);
+    assert!(bench.world().mapped.iter().all(|asked| *asked == (1, ours)));
     assert_eq!(bench.told(), ours);
 }
 
@@ -380,7 +388,8 @@ fn a_block_that_cannot_be_opened_is_tried_again_every_second() {
     let incomplete = failed(ProcessorTrouble::Incomplete);
     assert_eq!(bench.pass(1, |_| {}), incomplete);
     bench.world().block = block;
-    assert_eq!(bench.pass(10, |_| {}), AudioState::Ready);
+    // Another installation does not wait for that.
+    assert_eq!(bench.when(|seen| seen.changes = 2), AudioState::Ready);
 }
 
 #[test]
@@ -590,9 +599,12 @@ fn a_computer_that_slept_is_not_taken_for_an_effect_that_does_not_run() {
 fn an_effect_that_runs_with_the_effects_switched_off_is_remembered() {
     let mut bench = Bench::started();
     let off = failed(ProcessorTrouble::SwitchedOff);
-    let switched = |off| Some(slots(&[(crate::scripted::OURS, true)], off));
+    let switched = |off| Some(slots(&[(OURS, true)], off));
     assert_eq!(bench.when(|seen| seen.effects = switched(true)), off);
     let mut instance = Instance::join(bench.block(), stream(1));
+    // It may be the end of what ran before, so not at once.
+    let state = bench.pass(19, |_| run(&mut instance, State::Chain));
+    assert_eq!(state, off);
     let state = bench.pass(1, |_| run(&mut instance, State::Chain));
     assert_eq!(state, AudioState::Ready);
     assert_eq!(bench.pass(100, |_| {}), AudioState::Ready);
@@ -600,8 +612,53 @@ fn an_effect_that_runs_with_the_effects_switched_off_is_remembered() {
     bench.when(|seen| seen.effects = switched(false));
     assert_eq!(bench.when(|seen| seen.effects = switched(true)), off);
     // So it is with another installation.
-    bench.pass(1, |_| run(&mut instance, State::Chain));
+    let state = bench.pass(20, |_| run(&mut instance, State::Chain));
+    assert_eq!(state, AudioState::Ready);
     assert_eq!(bench.when(|seen| seen.changes = 7), off);
+}
+
+#[test]
+fn an_effect_that_ran_until_it_was_switched_off_does_not_run_in_spite_of_that() {
+    let off = failed(ProcessorTrouble::SwitchedOff);
+    // Windows ends it with the switch, a little later, or with the recording.
+    for goes_on in [0, 9, 50] {
+        for reaches in [crate::scripted::whole().reaches, None] {
+            let mut bench = Bench::started();
+            bench.when(|seen| {
+                seen.others_recording = Some(true);
+                if let Installation::Whole(whole) = &mut seen.installation {
+                    whole.slot = Some(Slot::Stream);
+                    whole.reaches = reaches;
+                }
+                seen.effects = Some(slots(&[(STREAM, true)], false));
+            });
+            let mut instance = Instance::join(bench.block(), stream(1));
+            let state = bench.pass(30, |_| run(&mut instance, State::Chain));
+            assert_eq!(state, AudioState::Running);
+            let switched = Some(slots(&[(STREAM, true)], true));
+            assert_eq!(bench.when(|seen| seen.effects = switched), off);
+            let state = bench.pass(goes_on, |_| run(&mut instance, State::Chain));
+            assert_eq!(state == AudioState::Running, goes_on == 50);
+            drop(instance);
+            // The other program records on, and nothing processes it.
+            for tenth in 1..=600 {
+                let state = bench.pass(1, |_| {});
+                assert!(
+                    state == off || goes_on == 50 && tenth < 20,
+                    "{goes_on} {tenth}"
+                );
+            }
+        }
+    }
+
+    // Our own recording shows it as well.
+    let mut bench = Bench::started();
+    bench.when(|seen| seen.effects = Some(slots(&[(OURS, true)], true)));
+    let mut instance = Instance::join(bench.block(), stream(1));
+    let state = bench.pass(30, |_| run(&mut instance, State::Chain));
+    assert_eq!(state, AudioState::Ready);
+    let state = bench.pass(30, |world| world.samples = vec![0.1; 4_800]);
+    assert_eq!(state, off);
 }
 
 #[test]

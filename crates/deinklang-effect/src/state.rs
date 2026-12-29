@@ -129,10 +129,12 @@ fn serves_another(facts: &Facts, whole: &Whole) -> bool {
         // Not known. That something is processed is then all there is to go by.
         None => true,
         Some(true) => {
-            // In this slot one instance serves all programs. In the others
-            // each stream has its own, and one of them may be ours.
+            // In these slots streams share an instance: all of them, or those
+            // of one processing mode. In the others each may have its own, and
+            // one of them may be ours.
+            let shared = matches!(whole.slot, Some(Slot::Endpoint | Slot::Mode));
             let ours = usize::from(matches!(facts.seen.recording, Hearing::Open { .. }));
-            whole.slot == Some(Slot::Endpoint) || facts.live.len() > ours
+            shared || facts.live.len() > ours
         }
     }
 }
@@ -517,6 +519,9 @@ mod tests {
         // In the endpoint slot there is one instance for all.
         assert_eq!(state(Some(true), one, true, 1, true), running);
         assert_eq!(state(Some(true), one, true, 1, false), running);
+        // In the mode slot there is one for all that record in the same mode.
+        assert_eq!(state(Some(true), Slot::Mode, true, 1, true), running);
+        assert_eq!(state(Some(false), Slot::Mode, true, 1, true), ready);
         // Elsewhere the one there is may be ours.
         assert_eq!(state(Some(true), each, true, 1, true), ready);
         assert_eq!(state(Some(true), each, true, 2, true), running);

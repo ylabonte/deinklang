@@ -354,8 +354,10 @@ this crate.
   still is only known by watching it (`motion.rs`): that Windows does not run
   the effect is said after two seconds in which it should have run.
 * **At the end** it switches the effect to bypass if somebody asked the program
-  to end, which gives the microphone back. If only the session ends it writes
-  nothing, and the voice stays processed.
+  to end, which gives the microphone back. It can do so only if the shared
+  block is open at that moment: it does not wait for one that is still being
+  opened or that failed to open, and the voice then stays processed. If only
+  the session ends it writes nothing, and the voice stays processed too.
 
 ## The platform layers
 

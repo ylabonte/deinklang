@@ -109,6 +109,9 @@ pub struct Effect<S: Senses> {
     heard_at: Option<Duration>,
     hears: Since,
     others_record: Since,
+    /// Since when Windows has the effects of the microphone switched off.
+    off: Since,
+    /// Whether the effect was seen to run all the same.
     in_spite: bool,
     state: AudioState,
 }
@@ -135,6 +138,7 @@ impl<S: Senses> Effect<S> {
             heard_at: None,
             hears: Since::default(),
             others_record: Since::default(),
+            off: Since::default(),
             in_spite: false,
             state: AudioState::Connecting,
         }
@@ -167,8 +171,10 @@ impl<S: Senses> Effect<S> {
         let Some(seen) = self.seen.clone() else {
             return;
         };
-        if now.saturating_sub(self.looked_at) >= PAUSE {
-            self.forget_the_time(now);
+        if now.saturating_sub(self.looked_at) >= PAUSE
+            && let Some(held) = &mut self.held
+        {
+            held.motion = Motion::new(&held.mapped.block().status(), now);
         }
         self.looked_at = now;
 
@@ -199,16 +205,6 @@ impl<S: Senses> Effect<S> {
         self.way = Way::Opening;
         self.open_at = now;
         self.in_spite = false;
-        self.forget_the_time(now);
-    }
-
-    fn forget_the_time(&mut self, now: Duration) {
-        self.heard_at = None;
-        self.hears = Since::default();
-        self.others_record = Since::default();
-        if let Some(held) = &mut self.held {
-            held.motion = Motion::new(&held.mapped.block().status(), now);
-        }
     }
 
     fn look_after_the_block(&mut self, ours: bool, installation: u32, now: Duration) {
@@ -241,7 +237,6 @@ impl<S: Senses> Effect<S> {
                 // way a damaged one is.
                 self.held = None;
                 self.way = Way::Opening;
-                self.open_at = now;
                 return;
             }
             held.keep(&control, now);
@@ -294,11 +289,18 @@ impl<S: Senses> Effect<S> {
         let moves = motion.is_some_and(|motion| motion.moves(now));
         let still = motion.is_some_and(|motion| motion.stands_still(now));
         let live = motion.map(|motion| motion.live(now)).unwrap_or_default();
+        let still_while_we_hear = still && self.hears.lasts(STANDSTILL, now);
+        let still_while_others_record = still && self.others_record.lasts(STANDSTILL, now);
         let off = seen
             .effects
             .as_ref()
             .is_some_and(|it| it.effects_disabled());
-        self.in_spite = off && (self.in_spite || moves);
+        self.off.note(off, now);
+        // What moves then was seen to a second or more after the switch, so it
+        // is not the end of what ran before.
+        let runs = moves && self.off.lasts(STANDSTILL, now);
+        let left_out = still_while_we_hear || still_while_others_record;
+        self.in_spite = off && !left_out && (self.in_spite || runs);
         self.state = state(&Facts {
             seen,
             build: self.build,
@@ -306,8 +308,8 @@ impl<S: Senses> Effect<S> {
             moves,
             live: &live,
             in_spite: self.in_spite,
-            still_while_we_hear: still && self.hears.lasts(STANDSTILL, now),
-            still_while_others_record: still && self.others_record.lasts(STANDSTILL, now),
+            still_while_we_hear,
+            still_while_others_record,
         });
     }
 
@@ -452,6 +454,11 @@ impl<S: Senses> Audio for Effect<S> {
     /// Asked to end, it gives other programs the microphone as it is. If only
     /// the session ends nothing is written, and the voice stays processed
     /// after the next start of the computer, before this program runs.
+    ///
+    /// Only a block that is open can be told. While it is still being opened,
+    /// after a failure to open it, or if the last look finds it spoilt, nothing
+    /// is written and the voice stays processed: opening it can take many
+    /// seconds, and nothing here may wait.
     fn leave(&mut self, why: Leaving) {
         if why == Leaving::Asked {
             // Somebody else may be in front of the machine by now.
