@@ -513,6 +513,7 @@ mod tests {
             earlier,
             now: block.status(),
             levels: block.peek_levels(),
+            service: false,
         }
     }
 
