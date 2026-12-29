@@ -369,7 +369,10 @@ mod tests {
     /// and runs nowhere but in a virtual machine.
     #[test]
     fn the_trial_in_the_virtual_machine_looks_for_words_the_window_has() {
+        // What it does, and not what its comments say of it.
         let script = include_str!("../../../ci/vm/windows-trial.ps1");
+        let code = script.lines().filter(|line| !line.trim().starts_with('#'));
+        let script = code.collect::<Vec<_>>().join("\n");
         let texts = Texts::new(Language::En);
         // An element is found by the whole of its text, and the message box of
         // a second start is one.
@@ -393,11 +396,9 @@ mod tests {
         // A message box is found by its class, and closed: its button has no
         // way to be pressed. The main window that Windows names may be one
         // that nobody sees.
-        assert!(script.contains("\"#32770\""));
+        assert!(script.contains("ClassName -eq \"#32770\""));
         assert!(!script.contains("Push-Button \"OK\""));
-        for line in script.lines().filter(|line| !line.starts_with('#')) {
-            assert!(!line.contains("MainWindow"), "{line}");
-        }
+        assert!(!script.contains("MainWindow"));
     }
 
     #[test]
