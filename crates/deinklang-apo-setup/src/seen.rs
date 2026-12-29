@@ -3,14 +3,19 @@
 //!
 //! A run can deal with several of them, and end in many ways. So what a look
 //! finds goes into the entry of that microphone and nowhere else, and only a
-//! new look at the same one changes it. That goes for every recording the
-//! setup makes, those of the checks and of the self-test too. The end of the
-//! run, whichever it is, says of every entry what is not plainly good
-//! ([`Seen::tell`]), and what is said of the whole ("everything is as it was
-//! before") goes by the whole list. Some of it is said earlier; what has become
-//! good since is then said to be good. Handed from step to step as a result,
-//! the finding about one microphone took the place of that about another, and
-//! nobody heard of it.
+//! new look at the same one changes it. That goes for every recording that
+//! `install` and `uninstall` make, those of the checks and of the self-test
+//! too. The end of the run, whichever it is, says of every entry what is not
+//! plainly good ([`Seen::tell`]), and what is said of the whole ("everything is
+//! as it was before") goes by the whole list. Some of it is said earlier; what
+//! has become good since is then said to be good. Handed from step to step as a
+//! result, the finding about one microphone took the place of that about
+//! another, and nobody heard of it.
+//!
+//! The recordings of the command `selftest` are not in the list: it runs
+//! without the rights to write anything back, and only says what they came to.
+//! Should one that fails cost a microphone its formats, `install` or
+//! `uninstall` brings them back if the backup has them.
 
 use crate::endpoint::NO_NAME;
 use crate::install::System;
@@ -90,6 +95,8 @@ pub struct Seen {
     /// Whether the audio services went on running while the effects were put
     /// back: then Windows has not read them anew, whatever a look shows.
     pub not_stopped: bool,
+    /// Whether a microphone was to get values back, which the user was told.
+    pub gave_back: bool,
 }
 
 impl Seen {
@@ -134,6 +141,15 @@ impl Seen {
         others.retain(|known| !known.on_record);
         let names = others.iter().map(|it| self.name_of(system, &it.endpoint));
         names.collect()
+    }
+
+    /// Said when a run ends before it has changed the installation.
+    pub fn nothing_changed(&self) -> &'static str {
+        if self.gave_back {
+            "Nothing else was changed."
+        } else {
+            "Nothing was changed."
+        }
     }
 
     pub fn all_open(&self) -> bool {

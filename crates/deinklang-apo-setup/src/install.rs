@@ -416,21 +416,20 @@ fn can_be_tested(
     system: &mut dyn System,
     seen: &mut Seen,
     endpoint: &Endpoint,
-    there: Option<&Backup>,
+    mut there: Option<&mut Journal>,
 ) -> Result<bool, Refusal> {
     let name = &endpoint.name;
     let offered = system.wait_for_microphone(&endpoint.id);
     let away = offered.is_err();
-    let tried = offered.map_err(StreamFault::Unavailable).and_then(|()| {
-        let opened = system.try_microphone(&endpoint.id, StreamMode::Default);
-        seen.of(&endpoint.id).tried(opened.clone());
-        opened
-    });
+    let tried = offered
+        .map_err(StreamFault::Unavailable)
+        .and_then(|()| formats::record(system, there.as_deref_mut(), seen, &endpoint.id));
     let Err(fault) = tried else {
         return Ok(true);
     };
     let state = FxState::read(system, endpoint.guid()).map_err(unreadable)?;
     let ours = state.names_ours();
+    let there = there.map(|journal| &journal.backup);
     let keeps_older = there.is_some_and(Backup::keeps_older);
     let older_is_on = there.is_some_and(|there| older_is_on(there, endpoint, &state));
     let certain = matches!(fault, StreamFault::Refused(_));
@@ -604,11 +603,11 @@ fn prepare(
     {
         not_older(&journal.backup)?;
     }
-    let there_already = there.as_ref().map(|journal| &journal.backup);
-    let endpoint = choose(system, request, there_already)?;
+    let endpoint = choose(system, request, there.as_ref().map(|it| &it.backup))?;
     seen.know(&endpoint.id, Some(&endpoint.name));
-    let opened = !request.verify || can_be_tested(system, seen, &endpoint, there_already)?;
+    let opened = !request.verify || can_be_tested(system, seen, &endpoint, there.as_mut())?;
 
+    let there_already = there.as_ref().map(|journal| &journal.backup);
     let before = block_before(system, there_already);
     // A block without an installation is a leftover: its settings are as
     // good as any, but nobody chose a mode for this one.
@@ -791,7 +790,7 @@ fn install_and_look(
             } else if outcome == Outcome::AlreadyThere {
                 text::INSTALLATION_KEPT.to_owned()
             } else {
-                "Nothing was changed.".to_owned()
+                seen.nothing_changed().to_owned()
             };
             system.say(&format!("{reason} {machine}"));
             return outcome;
@@ -894,7 +893,7 @@ fn leave_as_it_is(
         formats::look(system, &mut journal, seen, endpoint, away);
     }
     match noted {
-        Some(Ok(())) => system.say("Nothing was changed."),
+        Some(Ok(())) => system.say(seen.nothing_changed()),
         Some(Err(error)) => system.say(&text::not_updated(&error)),
         None => system.say(&text::unfinished(older_kept)),
     }
@@ -1256,7 +1255,7 @@ fn self_test(
     seen: &mut Seen,
     endpoint: &str,
 ) -> io::Result<Vec<ModeResult>> {
-    let held = formats::held(system, journal, endpoint);
+    let held = formats::held(system, Some(journal), endpoint);
     let results = system.self_test(endpoint, journal.backup.block_file())?;
     let microphone = seen.of(endpoint);
     microphone.tried(selftest::ordinary(&results));
@@ -1308,7 +1307,7 @@ fn test(
             // cannot be watched.
             system.say(&format!("It cannot be tested: {error}"));
             journal.backup.reaches = previous.reaches;
-            return Ok(unwatched(system, seen, &job.endpoint));
+            return Ok(unwatched(system, journal, seen, &job.endpoint));
         }
     };
     let judged = conclude(system, journal, job, &results);
@@ -1376,15 +1375,16 @@ fn conclude(
 
 /// The same for the effect that is put back if it cannot be watched at work:
 /// whether an ordinary recording opens with it is all there is to know.
-fn unwatched(system: &mut dyn System, seen: &mut Seen, endpoint: &str) -> Judgement {
+fn unwatched(
+    system: &mut dyn System,
+    journal: &mut Journal,
+    seen: &mut Seen,
+    endpoint: &str,
+) -> Judgement {
     // Right after the audio services started it may not be there yet, and that
     // is nobody's fault.
     let opened = match system.wait_for_microphone(endpoint) {
-        Ok(()) => {
-            let opened = system.try_microphone(endpoint, StreamMode::Default);
-            seen.of(endpoint).tried(opened.clone());
-            opened
-        }
+        Ok(()) => formats::record(system, Some(journal), seen, endpoint),
         Err(reason) => {
             seen.of(endpoint).not_tried(text::NOT_OFFERED);
             Err(StreamFault::Unavailable(reason))

@@ -96,7 +96,8 @@ What happens:
 
 * First your microphone is opened once for a moment, before anything is
   changed. If it cannot be recorded from, the setup says why and ends with
-  `Nothing was changed.`
+  `Nothing was changed.`, or `Nothing else was changed.` if it had to write
+  something back that Windows had dropped.
 * **All sound stops** for a few seconds, at least once and again for every
   place in which the effect is tried (four at most). Programs that were
   playing or recording may have to be started again.

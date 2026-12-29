@@ -713,10 +713,10 @@ pub fn came_to(outcome: Outcome) -> &'static str {
         }
         Outcome::SoundNotStarted => AUDIO_NOT_STARTED,
         Outcome::NoSuchMicrophone => {
-            "There is no such microphone; `list` names them. Nothing was changed."
+            "There is no such microphone; `list` names them. Nothing new was installed."
         }
         Outcome::MicrophoneDenied => {
-            "Windows does not let this program use the microphone. Nothing was changed."
+            "Windows does not let this program use the microphone. Nothing new was installed."
         }
         Outcome::MicrophoneUnavailable => {
             "The microphone could not be tested, so nothing new stays installed on it. It may be \
@@ -727,7 +727,7 @@ pub fn came_to(outcome: Outcome) -> &'static str {
         Outcome::PlaceRefused => "The directory of the setup cannot be used. Nothing was changed.",
         Outcome::NewerInstalled => {
             "The Deinklang on this computer is of a newer version (`install --downgrade` puts \
-             this one in its place). Nothing was changed."
+             this one in its place). Nothing new was installed."
         }
         Outcome::PartMissing => NO_LIBRARY,
         Outcome::AlreadyWorking => ALREADY_WORKING,
@@ -960,6 +960,14 @@ mod tests {
             Outcome::Failed,
         ] {
             assert!(came_to(outcome).contains("setup.log"), "{outcome:?}");
+        }
+        // Values may have been written back before these.
+        for outcome in [
+            Outcome::NoSuchMicrophone,
+            Outcome::MicrophoneDenied,
+            Outcome::NewerInstalled,
+        ] {
+            assert!(came_to(outcome).ends_with("Nothing new was installed."));
         }
         assert!(came_to(Outcome::MicrophoneUnavailable).contains("refused an effect"));
         // The same exit code as for one that is not connected at all.

@@ -754,7 +754,10 @@ If something goes wrong on the way:
   setup looks at the microphone in the same way if an effect stays although one
   of the four recordings of its test did not open. That includes an effect that
   only stays because the services did not stop, or the backup could not be
-  updated, when it was to be replaced.
+  updated, when it was to be replaced. The command `selftest` makes the same
+  four recordings, but has no rights to write anything back. If no program gets
+  the microphone after it, run `install` or `uninstall`: both bring the values
+  back that are on record.
 
   Once values were missing, the backup only goes after an ordinary recording
   opened with the audio services started since the values were written. If one
