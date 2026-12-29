@@ -129,9 +129,12 @@ asserts that, and a failed assertion is a panic.
 
 ## How settings reach the chain
 
-`Config` (`crates/deinklang-service/src/config.rs`) is what the file holds:
-the calibration, the simple controls (`macros`), the switches of the stages
-and the expert parameters (`settings`).
+`Config` (`crates/deinklang-service/src/config.rs`) is what the file holds.
+For the chain that is the calibration, the simple controls (`macros`), the
+switches of the stages, the expert parameters (`settings`), and which of the
+two views is in charge. The microphone, the language and what closing the
+last window does (`on_close`) are in the file as well and are nothing to the
+chain.
 
 ```
 simple view:  macros + calibration -> Settings, then the switches
@@ -176,7 +179,7 @@ any. From the inside out, all in `crates/deinklang-service/src`:
 | --- | --- |
 | `audio.rs` | The audio side as an interface: the real engine, or one that plays a script for the tests |
 | `core.rs` | The state and what can be done to it. No threads, no sockets, no clock |
-| `hub.rs` | Who is connected, who is told what, when a service that a window started ends. No threads, sockets or clock either |
+| `hub.rs` | Who is connected, who is told what, and whether the service goes on once its last window has gone. No threads, sockets or clock either |
 | `server.rs` | The loop that serves the connections |
 | `client.rs` | The client's side of the line: finds, starts and replaces services |
 | `proto.rs` | The requests and reports, as types |
@@ -196,6 +199,16 @@ core inside the window's process. So what is added in `core.rs` or `hub.rs`
 works both ways, and what is added in `server.rs` or `client.rs` only with a
 service.
 
+**Whether a service goes on** once its last window has gone is one rule,
+`goes_on_alone` in `hub.rs`, for every service, whoever started it. It goes
+by what the user has set (`on_close` in the configuration), by whether an
+icon in the tray stands for the program, and by whether a window started the
+service or somebody who wants it to stay. The hub decides three seconds after
+the window went, and holds to it until another has come and gone. Nothing
+shows such an icon yet: `Hub::set_tray` is there for it, and only tests call
+it. What a user sees of the rule is in the README under
+[What closing the window does](../README.md#what-closing-the-window-does).
+
 **Whose settings count** when a window comes to a service is one rule in
 several places: `App::arrive` (`crates/deinklang/src/app.rs`) explains it,
 `Hub::take_over` and `Config::with_changes` carry it out. What a user sees
@@ -210,6 +223,14 @@ cannot be seen. Drawing (`draw`, `panels.rs`, `widgets.rs`) runs only when
 there is a picture to make, and never changes the configuration by itself.
 Controls change the window's copy of the configuration, and the next `pass`
 notices the difference and sends it.
+
+What is set once, if ever, and is no part of the sound is behind the gear in
+the top bar (`menu.rs`): the language, what closing the window does, and the
+way to the folder with the logs. The last two are there only where they mean
+something: with an icon in the tray, which nothing shows yet, and on a system
+where the program keeps logs, so far Windows. Without a service nothing can
+be set. Where there are logs the settings open all the same, for the way to
+them, with the rest dimmed.
 
 Every text of the window and the command line is in one table,
 `crates/deinklang-text/src/messages.rs`, with its wording in every language
@@ -301,7 +322,7 @@ directories of their own.
 | --- | --- | --- | --- | --- |
 | Microphone in, virtual microphone out | `crates/deinklang-engine/src/backend` | PipeWire | none | none |
 | One service per user, the way to it, starting and ending it | `crates/deinklang-service/src/host` | lock file, Unix socket, signals | none yet | none |
-| Console, dialog, window options, graphics adapter | `crates/deinklang/src/native` | shared `other.rs` | `windows.rs` | shared `other.rs` |
+| Console, dialog, window options, graphics adapter, showing the folder with the logs | `crates/deinklang/src/native` | shared `other.rs` | `windows.rs` | shared `other.rs` |
 | Language the user wants | `crates/deinklang-text/src/locale.rs` | variables | Windows' list | variables on Unix, not macOS |
 | Place of the files | `crates/deinklang-service/src/paths.rs` | XDG directories | `%APPDATA%`, `%LOCALAPPDATA%` | macOS its own, else XDG |
 

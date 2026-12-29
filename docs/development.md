@@ -115,8 +115,8 @@ interface code, or handed to a message as a word), the other goes through
 the scenes the pictures are taken of and fails when a text is cut off,
 overlaps another, stands too close to one or does not fit its control. The
 views are listed in `crates/deinklang/src/preview.rs` (`views`,
-`views_in_place`). A new state of the window that is not entered there is
-seen by neither.
+`views_in_place`, and `lists` for what opens from the top bar). A new state
+of the window that is not entered there is seen by neither.
 
 **The service and its protocol** are tested without a sound system: on
 connections in memory, with an audio side that plays a script. So is the

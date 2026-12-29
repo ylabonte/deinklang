@@ -20,12 +20,30 @@ pub struct Config {
     /// The language the user is spoken to in: the system's, or one that
     /// was set.
     pub language: Preference,
+    /// What becomes of the program when its last window is closed. A file
+    /// without it, also one that an older program has written and dropped
+    /// it from, stands for [`OnClose::Background`]: with that, closing does
+    /// what it did before there was a choice.
+    pub on_close: OnClose,
     pub calibration: Calibration,
     pub macros: Macros,
     /// Which stages run in the simple view.
     pub stages: Switches,
     /// The expert parameters. Only used while `expert` is set.
     pub settings: Settings,
+}
+
+/// What the user wants to happen when the last window is closed. What does
+/// happen depends on more than that: [`crate::hub::goes_on_alone`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OnClose {
+    /// The program goes on in the background, where an icon in the tray
+    /// can stand for it.
+    #[default]
+    Background,
+    /// The program ends.
+    Quit,
 }
 
 /// What is wrong with a configuration.
@@ -513,6 +531,31 @@ mod tests {
             let names_it = matches!(&fault, Fault::Toml(words) if words.contains(known));
             assert!(names_it, "{fault:?}");
         }
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn what_closing_does_is_stored_and_optional() {
+        let path = temporary_file("on-close.toml");
+        // A file from before there was a choice.
+        std::fs::write(&path, "expert = true\n[macros]\nwarmth = 0.4\n").unwrap();
+        assert_eq!(Config::load(&path).unwrap().on_close, OnClose::Background);
+        for (on_close, word) in [(OnClose::Background, "background"), (OnClose::Quit, "quit")] {
+            let config = Config {
+                on_close,
+                ..Config::default()
+            };
+            config.save(&path).unwrap();
+            let text = std::fs::read_to_string(&path).unwrap();
+            let line = format!("on_close = \"{word}\"");
+            assert!(text.lines().any(|l| l == line), "{text}");
+            assert_eq!(Config::load(&path).unwrap(), config);
+        }
+        // What nobody knows is not quietly taken for one of the two.
+        let fault = Config::parse("on_close = \"ask\"").unwrap_err();
+        let names_them = matches!(&fault, Fault::Toml(words)
+            if words.contains("`background`") && words.contains("`quit`"));
+        assert!(names_them, "{fault:?}");
         std::fs::remove_file(&path).unwrap();
     }
 

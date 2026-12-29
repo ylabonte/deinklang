@@ -23,7 +23,7 @@ use crate::config::Config;
 use crate::spectrum::Spectrum;
 use crate::widgets::{self, ButtonKind};
 use crate::wizard::{Phase, Wizard};
-use crate::{explain, icon, logbook, names, native, panels, theme};
+use crate::{explain, icon, logbook, menu, names, native, panels, theme};
 
 /// Space around and between the cards.
 pub const GAP: f32 = 14.0;
@@ -312,9 +312,21 @@ enum Help {
     /// Open the microphone again.
     Microphone,
     /// Nothing but to have read it: a click puts it away.
-    PutAway,
+    PutAway(Read),
     /// Nothing. It goes when what it speaks of does.
     Nothing,
+}
+
+/// Which message a click on the banner puts away: the one on display, and
+/// not another that waits behind it.
+#[derive(Clone, Copy)]
+enum Read {
+    /// That the system did not show the folder with the logs.
+    Logs,
+    /// [`App::notice`].
+    Notice,
+    /// [`App::left_behind`].
+    LeftBehind,
 }
 
 /// What the window is waiting for while its service has not said yet
@@ -392,6 +404,11 @@ pub struct App {
     /// every program gets it that way.
     processed: Option<InputDevice>,
     reach: Reach,
+    /// Whether an icon in the tray stands for the program, so that it can
+    /// go on without a window.
+    pub tray: bool,
+    /// Where the logs are, if this program keeps any.
+    pub logs: Option<native::Logs>,
     pub devices: Vec<InputDevice>,
     pub meters: MeterView,
     pub spectrum: Spectrum,
@@ -471,6 +488,8 @@ impl App {
             rate: SAMPLE_RATE,
             processed: None,
             reach: Reach::Every,
+            tray: false,
+            logs: None,
             devices: Vec::new(),
             meters: MeterView::default(),
             spectrum: Spectrum::new(),
@@ -498,13 +517,14 @@ impl App {
     }
 
     /// An instance on a service of its own, in the same process, whose
-    /// audio side is `scripted`.
+    /// audio side is `scripted`, with an icon in the tray or without.
     #[cfg(test)]
     fn scripted(
         scripted: deinklang_service::audio::Scripted,
         config: Config,
         path: Option<PathBuf>,
         wanted: Vec<String>,
+        tray: bool,
     ) -> Self {
         let mut named = None;
         let audio = |names: deinklang_engine::Names| {
@@ -516,6 +536,7 @@ impl App {
         };
         let file = path.as_ref().map(|path| path.display().to_string());
         let link = crate::line::local(audio, &config, path, &wanted);
+        link.set_tray(tray);
         let mut app = Self::new(Box::new(link), config, file, None, wanted);
         app.scripted = Some(scripted);
         app.named = named;
@@ -536,7 +557,7 @@ impl App {
             Status::Offline(outage) => return Self::offline(config, outage),
         };
         let scripted = deinklang_service::audio::Scripted::new(state);
-        Self::scripted(scripted, config, None, Vec::new())
+        Self::scripted(scripted, config, None, Vec::new(), false)
     }
 
     /// Like [`Self::preview`], where the system processes `microphone`
@@ -555,7 +576,17 @@ impl App {
             script.processed = microphone;
             script.reach = reach;
         }
-        Self::scripted(scripted, config, None, Vec::new())
+        Self::scripted(scripted, config, None, Vec::new(), false)
+    }
+
+    /// Like [`Self::preview`] with audio running, where an icon in the tray
+    /// stands for the program, and other programs get the voice by way of
+    /// `delivery`.
+    #[cfg(test)]
+    pub fn preview_with_tray(config: Config, delivery: Delivery) -> Self {
+        let scripted = deinklang_service::audio::Scripted::new(AudioState::Running);
+        scripted.script().delivery = delivery;
+        Self::scripted(scripted, config, None, Vec::new(), true)
     }
 
     /// An instance whose line to the service is down for good.
@@ -605,7 +636,7 @@ impl App {
     #[cfg(test)]
     pub fn preview_with_file(config: Config, path: PathBuf) -> Self {
         let scripted = deinklang_service::audio::Scripted::new(AudioState::Running);
-        Self::scripted(scripted, config, Some(path), Vec::new())
+        Self::scripted(scripted, config, Some(path), Vec::new(), false)
     }
 
     /// Like [`Self::preview`] with audio running, on a system that says
@@ -614,7 +645,7 @@ impl App {
     pub fn preview_on_system(config: Config, wanted: &[&str]) -> Self {
         let scripted = deinklang_service::audio::Scripted::new(AudioState::Running);
         let wanted = wanted.iter().map(|tag| (*tag).to_owned()).collect();
-        Self::scripted(scripted, config, None, wanted)
+        Self::scripted(scripted, config, None, wanted, false)
     }
 
     /// The script of a [`Self::preview`] instance's audio side.
@@ -816,6 +847,7 @@ impl App {
         self.rate = status.rate;
         self.processed = status.processed;
         self.reach = status.reach;
+        self.tray = status.tray;
     }
 
     /// Whether anything is set here that no service was told.
@@ -947,11 +979,13 @@ impl App {
     fn tick(&mut self, ctx: &egui::Context) {
         let seen = self.can_be_seen(ctx.input(|i| i.viewport().visible()));
         self.pace.pass();
+        let offered = self.offer == Offer::Usable;
         self.pass(seen, (self.clock)());
         // A list that was open when the controls stopped being offered
         // goes with them: an entry in it is a control like any other,
-        // and would set what nobody takes.
-        if self.offer != Offer::Usable {
+        // and would set what nobody takes. Only the settings can be opened
+        // again before that is over, and they withhold such entries.
+        if offered && self.offer != Offer::Usable {
             egui::Popup::close_all(ctx);
         }
         ctx.request_repaint_after(self.due_in(seen));
@@ -1180,11 +1214,20 @@ impl App {
         }
     }
 
-    /// What the banner has to say, if anything: what keeps the voice from
-    /// being processed first, then what became of the settings, and last
-    /// what is no fault.
+    /// What the banner has to say, if anything: first the answer to a click
+    /// a moment ago, which would otherwise seem to have done nothing, and
+    /// which a click puts away; then what keeps the voice from being
+    /// processed, what became of the settings, and last what is no fault.
     fn problem(&self) -> Option<Problem> {
         let texts = self.texts;
+        if let Some(logs) = self.logs.as_ref().filter(|logs| logs.not_shown()) {
+            let folder = &logs.folder().display().to_string();
+            return Some(Problem {
+                words: texts.say(Message::LogFolderNotShown { folder }),
+                color: theme::BAD,
+                help: Help::PutAway(Read::Logs),
+            });
+        }
         let (color, words, help) = match (self.status(), &self.notice) {
             (Status::Offline(outage), _) => {
                 let reason = &explain::outage(texts, &outage);
@@ -1208,10 +1251,11 @@ impl App {
             (_, Some(Notice::NotSaved(error))) => {
                 let reason = &explain::configuration(texts, error);
                 let words = texts.say(Message::NotSaved { reason });
-                (theme::BAD, words, Help::PutAway)
+                (theme::BAD, words, Help::PutAway(Read::Notice))
             }
             (_, None) if self.left_behind => {
-                (theme::BAD, texts.say(Message::LeftBehind), Help::PutAway)
+                let words = texts.say(Message::LeftBehind);
+                (theme::BAD, words, Help::PutAway(Read::LeftBehind))
             }
             (Status::NotAttached, None) => {
                 let words = texts.say(Message::NotSetUp {
@@ -1252,14 +1296,20 @@ impl App {
 
                 // What sets something, apart from what only shows.
                 ui.scope(|ui| {
-                    self.withhold(ui);
-                    self.language_selector(ui);
+                    // The way to the logs needs no service, and is wanted
+                    // most when there is none.
+                    if self.logs.is_some() {
+                        menu::settings(self, ui);
+                        self.withhold(ui);
+                    } else {
+                        self.withhold(ui);
+                        menu::settings(self, ui);
+                    }
                     // There may be no microphone to choose or to measure.
                     if self.without_microphone() {
                         ui.disable();
                     }
-                    // The selector has no body, so it wants a little more
-                    // air.
+                    // The gear has no body, so it wants a little more air.
                     ui.add_space(4.0);
 
                     let text = texts.say(Message::Calibrate);
@@ -1300,35 +1350,10 @@ impl App {
         }
     }
 
-    /// The language: a quiet two letters at the end of the bar, with the
-    /// choices behind them. It is set once, if ever.
-    fn language_selector(&mut self, ui: &mut Ui) {
-        let texts = self.texts;
-        let button = widgets::quiet_button(
-            ui,
-            &texts.say(Message::LanguageCode),
-            &texts.say(Message::LanguageSetting),
-        );
-        // What the system chooses, so that its entry says what it stands
-        // for while another language is set.
-        let system = texts.say(name_of(Preference::System.resolve(&self.wanted)));
-        let mut choice = self.config.language;
-        egui::Popup::menu(&button)
-            .align(egui::RectAlign::BOTTOM_END)
-            .gap(4.0)
-            // A list like that of the microphones next to it, with the
-            // theme's room around each entry, not the tight rows of a menu.
-            .style(egui::style::StyleModifier::default())
-            .show(|ui| {
-                for preference in Preference::all() {
-                    let name = match preference.language() {
-                        None => texts.say(Message::SystemLanguage { language: &system }),
-                        Some(language) => texts.say(name_of(language)),
-                    };
-                    ui.selectable_value(&mut choice, preference, name);
-                }
-            });
-        self.config.language = choice;
+    /// The language of this window while the setting leaves it to the
+    /// system.
+    pub fn language_of_the_system(&self) -> Language {
+        Preference::System.resolve(&self.wanted)
     }
 
     fn input_selector(&mut self, ui: &mut Ui) {
@@ -1496,7 +1521,7 @@ impl App {
         let remedy = match help {
             Help::Line(message) => Some(*message),
             Help::Microphone => Some(Message::Reconnect),
-            Help::PutAway | Help::Nothing => None,
+            Help::PutAway(_) | Help::Nothing => None,
         };
         let button = Rect::from_min_max(
             pos2(rect.right() - 138.0, rect.top() + 4.0),
@@ -1534,7 +1559,7 @@ impl App {
                     Sense::hover(),
                 )
             }
-            Help::PutAway => (rect, Sense::click()),
+            Help::PutAway(_) => (rect, Sense::click()),
             Help::Nothing => (rect, Sense::hover()),
         };
         let mut response = ui.allocate_rect(area, sense);
@@ -1551,10 +1576,13 @@ impl App {
                     self.link.send(Request::RestartAudio);
                 }
             }
-        } else if response.clicked() {
-            // What was on display: the one, or else the other.
-            if self.notice.take().is_none() {
-                self.left_behind = false;
+        } else if let Help::PutAway(read) = help
+            && response.clicked()
+        {
+            match read {
+                Read::Logs => self.logs.iter().for_each(native::Logs::put_away),
+                Read::Notice => self.notice = None,
+                Read::LeftBehind => self.left_behind = false,
             }
         }
     }
@@ -1580,15 +1608,6 @@ impl eframe::App for App {
     fn on_exit(&mut self) {
         // What it has to say goes where complaints go.
         self.leave(&mut logbook::pen());
-    }
-}
-
-/// What a language is called in the list of languages: each in its own
-/// words, whoever reads.
-const fn name_of(language: Language) -> Message<'static> {
-    match language {
-        Language::En => Message::English,
-        Language::De => Message::German,
     }
 }
 
@@ -1678,6 +1697,7 @@ impl Furnishing {
     ) -> App {
         App {
             pace: self.pace,
+            logs: native::logs(),
             ..App::new(self.link, config, file, input, wanted)
         }
     }
@@ -1834,6 +1854,7 @@ mod tests {
                 rate: SAMPLE_RATE,
                 processed: None,
                 reach: Reach::Every,
+                tray: false,
             },
             notice: None,
             delivery: Delivery::Virtual {
@@ -1843,6 +1864,7 @@ mod tests {
                 process: 4711,
                 program: "0.1.0".into(),
                 lifetime: Lifetime::Stays,
+                goes_on: true,
                 windows: 1,
                 config_file: file.map(str::to_owned),
                 untouched,
@@ -1909,6 +1931,7 @@ mod tests {
             rate: SAMPLE_RATE,
             processed: None,
             reach: Reach::Every,
+            tray: false,
         })
     }
 
@@ -2009,6 +2032,7 @@ mod tests {
                 rate: SAMPLE_RATE,
                 processed: None,
                 reach: Reach::Every,
+                tray: false,
             }));
             line.0.borrow_mut().line = Line::Up;
             line.0
