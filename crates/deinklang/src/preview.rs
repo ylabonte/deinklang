@@ -12,7 +12,8 @@ use deinklang_dsp::{Calibration, Macros, Settings, Stage};
 use deinklang_engine::identity::NAME;
 use deinklang_engine::{InputDevice, MeterSnapshot, SAMPLE_RATE};
 use deinklang_service::attach::Reach;
-use deinklang_service::config::{Error as ConfigError, Fault};
+use deinklang_service::audio::Leaving;
+use deinklang_service::config::{Error as ConfigError, Fault, OnClose};
 use deinklang_service::link::Outage;
 use deinklang_service::proto::{AudioState, Delivery, Lifetime, Notice, ProcessorTrouble};
 use deinklang_service::wire::PROTOCOL;
@@ -23,6 +24,7 @@ use egui_kittest::kittest::{NodeT, Queryable};
 
 use crate::app::{App, MIN_WINDOW_SIZE, Status, WINDOW_SIZE};
 use crate::config::Config;
+use crate::native::Logs;
 use crate::widgets::{self, ButtonKind};
 use crate::wizard::{Phase, Wizard};
 use crate::{explain, icon, theme};
@@ -433,6 +435,10 @@ fn views(language: Language) -> Vec<(&'static str, App)> {
     let older = version(0, "0.0.9");
     let newer = version(PROTOCOL + 1, "10.12.3");
     let elsewhere = Outage::OtherConfiguration(ELSEWHERE.into());
+    // The logs are wanted most when there is no service: what became of the
+    // click is said also then.
+    let without_logs = with_logs_not_shown(speaking(speaks(language)));
+    let without_either = with_logs_not_shown(offline(Outage::Ended));
 
     let wizard = move |prepare: fn(&mut Wizard)| {
         let mut app = speaking(speaks(language));
@@ -453,6 +459,8 @@ fn views(language: Language) -> Vec<(&'static str, App)> {
         ("connecting", connecting),
         ("not-saved", unsaved),
         ("left-behind", left_behind),
+        ("logs-not-shown", without_logs),
+        ("logs-not-shown-offline", without_either),
         ("service-ended", offline(Outage::Ended)),
         ("service-older", offline(older)),
         ("service-newer", offline(newer)),
@@ -503,6 +511,69 @@ fn views(language: Language) -> Vec<(&'static str, App)> {
     views
 }
 
+/// A window on a program with an icon in the tray, on a system that keeps
+/// logs: with everything there is to set.
+fn with_everything_to_set(language: Language, delivery: Delivery) -> App {
+    let app = App::preview_with_tray(speaks(language), delivery);
+    app.script().processed = Some(scarlett());
+    with_logs(app)
+}
+
+/// Where the logs are on such a system: only Windows is one so far.
+const LOGS: &str = r"C:\Users\Anna\AppData\Local\deinklang";
+
+/// `app` on a system that keeps logs, and does not show the folder when it
+/// is asked to.
+fn with_logs(mut app: App) -> App {
+    app.logs = Some(Logs::new(LOGS.into(), |_, not_shown| not_shown()));
+    app
+}
+
+/// `app` on such a system after it was asked.
+fn with_logs_not_shown(app: App) -> App {
+    let app = with_logs(app);
+    let logs = app.logs.as_ref().unwrap();
+    logs.open(&egui::Context::default());
+    app
+}
+
+/// What opens from the top bar, by name, with what opens it: the list of
+/// microphones, and the settings as they are now, with a tray, with all
+/// there is to them where the real microphone is processed, and without a
+/// service on a system that keeps logs.
+fn lists(language: Language) -> Vec<(&'static str, Message<'static>, App)> {
+    let window = || speaking(speaks(language));
+    let microphone = Delivery::Virtual {
+        name: "Deinklang Microphone".into(),
+    };
+    let mut quits = speaks(language);
+    quits.on_close = OnClose::Quit;
+    vec![
+        ("microphones", Message::Microphone, window()),
+        ("settings", Message::Settings, window()),
+        (
+            "settings-tray",
+            Message::Settings,
+            App::preview_with_tray(quits, microphone),
+        ),
+        (
+            // The most there is.
+            "settings-in-place",
+            Message::Settings,
+            with_everything_to_set(language, Delivery::Direct),
+        ),
+        (
+            // Nothing can be set, but the logs can be looked at.
+            "settings-offline",
+            Message::Settings,
+            with_logs(App::preview(
+                speaks(language),
+                Status::Offline(Outage::Ended),
+            )),
+        ),
+    ]
+}
+
 /// Scrolls the parameters of the expert view to their end, where the
 /// window as it opens does not show them.
 fn scroll_to_the_end(harness: &mut Harness<'_, App>) {
@@ -539,8 +610,8 @@ const LAPTOP_SIZE: [f32; 2] = [1264.0, 634.0];
 /// stage working hard, which is when space is tightest; the parameters the
 /// expert view has further down (`expert-de-end`); the hint on the status
 /// where the real microphone is processed (`in-place-ready-de-hint`), and
-/// everything that can be wrong there (`trouble-faulted-de`); the lists behind the
-/// two selectors of the top bar (`microphones-de`, `languages-de`). The
+/// everything that can be wrong there (`trouble-faulted-de`); what
+/// opens from the top bar ([`lists`]: `microphones-de`, `settings-de`). The
 /// pictures and the check of the layout go through the same scenes: what
 /// the check passes is what the pictures show.
 fn scenes(language: Language, render: bool, mut show: impl FnMut(&str, &mut Harness<'_, App>)) {
@@ -568,11 +639,8 @@ fn scenes(language: Language, render: bool, mut show: impl FnMut(&str, &mut Harn
                 show(&format!("{name}-{tag}{suffix}-hint"), &mut harness);
             }
         }
-        for (name, selector) in [
-            ("microphones", Message::Microphone),
-            ("languages", Message::LanguageSetting),
-        ] {
-            let mut harness = sized_harness(speaking(speaks(language)), render, size);
+        for (name, selector, app) in lists(language) {
+            let mut harness = sized_harness(app, render, size);
             animate(&mut harness, 12, moment);
             harness.get_by_label(&said(&harness, selector)).click();
             animate(&mut harness, 3, moment);
@@ -1969,8 +2037,10 @@ fn a_click_on_the_banner_puts_away_the_message_on_display_and_not_the_one_behind
         fault: deinklang_service::config::Fault::System("read-only".into()),
     }));
     app.left_behind = true;
-    let mut harness = harness(app, false);
+    let mut harness = harness(with_logs_not_shown(app), false);
     settle(&mut harness);
+    let folder = LOGS;
+    let not_shown = said(&harness, Message::LogFolderNotShown { folder });
     let not_saved = said(&harness, Message::NotSaved { reason: "" });
     let left_behind = said(&harness, Message::LeftBehind);
     let click = |harness: &mut Harness<'_, App>, message: &str| {
@@ -1979,6 +2049,9 @@ fn a_click_on_the_banner_puts_away_the_message_on_display_and_not_the_one_behind
         harness.drop_at(banner.left_center() + vec2(5.0, 0.0));
         settle(harness);
     };
+    assert!(find_painted(&harness, &not_saved).is_none());
+    click(&mut harness, &not_shown);
+    assert!(find_painted(&harness, &not_shown).is_none());
     assert!(find_painted(&harness, &left_behind).is_none());
     click(&mut harness, &not_saved);
     // The user has not read the other one yet.
@@ -2616,7 +2689,7 @@ fn the_layout_check_finds_what_it_is_there_for() {
     let mut harness = sized_harness(speaking(Config::default()), false, MIN_WINDOW_SIZE);
     settle(&mut harness);
     harness
-        .get_by_label(&said(&harness, Message::LanguageSetting))
+        .get_by_label(&said(&harness, Message::Settings))
         .click();
     settle(&mut harness);
     assert_eq!(surfaces(&harness).len(), 1);
@@ -2715,6 +2788,8 @@ fn names_from_outside(app: &App) -> Vec<String> {
     names.extend(app.devices.iter().map(|device| device.name.clone()));
     // A microphone that is not plugged in is shown by its identifier.
     names.extend(app.config.input.clone());
+    let logs = app.logs.iter();
+    names.extend(logs.map(|logs| logs.folder().display().to_string()));
     if let Status::Failed(error) = app.status() {
         names.extend(explain::words_of_the_system(&error).map(str::to_owned));
     }
@@ -2807,7 +2882,13 @@ fn every_text_on_display_comes_from_the_message_tables() {
     for language in Language::ALL {
         let proof = Texts::proof(language);
         let mut seen = Vec::new();
-        for (name, mut app) in views(language) {
+        let mut windows = views(language);
+        windows.extend(
+            lists(language)
+                .into_iter()
+                .map(|(name, _, app)| (name, app)),
+        );
+        for (name, mut app) in windows {
             app.texts = proof;
             let mut harness = proof_harness(app, |ui, app| frame(app, ui));
             // What shows only while the levels are high, and what shows
@@ -2833,8 +2914,8 @@ fn every_text_on_display_comes_from_the_message_tables() {
                 assert_all_from_the_tables(&harness, &mut seen, name);
                 point_at_everything(&mut harness, &mut seen, name);
             }
-            // The lists behind the two selectors of the top bar.
-            for selector in [Message::Microphone, Message::LanguageSetting] {
+            // What opens from the top bar.
+            for selector in [Message::Microphone, Message::Settings] {
                 // One that is processed in place is not chosen from a list.
                 let direct = harness.state().delivery == Delivery::Direct;
                 if direct && selector == Message::Microphone {
@@ -2843,6 +2924,9 @@ fn every_text_on_display_comes_from_the_message_tables() {
                 harness.get_by_label(&proof.say(selector)).click();
                 settle(&mut harness);
                 assert_all_from_the_tables(&harness, &mut seen, name);
+                if selector == Message::Settings {
+                    point_at_everything(&mut harness, &mut seen, name);
+                }
                 harness.key_press(Key::Escape);
                 settle(&mut harness);
             }
@@ -2858,7 +2942,16 @@ fn every_text_on_display_comes_from_the_message_tables() {
                 microphone: "Deinklang Microphone",
             },
             Message::ControlOff,
+            Message::Settings,
             Message::LanguageSetting,
+            Message::OnCloseSetting,
+            Message::OnCloseBackground,
+            Message::OnCloseBackgroundAbout,
+            Message::OnCloseQuit,
+            Message::OnCloseQuitVirtual,
+            Message::OnCloseQuitInPlace,
+            Message::OpenLogFolder,
+            Message::LogFolderNotShown { folder: LOGS },
             Message::SystemDefault,
             Message::SystemLanguage {
                 language: &proof.say(Message::English),
@@ -2903,8 +2996,10 @@ fn every_text_on_display_comes_from_the_message_tables() {
             },
         ] {
             let expected = proof.say(expected);
+            // What a screen reader is told of a choice takes several lines.
             assert!(
-                seen.contains(&expected),
+                seen.iter()
+                    .any(|text| *text == expected || text.lines().any(|line| line == expected)),
                 "{language:?}: {expected} never showed"
             );
         }
@@ -3060,18 +3155,349 @@ fn the_lists_of_the_top_bar_give_their_entries_the_same_room() {
         }
         (left, right, entries[0].2)
     };
-    let microphones = room(Message::Microphone);
-    let languages = room(Message::LanguageSetting);
-    assert!(
-        (microphones.0 - languages.0).abs() < 1.5,
-        "{microphones:?} {languages:?}"
-    );
-    assert_eq!(microphones.2, languages.2);
-    // The longest entry of the languages has as much room behind it as in
-    // front of it: the list is as wide as it needs to be.
-    assert!((languages.1 - languages.0).abs() < 1.5, "{languages:?}");
     // The room is the theme's, not that of a menu.
-    assert!(languages.0 > 10.0, "{languages:?}");
+    let microphones = room(Message::Microphone);
+    assert!(microphones.0 > 10.0, "{microphones:?}");
+    // The settings have a mark in front of each name, and the names have at
+    // least the same room behind them.
+    let settings = room(Message::Settings);
+    assert!(settings.0 > microphones.0 + 14.0, "{settings:?}");
+    assert!(settings.1 > 10.0, "{settings:?}");
+    assert_eq!(microphones.2, settings.2);
+}
+
+/// Opens the settings of `app`.
+fn with_settings_open(app: App) -> Harness<'static, App> {
+    let mut harness = harness(app, false);
+    settle(&mut harness);
+    harness
+        .get_by_label(&said(&harness, Message::Settings))
+        .click();
+    settle(&mut harness);
+    harness
+}
+
+/// Whether the entry `name` of the settings is there, and whether it is the
+/// chosen one: for whoever has the screen read out, and for the eye, which
+/// has only the mark in front of the name to go by.
+#[track_caller]
+fn chosen(harness: &Harness<'_, App>, name: Message<'_>) -> Option<bool> {
+    let name = said(harness, name);
+    let entry = harness.query_by_label(&name)?;
+    let chosen = entry.accesskit_node().toggled() == Some(egui::accesskit::Toggled::True);
+    let (_, text) = painted(harness)
+        .into_iter()
+        .find(|(text, _)| *text == name)
+        .unwrap();
+    // The ring, and the dot in it.
+    let mark: Vec<(Color32, Color32)> = shapes(harness)
+        .into_iter()
+        .filter_map(|shape| match shape {
+            Shape::Circle(part) => {
+                let gap = text.left() - part.center.x;
+                let beside = (0.0..30.0).contains(&gap) && text.y_range().contains(part.center.y);
+                beside.then_some((part.fill, part.stroke.color))
+            }
+            _ => None,
+        })
+        .collect();
+    let nothing = Color32::TRANSPARENT;
+    let expected = if chosen {
+        vec![(nothing, theme::ACCENT), (theme::ACCENT, nothing)]
+    } else {
+        vec![(nothing, theme::TEXT_MUTED)]
+    };
+    assert_eq!(mark, expected, "the mark of {name}");
+    Some(chosen)
+}
+
+/// Closes the window, and says why the service in it let go of the
+/// microphone. The service goes by what it was told, not by what the
+/// window shows.
+fn left_because(harness: &mut Harness<'_, App>) -> Vec<Leaving> {
+    harness.state_mut().leave(&mut Vec::new());
+    harness.state().script().leavings.clone()
+}
+
+#[test]
+fn what_closing_does_is_offered_only_where_the_window_can_leave_something_behind() {
+    let open = || {
+        let name = "Deinklang Microphone".into();
+        let app = App::preview_with_tray(Config::default(), Delivery::Virtual { name });
+        with_settings_open(app)
+    };
+    let mut harness = open();
+    let (background, quit) = (Message::OnCloseBackground, Message::OnCloseQuit);
+    // As it comes, the program goes on.
+    assert_eq!(chosen(&harness, background), Some(true));
+    assert_eq!(chosen(&harness, quit), Some(false));
+
+    let on_quit = said(&harness, quit);
+    harness.get_by_label(&on_quit).click();
+    settle(&mut harness);
+    // The mark is seen to move.
+    assert_eq!(chosen(&harness, background), Some(false));
+    assert_eq!(chosen(&harness, quit), Some(true));
+    assert_eq!(harness.state().config.on_close, OnClose::Quit);
+    let on_background = said(&harness, background);
+    harness.get_by_label(&on_background).click();
+    settle(&mut harness);
+    assert_eq!(chosen(&harness, background), Some(true));
+    assert_eq!(chosen(&harness, quit), Some(false));
+    assert_eq!(harness.state().config.on_close, OnClose::Background);
+    // The service has been told, of either.
+    assert_eq!(left_because(&mut harness), [Leaving::SessionEnds]);
+    let mut harness = open();
+    harness.get_by_label(&on_quit).click();
+    settle(&mut harness);
+    assert_eq!(left_because(&mut harness), [Leaving::Asked]);
+
+    // Without a tray closing does what it does, whatever is set.
+    let harness = with_settings_open(speaking(Config::default()));
+    assert_eq!(chosen(&harness, Message::German), Some(false));
+    assert_eq!(chosen(&harness, background), None);
+    assert_eq!(chosen(&harness, quit), None);
+}
+
+#[test]
+fn quitting_says_what_others_get_to_hear_then() {
+    let name = "Deinklang Microphone".into();
+    let (of_its_own, unprocessed) = (Message::OnCloseQuitVirtual, Message::OnCloseQuitInPlace);
+    for (delivery, said_there, not_there) in [
+        (Delivery::Virtual { name }, of_its_own, unprocessed),
+        (Delivery::Direct, unprocessed, of_its_own),
+    ] {
+        let harness = with_settings_open(App::preview_with_tray(Config::default(), delivery));
+        assert!(shows_whole(&harness, &said(&harness, said_there)));
+        assert!(!shows_whole(&harness, &said(&harness, not_there)));
+        // Whoever has the screen read out hears what the choice is about.
+        let about = said(&harness, Message::OnCloseSetting);
+        let quit = said(&harness, Message::OnCloseQuit);
+        let quit = harness.get_by_label(&quit);
+        let description = quit.accesskit_node().description().unwrap();
+        let expected = format!("{about}\n{}", said(&harness, said_there));
+        assert_eq!(description, expected);
+    }
+}
+
+#[test]
+fn what_a_choice_is_about_stands_out_from_the_captions_of_the_cards() {
+    let app = with_everything_to_set(Language::En, Delivery::Direct);
+    let harness = with_settings_open(app);
+    let colour = |name| {
+        let caption = said(&harness, name).to_uppercase();
+        let mut texts = shapes(&harness)
+            .into_iter()
+            .filter_map(|shape| match shape {
+                Shape::Text(text) if text.galley.text() == caption => {
+                    Some(text.galley.job.sections[0].format.color)
+                }
+                _ => None,
+            });
+        texts.next().unwrap()
+    };
+    assert_eq!(colour(Message::Levels), theme::TEXT_MUTED);
+    assert_eq!(colour(Message::LanguageSetting), theme::TEXT_DIM);
+    assert_eq!(colour(Message::OnCloseSetting), theme::TEXT_DIM);
+}
+
+/// Makes the explanations under the pointer come up at once.
+fn explain_at_once(harness: &Harness<'_, App>) {
+    harness.ctx.all_styles_mut(|style| {
+        style.interaction.tooltip_delay = 0.0;
+        style.interaction.show_tooltips_only_when_still = false;
+    });
+}
+
+/// The entries of the menu on display that stand on the ground of the one
+/// that a click or Enter would choose.
+fn entries_in_focus(harness: &Harness<'_, App>) -> Vec<String> {
+    let shapes = shapes(harness);
+    let grounds: Vec<Rect> = shapes
+        .into_iter()
+        .filter_map(|shape| match shape {
+            Shape::Rect(ground) if ground.fill == theme::RAISED => Some(ground.rect),
+            _ => None,
+        })
+        .collect();
+    controls(harness)
+        .into_iter()
+        .filter(|control| control.on_top && grounds.contains(&control.place))
+        .map(|control| control.name.unwrap())
+        .collect()
+}
+
+#[test]
+fn the_entry_under_the_pointer_or_the_keyboard_is_seen_to_be_the_one() {
+    let app = with_everything_to_set(Language::En, Delivery::Direct);
+    let mut harness = with_settings_open(app);
+    harness.remove_cursor();
+    settle(&mut harness);
+    assert_eq!(entries_in_focus(&harness), [""; 0]);
+
+    let quit = said(&harness, Message::OnCloseQuit);
+    let place = harness.get_by_label(&quit).rect().center();
+    harness.hover_at(place);
+    settle(&mut harness);
+    assert_eq!(entries_in_focus(&harness), [quit.as_str()]);
+    harness.remove_cursor();
+    settle(&mut harness);
+    assert_eq!(entries_in_focus(&harness), [""; 0]);
+
+    // The Tab key gets to every entry, and each says when it is there.
+    let mut reached = Vec::new();
+    for _ in 0..60 {
+        harness.key_press(egui::Key::Tab);
+        settle(&mut harness);
+        let seen = entries_in_focus(&harness);
+        assert!(seen.len() <= 1, "{seen:?}");
+        reached.extend(seen);
+        if reached.last() == Some(&quit) {
+            break;
+        }
+    }
+    for name in [
+        Message::English,
+        Message::German,
+        Message::OnCloseBackground,
+        Message::OnCloseQuit,
+    ] {
+        assert!(reached.contains(&said(&harness, name)), "{reached:?}");
+    }
+    // And it is the one that Enter chooses.
+    assert_eq!(harness.state().config.on_close, OnClose::Background);
+    harness.key_press(egui::Key::Enter);
+    settle(&mut harness);
+    assert_eq!(harness.state().config.on_close, OnClose::Quit);
+}
+
+#[test]
+fn the_gear_is_bright_while_the_settings_are_open_and_says_its_name_only_before() {
+    /// The colour of the ring of the gear around `center`.
+    #[track_caller]
+    fn ring(harness: &Harness<'_, App>, center: Pos2) -> Color32 {
+        let rings: Vec<Color32> = shapes(harness)
+            .into_iter()
+            .filter_map(|shape| match shape {
+                Shape::Circle(ring) if ring.center.distance(center) < 1.0 => {
+                    Some(ring.stroke.color)
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(rings.len(), 1, "{rings:?}");
+        rings[0]
+    }
+
+    let mut harness = started();
+    explain_at_once(&harness);
+    let name = said(&harness, Message::Settings);
+    let gear = harness.get_by_label(&name).rect().center();
+    assert_eq!(ring(&harness, gear), theme::TEXT_DIM);
+    assert!(!shows_whole(&harness, &name));
+    harness.hover_at(gear);
+    settle(&mut harness);
+    assert_eq!(ring(&harness, gear), theme::TEXT);
+    assert!(shows_whole(&harness, &name));
+
+    // The name on display is a text of its own by now.
+    harness
+        .get_by_role_and_label(egui::accesskit::Role::Button, &name)
+        .click();
+    settle(&mut harness);
+    // The pointer is still there. The name would lie on the settings.
+    harness.hover_at(gear);
+    settle(&mut harness);
+    assert!(egui::Popup::is_any_open(&harness.ctx));
+    assert!(!shows_whole(&harness, &name));
+    harness.remove_cursor();
+    settle(&mut harness);
+    assert!(egui::Popup::is_any_open(&harness.ctx));
+    assert_eq!(ring(&harness, gear), theme::TEXT);
+
+    harness.key_press(egui::Key::Escape);
+    settle(&mut harness);
+    assert!(!egui::Popup::is_any_open(&harness.ctx));
+    assert_eq!(ring(&harness, gear), theme::TEXT_DIM);
+}
+
+#[test]
+fn the_folder_with_the_logs_is_shown_on_a_click_where_there_is_one() {
+    thread_local! {
+        static SHOWN: Cell<usize> = const { Cell::new(0) };
+    }
+    let mut app = speaking(Config::default());
+    app.logs = Some(Logs::new(LOGS.into(), |folder, _| {
+        assert_eq!(folder, std::path::Path::new(LOGS));
+        SHOWN.set(SHOWN.get() + 1);
+    }));
+    let mut harness = with_settings_open(app);
+    let entry = said(&harness, Message::OpenLogFolder);
+    // Where it is can be read before anything is clicked.
+    assert!(!shows_whole(&harness, LOGS));
+    explain_at_once(&harness);
+    let place = harness.get_by_label(&entry).rect().center();
+    harness.hover_at(place);
+    harness.run_steps(2);
+    assert!(shows_whole(&harness, LOGS));
+    harness.get_by_label(&entry).click();
+    settle(&mut harness);
+    assert_eq!(SHOWN.get(), 1);
+    // There is nothing more to do in the settings.
+    assert!(!egui::Popup::is_any_open(&harness.ctx));
+    let folder = LOGS;
+    let failed = said(&harness, Message::LogFolderNotShown { folder });
+    assert!(find_painted(&harness, &failed).is_none());
+
+    let harness = with_settings_open(speaking(Config::default()));
+    assert!(harness.query_by_label(&entry).is_none());
+}
+
+#[test]
+fn a_log_folder_that_the_system_does_not_show_is_named_until_it_is_read_or_shown() {
+    thread_local! {
+        static WORKS: Cell<bool> = const { Cell::new(false) };
+    }
+    // Without a service, when the logs are wanted most. What there is to say
+    // about that waits behind the answer to the click.
+    let mut app = App::preview(Config::default(), Status::Offline(Outage::Ended));
+    app.logs = Some(Logs::new(LOGS.into(), |_, not_shown| {
+        if !WORKS.get() {
+            // As on Windows: the answer comes from another thread.
+            let elsewhere = std::thread::spawn(move || not_shown());
+            elsewhere.join().unwrap();
+        }
+    }));
+    let mut harness = harness(app, false);
+    settle(&mut harness);
+    let folder = LOGS;
+    let failed = said(&harness, Message::LogFolderNotShown { folder });
+    let reconnect = said(&harness, Message::Reconnect);
+    let click_the_entry = |harness: &mut Harness<'_, App>| {
+        for name in [Message::Settings, Message::OpenLogFolder] {
+            harness.get_by_label(&said(harness, name)).click();
+            settle(harness);
+        }
+    };
+    assert!(find_painted(&harness, &failed).is_none());
+    assert!(harness.query_by_label(&reconnect).is_some());
+
+    click_the_entry(&mut harness);
+    let banner = find_painted(&harness, &failed).unwrap();
+    assert!(harness.query_by_label(&reconnect).is_none());
+    // Read, it makes room for what was there before.
+    harness.drag_at(banner.left_center() + vec2(5.0, 0.0));
+    harness.drop_at(banner.left_center() + vec2(5.0, 0.0));
+    settle(&mut harness);
+    assert!(find_painted(&harness, &failed).is_none());
+    assert!(harness.query_by_label(&reconnect).is_some());
+
+    // It comes again with the next click, and goes with one that helps.
+    click_the_entry(&mut harness);
+    assert!(find_painted(&harness, &failed).is_some());
+    WORKS.set(true);
+    click_the_entry(&mut harness);
+    assert!(find_painted(&harness, &failed).is_none());
 }
 
 #[test]
@@ -3131,7 +3557,7 @@ fn the_entry_for_the_system_says_which_language_that_is() {
         let mut harness = harness(App::preview_on_system(config, wanted), false);
         settle(&mut harness);
         harness
-            .get_by_label(&said(&harness, Message::LanguageSetting))
+            .get_by_label(&said(&harness, Message::Settings))
             .click();
         settle(&mut harness);
         ["System (English)", "System (Deutsch)"]
@@ -3163,7 +3589,7 @@ fn the_language_is_switched_in_the_window_without_a_restart() {
     assert!(find_painted(&harness, "Active · 22.5\u{a0}ms").is_some());
     assert!(find_painted(&harness, "50%").is_some());
 
-    harness.get_by_label("Language").click();
+    harness.get_by_label("Settings").click();
     settle(&mut harness);
     harness.get_by_label("Deutsch").click();
     settle(&mut harness);
@@ -3175,11 +3601,14 @@ fn the_language_is_switched_in_the_window_without_a_restart() {
     assert!(find_painted(&harness, "Aktiv · 22,5\u{a0}ms").is_some());
     assert!(find_painted(&harness, "50\u{a0}%").is_some());
     assert!(find_painted(&harness, "PEGEL").is_some());
-    // The list has closed with the choice.
+    // The settings are still open, in German as well.
+    assert!(find_painted(&harness, "SPRACHE").is_some());
+    harness.key_press(Key::Escape);
+    settle(&mut harness);
     assert!(harness.query_by_label("System (English)").is_none());
 
     // And back, now asked for in German.
-    harness.get_by_label("Sprache").click();
+    harness.get_by_label("Einstellungen").click();
     settle(&mut harness);
     harness.get_by_label("English").click();
     settle(&mut harness);
@@ -3187,8 +3616,6 @@ fn the_language_is_switched_in_the_window_without_a_restart() {
     assert!(harness.query_by_label("Calibrate").is_some());
     assert!(find_painted(&harness, "LEVELS").is_some());
 
-    harness.get_by_label("Language").click();
-    settle(&mut harness);
     harness.get_by_label("System (English)").click();
     settle(&mut harness);
     assert_eq!(harness.state().config.language, Preference::System);
@@ -3200,13 +3627,12 @@ fn the_window_speaks_the_language_of_the_system_unless_one_is_set() {
     let language_on = |wanted: &[&str], config: Config| {
         let mut harness = harness(App::preview_on_system(config, wanted), false);
         settle(&mut harness);
-        // The two letters on the selector say which one it is.
-        let code = said(&harness, Message::LanguageCode);
-        assert!(find_painted(&harness, &code).is_some());
-        (harness.state().texts.language(), code)
+        // What is on display is in it.
+        let shown = ["Calibrate", "Einmessen"].map(|it| harness.query_by_label(it).is_some());
+        (harness.state().texts.language(), shown)
     };
-    let german = (Language::De, "DE".to_owned());
-    let english = (Language::En, "EN".to_owned());
+    let german = (Language::De, [false, true]);
+    let english = (Language::En, [true, false]);
     assert_eq!(language_on(&["de-DE", "en"], Config::default()), german);
     assert_eq!(language_on(&["en-GB", "de"], Config::default()), english);
     assert_eq!(language_on(&["fr-FR"], Config::default()), english);
@@ -3228,7 +3654,7 @@ fn the_language_that_was_set_is_kept_with_the_configuration() {
         false,
     );
     settle(&mut harness);
-    harness.get_by_label("Language").click();
+    harness.get_by_label("Settings").click();
     settle(&mut harness);
     harness.get_by_label("Deutsch").click();
     settle(&mut harness);
@@ -4486,10 +4912,10 @@ mod with_a_service {
         frames_until(&mut window, "the service", |app| {
             (app.status() == Status::Running).then_some(())
         });
-        // The list of languages is open, and the service goes.
-        let language = said(&window, Message::LanguageSetting);
+        // The settings are open, and the service goes.
+        let settings = said(&window, Message::Settings);
         let german = said(&window, Message::German);
-        window.get_by_label(&language).click();
+        window.get_by_label(&settings).click();
         window.run_steps(3);
         assert!(egui::Popup::is_any_open(&window.ctx));
         assert!(window.query_by_label(&german).is_some());
@@ -4500,11 +4926,64 @@ mod with_a_service {
         window.run_steps(3);
         assert!(!egui::Popup::is_any_open(&window.ctx));
         assert!(window.query_by_label(&german).is_none());
-        window.get_by_label(&language).click();
+        window.get_by_label(&settings).click();
         window.run_steps(3);
         assert!(!egui::Popup::is_any_open(&window.ctx));
         assert!(window.query_by_label(&german).is_none());
         assert_eq!(window.state().config.language, Preference::System);
+        assert_eq!(closed(&mut window), "");
+    }
+
+    #[test]
+    fn without_a_service_the_settings_still_lead_to_the_logs_and_set_nothing() {
+        thread_local! {
+            static SHOWN: Cell<usize> = const { Cell::new(0) };
+        }
+        let host = Memory::new();
+        let _service = Serving::start(&host, english(), Lifetime::Stays);
+        let mut window = window_on(&host, None, Config::default());
+        let logs = Logs::new(LOGS.into(), |_, _| SHOWN.set(SHOWN.get() + 1));
+        window.state_mut().logs = Some(logs);
+        frames_until(&mut window, "the service", |app| {
+            (app.status() == Status::Running).then_some(())
+        });
+        let settings = said(&window, Message::Settings);
+        window.get_by_label(&settings).click();
+        window.run_steps(3);
+        assert!(egui::Popup::is_any_open(&window.ctx));
+        end_the_service(&host, &mut window);
+        // As if an icon had stood in the tray when it was last heard of.
+        window.state_mut().tray = true;
+        window.run_steps(3);
+        // The settings close like every list, but can be opened again.
+        assert!(!egui::Popup::is_any_open(&window.ctx));
+        window.get_by_label(&settings).click();
+        window.run_steps(3);
+        assert!(egui::Popup::is_any_open(&window.ctx));
+        // What would set something is there to be read and no more.
+        let before = set_in(&window);
+        for name in [Message::German, Message::OnCloseQuit] {
+            let entry = said(&window, name);
+            assert!(window.get_by_label(&entry).accesskit_node().is_disabled());
+            window.get_by_label(&entry).click();
+            window.run_steps(3);
+            assert!(egui::Popup::is_any_open(&window.ctx));
+        }
+        assert_eq!(set_in(&window), before);
+        // The other controls of the bar are as out of reach as ever.
+        let calibrate = said(&window, Message::Calibrate);
+        assert!(
+            window
+                .get_by_label(&calibrate)
+                .accesskit_node()
+                .is_disabled()
+        );
+
+        let logs = said(&window, Message::OpenLogFolder);
+        window.get_by_label(&logs).click();
+        window.run_steps(3);
+        assert_eq!(SHOWN.get(), 1);
+        assert!(!egui::Popup::is_any_open(&window.ctx));
         assert_eq!(closed(&mut window), "");
     }
 
