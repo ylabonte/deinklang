@@ -388,13 +388,19 @@ messages! {
         en: "Set one of them up by its number, here the first:",
         de: "Richte eines davon mit seiner Nummer ein, hier das erste:",
     }
+    /// What the setup costs whoever has typed the second command. It is all
+    /// that is read before.
     SetUpNote => {
-        en: "Windows asks for administrator rights, and all sound stops for a \
-             few seconds: better not during a call. This window notices by \
-             itself when it is done.",
-        de: "Windows fragt nach Administratorrechten, und aller Ton setzt für \
-             ein paar Sekunden aus: also besser nicht während eines \
-             Gesprächs. Dieses Fenster merkt von selbst, wenn es so weit ist.",
+        en: "Windows asks for administrator rights. The setup can take a \
+             minute or two and stops all sound for a few seconds, sometimes \
+             more than once: better not during a call. Programs with sound \
+             may have to be started again. This window notices by itself \
+             when it is done.",
+        de: "Windows fragt nach Administratorrechten. Das Setup kann ein bis \
+             zwei Minuten dauern und hält allen Ton für ein paar Sekunden an, \
+             manchmal mehrmals: also besser nicht während eines Gesprächs. \
+             Programme mit Ton musst du danach vielleicht neu starten. Dieses \
+             Fenster merkt von selbst, wenn es so weit ist.",
     }
     /// What is typed at a prompt is the same in every language. The prompt of
     /// PowerShell only finds a program of the folder it is in like this.

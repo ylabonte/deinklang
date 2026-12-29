@@ -3770,6 +3770,14 @@ fn a_window_without_a_microphone_set_up_says_calmly_what_to_do_and_offers_nothin
         for words in &card {
             assert!(shows_whole(&harness, words), "{language:?}: {words}");
         }
+        // The setup stops the sound for each slot it tries, and nothing else
+        // says so before the command is typed.
+        let price = match language {
+            Language::En => ["minute or two", "more than once", "started again"],
+            Language::De => ["zwei Minuten", "mehrmals", "neu starten"],
+        };
+        let note = said(&harness, Message::SetUpNote);
+        assert!(price.iter().all(|words| note.contains(words)), "{note}");
         assert_eq!(layout_faults(&harness), [""; 0], "{language:?}");
         let status = said(&harness, Message::StatusNotSetUp);
         assert_eq!(dot_beside(&harness, &status), theme::TEXT_MUTED);

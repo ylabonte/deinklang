@@ -43,7 +43,7 @@ fn card_caption(ui: &Ui, rect: Rect, text: &str) {
 pub fn set_up(app: &App, ui: &mut Ui) {
     /// How wide the lines are at the most, and how high it all is in the
     /// language that takes more room.
-    const SIZE: egui::Vec2 = vec2(600.0, 392.0);
+    const SIZE: egui::Vec2 = vec2(600.0, 340.0);
     /// Where the steps begin, behind their numbers.
     const INDENT: f32 = 40.0;
     let rect = ui.max_rect();
