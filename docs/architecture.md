@@ -319,9 +319,12 @@ With `--for-window` the setup shows nothing and waits for no key, takes a
 microphone by its GUID only and no library but its own, and begins no further
 slot after three minutes. If the user logs off meanwhile, it asks Windows to
 wait, and starts the sound if the user goes all the same. What it says is in
-`setup.log`, also what it said before it could open that (`log.rs`), unless the
-directory is not its own or another setup is at work. Nothing in the window
-begins a job yet.
+`setup.log`, also what it said before it could open that (`log.rs`), if it gets
+as far as writing there. It does not if the directory is not its own or another
+setup is at work, nor if it ends before there is a log it may write, for
+instance without administrator rights. Where the exit code leaves the reason
+open, the log of the window says how to learn it. Nothing in the window begins
+a job yet.
 `crates/deinklang-apo-setup/examples/for_window.rs` does what the window will,
 from a terminal.
 

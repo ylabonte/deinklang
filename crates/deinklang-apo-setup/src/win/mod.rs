@@ -163,12 +163,7 @@ impl Paths {
     /// say what is in the way when the setup has refused. What only
     /// administrators may open, as the setup's lock, is passed over.
     fn look(&self) -> Result<(), String> {
-        self.examine(mapping::verify_directory, |file| {
-            mapping::verify_file(file).or_else(|error| {
-                let closed = error.raw_os_error() == Some(ERROR_ACCESS_DENIED.0 as i32);
-                if closed { Ok(()) } else { Err(error) }
-            })
-        })
+        self.examine(mapping::verify_directory, verify_unless_closed)
     }
 
     fn examine(
@@ -192,6 +187,15 @@ impl Paths {
             )
         })
     }
+}
+
+fn verify_unless_closed(file: &Path) -> io::Result<()> {
+    mapping::verify_file(file).or_else(unless_closed)
+}
+
+fn unless_closed(error: io::Error) -> io::Result<()> {
+    let closed = error.raw_os_error() == Some(ERROR_ACCESS_DENIED.0 as i32);
+    if closed { Ok(()) } else { Err(error) }
 }
 
 /// Where the library goes: `%ProgramFiles%\Deinklang`, which every account
@@ -684,8 +688,8 @@ fn refuse(out: &mut dyn Write, outcome: Outcome, reason: String) -> Outcome {
 
 /// Makes sure of the setup's directory and that no other setup is at work.
 /// Until the file that is returned is closed, none can begin. A failure is in
-/// the log, unless the directory is not the setup's own: then the window looks
-/// for itself ([`Paths::look`]).
+/// the log, unless there is none yet that may be written, or the directory is
+/// not the setup's own: then the window looks for itself ([`Paths::look`]).
 fn enter(paths: &Paths, log: &mut Log) -> Result<File, (Outcome, String)> {
     // Before anything is created, and before anything that is there
     // already is read or written.
@@ -870,6 +874,9 @@ pub fn run(invocation: &Invocation, out: &mut dyn Write) -> u8 {
         Command::Mode { mode, config } => set_mode(out, *mode, config.as_deref()),
         Command::Install { .. } | Command::Uninstall | Command::StartAudio => {
             let mut log = Log::new(local_time);
+            if invocation.for_window {
+                log.record(text::FOR_THE_WINDOW);
+            }
             let mut warn = |out: &mut dyn Write, line: String| {
                 log.record(&line);
                 print(out, [line]);
@@ -930,5 +937,22 @@ mod tests {
         let reason = paths.look().unwrap_err();
         assert!(reason.contains(&place.display().to_string()), "{reason}");
         assert!(reason.contains("is a file where a directory"), "{reason}");
+    }
+
+    #[test]
+    fn a_file_in_the_way_is_named_and_only_one_that_is_closed_is_passed_over() {
+        let scratch = Scratch::new();
+        let paths = Paths::within(scratch.0.clone());
+        // Whoever runs the tests need not be who may own the setup's directory.
+        let look = || paths.examine(|_| Ok(()), verify_unless_closed);
+        look().unwrap();
+        std::fs::create_dir(&paths.progress).unwrap();
+        let reason = look().unwrap_err();
+        let named = format!("{} is a directory where", paths.progress.display());
+        assert!(reason.contains(&named), "{reason}");
+
+        // The setup's lock, for the window; and one that is in use.
+        unless_closed(io::Error::from_raw_os_error(5)).unwrap();
+        unless_closed(io::Error::from_raw_os_error(32)).unwrap_err();
     }
 }

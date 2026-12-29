@@ -808,6 +808,17 @@ The setup's directory, %ProgramData%\\Deinklang, is not in order. What is in the
 way cannot be seen without administrator rights; `deinklang-apo-setup install` \
 in a terminal names it.";
 
+/// The same, for a setup that may have ended before it could write its own log.
+pub const MAY_NOT_BE_LOGGED: &str = "\
+If the end of %ProgramData%\\Deinklang\\setup.log does not say why, the setup \
+ended before it could write there. Started in a terminal, `deinklang-apo-setup` \
+names the reason.";
+
+/// For the log of a setup that works for the window, before all it says.
+pub const FOR_THE_WINDOW: &str = "\
+Deinklang's window has this setup work. Nobody sees what it says, nor a window \
+to keep open.";
+
 /// Said when the program was built without the effect inside.
 pub const NO_LIBRARY: &str = "\
 This setup was built without the effect inside, so there is nothing to \
@@ -929,6 +940,8 @@ The effect is in bypass mode and leaves the signal alone. \
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::exit_code;
+    use deinklang_service::attach::Reach;
 
     #[test]
     fn the_time_a_setup_for_the_window_takes_is_the_one_that_is_named() {
@@ -942,8 +955,6 @@ mod tests {
                 .contains("no further slot after three minutes")
         );
     }
-    use crate::exit_code;
-    use deinklang_service::attach::Reach;
 
     #[test]
     fn the_switch_is_explained_with_its_price() {
