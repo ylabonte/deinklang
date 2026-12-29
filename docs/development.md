@@ -353,9 +353,11 @@ unformatted, though Claude Code may report an error each time.
 `settings.json` starts the hook through a line of Python that looks first
 whether the script is there. Without that line, a branch that lacks the
 script would bring an error message after every edit. The script is looked
-for in the directory the session was started in. A session started somewhere
-else, above the repository for instance, formats nothing, also once it works
-in the tree: run `cargo fmt --all` yourself then.
+for under `${CLAUDE_PROJECT_DIR}`, the directory the session was started in.
+In a session started somewhere else, above the repository for instance, it
+may not be found, also once the session works in the tree, and edits are
+then not formatted: run `cargo fmt --all` yourself, or start the session in
+the repository.
 
 `main` is protected by GitHub's rules for it, which let nothing in but a pull
 request with its required checks green, and no forced push. The deny rules for
