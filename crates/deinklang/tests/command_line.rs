@@ -1253,8 +1253,9 @@ fn on_windows_a_program_for_the_desktop_answers_all_the_same() {
             "auf diesem System wird der Dienst noch nicht unterstützt\n",
         ),
         (
-            sandbox.run(&["devices"]),
-            "audio is not supported on this platform yet\n",
+            sandbox.run(&["devices", "--input", "usb"]),
+            "--input has no effect on this system: \"deinklang-apo-setup install\" chooses \
+             the microphone that is processed\n",
         ),
     ] {
         assert_eq!(failed(&output), message);

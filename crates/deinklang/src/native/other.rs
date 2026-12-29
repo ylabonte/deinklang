@@ -5,6 +5,9 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use deinklang_engine::{Error, InputDevice, Names};
+use deinklang_service::audio::System;
+use deinklang_service::host::Fault;
 use deinklang_text::Texts;
 use eframe::egui::IconData;
 
@@ -39,3 +42,19 @@ pub fn folders() -> Option<ShowFolder> {
 pub fn version() -> String {
     std::env::consts::OS.to_owned()
 }
+
+/// The virtual microphone has a name that only one program can hold, and the
+/// sound system says so to the next.
+pub fn claim() -> Result<(), Fault> {
+    Ok(())
+}
+
+pub fn audio(names: Names, _claim: ()) -> System {
+    System::new(names)
+}
+
+pub fn inputs() -> Result<Vec<InputDevice>, Error> {
+    deinklang_engine::inputs()
+}
+
+pub const SET_UP_ELSEWHERE: bool = false;

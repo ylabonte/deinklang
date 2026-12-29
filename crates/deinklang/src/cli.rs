@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use deinklang_dsp::{SAMPLE_RATES, VoiceChain};
-use deinklang_engine::{InputDevice, Names};
+use deinklang_engine::InputDevice;
 use deinklang_service::audio::{Audio, Leaving};
 use deinklang_service::client::{self, Order, Patience, Quit, establish, nobody};
 use deinklang_service::config::Config;
@@ -55,22 +55,14 @@ fn list(texts: Texts, inputs: &[InputDevice], out: &mut dyn Write) {
 }
 
 /// Runs the chain without a window and prints the meters once per second.
-/// `names` is what other programs are to call the virtual microphone.
 pub fn headless(
     texts: Texts,
-    names: Names,
+    audio: impl Audio,
     config: &Config,
     seconds: Option<u64>,
     out: &mut dyn Write,
 ) -> Result<(), String> {
-    headless_on(
-        native::audio(names),
-        REPORT_INTERVAL,
-        texts,
-        config,
-        seconds,
-        out,
-    )
+    headless_on(audio, REPORT_INTERVAL, texts, config, seconds, out)
 }
 
 /// [`headless`] on the given audio side, reporting every `interval`.

@@ -6,16 +6,16 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use deinklang_engine::Names;
 use deinklang_engine::identity::ID;
-use deinklang_engine::{Error, Names};
 use deinklang_service::audio::Audio;
 use deinklang_service::client::{Notify, Order, Patience, Remote};
 use deinklang_service::config::Config;
 use deinklang_service::core::Core;
-use deinklang_service::host::{Dialer, Fault, Launcher};
+use deinklang_service::host::{Dialer, Fault, Launcher, NoPlace};
 use deinklang_service::hub::Hub;
 use deinklang_service::link::{Link, Local};
-use deinklang_service::proto::{AudioState, Lifetime, Role};
+use deinklang_service::proto::{Lifetime, Role};
 use deinklang_service::wire::{Hello, PROGRAM, PROTOCOL};
 use deinklang_text::{Message, Texts};
 
@@ -103,16 +103,38 @@ impl Start {
     }
 }
 
+/// What a window has that does the processing itself.
+pub struct Alone<C> {
+    /// Why there is no service to do it.
+    pub why: Fault,
+    /// What makes it the only one of its user that does.
+    pub claim: C,
+}
+
+/// How a window gets its processing: by the service of this user where
+/// `place` says how that is reached, or else alone. For that it needs what
+/// `claim` gives, and if that is refused there must be no window: it would
+/// write the settings of another.
+pub fn arranged<D, C>(
+    place: Result<D, Fault>,
+    claim: impl FnOnce() -> Result<C, Fault>,
+) -> Result<Result<D, Alone<C>>, Fault> {
+    match place {
+        Ok(dialer) => Ok(Ok(dialer)),
+        Err(why) => claim().map(|claim| Err(Alone { why, claim })),
+    }
+}
+
 /// The line of a window. `place` is how the service of this user is
-/// reached, or why it cannot be: then the window does the processing
-/// itself, as it would without a service, and says so on `log`, unless
-/// this system has no sound for it.
+/// reached, or what the window does the processing itself with, as it would
+/// without a service. It says on `log` that it does, unless there is no
+/// service on this system at all: then every window does.
 /// `launcher` starts a service if none is running, and `wake` tells the
 /// window that there is something new.
-pub fn of_a_window<D: Dialer, A: Audio + 'static>(
-    place: Result<D, Fault>,
+pub fn of_a_window<D: Dialer, C, A: Audio + 'static>(
+    place: Result<D, Alone<C>>,
     launcher: Box<dyn Launcher>,
-    audio: impl FnOnce(Names) -> A,
+    audio: impl FnOnce(Names, C) -> A,
     start: Start,
     wake: Notify,
     log: &mut dyn Write,
@@ -126,14 +148,14 @@ pub fn of_a_window<D: Dialer, A: Audio + 'static>(
             let launcher = Some(launcher);
             Box::new(Remote::new(dialer, launcher, window, file, patience, wake))
         }
-        Err(fault) => {
+        Err(Alone { why, claim }) => {
             let texts = start.texts;
+            let audio = |names| audio(names, claim);
             let link = local(audio, &start.config, start.path, &start.wanted);
-            // Where the window has no way to the sound either, nobody does
-            // the processing. The window says that itself, and it is no
-            // news for a log that is read when something is wrong.
-            if link.audio() != AudioState::Failed(Error::Unsupported.into()) {
-                let reason = &explain::place(texts, &fault);
+            // How every window works on a system is no news for a log that
+            // is read when something is wrong.
+            if why != Fault::NoPlace(NoPlace::Unsupported) {
+                let reason = &explain::place(texts, &why);
                 let problem = &texts.say(Message::WithoutService { reason });
                 let complaint = texts.say(Message::Complaint {
                     program: ID,
@@ -150,10 +172,10 @@ pub fn of_a_window<D: Dialer, A: Audio + 'static>(
 /// What makes the line of a window once the window is there and can say
 /// how it is told that there is something new. The rest is as for
 /// [`of_a_window`].
-pub fn maker<D: Dialer, A: Audio + 'static>(
-    place: Result<D, Fault>,
+pub fn maker<D: Dialer, C: 'static, A: Audio + 'static>(
+    place: Result<D, Alone<C>>,
     launcher: Box<dyn Launcher>,
-    audio: impl FnOnce(Names) -> A + 'static,
+    audio: impl FnOnce(Names, C) -> A + 'static,
     start: Start,
     mut log: impl Write + 'static,
 ) -> impl FnOnce(Notify) -> Box<dyn Link> + 'static {
@@ -167,10 +189,9 @@ mod tests {
 
     use deinklang_service::audio::Scripted;
     use deinklang_service::client::nobody;
-    use deinklang_service::host::NoPlace;
     use deinklang_service::host::memory::{self, Memory};
     use deinklang_service::link::{Line, Outage};
-    use deinklang_service::proto::Event;
+    use deinklang_service::proto::{AudioState, Event};
     use deinklang_text::{Language, proof};
 
     use super::*;
@@ -205,7 +226,12 @@ mod tests {
     ) -> (Box<dyn Link>, String) {
         let audio = audio.clone();
         let mut said = Vec::new();
-        let link = of_a_window(place, missing(), |_| audio, start, nobody(), &mut said);
+        let place = arranged(place, || Ok("claimed")).unwrap();
+        let audio = |_, claim| {
+            assert_eq!(claim, "claimed");
+            audio
+        };
+        let link = of_a_window(place, missing(), audio, start, nobody(), &mut said);
         (link, String::from_utf8(said).unwrap())
     }
 
@@ -311,7 +337,7 @@ mod tests {
             let stray = proof::stray_besides(&said, &[ID, "XDG_RUNTIME_DIR"]);
             assert_eq!(stray, None, "{said}");
         }
-        let fault = Fault::NoPlace(NoPlace::Unsupported);
+        let fault = Fault::NoPlace(NoPlace::NotSet("XDG_RUNTIME_DIR"));
         let start = Start {
             texts: Texts::new(Language::En),
             ..start(Language::En, false)
@@ -320,21 +346,31 @@ mod tests {
         let (_link, said) = line_of(Err(fault), &audio, start);
         assert_eq!(
             said,
-            "deinklang: the window does the processing itself: the service is not supported \
-             on this platform yet\n"
+            "deinklang: the window does the processing itself: XDG_RUNTIME_DIR is not set, \
+             so there is no place for the service\n"
         );
     }
 
     #[test]
-    fn a_window_that_has_no_way_to_the_sound_does_not_claim_to_process_it() {
-        let fault = || Fault::NoPlace(NoPlace::Unsupported);
-        let on = |error: Error| {
-            let audio = Scripted::new(AudioState::Failed(error.into()));
-            line_of(Err(fault()), &audio, start(Language::En, false)).1
-        };
-        assert_eq!(on(Error::Unsupported), "");
-        // Any other trouble with the sound is one it goes on minding.
-        assert_ne!(on(Error::Backend("gone".into())), "");
+    fn where_there_is_no_service_at_all_a_window_that_does_without_is_no_news() {
+        let fault = Fault::NoPlace(NoPlace::Unsupported);
+        let audio = Scripted::new(AudioState::Running);
+        let (link, said) = line_of(Err(fault), &audio, start(Language::En, false));
+        assert_eq!((link.line(), said.as_str()), (Line::Up, ""));
+        assert_eq!(audio.script().starts.len(), 1);
+    }
+
+    #[test]
+    fn only_a_window_that_is_alone_needs_to_be_the_only_one() {
+        let alone = || Fault::NoPlace(NoPlace::Unsupported);
+        let with_a_service = arranged(Ok::<_, Fault>("there"), || -> Result<(), Fault> {
+            panic!("the service has that claim")
+        });
+        assert!(matches!(with_a_service, Ok(Ok("there"))));
+        let first = arranged(Err::<(), _>(alone()), || Ok("claim"));
+        assert!(matches!(first, Ok(Err(Alone { claim: "claim", why })) if why == alone()));
+        let second = arranged(Err::<(), _>(alone()), || Err::<(), _>(Fault::Taken));
+        assert!(matches!(second, Err(Fault::Taken)));
     }
 
     #[test]
@@ -355,9 +391,9 @@ mod tests {
         let side = audio.clone();
         let start = start(Language::En, false);
         let make = maker(
-            Ok(Memory::new()),
+            Ok::<_, Alone<()>>(Memory::new()),
             missing(),
-            |_| side,
+            |_, ()| side,
             start,
             std::io::sink(),
         );

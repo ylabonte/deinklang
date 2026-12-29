@@ -195,6 +195,9 @@ fn window(start: line::Start, input: Option<String>) -> Result<(), String> {
     let texts = start.texts;
     let (config, wanted) = (start.config.clone(), start.wanted.clone());
     let place = Native::for_this_user().and_then(|host| host.dialer());
+    // Before there is a window, so that a second one never shows.
+    let place =
+        line::arranged(place, native::claim).map_err(|fault| explain::claim(texts, &fault))?;
     // The file the window has read, by the name a service would give it.
     let read = start.path.as_ref().map(|path| path.display().to_string());
     let launcher = NativeLauncher::new(line::starting(this_program, &start));
@@ -203,6 +206,15 @@ fn window(start: line::Start, input: Option<String>) -> Result<(), String> {
     let line = line::maker(place, launcher, native::audio, start, logbook::pen());
     app::run(line, config, read, input, wanted)
         .map_err(|detail| texts.say(Message::NoWindow { detail: &detail }))
+}
+
+/// What is wrong with choosing a microphone here, where that is done with the
+/// setup (`elsewhere`). It would be done without, and the user would talk
+/// into the wrong one.
+fn input_refused(texts: Texts, input: Option<&str>, elsewhere: bool) -> Option<String> {
+    let setup = explain::SETUP;
+    let refused = || texts.say(Message::InputBySetup { setup });
+    input.filter(|_| elsewhere).map(|_| refused())
 }
 
 /// Does what the arguments ask for, and says what the program ends with.
@@ -225,6 +237,10 @@ fn run(arguments: Arguments, wanted: Vec<String>) -> Result<ExitCode, Complaint>
     let path = path.map(settled);
     let texts = Texts::new(config.language.resolve(&wanted));
     let failed = |problem: String| Complaint::new(texts, Failure::Failed(problem));
+    let input = arguments.input.as_deref();
+    if let Some(refused) = input_refused(texts, input, native::SET_UP_ELSEWHERE) {
+        return Err(failed(refused));
+    }
     if let Some(input) = &arguments.input {
         // Nothing that could not name a microphone gets as far as the
         // audio system.
@@ -238,6 +254,7 @@ fn run(arguments: Arguments, wanted: Vec<String>) -> Result<ExitCode, Complaint>
     }
     let out = &mut std::io::stdout();
     let native = || Native::for_this_user().map_err(|fault| explain::place(texts, &fault));
+    let claim = || native::claim().map_err(|fault| explain::claim(texts, &fault));
     let command = arguments.command.as_deref();
     if arguments.for_window && command != Some("service") {
         let mistake = Mistake::UnexpectedArgument("--for-window".into());
@@ -277,8 +294,12 @@ fn run(arguments: Arguments, wanted: Vec<String>) -> Result<ExitCode, Complaint>
             // What a service has to say goes where its complaints go:
             // nothing reads what it prints.
             let log = &mut logbook::pen();
-            native()
-                .and_then(|host| cli::service(texts, &host, || native::audio(names), start, log))
+            native().and_then(|host| {
+                claim().and_then(|claim| {
+                    let audio = || native::audio(names, claim);
+                    cli::service(texts, &host, audio, start, log)
+                })
+            })
         }
         (Some("status"), []) => {
             let running = native().and_then(|host| cli::status(texts, &host, out));
@@ -292,7 +313,10 @@ fn run(arguments: Arguments, wanted: Vec<String>) -> Result<ExitCode, Complaint>
         (Some("devices"), []) => cli::devices(texts, out),
         (Some("headless"), []) => {
             let names = names::in_the_language_of_the_system(&wanted);
-            cli::headless(texts, names, &config, arguments.seconds, out)
+            claim().and_then(|claim| {
+                let audio = native::audio(names, claim);
+                cli::headless(texts, audio, &config, arguments.seconds, out)
+            })
         }
         (Some("process"), [input, output]) => {
             cli::process(texts, &config, input.as_ref(), output.as_ref())
@@ -497,6 +521,17 @@ mod tests {
         ];
         mistakes.iter().for_each(listed);
         mistakes
+    }
+
+    #[test]
+    fn a_microphone_is_not_chosen_in_vain_where_the_setup_does_that() {
+        for language in Language::ALL {
+            let texts = Texts::new(language);
+            assert_eq!(input_refused(texts, Some("usb"), false), None);
+            assert_eq!(input_refused(texts, None, true), None);
+            let refused = input_refused(texts, Some("usb"), true).unwrap();
+            assert!(refused.contains("--input") && refused.contains(explain::SETUP));
+        }
     }
 
     #[test]

@@ -8,7 +8,11 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicIsize, Ordering};
 
+use deinklang_effect::win::{self, OnWindows};
 use deinklang_engine::identity::NAME;
+use deinklang_engine::{Error, InputDevice, Names};
+use deinklang_service::host::windows::{Lock, Windows};
+use deinklang_service::host::{Fault, Host};
 use deinklang_text::Texts;
 use eframe::egui::IconData;
 use eframe::egui_wgpu::WgpuSetupCreateNew;
@@ -511,6 +515,32 @@ pub fn version() -> String {
         version.dwMajorVersion, version.dwMinorVersion, version.dwBuildNumber
     )
 }
+
+/// The audio side, which holds the lock of a service for as long as it is
+/// there, and has begun to look at the machine.
+///
+/// A service of the program's own takes that lock itself
+/// ([`Host::claim`]). Once there is one here it must not ask for this as
+/// well: it would find the lock taken, by itself.
+pub fn claim() -> Result<OnWindows<Lock>, Fault> {
+    let lock = Windows::for_this_user()?.claim()?;
+    win::effect(Some(lock)).map_err(|error| Fault::System {
+        // It is about no file.
+        path: PathBuf::new(),
+        words: error.to_string(),
+    })
+}
+
+/// Other programs go on seeing the real microphone under its own name.
+pub fn audio(_names: Names, claimed: OnWindows<Lock>) -> OnWindows<Lock> {
+    claimed
+}
+
+pub fn inputs() -> Result<Vec<InputDevice>, Error> {
+    win::inputs().map_err(Error::Backend)
+}
+
+pub const SET_UP_ELSEWHERE: bool = true;
 
 #[cfg(test)]
 mod tests {

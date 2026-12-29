@@ -115,6 +115,14 @@ pub fn place(texts: Texts, fault: &HostFault) -> String {
     }
 }
 
+/// Why this program must not do the processing itself.
+pub fn claim(texts: Texts, fault: &HostFault) -> String {
+    match fault {
+        HostFault::Taken => texts.say(Message::AlreadyOpen { name: NAME }),
+        other => place(texts, other),
+    }
+}
+
 /// Whether the service an outage is about is older than this program, so
 /// that it can be ended and replaced by this program's own.
 pub fn replaceable(outage: &Outage) -> bool {
@@ -345,6 +353,23 @@ mod tests {
                 fault,
             })
             .collect()
+    }
+
+    #[test]
+    fn a_program_that_is_started_twice_says_that_it_is_open_already() {
+        for (language, words) in [
+            (Language::En, "Deinklang is already open."),
+            (Language::De, "Deinklang ist schon geöffnet."),
+        ] {
+            let texts = Texts::new(language);
+            assert_eq!(claim(texts, &HostFault::Taken), words);
+            // Anything else is no other program.
+            let refused = HostFault::System {
+                path: PathBuf::new(),
+                words: "too many threads".into(),
+            };
+            assert_eq!(claim(texts, &refused), "too many threads");
+        }
     }
 
     #[test]

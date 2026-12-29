@@ -25,6 +25,13 @@ const ROOM: usize = 1 << 20;
 /// What stands at the end of a logbook that is full.
 const FULL: &str = "The log is full; nothing more is written.";
 
+/// What others may do with the file of a logbook that is open
+/// (`FILE_SHARE_READ` and `FILE_SHARE_WRITE`).
+#[cfg(windows)]
+const READ: u32 = 1;
+#[cfg(windows)]
+const WRITE: u32 = 2;
+
 /// The logbook of this process, if it keeps one.
 static KEPT: OnceLock<Logbook> = OnceLock::new();
 
@@ -49,7 +56,13 @@ impl Logbook {
         // If there was none, or it cannot be moved, this run goes on in
         // the file that is there.
         let _ = std::fs::rename(&path, directory.join(format!("{name}.old.log")));
-        let file = OpenOptions::new().create(true).append(true).open(&path)?;
+        let mut options = OpenOptions::new();
+        // Windows lets a file be moved from under a program that writes to
+        // it, unless that says otherwise: a program that is started twice
+        // would take the first one's logbook away, and then its place.
+        #[cfg(windows)]
+        std::os::windows::fs::OpenOptionsExt::share_mode(&mut options, READ | WRITE);
+        let file = options.create(true).append(true).open(&path)?;
         let page = Mutex::new(Page { file, room });
         Ok(Self { path, page })
     }
@@ -268,6 +281,18 @@ mod tests {
         // Where no directory can be made there is no logbook.
         let file = sandbox.0.join("window.log");
         assert!(Logbook::open(&file, "window", ROOM).is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_program_that_is_started_twice_leaves_the_first_its_logbook() {
+        let sandbox = Sandbox::new("twice");
+        let first = Logbook::open(&sandbox.0, "window", ROOM).unwrap();
+        first.write("one");
+        let second = Logbook::open(&sandbox.0, "window", ROOM).unwrap();
+        second.write("two");
+        first.write("three");
+        assert_eq!(sandbox.lines("window.log"), ["one", "two", "three"]);
     }
 
     #[test]

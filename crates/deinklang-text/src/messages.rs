@@ -330,6 +330,12 @@ messages! {
         en: "another instance of {name} is already running",
         de: "es läuft schon eine andere Instanz von {name}",
     }
+    /// The program was started once more, and only one of a user's can do the
+    /// processing.
+    AlreadyOpen { name: &'a str } => {
+        en: "{name} is already open.",
+        de: "{name} ist schon geöffnet.",
+    }
     AudioUnsupported => {
         en: "audio is not supported on this platform yet",
         de: "auf diesem System wird Audio noch nicht unterstützt",
@@ -1275,6 +1281,14 @@ Optionen:
     NeedsWholeNumber { option: &'a str } => {
         en: "{option} needs a whole number",
         de: "{option} braucht eine ganze Zahl",
+    }
+    /// `--input` was given on a system on which the setup chooses the
+    /// microphone that is processed.
+    InputBySetup { setup: &'a str } => {
+        en: "--input has no effect on this system: \"{setup} install\" chooses \
+             the microphone that is processed",
+        de: "--input wirkt auf diesem System nicht: Welches Mikrofon \
+             bearbeitet wird, legt „{setup} install“ fest",
     }
     /// `detail` is what the window system said.
     NoWindow { detail: &'a str } => {
