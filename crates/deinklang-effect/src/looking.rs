@@ -38,8 +38,9 @@ pub trait Machine {
     /// cannot be read.
     fn effects(&mut self, endpoint: &str) -> Option<FxState>;
 
-    /// Who uses the microphone. None if Windows does not say.
-    fn sessions(&mut self, endpoint: &str) -> Option<Vec<Session>>;
+    /// Who uses the microphone. None if Windows does not say, and in the place
+    /// of a session that gave no answer: it can end while it is asked.
+    fn sessions(&mut self, endpoint: &str) -> Option<Vec<Option<Session>>>;
 }
 
 pub struct Looker<M> {
@@ -111,9 +112,12 @@ impl<M: Machine> Looker<M> {
             seen.effects = machine.effects(&whole.endpoint);
         }
         let ours = self.process;
-        seen.others_recording = machine.sessions(&whole.endpoint).map(|sessions| {
+        seen.others_recording = machine.sessions(&whole.endpoint).and_then(|sessions| {
             let other = |session: &Session| session.active && session.process != ours;
-            sessions.iter().any(other)
+            // One that records is enough, whatever the rest are. That nobody
+            // does takes an answer from each.
+            let found = sessions.iter().flatten().any(other);
+            (found || sessions.iter().all(Option::is_some)).then_some(found)
         });
         seen.clone()
     }
@@ -136,7 +140,7 @@ mod tests {
     #[derive(Default)]
     struct World {
         session: Option<bool>,
-        sessions: Option<Vec<Session>>,
+        sessions: Option<Vec<Option<Session>>>,
         effects: Option<FxState>,
         asked: Vec<&'static str>,
     }
@@ -161,7 +165,7 @@ mod tests {
             self.0.borrow().effects.clone()
         }
 
-        fn sessions(&mut self, endpoint: &str) -> Option<Vec<Session>> {
+        fn sessions(&mut self, endpoint: &str) -> Option<Vec<Option<Session>>> {
             assert_eq!(endpoint, ENDPOINT);
             self.0.borrow_mut().asked.push("sessions");
             self.0.borrow().sessions.clone()
@@ -211,7 +215,7 @@ mod tests {
         directory.install(Some("efx"));
         let world = Scripted::default();
         let mut looker = Looker::new(world.clone(), Some(&directory.0), true, US);
-        let session = |process, active| Session { process, active };
+        let session = |process, active| Some(Session { process, active });
         for (sessions, others) in [
             (None, None),
             (Some(vec![]), Some(false)),
@@ -221,6 +225,11 @@ mod tests {
                 Some(vec![session(US, true), session(8, false), session(9, true)]),
                 Some(true),
             ),
+            // One that gave no answer hides nobody who records, and could
+            // itself be the only one who does.
+            (Some(vec![None, session(9, true)]), Some(true)),
+            (Some(vec![session(9, true), None]), Some(true)),
+            (Some(vec![session(US, true), None]), None),
         ] {
             world.0.borrow_mut().sessions = sessions.clone();
             let seen = looker.look(at(0));

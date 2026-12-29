@@ -146,21 +146,21 @@ impl Machine for Asked {
         FxState::read(&self.registry, guid_of(endpoint)).ok()
     }
 
-    fn sessions(&mut self, endpoint: &str) -> Option<Vec<Session>> {
+    fn sessions(&mut self, endpoint: &str) -> Option<Vec<Option<Session>>> {
         // SAFETY: plain COM calls on live interfaces.
         let list = || unsafe {
             let device = enumerator()?.GetDevice(&HSTRING::from(endpoint))?;
             let manager: IAudioSessionManager2 = device.Activate(CLSCTX_ALL, None)?;
             let sessions = manager.GetSessionEnumerator()?;
-            (0..sessions.GetCount()?)
-                .map(|number| {
-                    let session: IAudioSessionControl2 = sessions.GetSession(number)?.cast()?;
-                    Ok(Session {
-                        process: session.GetProcessId()?,
-                        active: session.GetState()? == AudioSessionStateActive,
-                    })
+            let one = |number| {
+                let session: IAudioSessionControl2 = sessions.GetSession(number)?.cast()?;
+                windows::core::Result::Ok(Session {
+                    process: session.GetProcessId()?,
+                    active: session.GetState()? == AudioSessionStateActive,
                 })
-                .collect::<windows::core::Result<_>>()
+            };
+            let listed = (0..sessions.GetCount()?).map(|number| one(number).ok());
+            windows::core::Result::Ok(listed.collect())
         };
         list().ok()
     }
