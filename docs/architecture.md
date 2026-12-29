@@ -318,7 +318,8 @@ keeps the window waiting. For Windows that is `Setup` in
 With `--for-window` the setup shows nothing and waits for no key, takes a
 microphone by its GUID only and no library but its own, and begins no further
 slot after three minutes. If the user logs off meanwhile, it asks Windows to
-wait, and starts the sound if the user goes all the same. What it says is in
+wait, and starts the sound if the user goes all the same. That has not been
+seen on Windows yet, only against messages a test sends. What it says is in
 `setup.log`, also what it said before it could open that (`log.rs`), if it gets
 as far as writing there. It does not if the directory is not its own or another
 setup is at work, nor if it ends before there is a log it may write, for
