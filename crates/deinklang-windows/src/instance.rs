@@ -14,10 +14,10 @@
 //! block. If one that was only held up comes back, it finds that the role is
 //! taken and leaves it; until it looks, a frame may be written by both.
 //!
-//! Everything here but [`Instance::join`] runs on the realtime thread. It
-//! takes a fixed number of steps, whatever is in the block, and nothing the
-//! block says can keep an instance from processing audio. At worst it is
-//! not reported.
+//! Everything here but [`Instance::join`] runs on the realtime thread. The
+//! number of its steps has a bound, whatever is in the block and however
+//! often others write to it, and nothing the block says can keep an instance
+//! from processing audio. At worst it is not reported.
 
 use std::sync::atomic::{Ordering, fence};
 
@@ -36,6 +36,12 @@ use crate::block::{
 /// takes over, as a part of a second. It is counted in the audio of the one
 /// that waits, which is the only clock there is on the realtime thread.
 const PATIENCE: u32 = 5;
+
+/// How often the reporter tries to raise a meter that somebody else changes at
+/// the same moment. Whoever reads the meters changes each once, which takes a
+/// second try. Only a program that keeps writing to them takes more, and then
+/// what they show is not worth waiting for.
+const TRIES: usize = 3;
 
 /// The stream an instance processes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -248,13 +254,17 @@ impl<'m> Instance<'m> {
     }
 
     /// Raises the meters to what one block of audio showed, if this is the
-    /// reporter.
+    /// reporter. A meter that others keep changing meanwhile is left as it is.
     pub fn publish(&self, meters: &Meters) {
+        self.publish_beside(meters, |_| {});
+    }
+
+    /// `before` is called with the place of a meter before each try to raise
+    /// it: the tests let others write there.
+    fn publish_beside(&self, meters: &Meters, mut before: impl FnMut(usize)) {
         if !self.reporting {
             return;
         }
-        // The bit patterns of non-negative floats sort like the floats
-        // themselves, so an atomic integer maximum does the job.
         for (at, value) in [
             (AT_INPUT_PEAK, meters.input_peak),
             (AT_OUTPUT_PEAK, meters.output_peak),
@@ -266,9 +276,21 @@ impl<'m> Instance<'m> {
             (AT_INPUT_POWER, meters.input_power),
             (AT_OUTPUT_POWER, meters.output_power),
         ] {
-            self.block
-                .word(at)
-                .fetch_max(measured(value).to_bits(), Ordering::Relaxed);
+            // The bit patterns of non-negative floats sort like the floats
+            // themselves. Not `fetch_max`: that tries until it gets through,
+            // and any program could keep it from that.
+            let (word, value) = (self.block.word(at), measured(value).to_bits());
+            let mut held = word.load(Ordering::Relaxed);
+            for _ in 0..TRIES {
+                if held >= value {
+                    break;
+                }
+                before(at);
+                match word.compare_exchange(held, value, Ordering::Relaxed, Ordering::Relaxed) {
+                    Ok(_) => break,
+                    Err(now) => held = now,
+                }
+            }
         }
         self.store(AT_VOICE, measured(meters.voice).min(1.0).to_bits());
     }
@@ -662,6 +684,51 @@ pub(crate) mod tests {
         run(&mut other, State::Chain, 0.5);
         run(&mut instance, State::Chain, 0.5);
         assert!(other.is_reporting() && !instance.is_reporting());
+    }
+
+    #[test]
+    fn whoever_writes_to_the_meters_all_the_time_does_not_hold_the_audio_up() {
+        let block = block();
+        let mut instance = Instance::join(block, stream(1));
+        instance.begin(480);
+        let meters = Meters {
+            input_peak: 0.5,
+            output_peak: 0.5,
+            gate_db: 0.5,
+            compressor_db: 0.5,
+            deesser_db: 0.5,
+            limiter_db: 0.5,
+            leveller_db: 0.5,
+            input_power: 0.5,
+            output_power: 0.5,
+            voice: 0.5,
+        };
+        // Somebody reads them right before they are raised: that costs one
+        // more try and no value.
+        let mut tries = 0;
+        block.word(AT_INPUT_PEAK).store(1, Ordering::Relaxed);
+        instance.publish_beside(&meters, |at| {
+            tries += 1;
+            if at == AT_INPUT_PEAK {
+                block.word(at).store(0, Ordering::Relaxed);
+            }
+        });
+        assert_eq!(tries, 9 + 1);
+        let levels = block.take_levels();
+        assert_eq!((levels.input_peak, levels.output_power), (0.5, 0.5));
+
+        // Somebody writes to each of them before every try.
+        let mut tries = 0;
+        instance.publish_beside(&meters, |at| {
+            tries += 1;
+            assert!(tries <= 9 * TRIES, "it goes on trying");
+            block.word(at).fetch_xor(1, Ordering::Relaxed);
+        });
+        assert_eq!(tries, 9 * TRIES);
+        // Theirs stay, and what nobody disturbs is said all the same.
+        let levels = block.take_levels();
+        assert!(levels.input_peak < 0.5 && levels.output_power < 0.5);
+        assert_eq!(levels.voice, 0.5);
     }
 
     #[test]

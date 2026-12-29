@@ -2,8 +2,8 @@
 //! settings into it. Without a block it can use the effect passes the audio
 //! on as it came; those of versions 1 and 2 turned it down by 12 dB.
 
-use std::io;
 use std::time::Duration;
+use std::{fmt, io};
 
 use deinklang_windows::block::{Trouble, VERSION};
 use deinklang_windows::identity::{BLOCK_FILE, block_version};
@@ -197,6 +197,32 @@ this again.";
 /// Why `install` does not go on with a block it could not write to.
 const KEPT_OUT: &str = "other programs kept writing settings, until this one gave up";
 
+/// Why the settings of an installation are not safely in its block.
+#[derive(Debug)]
+pub enum NotPrepared {
+    /// They are not in the block: it goes by whatever is in there.
+    NotWritten(io::Error),
+    /// They are in force, but a power failure may cost them.
+    NotOnTheDisk(io::Error),
+}
+
+impl fmt::Display for NotPrepared {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NotWritten(error) => error.fmt(f),
+            Self::NotOnTheDisk(error) => write!(f, "written, but not to the disk: {error}"),
+        }
+    }
+}
+
+impl From<NotPrepared> for io::Error {
+    fn from(why: NotPrepared) -> Self {
+        match why {
+            NotPrepared::NotWritten(error) | NotPrepared::NotOnTheDisk(error) => error,
+        }
+    }
+}
+
 /// Gets the settings of an installation into its block and onto the disk.
 /// `write` returns whether they got through ([`Block::write_control`]).
 ///
@@ -206,11 +232,11 @@ const KEPT_OUT: &str = "other programs kept writing settings, until this one gav
 pub fn prepare(
     write: impl FnOnce() -> bool,
     save: impl FnOnce() -> io::Result<()>,
-) -> io::Result<()> {
+) -> Result<(), NotPrepared> {
     if !write() {
-        return Err(io::Error::other(KEPT_OUT));
+        return Err(NotPrepared::NotWritten(io::Error::other(KEPT_OUT)));
     }
-    save()
+    save().map_err(NotPrepared::NotOnTheDisk)
 }
 
 /// Writes `control` into the block. The error says why it is not what holds
@@ -261,13 +287,17 @@ mod tests {
             saved.set(saved.get() + 1);
             Ok(())
         };
-        let error = prepare(|| false, save).unwrap_err();
-        assert_eq!(error.to_string(), KEPT_OUT);
+        let kept_out = prepare(|| false, save).unwrap_err();
+        assert!(matches!(&kept_out, NotPrepared::NotWritten(_)));
+        assert_eq!(kept_out.to_string(), KEPT_OUT);
+        assert_eq!(io::Error::from(kept_out).to_string(), KEPT_OUT);
         assert_eq!(saved.get(), 0);
         prepare(|| true, save).unwrap();
         assert_eq!(saved.get(), 1);
-        let full = prepare(|| true, || Err(io::Error::other("full")));
-        assert_eq!(full.unwrap_err().to_string(), "full");
+        let full = prepare(|| true, || Err(io::Error::other("full"))).unwrap_err();
+        assert!(matches!(&full, NotPrepared::NotOnTheDisk(_)));
+        assert_eq!(full.to_string(), "written, but not to the disk: full");
+        assert_eq!(io::Error::from(full).to_string(), "full");
     }
 
     fn error(mismatch: Mismatch) -> io::Error {
@@ -452,6 +482,22 @@ mod tests {
                     !can_be_made_anew(trouble, other, BLOCK_FILE),
                     "{trouble:?} {other:?}"
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn a_block_that_is_there_is_explained_whatever_the_backup_says() {
+        // What is wrong is known then, and is not hidden behind the doubt.
+        for installation in DOUBTFUL {
+            for (error, says) in [
+                (error(Mismatch::Version(9)), "NOT OF THIS VERSION"),
+                (io::ErrorKind::PermissionDenied.into(), "cannot be opened"),
+            ] {
+                let said = explained(&error, installation, BLOCK_FILE);
+                assert!(said.contains(says), "{said}");
+                let (doubt, _) = installation.doubt().unwrap();
+                assert!(!said.contains(doubt), "{said}");
             }
         }
     }

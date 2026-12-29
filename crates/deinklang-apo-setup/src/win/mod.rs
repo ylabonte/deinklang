@@ -9,6 +9,7 @@ mod services;
 mod streams;
 
 use std::ffi::OsString;
+use std::fmt::Display;
 use std::fs::File;
 use std::io::{self, Write};
 use std::os::windows::ffi::OsStringExt;
@@ -48,7 +49,7 @@ use crate::registry::{Registry, Value};
 use crate::report::{self, BlockReport, Snapshot};
 use crate::selftest::{self, ModeResult, StreamFault};
 use crate::services::AudioServices;
-use crate::shared_block::{self, Installation};
+use crate::shared_block::{self, Installation, NotPrepared};
 use crate::{exit_code, lock, mode, names, retry, text};
 
 /// See `crate::console_width`. One less than there is room for: after a
@@ -227,7 +228,7 @@ impl<'a> Machine<'a> {
     }
 
     /// Records a step that changes the machine, and how it ended.
-    fn step(&mut self, what: &str, result: io::Result<()>) -> io::Result<()> {
+    fn step<E: Display>(&mut self, what: &str, result: Result<(), E>) -> Result<(), E> {
         match &result {
             Ok(()) => self.record(what),
             Err(error) => self.record(&format!("{what}: FAILED: {error}")),
@@ -371,15 +372,16 @@ impl System for Machine<'_> {
         older::stored_mode(&bytes)
     }
 
-    fn prepare_block(&mut self, control: &Control) -> io::Result<()> {
+    fn prepare_block(&mut self, control: &Control) -> Result<(), NotPrepared> {
         let path = self.paths.block(BLOCK_FILE);
-        let prepared = (|| {
-            let mapped = mapping::open_or_create(&path, control)?;
-            shared_block::prepare(
-                || mapped.block().write_control(control),
-                || mapped.save(&path),
-            )
-        })();
+        let prepared = mapping::open_or_create(&path, control)
+            .map_err(NotPrepared::NotWritten)
+            .and_then(|mapped| {
+                shared_block::prepare(
+                    || mapped.block().write_control(control),
+                    || mapped.save(&path),
+                )
+            });
         let what = format!(
             "files: shared block {} in {} mode",
             path.display(),

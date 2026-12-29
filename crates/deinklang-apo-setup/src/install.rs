@@ -73,6 +73,7 @@ use crate::plan::{self, Slot};
 use crate::registry::{Registry, Value, same_name};
 use crate::replace::{self, PROGRAM, is_newer};
 use crate::selftest::{self, Judgement, ModeResult, Reaches, StreamFault};
+use crate::shared_block::NotPrepared;
 use crate::text;
 
 /// The machine as installing sees it: the registry and everything else it
@@ -118,8 +119,9 @@ pub trait System: Registry {
     fn read_mode(&self, file: &str) -> Option<Mode>;
 
     /// Creates the shared block of this version ([`BLOCK_FILE`]) if there is
-    /// none, and writes this into it.
-    fn prepare_block(&mut self, control: &Control) -> io::Result<()>;
+    /// none, and writes this into it. The error says whether it is in there
+    /// all the same.
+    fn prepare_block(&mut self, control: &Control) -> Result<(), NotPrepared>;
 
     /// Removes the shared blocks of every version but the file named
     /// `keep`; a missing one is not an error.
@@ -871,15 +873,18 @@ fn attach(
     // Before the backup names it: until then the settings are taken from the
     // block before, and not from whatever is in this file.
     if let Some(control) = &job.control
-        && let Err(error) = system.prepare_block(control)
+        && let Err(why) = system.prepare_block(control)
     {
         // The installation that is put back ran before without this, and does
         // so again: with other settings, or with none, it is still better than
         // no effect at all.
         if job.previous.is_none() {
-            return Err(error);
+            return Err(why.into());
         }
-        system.say(&text::settings_not_put_back(&error));
+        system.say(&match why {
+            NotPrepared::NotWritten(error) => text::settings_not_put_back(&error),
+            NotPrepared::NotOnTheDisk(error) => text::settings_not_on_the_disk(&error),
+        });
     }
     journal.renew(&job.endpoint, &job.endpoint_name, enhancements)?;
 
@@ -1538,9 +1543,14 @@ pub(crate) mod tests {
             block.map_or(self.foreign_mode, |control| Some(control.mode))
         }
 
-        fn prepare_block(&mut self, control: &Control) -> io::Result<()> {
-            self.step("prepare block")?;
+        fn prepare_block(&mut self, control: &Control) -> Result<(), NotPrepared> {
+            self.step("prepare block")
+                .map_err(NotPrepared::NotWritten)?;
             self.blocks.insert(BLOCK_FILE.to_owned(), Some(*control));
+            if self.failing.contains(&"save block") {
+                let error = io::Error::other("save block went wrong");
+                return Err(NotPrepared::NotOnTheDisk(error));
+            }
             Ok(())
         }
 

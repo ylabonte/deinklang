@@ -48,8 +48,11 @@ on Windows part of it runs inside the audio engine. So these matter most:
   Windows it is the shared memory block between the effect and
   the tools: every user logged on to the machine can write it and so change
   the settings, or keep others from changing them by writing without a pause,
-  and can read how loud the microphone is, 50 times a second,
-  but not what is said. All of that is by design, and nothing read from it is
+  and can read numbers about the sound: with every block of audio (usually
+  100 times a second, and more often where Windows works with shorter blocks)
+  how loud the microphone is before and after the processing, how likely it
+  is that somebody speaks, and how much each stage turns down or up.
+  No audio is in it. All of that is by design, and nothing read from it is
   trusted. What counts
   is getting more out of it than that: crashing or taking over the audio
   engine, settings beyond their limits, or audio that reaches somebody it

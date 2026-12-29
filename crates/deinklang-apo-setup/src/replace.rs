@@ -806,6 +806,22 @@ mod tests {
     }
 
     #[test]
+    fn settings_that_are_back_but_not_on_the_disk_are_not_called_lost() {
+        let (mut system, scratch) = Older::new(BlockOf::This).another();
+        let blocks = system.blocks.clone();
+        // The new one stops at that, and the way back meets it again.
+        system.failing.push("save block");
+        let outcome = install(&mut system, &scratch.file(), &plain());
+        assert_eq!(outcome, Outcome::WentBack);
+        assert!(system.said("The installation failed: save block went wrong"));
+        assert_installed(&system, &scratch.file(), OLDER, "back");
+        assert_eq!(system.blocks, blocks, "they are in force");
+        let full = io::Error::other("save block went wrong");
+        assert!(system.said(&text::settings_not_on_the_disk(&full)));
+        assert!(!system.said(&text::settings_not_put_back(&full)));
+    }
+
+    #[test]
     fn an_effect_value_that_stays_on_another_microphone_does_not_cost_the_installation() {
         let second = second_microphone();
         let stray = names::fx_key(second.guid());

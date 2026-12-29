@@ -714,9 +714,12 @@ was; `uninstall` puts that back.
   running have failed (it sees up to 16 at a time).
 * Everybody who is logged on to the computer may write the file through which
   the settings go, so that a second user can use the effect as well. They can
-  change the sound within the limits above and read how loud somebody speaks,
-  50 times a second, but not what is said. Programs that Windows runs with
-  less than ordinary rights (low integrity) cannot write it.
+  change the sound within the limits above. They can also read numbers about
+  it, with every block of audio (usually 100 times a second, and more often
+  where Windows works with shorter blocks): how loud the microphone is before
+  and after the processing, how likely it is that somebody speaks, and how much
+  each stage turns down or up. No audio is in the file. Programs that Windows
+  runs with less than ordinary rights (low integrity) cannot write it.
 * Effect and setup have to come from the same build; `status` says whether
   they do. The memory they share has a version, which is in the name of its
   file, and a block of another version is not used: `mode` and `status` of

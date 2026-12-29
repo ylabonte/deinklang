@@ -201,6 +201,15 @@ pub fn settings_not_put_back(error: &io::Error) -> String {
     )
 }
 
+/// Said when the installation before is put back with its settings, but they
+/// may not outlive a power failure.
+pub fn settings_not_on_the_disk(error: &io::Error) -> String {
+    format!(
+        "The mode and the settings it had are back, but Windows could not write them to the disk \
+         ({error}): after a power failure they may be gone."
+    )
+}
+
 /// Said when neither the new installation nor the one before is there.
 pub const NONE_LEFT: &str = "\
 Deinklang is not installed any more, neither the new build nor the one before.";

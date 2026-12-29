@@ -988,6 +988,7 @@ mod tests {
     use super::*;
     use crate::instance::{Instance, tests::stream};
     use deinklang_dsp::{Calibration, Macros, Meters};
+    use std::time::{Duration, Instant};
 
     fn control(mode: Mode) -> Control {
         Control {
@@ -1095,12 +1096,8 @@ mod tests {
 
     /// Takes steps until the writer is done.
     fn finish(writer: &mut Writer) {
-        for _ in 0..3 * STEPS {
-            if writer.step() {
-                return;
-            }
-        }
-        panic!("the writer does not get through");
+        let done = (0..3 * STEPS).any(|_| writer.step());
+        assert!(done, "the writer does not get through");
     }
 
     /// The effect, as far as settings go: it looks at the number with every
@@ -1320,19 +1317,37 @@ mod tests {
     /// Lets two do something at the same moment, over and over. Returns in how
     /// many rounds `wrong` says so of what the two returned.
     ///
-    /// This is how a missing fence shows: only while two processors really
-    /// work at once does one look before the other can see its word. With one
-    /// processor nothing is found.
+    /// This is how a missing fence shows: one looks before the other can see
+    /// its word. That takes two processors that work at once, and a word that
+    /// is on its way for a while. So right before its turn each writes a few
+    /// words that the opposite side had last: its own word has to wait until
+    /// those were fetched. Who starts first, and by how much, changes from round
+    /// to round.
+    ///
+    /// One round that goes wrong proves a mistake, on any machine. That none
+    /// does proves nothing: it is a matter of chance whether the two meet
+    /// closely enough. Without the fence each of 40 runs on a desktop
+    /// (x86-64, 16 cores) had such rounds, mostly thousands. Held to two busy
+    /// processors a few runs had none. With a single processor the two never
+    /// work at once: nothing is found, and the time runs out.
     fn at_once(
         prepare: impl Fn(),
         one: impl Fn() -> bool,
         other: impl Fn() -> bool + Sync,
         wrong: impl Fn(bool, bool) -> bool,
     ) -> usize {
-        const ROUNDS: u32 = 200_000;
-        let wait = |word: &AtomicU32, value: u32| {
+        /// So many rounds in which each began before the other had ended.
+        const ENOUGH: u32 = 1_000_000;
+        const TIME: Duration = Duration::from_secs(3);
+        const APART: u32 = 64;
+        const END: u32 = u32::MAX;
+        let wait = |word: &AtomicU32, past: u32| {
             let mut looked = 0_u32;
-            while word.load(Ordering::Acquire) != value {
+            loop {
+                let value = word.load(Ordering::Acquire);
+                if value != past {
+                    return value;
+                }
                 looked += 1;
                 if looked.is_multiple_of(1_000) {
                     std::thread::yield_now();
@@ -1340,29 +1355,65 @@ mod tests {
                 std::hint::spin_loop();
             }
         };
+        let pause = |steps: u32| {
+            for step in 0..steps {
+                std::hint::black_box(step);
+            }
+        };
+        /// Alone in what processors hand one another at a time.
+        #[repr(align(128))]
+        struct Apart(AtomicU32);
+        let lend = |words: &[Apart; 8]| {
+            for word in words {
+                word.0.store(1, Ordering::Relaxed);
+            }
+        };
+        let [ones, others] = [const { [const { Apart(AtomicU32::new(0)) }; 8] }; 2];
         let [begun, there, done, said] = [const { AtomicU32::new(0) }; 4];
+        // The last round each has started with, and whether `other` ended
+        // after `one` had started.
+        let [one_in, other_in] = [const { Apart(AtomicU32::new(0)) }; 2];
+        let met = AtomicU32::new(0);
         std::thread::scope(|scope| {
             scope.spawn(|| {
-                for round in 1..=ROUNDS {
-                    wait(&begun, round);
-                    there.store(round, Ordering::Release);
-                    // Neither is always the first.
-                    for _ in 0..round % 32 {
-                        std::hint::spin_loop();
+                let mut round = 0;
+                loop {
+                    round = wait(&begun, round);
+                    if round == END {
+                        break;
                     }
+                    lend(&ones);
+                    there.store(round, Ordering::Release);
+                    pause((round % (2 * APART)).saturating_sub(APART));
+                    lend(&others);
+                    other_in.0.store(round, Ordering::Relaxed);
                     said.store(u32::from(other()), Ordering::Relaxed);
+                    let one_was_in = one_in.0.load(Ordering::Relaxed) == round;
+                    met.store(u32::from(one_was_in), Ordering::Relaxed);
                     done.store(round, Ordering::Release);
                 }
             });
-            let rounds = (1..=ROUNDS).filter(|round| {
+            let start = Instant::now();
+            let (mut round, mut overlapped, mut found) = (0, 0, 0);
+            while overlapped < ENOUGH && start.elapsed() < TIME {
                 prepare();
-                begun.store(*round, Ordering::Release);
-                wait(&there, *round);
+                lend(&others);
+                begun.store(round + 1, Ordering::Release);
+                wait(&there, round);
+                pause(APART.saturating_sub((round + 1) % (2 * APART)));
+                lend(&ones);
+                one_in.0.store(round + 1, Ordering::Relaxed);
                 let first = one();
-                wait(&done, *round);
-                wrong(first, said.load(Ordering::Relaxed) != 0)
-            });
-            rounds.count()
+                let other_was_in = other_in.0.load(Ordering::Relaxed) == round + 1;
+                wait(&done, round);
+                round += 1;
+                if other_was_in && met.load(Ordering::Relaxed) != 0 {
+                    overlapped += 1;
+                }
+                found += usize::from(wrong(first, said.load(Ordering::Relaxed) != 0));
+            }
+            begun.store(END, Ordering::Release);
+            found
         })
     }
 
@@ -1374,8 +1425,8 @@ mod tests {
         let (number, before) = (8, 8 + SETS - 1);
         let unnoticed = at_once(
             || {
-                last.store(before, Ordering::Relaxed);
                 word.store(0, Ordering::Relaxed);
+                last.store(before, Ordering::Relaxed);
             },
             || {
                 word.store(1, Ordering::Relaxed);

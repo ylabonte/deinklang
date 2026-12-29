@@ -23,8 +23,14 @@
 //!   goes on with them. The probe only runs when the block asks for it.
 //! * What the calibration needs to know is measured here, on the first
 //!   channel in front of the chain and in every mode, because no program
-//!   gets to hear the microphone as it is while the object runs. No sound
-//!   leaves through the block, only 50 pairs of numbers a second.
+//!   gets to hear the microphone as it is while the object runs.
+//! * No sound leaves through the block, only numbers about it: 50 times a
+//!   second the power and the peak the calibration needs, and with every block
+//!   of audio (usually 100 times a second, and more often where Windows works
+//!   with shorter blocks) the meters. These are peak and power before and after
+//!   the chain, how likely it is that somebody speaks, and how much each stage
+//!   turns down or up. The meters hold the highest value until they are
+//!   read, but every user may read them that often and start them afresh.
 //! * What the chain puts out goes to every program that records, and the
 //!   settings it runs with come from a file every user of the machine may
 //!   write. So the result is checked before it leaves: a block with
