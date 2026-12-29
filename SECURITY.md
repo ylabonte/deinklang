@@ -65,20 +65,26 @@ on Windows part of it runs inside the audio engine. So these matter most:
   * On Windows later, a named pipe at which the service will listen,
     `\\.\pipe\deinklang-` and the user's identifier (SID). No program opens it
     yet, but the code is there and tested
-    (`crates/deinklang-service/src/host/windows.rs`), and it is to promise
-    what the socket does: Windows lets only that user open it, nobody through
-    the network and no program below the ordinary integrity level. The service
-    listens only at a pipe with exactly the owner, the access list and the
-    integrity level it gives one itself, and a client says nothing before it
-    has seen that all three are so. Two things differ from Linux. The service
-    leaves it to that access list to keep others out and does not ask once
-    more who a client is. And the names of pipes are common to all users of
-    the machine, so while no service runs another user, or a program below the
-    ordinary level, can take this one. That keeps the service from starting
-    for as long as they hold it, and gets them nothing else: a client that
-    reaches such a pipe treats it as a stranger. If the pipe is busy, a client
-    cannot look at it and takes it for one that is left over, so it reports
-    that no service runs, or starts one, which then refuses the pipe;
+    (`crates/deinklang-service/src/host/windows.rs`), and it is to promise what
+    the socket does: Windows lets only that user open it, nobody through the
+    network and no program below the ordinary integrity level, whatever it asks
+    for. The service listens only at a pipe with exactly the owner, the access
+    list and the integrity level it gives one itself, and a client says nothing
+    before it has seen that all three are so. Three things differ from Linux.
+    The service leaves it to that access list to keep others out and does not
+    ask once more who a client is. And the names of pipes are common to all
+    users of the machine, so while no service runs another user, or a program
+    below the ordinary level, can take this one. That keeps the service from
+    starting for as long as they hold it, and gets them nothing else: a client
+    that reaches such a pipe treats it as a stranger. If the pipe is busy, a
+    client cannot look at it and takes it for one that is left over, so it
+    reports that no service runs, or starts one, which then refuses the pipe.
+    And the file whose lock makes a service the only one,
+    `%LOCALAPPDATA%\deinklang\service.lock`, can be read by the user's programs
+    below the ordinary level, which is enough to lock it or to shut others out
+    of it. While no service runs, such a program can do that as well, and that
+    too keeps the service from starting for as long as it goes on and gets the
+    program nothing else: there is nothing in the file;
 * memory safety of the Windows effect, which Windows loads into its audio
   engine, and of everything else that uses `unsafe`;
 * the Windows setup tool, which runs with administrator rights: what it

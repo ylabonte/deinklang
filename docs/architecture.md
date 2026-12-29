@@ -279,9 +279,19 @@ head of `backend/mod.rs` and `host/mod.rs`, under "Porting", and of
 `native/mod.rs`. A platform without a layer still builds: `unsupported.rs`
 takes its place, and the window says that there is no sound.
 
-The layer for the service on Windows (`host/windows.rs`) is tested, but the
-program still takes `unsupported.rs` there: a service that nobody tells of the
-end of the session would lose what was changed last.
+The service has a layer for Linux (`host/linux.rs`), one for Windows
+(`host/windows.rs`), and a stand-in in memory for the tests (`host/memory.rs`).
+What they have in common is there once: starting the program again as a service
+(`host/program.rs`), and the tests of what each has to do (`host/contract.rs`).
+On Windows a locked file makes a service the only one of its user, and a named
+pipe with the user's identifier in its name leads to it. Who may open the pipe
+is described in the same terms as for the files of the shared block
+(`security.rs` in `deinklang-windows`), and both ends check it before a word
+is said.
+
+The Windows layer is tested, but the program still takes `unsupported.rs`
+there: a service that nobody tells of the end of the session would lose what
+was changed last.
 
 ## Where a change belongs
 

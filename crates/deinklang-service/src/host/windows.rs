@@ -20,7 +20,7 @@
 //! rights, or give a label above their own level.
 //!
 //! So programs find each other only if they agree on all three. Whoever
-//! changes the description in [`Pipe::new`] parts the windows of one version
+//! changes the description in `Pipe::new` parts the windows of one version
 //! from the services of another, which are strangers to each other then.
 //!
 //! # Why the pipe's name is not claimed
@@ -271,14 +271,23 @@ impl Pipe {
             // network, as one through SSH does.
             //
             // The label (`ML`) keeps out what runs below the ordinary level
-            // (`ME`), such as the part of a browser that shows pages, for
-            // reading and writing. It is said, so that the pipe of a service
-            // with administrator rights has no higher one and is open to an
+            // (`ME`), such as the part of a browser that shows pages: from
+            // reading, writing and executing. Nobody executes a pipe, but
+            // that right includes reading the attributes and the access list
+            // and waiting (Learn, "File Security and Access Rights"), and a
+            // label withholds only the rights it names (MS-DTYP,
+            // "MandatoryIntegrityCheck Algorithm Pseudocode"). Without `NX`
+            // such a program could open the pipe for no more than that. It
+            // could say and read nothing, but would be a client all the same,
+            // and by coming again and again leave no room for any other.
+            //
+            // The level is said, so that the pipe of a service with
+            // administrator rights has no higher one and is open to an
             // ordinary window.
             //
             // The rights are those Windows keeps for "everything" (`FA`),
             // so that what is in force can be compared with this.
-            access: format!("O:{owner}D:P(D;;FA;;;NU)(A;;FA;;;{user})S:(ML;;NWNR;;;ME)"),
+            access: format!("O:{owner}D:P(D;;FA;;;NU)(A;;FA;;;{user})S:(ML;;NWNRNX;;;ME)"),
         }
     }
 
@@ -350,6 +359,11 @@ impl Pipe {
 
     /// Opens a client's end.
     fn open(&self) -> std::io::Result<OwnedHandle> {
+        self.open_for((GENERIC_READ | GENERIC_WRITE).0)
+    }
+
+    /// The same with the rights said, which are others in tests only.
+    fn open_for(&self, rights: u32) -> std::io::Result<OwnedHandle> {
         // Whoever listens learns who we are and cannot act in our name,
         // which it otherwise could (Learn, "Impersonating a Named Pipe
         // Client").
@@ -359,7 +373,7 @@ impl Pipe {
         unsafe {
             Ok(owned(CreateFileW(
                 &self.name,
-                (GENERIC_READ | GENERIC_WRITE).0,
+                rights,
                 FILE_SHARE_NONE,
                 None,
                 OPEN_EXISTING,
@@ -584,10 +598,20 @@ pub struct PipeListener {
     stall: Duration,
 }
 
-impl Listener for PipeListener {
-    type Stream = PipeStream;
+impl PipeListener {
+    /// Waits until a client comes to the instance `pipe`, or the listener is
+    /// closed.
+    fn client(&self, pipe: &OwnedHandle) -> Outcome {
+        let start = |pipe, work| {
+            // SAFETY: the structure is left alone until the operation is
+            // over, which `perform` waits for.
+            unsafe { ConnectNamedPipe(pipe, Some(work)) }
+        };
+        perform(pipe, &self.connected, &self.closed, None, start)
+    }
 
-    fn accept(&self) -> Result<PipeStream, Closed> {
+    /// [`Listener::accept`], with `client` to wait for one at an instance.
+    fn accept_with(&self, client: impl Fn(&OwnedHandle) -> Outcome) -> Result<PipeStream, Closed> {
         let mut next = locked(&self.next);
         while !self.closed.wait(Duration::ZERO) {
             let instance = next.take().or_else(|| self.pipe.instance().ok());
@@ -596,12 +620,7 @@ impl Listener for PipeListener {
                 self.closed.wait(PAUSE);
                 continue;
             };
-            let start = |pipe, work| {
-                // SAFETY: the structure is left alone until the operation
-                // is over, which `perform` waits for.
-                unsafe { ConnectNamedPipe(pipe, Some(work)) }
-            };
-            let came = match perform(&pipe, &self.connected, &self.closed, None, start) {
+            let came = match client(&pipe) {
                 Outcome::Done(_) => true,
                 // It came before it was waited for, and may have gone again
                 // since. What it said is still there then.
@@ -610,6 +629,8 @@ impl Listener for PipeListener {
                 }
                 Outcome::Stopped | Outcome::Late => false,
             };
+            // Closed meanwhile: whoever closed it counts on nobody coming
+            // out any more, also if a client was faster by a moment.
             if self.closed.wait(Duration::ZERO) {
                 break;
             }
@@ -621,6 +642,14 @@ impl Listener for PipeListener {
             self.closed.wait(PAUSE);
         }
         Err(Closed)
+    }
+}
+
+impl Listener for PipeListener {
+    type Stream = PipeStream;
+
+    fn accept(&self) -> Result<PipeStream, Closed> {
+        self.accept_with(|pipe| self.client(pipe))
     }
 
     fn closer(&self) -> Box<dyn Fn() + Send + Sync> {
@@ -780,6 +809,7 @@ mod tests {
         TOKEN_DUPLICATE, TOKEN_IMPERSONATE, TOKEN_MANDATORY_LABEL, TOKEN_QUERY, TokenImpersonation,
         TokenImpersonationLevel, TokenIntegrityLevel, WinLowLabelSid,
     };
+    use windows::Win32::Storage::FileSystem::{FILE_READ_ATTRIBUTES, READ_CONTROL, SYNCHRONIZE};
     use windows::Win32::System::Pipes::ImpersonateNamedPipeClient;
     use windows::Win32::System::SystemServices::SE_GROUP_INTEGRITY;
     use windows::Win32::System::Threading::{
@@ -788,7 +818,7 @@ mod tests {
 
     use super::*;
     use crate::host::contract::{self, Place as _, SystemPlace as _, connected, ended};
-    use crate::server::testing::PATIENCE;
+    use crate::server::testing::{PATIENCE, eventually};
 
     /// The system's own account: a user who exists everywhere and is never
     /// the one the tests run as.
@@ -932,6 +962,64 @@ mod tests {
         connected(&second, &listener);
     }
 
+    #[test]
+    fn a_service_that_was_killed_and_still_answers_for_a_moment_is_no_second_one() {
+        let place = Place::new();
+        let host = place.patient(PATIENCE);
+        let claim = host.claim().unwrap();
+        // Its lock is free already. Its pipe goes once the next service has
+        // come to it, so that one has seen it answer.
+        let killed = host.listen(&claim).unwrap();
+        let going = std::thread::spawn(move || {
+            let last = killed.accept();
+            drop(killed);
+            drop(last);
+        });
+        let listener = host.listen(&claim).unwrap();
+        ended(going);
+        connected(&host, &listener);
+    }
+
+    #[test]
+    fn a_listener_that_got_no_further_instance_tries_again() {
+        let place = Place::new();
+        let host = place.host();
+        let claim = host.claim().unwrap();
+        let listener = host.listen(&claim).unwrap();
+        // It got none after its last client, and gets none now: as long as
+        // the name is somebody else's, each one it makes is refused.
+        *locked(&listener.next) = None;
+        let loose = Pipe {
+            access: place.for_others().pipe.access,
+            ..host.pipe.clone()
+        };
+        let in_the_way = loose.create().unwrap();
+        assert!(host.pipe.instance().is_err());
+        let accepting = std::thread::spawn(move || listener.accept().is_ok());
+        std::thread::sleep(PAUSE);
+        assert!(!accepting.is_finished());
+        drop(in_the_way);
+        let dialer = host.dialer().unwrap();
+        let _client = eventually("the listener to be there", || dialer.dial().ok());
+        assert!(ended(accepting));
+    }
+
+    #[test]
+    fn a_client_that_comes_while_the_listener_is_closed_is_not_handed_out() {
+        let place = Place::new();
+        let host = place.host();
+        let claim = host.claim().unwrap();
+        let listener = host.listen(&claim).unwrap();
+        let _client = host.dialer().unwrap().dial().ok().unwrap();
+        let accepted = listener.accept_with(|pipe| {
+            let came = listener.client(pipe);
+            assert!(!matches!(came, Outcome::Stopped));
+            (listener.closer())();
+            came
+        });
+        assert!(matches!(accepted, Err(Closed)));
+    }
+
     fn not_ours(host: &Windows) -> Option<Fault> {
         let path = host.pipe.path.clone();
         Some(Fault::NoPlace(NoPlace::NameTaken(path)))
@@ -962,7 +1050,7 @@ mod tests {
         // What SECURITY.md promises, written out once more: whoever changes
         // the description has to change it here, and look there.
         let user = security::own_sid().unwrap();
-        let promised = format!("O:{user}D:P(D;;FA;;;NU)(A;;FA;;;{user})S:(ML;;NWNR;;;ME)");
+        let promised = format!("O:{user}D:P(D;;FA;;;NU)(A;;FA;;;{user})S:(ML;;NWNRNX;;;ME)");
         let promised = Descriptor::new(&promised).unwrap().access().unwrap();
         let host = Windows::for_this_user().unwrap();
         // Under a name of the test's own: the user's service may be running.
@@ -1036,12 +1124,13 @@ mod tests {
         let ours = format!("(D;;FA;;;NU)(A;;FA;;;{user})");
         for access in [
             // Everybody, or one more than ours.
-            format!("O:{user}D:P(A;;FA;;;WD)S:(ML;;NWNR;;;ME)"),
-            format!("O:{user}D:P{ours}(A;;FR;;;WD)S:(ML;;NWNR;;;ME)"),
-            // Programs below the ordinary level, for everything or for
-            // reading.
-            format!("O:{user}D:P{ours}S:(ML;;NWNR;;;LW)"),
+            format!("O:{user}D:P(A;;FA;;;WD)S:(ML;;NWNRNX;;;ME)"),
+            format!("O:{user}D:P{ours}(A;;FR;;;WD)S:(ML;;NWNRNX;;;ME)"),
+            // Programs below the ordinary level, for everything, for
+            // reading, or for no more than being a client.
+            format!("O:{user}D:P{ours}S:(ML;;NWNRNX;;;LW)"),
             format!("O:{user}D:P{ours}S:(ML;;NW;;;ME)"),
+            format!("O:{user}D:P{ours}S:(ML;;NWNR;;;ME)"),
         ] {
             let place = Place::new();
             let host = place.host();
@@ -1282,8 +1371,22 @@ mod tests {
         let dialer = host.dialer().unwrap();
         let refused = at_low_integrity(|| dialer.dial().err());
         assert_eq!(refused, Some(Dial::Stranger));
-        // It is the level: the same thread's user is let in with the rest.
+        // It is the level: the same user is let in otherwise.
         assert!(dialer.dial().is_ok());
+    }
+
+    /// Whoever opens the pipe is a client, whatever for.
+    #[test]
+    fn a_program_below_the_ordinary_level_cannot_even_take_up_room() {
+        let place = Place::new();
+        let pipe = place.host().pipe;
+        for rights in [FILE_READ_ATTRIBUTES, READ_CONTROL, SYNCHRONIZE] {
+            let _waiting = pipe.instance().unwrap();
+            let refused = at_low_integrity(|| pipe.open_for(rights.0).err());
+            let refused = refused.unwrap_or_else(|| panic!("let in for {rights:?}"));
+            assert!(is(&refused, ERROR_ACCESS_DENIED), "{rights:?}: {refused}");
+            assert!(pipe.open_for(rights.0).is_ok(), "{rights:?}");
+        }
     }
 
     #[test]
@@ -1312,10 +1415,11 @@ mod tests {
         };
         assert_eq!(wait_out(Some(patience), early), WAIT_TIMEOUT);
         assert!(started.elapsed() >= patience);
-        // For what was left of the time, and never for nothing at all.
+        // For what was left of the time, and never for nothing at all. How
+        // much was left is not said: a sleep may be a little short as well.
         assert_eq!(asked[0], 40);
         assert!(
-            asked[1..].iter().all(|time| (1..=20).contains(time)),
+            asked[1..].iter().all(|time| (1..40).contains(time)),
             "{asked:?}"
         );
 
