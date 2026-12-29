@@ -14,7 +14,6 @@ use std::fs::File;
 use std::io::{self, Write};
 use std::os::windows::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
 use deinklang_service::attach::{Outcome, Reach, Stage};
 use deinklang_windows::block::BYTES;
@@ -486,17 +485,7 @@ fn status(out: &mut dyn Write) -> Looked {
     let installation = Installation::of(&journal);
     let file = shared_block::installed_file(&journal);
     let block = mapping::open(&paths.block(file))
-        .map(|mapped| {
-            let block = mapped.block();
-            let earlier = block.status();
-            std::thread::sleep(Duration::from_millis(300));
-            BlockReport {
-                control: block.read_control().map(|(_, control)| control),
-                earlier,
-                now: block.status(),
-                levels: block.peek_levels(),
-            }
-        })
+        .map(|mapped| BlockReport::read(&mapped.block(), std::thread::sleep))
         .map_err(|error| shared_block::explained(&error, installation, file));
     let registry = WindowsRegistry::machine();
     let registered = explained(

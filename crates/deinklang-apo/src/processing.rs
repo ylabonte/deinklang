@@ -60,7 +60,7 @@ use deinklang_dsp::calibration::FrameMeter;
 use deinklang_dsp::chain::{Insert, taken_in};
 use deinklang_dsp::denoise::{self, DenoiseSettings, Denoiser};
 use deinklang_dsp::{Meters, Settings, VoiceChain};
-use deinklang_windows::block::{Counter, PROBE_GAIN};
+use deinklang_windows::block::{Counter, PROBE_GAIN, SERVICE_PATIENCE_S};
 use deinklang_windows::{Block, Control, Instance, Mode, State, instance};
 
 /// More channels than any microphone has; a bound for what gets allocated.
@@ -84,11 +84,6 @@ pub const OUTPUT_LIMIT: f32 = deinklang_dsp::chain::INPUT_LIMIT;
 /// Time over which the stream fades between the chain and the untouched
 /// audio: as long as the chain takes for its own bypass.
 const FADE_S: f32 = 0.02;
-
-/// How long the service's beat may stand still before nobody is there any
-/// more who would switch the original off again. The service beats at least
-/// once a second; this leaves room for a computer that is busy.
-const SERVICE_PATIENCE_S: u32 = 5;
 
 /// A format of uncompressed audio, as the audio engine describes it.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1011,6 +1006,17 @@ mod tests {
         assert!((block.take_levels().output_peak - 0.5).abs() < 1e-3);
         assert_eq!(block.status().state, State::WrongRate);
         assert_eq!(block.status().rate, 50_000);
+
+        // Nobody asks for the chain any more: nothing is wrong then, and the
+        // stream does not go on complaining about its rate.
+        assert!(block.write_control(&Control {
+            mode: Mode::Bypass,
+            original: false,
+            settings: Settings::default(),
+        }));
+        core.process(&mut buffer);
+        assert_eq!(buffer, input);
+        assert_eq!(block.status().state, State::Bypassed);
 
         // The probe needs no particular rate.
         assert!(block.write_control(&Control {

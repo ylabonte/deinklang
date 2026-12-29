@@ -103,6 +103,11 @@ tests; the command, and which figures are not, are
 [there](../README.md#speaking-from-further-away). No test compares them with
 the README: after a change to the leveller, look.
 
+**Switching the Windows effect** while somebody records is tested everywhere,
+in `crates/deinklang-apo/tests/switching.rs`: two channels with different
+tones, in which a jump, a cut-off end or a channel in the wrong place is seen.
+How it sounds with a voice in a real recording is not tested.
+
 **The window** is tested without a display. Two of its tests look at every
 view in both languages: one draws them with all texts from the table marked
 and fails on a word or a number that is not (it was written into the

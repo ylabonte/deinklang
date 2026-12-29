@@ -100,14 +100,23 @@ What is not obvious from that list:
   runs on unheard.
 * Only the noise suppression and the limiter delay the signal.
   `Settings::latency_samples` is the one place that says by how much.
+* The chain has two ways around it. Its own bypass (`set_bypass`, the
+  crossfade at the end) is for a moment's comparing: the stages run on, and
+  the way back is as short as the fade. A caller that stops giving it the
+  signal calls `restart` before it goes on. That makes most stages anew, but
+  cannot clear the network of the noise suppression without allocating, so
+  the chain then has to run unheard for `warmup_samples`.
+* A stage that delays the signal comes and goes in a crossfade, and runs
+  unheard for a while before it comes in (`Insert` in `chain.rs`). The Windows
+  effect uses the same for the chain as a whole.
 * Only the noise suppression is tied to 48 kHz, and converts for itself.
   Everything else works out its coefficients at the rate of the stream.
   Whoever has audio at a rate of its own asks `supports()` first.
 
-**On the audio path** (everything that `VoiceChain::process` and
-`set_settings`, the engine's `AudioCallback` and the effect's
-`Core::process` reach) nothing may allocate, take a lock, wait, call the
-system or panic, nor go on for as long as another program likes.
+**On the audio path** (everything that `VoiceChain::process`,
+`set_settings`, `set_bypass` and `restart`, the engine's `AudioCallback` and
+the effect's `Core::process` reach) nothing may allocate, take a lock, wait,
+call the system or panic, nor go on for as long as another program likes.
 `VoiceChain::new` allocates all the chain will ever need.
 The noise suppression library is the exception to work around: it allocates
 on the first frame it runs on a thread. So engine and effect put a frame
@@ -225,6 +234,28 @@ talks to; its head explains why the tables of functions are written by hand.
 No panic may leave a function the engine calls: it would end the process all
 sound runs through.
 
+What a running stream does when it is switched is decided in `processing.rs`:
+
+* **Between chain and bypass** it fades over 20 ms, for each channel to and
+  from that channel's own input. It reports `State::Chain` until the fade is
+  over, because `com.rs` goes by that when the microphone falls silent: what
+  the chain still lets out is then handed on as sound. On the way back the
+  chain is restarted, and the microphone passes untouched for the warm-up
+  (the chain's longest delay and 200 ms).
+* **The probe**, being a measurement, begins and ends at once, without a fade.
+  From it into the chain there is the same warm-up as from bypass.
+* **The original** goes through the chain's own bypass, so it is the first
+  channel on all of them, and the state stays `State::Chain`. It counts only
+  while the service's beat moves: once that has stood still for five seconds
+  of the stream's audio (`SERVICE_PATIENCE_S` in `block.rs`), the stream fades
+  back to the chain. Otherwise a crash of the service would leave everybody
+  with the untreated voice. A stream that begins has the chain until it has
+  seen the beat move.
+
+No stream reports whether it follows that wish. The setup's `status` therefore
+says only that the original is asked for and whether the beat moves, for which
+it waits up to about two seconds.
+
 **The shared block** (`crates/deinklang-windows`) is a small file of 32-bit
 words that all sides map into memory. The number in its name,
 `shared-N.bin`, is the version of its layout (`BLOCK_FILE` in `identity.rs`).
@@ -241,8 +272,9 @@ words that all sides map into memory. The number in its name,
 * Every user of the machine may write the file, so nothing read from it is
   trusted, and the checksum protects from nobody: the effect brings the
   settings within the limits again and bounds what it puts out.
-* There are places in it for a service that looks after the settings, and for
-  hearing the microphone as it is. Nothing uses them yet.
+* There is a place in it for the wish to hear the microphone as it is
+  (`original`), and one for the beat of a service that looks after the
+  settings. The effect goes by both, but no program sets them yet.
 
 | File | Has |
 | --- | --- |
@@ -311,6 +343,12 @@ are listed here:
    range is new, the test
    `the_extremes_of_the_program_s_controls_cross_unchanged` in
    `crates/deinklang-windows/src/wire.rs` has to know it.
+
+**A new stage** also has to be made anew in `VoiceChain::restart`, or what it
+heard before a pause is heard after it. The compiler does not ask for that. The
+test `a_restart_leaves_nothing_of_the_past_in_any_stage` does, if the settings
+it uses switch the stage on. If the stage delays the signal, its delay belongs
+in `Settings::latency_samples` and `VoiceChain::warmup_samples`.
 
 **A new meter** goes through `Meters` (`chain.rs`), `merge` in the engine,
 `shared.rs`, the service's `proto.rs` and `wire.rs` (with a new `PROTOCOL`,
