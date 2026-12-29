@@ -18,7 +18,9 @@ Which functions that are, and what they must not do:
   the first alone [does not see allocations](../../docs/development.md#traps).
 - Other programs write to the shared block at any moment, also between two
   reads of one word. Every retry there has a bound (`READ_ATTEMPTS` in
-  `block.rs`, `TRIES` in `instance.rs`). `fetch_max` has none, so it is not used.
+  `block.rs`, `TRIES` in `instance.rs`). `fetch_max` has none, so nothing uses
+  it on the block. The engine may: its meters are in its own memory, which
+  no other program writes.
 - Changed the leveller? Look at the
   [figures in the README](../../README.md#speaking-from-further-away).
 - Renamed a test of `leveller_in_chain.rs`? See whether `ci.yml`

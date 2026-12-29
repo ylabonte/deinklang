@@ -285,8 +285,10 @@ With the version of the block change:
 * `meanwhile` in `crates/deinklang-apo-setup/src/shared_block.rs`: what an
   effect without its block does, by version. It says of every older one that
   it turns the microphone down, which is right for versions 1 and 2 only.
-* The tests of the setup that take `shared-4.bin` for the block of a later
-  version.
+* The tests that have a version as a number: those of the setup that take
+  `shared-4.bin` for the block of a later version, and two in
+  `crates/deinklang-windows/src/block.rs` (the versions that are refused, and
+  the documented layout). They fail until they are changed.
 * The example at the head of `crates/deinklang-apo-setup/src/journal.rs`. No
   test looks at it.
 
@@ -350,7 +352,12 @@ needs Python 3 under the name `python3`. Without it edits go through
 unformatted, though Claude Code may report an error each time.
 `settings.json` starts the hook through a line of Python that looks first
 whether the script is there. Without that line, a branch that lacks the
-script would bring an error message after every edit.
+script would bring an error message after every edit. The script is looked
+for under `${CLAUDE_PROJECT_DIR}`, the directory the session was started in.
+In a session started somewhere else, above the repository for instance, it
+may not be found, also once the session works in the tree, and edits are
+then not formatted: run `cargo fmt --all` yourself, or start the session at
+the top of the repository.
 
 `main` is protected by GitHub's rules for it, which let nothing in but a pull
 request with its required checks green, and no forced push. The deny rules for
