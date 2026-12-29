@@ -28,7 +28,9 @@
 //!    the block of the one before go.
 //! 6. If no slot works, or anything fails on the way, take everything
 //!    back. If there was an installation before, attach that one again, by
-//!    the same steps 3 and 4.
+//!    the same steps 3 and 4. That its settings do not get into the shared
+//!    block does not keep it from that: every user can write there, and so
+//!    could cost the machine its effect.
 //!
 //! So there are never two installations in the registry, and between the
 //! two there is none: the originals are read when the older one is taken
@@ -71,6 +73,7 @@ use crate::plan::{self, Slot};
 use crate::registry::{Registry, Value, same_name};
 use crate::replace::{self, PROGRAM, is_newer};
 use crate::selftest::{self, Judgement, ModeResult, Reaches, StreamFault};
+use crate::shared_block::NotPrepared;
 use crate::text;
 
 /// The machine as installing sees it: the registry and everything else it
@@ -116,8 +119,9 @@ pub trait System: Registry {
     fn read_mode(&self, file: &str) -> Option<Mode>;
 
     /// Creates the shared block of this version ([`BLOCK_FILE`]) if there is
-    /// none, and writes this into it.
-    fn prepare_block(&mut self, control: &Control) -> io::Result<()>;
+    /// none, and writes this into it. The error says whether it is in there
+    /// all the same.
+    fn prepare_block(&mut self, control: &Control) -> Result<(), NotPrepared>;
 
     /// Removes the shared blocks of every version but the file named
     /// `keep`; a missing one is not an error.
@@ -466,6 +470,7 @@ fn prepare(
             .mode
             .or(known)
             .unwrap_or(if first { Mode::Probe } else { Mode::Chain }),
+        original: false,
         settings: match before {
             Some(before) => before.settings,
             None => chain_settings(None).map_err(failed)?,
@@ -867,8 +872,19 @@ fn attach(
     let enhancements = original.get(names::DISABLE_EFFECTS);
     // Before the backup names it: until then the settings are taken from the
     // block before, and not from whatever is in this file.
-    if let Some(control) = &job.control {
-        system.prepare_block(control)?;
+    if let Some(control) = &job.control
+        && let Err(why) = system.prepare_block(control)
+    {
+        // The installation that is put back ran before without this, and does
+        // so again: with other settings, or with none, it is still better than
+        // no effect at all.
+        if job.previous.is_none() {
+            return Err(why.into());
+        }
+        system.say(&match why {
+            NotPrepared::NotWritten(error) => text::settings_not_put_back(&error),
+            NotPrepared::NotOnTheDisk(error) => text::settings_not_on_the_disk(&error),
+        });
     }
     journal.renew(&job.endpoint, &job.endpoint_name, enhancements)?;
 
@@ -960,7 +976,8 @@ fn test(system: &mut dyn System, journal: &mut Journal, job: &Job) -> io::Result
     };
     match judgement {
         Ok(Judgement::Untestable) => {}
-        // The block of another version, for one, cannot be watched.
+        // The block of a version this program does not know, for one,
+        // cannot be watched.
         Err(error) => system.say(&format!("It cannot be tested: {error}")),
         judged => return judged,
     }
@@ -1526,9 +1543,14 @@ pub(crate) mod tests {
             block.map_or(self.foreign_mode, |control| Some(control.mode))
         }
 
-        fn prepare_block(&mut self, control: &Control) -> io::Result<()> {
-            self.step("prepare block")?;
+        fn prepare_block(&mut self, control: &Control) -> Result<(), NotPrepared> {
+            self.step("prepare block")
+                .map_err(NotPrepared::NotWritten)?;
             self.blocks.insert(BLOCK_FILE.to_owned(), Some(*control));
+            if self.failing.contains(&"save block") {
+                let error = io::Error::other("save block went wrong");
+                return Err(NotPrepared::NotOnTheDisk(error));
+            }
             Ok(())
         }
 

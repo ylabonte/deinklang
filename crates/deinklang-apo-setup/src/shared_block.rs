@@ -1,9 +1,13 @@
-//! What is wrong with the shared block, and what helps. Without a block it
-//! can use the effect knows no mode, and does the 12 dB probe.
+//! What is wrong with the shared block, and what helps; and writing the
+//! settings into it. Without a block it can use the effect passes the audio
+//! on as it came; those of versions 1 and 2 turned it down by 12 dB.
 
-use std::io;
+use std::time::Duration;
+use std::{fmt, io};
 
-use deinklang_windows::block::Trouble;
+use deinklang_windows::block::{Trouble, VERSION};
+use deinklang_windows::identity::{BLOCK_FILE, block_version};
+use deinklang_windows::{Block, Control};
 
 use crate::journal::Journal;
 use crate::retry::in_use;
@@ -57,61 +61,109 @@ impl Installation {
     }
 }
 
-/// Whether `mode` may make the block anew. Only for an installation that
-/// is whole: without one there is no effect to talk to, and what is at the
-/// block's place may be anybody's. And only one that is damaged: a missing
-/// one takes administrator rights to create, and that of another version
-/// may be in use.
-pub fn can_be_made_anew(trouble: Trouble, installation: Installation) -> bool {
-    installation == Installation::Whole && trouble == Trouble::Damaged
+/// The file of the shared block the installed effect works with, which may be
+/// that of another version. If it is not known what is installed, the one of
+/// this.
+pub fn installed_file(backup: &io::Result<Option<Journal>>) -> &str {
+    let there = backup.as_ref().ok().and_then(Option::as_ref);
+    there.map_or(BLOCK_FILE, |journal| journal.backup.block_file())
 }
 
-/// What `error`, for which the block could not be used, means, and what to
-/// do about it.
-pub fn explained(error: &io::Error, installation: Installation) -> String {
+/// Whether `mode` may make the block in the file of this name anew. Only for
+/// an installation that is whole: without one there is no effect to talk to,
+/// and what is at the block's place may be anybody's. Only one that is damaged:
+/// a missing one takes administrator rights to create, and that of another
+/// version may be in use. And only in the file of this version: a damaged block
+/// does not say which version it was, and an older effect could not use what
+/// this program makes.
+pub fn can_be_made_anew(trouble: Trouble, installation: Installation, file: &str) -> bool {
+    installation == Installation::Whole && trouble == Trouble::Damaged && file == BLOCK_FILE
+}
+
+/// What an effect without a block it can use does with the microphone, as far
+/// as this program knows, going by the file of its block.
+fn meanwhile(file: &str) -> Option<&'static str> {
+    match block_version(file)? {
+        VERSION => Some("passes the microphone on unprocessed"),
+        ..VERSION => Some("turns the microphone down by 12 dB and does nothing else"),
+        _ => None,
+    }
+}
+
+/// What `error`, for which the block in the file of this name could not be
+/// used, means, and what to do about it.
+pub fn explained(error: &io::Error, installation: Installation, file: &str) -> String {
     let trouble = Trouble::of(error);
     if let Some((doubt, helps)) = installation.doubt() {
-        match trouble {
-            Trouble::Missing => {
-                return format!("IT IS MISSING, and {doubt}. {IF_ATTACHED} {helps}");
-            }
-            Trouble::Damaged => {
-                return format!("IT IS DAMAGED ({error}), and {doubt}. {IF_ATTACHED} {helps}");
-            }
-            Trouble::OtherVersion | Trouble::Unreachable => {}
+        let what = match trouble {
+            Trouble::Missing => Some("IT IS MISSING".to_owned()),
+            Trouble::Damaged => Some(damaged(error, file)),
+            Trouble::OtherVersion | Trouble::Unreachable => None,
+        };
+        if let Some(what) = what {
+            // Without the backup the version of the effect is not known.
+            let does = if installation == Installation::Unfinished {
+                meanwhile(file)
+            } else {
+                Some(
+                    "passes the microphone on unprocessed, or turns it down by 12 dB if it is an older one",
+                )
+            };
+            let attached = does.map_or(String::new(), |does| {
+                format!(" If the effect is attached to a microphone, it {does}.")
+            });
+            return format!("{what}, and {doubt}.{attached} {helps}");
         }
     }
+    let until_then = meanwhile(file).map_or(String::new(), |does| {
+        format!(" Until it is there again, the effect {does}.")
+    });
     let nothing = installation == Installation::Nothing;
-    match (trouble, nothing) {
-        (Trouble::Missing, true) => "there is none, as nothing is installed.".to_owned(),
-        (Trouble::Missing, false) => {
-            format!("IT IS MISSING. {UNTIL_THEN} Run `install`: that makes a new one.")
+    let ours = file == BLOCK_FILE;
+    match trouble {
+        Trouble::Missing if nothing => "there is none, as nothing is installed.".to_owned(),
+        Trouble::Missing if ours => {
+            format!("IT IS MISSING.{until_then} Run `install`: that makes a new one.")
         }
-        (Trouble::Damaged, false) => format!(
-            "IT IS DAMAGED ({error}), which a power failure can do. {UNTIL_THEN} \
-             `deinklang-apo-setup mode chain` makes it anew and switches to the voice chain."
-        ),
-        (Trouble::Damaged, true) => {
+        Trouble::Damaged if nothing => {
             format!("damaged ({error}), and nothing is installed. `uninstall` removes it.")
         }
-        (Trouble::OtherVersion, _) => format!(
-            "IT IS NOT OF THIS VERSION ({error}). Use the setup it was installed with, or run \
-             `install` with this one, which replaces the effect."
+        Trouble::Damaged if ours => format!(
+            "{}, which a power failure can do.{until_then} `deinklang-apo-setup mode chain` makes \
+             it anew and switches to the voice chain.",
+            damaged(error, file)
         ),
-        (Trouble::Unreachable, _) => format!(
+        Trouble::Missing => {
+            format!(
+                "IT IS MISSING, and it belongs to another version ({file}).{until_then} {ITS_OWN}"
+            )
+        }
+        Trouble::Damaged => format!(
+            "{}, which a power failure can do, and it belongs to another version \
+             ({file}).{until_then} {ITS_OWN}",
+            damaged(error, file)
+        ),
+        Trouble::OtherVersion => format!("IT IS NOT OF THIS VERSION ({error}). {ITS_OWN}"),
+        Trouble::Unreachable => format!(
             "it cannot be opened: {error}. Try again in a terminal that was started as \
              administrator."
         ),
     }
 }
 
-const UNTIL_THEN: &str = "\
-Until it is there again, the effect turns the microphone down by 12 dB and \
-does nothing else.";
+/// That the block is damaged, and how as far as that says anything: what is
+/// wrong with it is told by how a block of this version has to be.
+fn damaged(error: &io::Error, file: &str) -> String {
+    if file == BLOCK_FILE {
+        format!("IT IS DAMAGED ({error})")
+    } else {
+        "IT IS DAMAGED".to_owned()
+    }
+}
 
-const IF_ATTACHED: &str = "\
-If the effect is attached to a microphone, it turns it down by 12 dB and does \
-nothing else.";
+const ITS_OWN: &str = "\
+Use the setup it was installed with, or run `install` with this one, which \
+replaces the effect.";
 
 /// Said by `mode` when it made the block anew.
 pub const MADE_ANEW: &str = "\
@@ -125,12 +177,95 @@ pub const WITH_DEFAULTS: &str = "\
 The voice chain has its default settings again (`mode chain --config FILE` \
 takes others).";
 
-/// Said when the mode was set and may not outlive a power failure.
-pub fn not_on_the_disk(error: &io::Error) -> String {
-    format!(
-        "The mode is set, but Windows could not write it to the disk ({error}): after a power \
-         failure it may be gone."
-    )
+/// How long to wait before looking whether the settings stayed. A Deinklang
+/// that runs looks after its own once a second.
+pub const OVERRULED_WITHIN: Duration = Duration::from_millis(1_500);
+
+/// Said by `mode` when they did not.
+pub const OVERRULED: &str = "\
+What was set did not stay: somebody else has written other settings at the same \
+time or since. A Deinklang that is running does that, because the effect goes \
+by what is set in it. Change the settings there, or quit it and run this again.";
+
+/// Said by `mode` when they were not written, because others never let it get
+/// that far.
+pub const NOT_WRITTEN: &str = "\
+What was set did not get into the shared block: other programs kept writing \
+settings, until this one gave up. Quit a Deinklang that is running, and run \
+this again.";
+
+/// Why `install` does not go on with a block it could not write to.
+const KEPT_OUT: &str = "other programs kept writing settings, until this one gave up";
+
+/// Why the settings of an installation are not safely in its block.
+#[derive(Debug)]
+pub enum NotPrepared {
+    /// They are not in the block: it goes by whatever is in there.
+    NotWritten(io::Error),
+    /// They are in force, but a power failure may cost them.
+    NotOnTheDisk(io::Error),
+}
+
+impl fmt::Display for NotPrepared {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NotWritten(error) => error.fmt(f),
+            Self::NotOnTheDisk(error) => write!(f, "written, but not to the disk: {error}"),
+        }
+    }
+}
+
+impl From<NotPrepared> for io::Error {
+    fn from(why: NotPrepared) -> Self {
+        match why {
+            NotPrepared::NotWritten(error) | NotPrepared::NotOnTheDisk(error) => error,
+        }
+    }
+}
+
+/// Gets the settings of an installation into its block and onto the disk.
+/// `write` returns whether they got through ([`Block::write_control`]).
+///
+/// `save` comes before the installation counts as done: Windows would leave
+/// the block in memory for minutes, and a power failure in them would leave a
+/// file of zeros.
+pub fn prepare(
+    write: impl FnOnce() -> bool,
+    save: impl FnOnce() -> io::Result<()>,
+) -> Result<(), NotPrepared> {
+    if !write() {
+        return Err(NotPrepared::NotWritten(io::Error::other(KEPT_OUT)));
+    }
+    save().map_err(NotPrepared::NotOnTheDisk)
+}
+
+/// Writes `control` into the block. The error says why it is not what holds
+/// after `wait`.
+pub fn set(block: Block, control: &Control, wait: impl FnOnce()) -> Result<(), &'static str> {
+    let written = block.write_control(control);
+    wait();
+    holds(block, control, written)
+}
+
+/// Whether the block holds `control`, whatever became of writing it. What it
+/// held right after that says nothing: others may have been quicker.
+fn holds(block: Block, control: &Control, written: bool) -> Result<(), &'static str> {
+    match block.read_control() {
+        Some((_, read)) if read == control.as_read() => Ok(()),
+        _ if written => Err(OVERRULED),
+        _ => Err(NOT_WRITTEN),
+    }
+}
+
+/// Said when what `mode` wrote may not outlive a power failure, whether the
+/// mode stayed or not.
+pub fn not_on_the_disk(error: &io::Error, stayed: bool) -> String {
+    let what = if stayed {
+        "The mode is set, but Windows could not write it to the disk"
+    } else {
+        "Windows could not write the shared block to the disk either"
+    };
+    format!("{what} ({error}): after a power failure it may be gone.")
 }
 
 #[cfg(test)]
@@ -138,10 +273,106 @@ mod tests {
     use super::*;
     use crate::install::tests::{bare_machine, microphone};
     use crate::journal::{self, tests::Scratch};
+    use deinklang_dsp::Settings;
+    use deinklang_windows::Mode;
     use deinklang_windows::block::Mismatch;
+    use deinklang_windows::identity::UNNUMBERED_BLOCK_FILE;
+    use std::cell::Cell;
+    use std::sync::Barrier;
+
+    #[test]
+    fn an_installation_does_not_go_on_without_its_settings() {
+        let saved = Cell::new(0);
+        let save = || {
+            saved.set(saved.get() + 1);
+            Ok(())
+        };
+        let kept_out = prepare(|| false, save).unwrap_err();
+        assert!(matches!(&kept_out, NotPrepared::NotWritten(_)));
+        assert_eq!(kept_out.to_string(), KEPT_OUT);
+        assert_eq!(io::Error::from(kept_out).to_string(), KEPT_OUT);
+        assert_eq!(saved.get(), 0);
+        prepare(|| true, save).unwrap();
+        assert_eq!(saved.get(), 1);
+        let full = prepare(|| true, || Err(io::Error::other("full"))).unwrap_err();
+        assert!(matches!(&full, NotPrepared::NotOnTheDisk(_)));
+        assert_eq!(full.to_string(), "written, but not to the disk: full");
+        assert_eq!(io::Error::from(full).to_string(), "full");
+    }
 
     fn error(mismatch: Mismatch) -> io::Error {
         io::Error::new(io::ErrorKind::InvalidData, mismatch)
+    }
+
+    #[test]
+    fn a_mode_that_somebody_else_overrules_is_not_called_set() {
+        let probe = Control {
+            mode: Mode::Probe,
+            original: false,
+            settings: Settings::default(),
+        };
+        let block = Block::in_memory(&probe);
+        // One number is out of its range, and is brought back into it: that
+        // is nobody's doing.
+        let mut chain = Control {
+            mode: Mode::Chain,
+            ..probe
+        };
+        chain.settings.input_gain_db = 1_000.0;
+        assert_eq!(set(block, &chain, || {}), Ok(()));
+        // Written once more, and the same.
+        let again = || assert!(block.write_control(&chain));
+        assert_eq!(set(block, &chain, again), Ok(()));
+        let mut others = chain;
+        others.settings.output_gain_db = 3.0;
+        for theirs in [probe, others] {
+            let overrule = || assert!(block.write_control(&theirs));
+            assert_eq!(set(block, &chain, overrule), Err(OVERRULED));
+            // If they were not written, it says that. Unless they are there
+            // all the same: it may have given up right after the last step.
+            assert_eq!(holds(block, &chain, false), Err(NOT_WRITTEN));
+            assert_eq!(holds(block, &theirs, false), Ok(()));
+        }
+        assert!(OVERRULED.contains("Deinklang that is running"));
+    }
+
+    #[test]
+    fn of_two_that_set_something_at_once_only_one_is_told_that_it_did() {
+        // The same mode with other settings, which is easily overlooked.
+        let chain = |gain: f32| Control {
+            mode: Mode::Chain,
+            original: false,
+            settings: Settings {
+                input_gain_db: gain,
+                ..Settings::default()
+            },
+        };
+        let block = Block::in_memory(&chain(0.0));
+        let both = Barrier::new(2);
+        let setter = |gain: f32| {
+            let both = &both;
+            move || -> Vec<bool> {
+                (0..5_000)
+                    .map(|_| {
+                        both.wait();
+                        let set = set(block, &chain(gain), || {
+                            both.wait();
+                        });
+                        // Before anybody writes again.
+                        both.wait();
+                        set.is_ok()
+                    })
+                    .collect()
+            }
+        };
+        let (one, other) = std::thread::scope(|scope| {
+            let one = scope.spawn(setter(1.0));
+            let other = scope.spawn(setter(2.0));
+            (one.join().unwrap(), other.join().unwrap())
+        });
+        for (round, (one, other)) in one.into_iter().zip(other).enumerate() {
+            assert_ne!(one, other, "round {round}");
+        }
     }
 
     const DOUBTFUL: [Installation; 3] = [
@@ -178,15 +409,55 @@ mod tests {
                 io::Error::from(io::ErrorKind::NotFound),
                 error(Mismatch::NotABlock),
             ] {
-                let said = explained(&error, installation);
+                let said = explained(&error, installation, BLOCK_FILE);
                 assert!(!said.contains("nothing is installed"), "{said}");
-                assert!(said.contains("by 12 dB"), "{said}");
+                assert!(said.contains("microphone on unprocessed"), "{said}");
+                // Only the backup says which version it is.
+                let sure = installation == Installation::Unfinished;
+                assert_eq!(!said.contains("12 dB if it is an older one"), sure);
                 // Which `mode` would refuse.
                 assert!(!said.contains("mode chain"), "{said}");
                 let busy = installation == Installation::InUse;
                 assert_eq!(said.contains("Close that program"), busy, "{said}");
                 assert_eq!(said.contains("Run `uninstall`"), !busy, "{said}");
             }
+        }
+    }
+
+    #[test]
+    fn what_an_effect_does_without_its_block_is_said_by_its_version() {
+        let missing = io::Error::from(io::ErrorKind::NotFound);
+        for (file, does) in [
+            (BLOCK_FILE, Some("on unprocessed")),
+            ("shared-2.bin", Some("down by 12 dB")),
+            (UNNUMBERED_BLOCK_FILE, Some("down by 12 dB")),
+            ("shared-4.bin", None),
+        ] {
+            for error in [&missing, &error(Mismatch::Short(0))] {
+                for (installation, begins) in [
+                    (Installation::Whole, "Until it is there again"),
+                    (Installation::Unfinished, "If the effect is attached"),
+                ] {
+                    let said = explained(error, installation, file);
+                    assert_eq!(said.contains(begins), does.is_some(), "{said}");
+                    for effect in ["on unprocessed", "down by 12 dB"] {
+                        assert_eq!(said.contains(effect), does == Some(effect), "{said}");
+                    }
+                    assert_eq!(
+                        said.contains("0 bytes"),
+                        file == BLOCK_FILE && error.kind() != io::ErrorKind::NotFound,
+                        "{said}"
+                    );
+                    assert!(!said.contains("  "), "{said}");
+                }
+            }
+            // Of another version, the file is named, and who can help.
+            let said = explained(&missing, Installation::Whole, file);
+            assert_eq!(
+                said.contains("the setup it was installed with"),
+                file != BLOCK_FILE
+            );
+            assert_eq!(said.contains(file), file != BLOCK_FILE, "{said}");
         }
     }
 
@@ -199,12 +470,34 @@ mod tests {
             Trouble::Unreachable,
         ] {
             assert_eq!(
-                can_be_made_anew(trouble, Installation::Whole),
+                can_be_made_anew(trouble, Installation::Whole, BLOCK_FILE),
                 trouble == Trouble::Damaged,
                 "{trouble:?}"
             );
+            for file in [UNNUMBERED_BLOCK_FILE, "shared-2.bin", "shared-4.bin"] {
+                assert!(!can_be_made_anew(trouble, Installation::Whole, file));
+            }
             for other in DOUBTFUL.into_iter().chain([Installation::Nothing]) {
-                assert!(!can_be_made_anew(trouble, other), "{trouble:?} {other:?}");
+                assert!(
+                    !can_be_made_anew(trouble, other, BLOCK_FILE),
+                    "{trouble:?} {other:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_block_that_is_there_is_explained_whatever_the_backup_says() {
+        // What is wrong is known then, and is not hidden behind the doubt.
+        for installation in DOUBTFUL {
+            for (error, says) in [
+                (error(Mismatch::Version(9)), "NOT OF THIS VERSION"),
+                (io::ErrorKind::PermissionDenied.into(), "cannot be opened"),
+            ] {
+                let said = explained(&error, installation, BLOCK_FILE);
+                assert!(said.contains(says), "{said}");
+                let (doubt, _) = installation.doubt().unwrap();
+                assert!(!said.contains(doubt), "{said}");
             }
         }
     }
@@ -231,16 +524,16 @@ mod tests {
             } else {
                 Installation::Nothing
             };
-            let said = explained(&error, installation);
+            let said = explained(&error, installation, BLOCK_FILE);
             assert!(said.contains(helps), "{said}");
             // What the user hears meanwhile, where there is an effect.
-            let quiet = matches!(Trouble::of(&error), Trouble::Missing | Trouble::Damaged);
-            assert_eq!(said.contains("12 dB"), installed && quiet, "{said}");
+            let unheard = matches!(Trouble::of(&error), Trouble::Missing | Trouble::Damaged);
+            assert_eq!(said.contains("unprocessed"), installed && unheard, "{said}");
         }
         assert_eq!(
-            explained(&missing(), Installation::Nothing),
+            explained(&missing(), Installation::Nothing, BLOCK_FILE),
             "there is none, as nothing is installed."
         );
-        assert!(not_on_the_disk(&io::Error::other("full")).contains("(full)"));
+        assert!(not_on_the_disk(&io::Error::other("full"), true).contains("(full)"));
     }
 }

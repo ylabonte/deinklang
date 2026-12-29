@@ -576,7 +576,7 @@ and the sound does not stop. Then it
 6. tries the next slot if not, and takes everything back if no slot
    works, or if the microphone does not open any more or hardly delivers
    any audio, which says nothing about the slot. An older installation is
-   put back then.
+   put back then, and also if anything else fails on the way.
 
 A microphone has four slots for effects, and none works with every driver.
 The setup starts with the one Windows applies to every stream and says
@@ -590,8 +590,10 @@ microphone; its mode, its settings and the switch for unsigned effects are
 kept, and the slot that worked is tried first. `--endpoint` moves it to
 another microphone. The older library and the older settings are only
 removed once the new effect was seen to run; if it does not run, the older
-one is attached again as it was. With `--no-verify` nothing is tested, so
-they go at once and there is no way back. Settings that this build cannot
+one is attached again as it was. If its mode and settings cannot be written
+back into the file it shares with the setup, it is attached all the same, and
+`install` says so. With `--no-verify` nothing is tested, so
+those go at once and there is no way back. Settings that this build cannot
 read are not carried over, and `install` says so: the effect then has its
 default settings, in the mode it was in, or in the voice chain if that is
 not known. If the very same build is
@@ -624,13 +626,17 @@ If something goes wrong on the way:
   file, nothing is changed.
 * **The backup is in use.** If another program has the file open, the
   setup says so and changes nothing: close that program and try again.
-* **The settings are damaged.** They are in `%ProgramData%\Deinklang` as
-  well, in the file the effect shares with the setup, which is on the disk
-  before the setup says that it is done. Should it be damaged all the
-  same, the effect turns the microphone down by 12 dB and does nothing
-  else. `status` says so, and `mode chain` makes the file anew. If it is
-  missing, `install` does. If the installation was interrupted as well,
-  `uninstall` or `install` is what helps.
+* **The settings are damaged.** They are in `%ProgramData%\Deinklang` as well,
+  in the file the effect shares with the setup, which is on the disk before the
+  setup says that it is done. Should it be damaged all the same, a recording
+  that begins gets the microphone unprocessed. `status` says so, and `mode
+  chain` puts it right, with the default settings unless `--config` names a
+  file; the effect takes them up at the latest when a program next opens the
+  microphone. If the file is missing, `install` makes it. If the installation was
+  interrupted as well, `uninstall` or `install` is what helps. The file of an
+  effect of another version is not made anew, because that effect could not
+  use it: the setup it was installed with can, and `install` with the new one
+  replaces the effect.
 * **A value cannot be put back.** Then nothing else is removed either:
   the effect stays registered and its library stays in place, because a
   microphone that names an effect Windows cannot find loses all its
@@ -652,12 +658,14 @@ If something goes wrong on the way:
 The first time, the effect starts in **probe** mode: it turns the microphone
 down by 12 dB and does nothing else, which is easy to hear and to measure.
 `mode chain` switches to the voice chain, `mode chain --config config.toml`
-with the settings of a Deinklang configuration file (from the Linux
-program), `mode bypass` to doing nothing. The switch takes effect at once,
-in running calls too. The leveller is part of the settings of such a file
-(`levelling_db` under `[macros]`, or in a file saved in the expert view
-`enabled = true` under `[settings.leveller]`), and `status` shows the
-gain it adds.
+with the settings of a Deinklang configuration file (from the Linux program),
+`mode bypass` to doing nothing. The switch takes effect at once, in running
+calls too. `mode` waits a moment and looks whether mode and settings are what it
+wrote: if a program that looks after the settings itself has put its own back, or
+somebody else has set something at the same time, it says so. The leveller
+is part of the settings of such a file (`levelling_db` under `[macros]`, or in
+a file saved in the expert view `enabled = true` under `[settings.leveller]`),
+and `status` shows the gain it adds.
 
 ### The switch for unsigned effects
 
@@ -699,13 +707,32 @@ was; `uninstall` puts that back.
   off.
 * A driver update or a larger Windows update can rewrite the microphone's
   effects; then run `install` again.
-* There are no meters and no calibration for the effect;
-  `deinklang-apo-setup status` shows the highest levels since the recording
-  began.
+* There are no meters and no calibration for the effect yet, although it
+  measures both. `deinklang-apo-setup status` shows the highest levels since
+  the recording began. If several programs record at once, they are those of
+  one of the streams; `status` also says how many of the streams it sees
+  running have failed (it sees up to 16 at a time).
+* Everybody who is logged on to the computer may write the file through which
+  the settings go, so that a second user can use the effect as well. They can
+  change the sound within the limits above. They can also read numbers about
+  it, with every block of audio (usually 100 times a second, and more often
+  where Windows works with shorter blocks): how loud the microphone is before
+  and after the processing, how likely it is that somebody speaks, and how much
+  each stage turns down or up. No audio is in the file. Programs that Windows
+  runs with less than ordinary rights (low integrity) cannot write it. While
+  the audio engine has not opened the file yet (it does so for the first
+  recording), a program can get in its way, and writing is not needed for
+  that. Holding a lock on the file that it never gives up (an oplock) held up
+  the start of a recording by about ten seconds in a trial; where the program
+  also damaged the file, by 50 seconds in the worst try, and the recording
+  was not processed. Opening the file without sharing it leaves a recording
+  unprocessed, with no delay. Once the engine has the file, neither works
+  until the engine is started anew.
 * Effect and setup have to come from the same build; `status` says whether
   they do. The memory they share has a version, which is in the name of its
   file, and a block of another version is not used: `mode` and `status` of
-  a new setup say which version they found and change nothing. Until
+  a new setup say that it is of another version and change nothing, also if
+  the file is damaged. Until
   `install` replaces it, the installed effect goes on as it was, also after
   a restart, in the mode and with the settings it has.
 * Only 64-bit Intel/AMD is built and tested.
@@ -719,7 +746,7 @@ was; `uninstall` puts that back.
 | `deinklang-service` | What needs no window: the stored settings, the spectrum analysis, the calibration sequence, and the service that windows connect to, with both ends of the line between them |
 | `deinklang-text` | Everything the program says, in every language it speaks, and the choice of that language; knows nothing of a window |
 | `deinklang` | The window and the command line |
-| `deinklang-windows` | What the Windows effect and its setup share: names, and the block of memory through which settings go in and meters come out |
+| `deinklang-windows` | What the Windows effect and its setup share: names, and the block of memory through which settings go in and meters and measured frames come out |
 | `deinklang-apo` | The Windows effect: the chain as a library for the Windows audio engine |
 | `deinklang-apo-setup` | Attaches the effect to a microphone and removes it again |
 
@@ -857,21 +884,21 @@ ci/coverage.sh /tmp/coverage && ci/report.py coverage /tmp/coverage
 Everything is also built, linted and tested on Windows, but for the three
 longest tests of the voice chain, which hear the same code on Linux. The
 pictures of the views are drawn there as well and kept with the run
-(`views-on-windows`). A test loads the built library, the debug build and
-the release build, and drives it the way the audio engine does, on its own
-and as a part of another object, once through the `windows` crate and once
-through slot numbers taken from Microsoft's headers; two processes exchange
-settings and meters through the shared block; and the setup's directory is
-checked for what it accepts and its lock for who can take it (these tests
-need administrator rights and are skipped without `-- --include-ignored`).
-The library of the package, which is built on Linux, is loaded and driven
-the same way, and the setup of the package is checked for carrying that
-very file. The setup's decisions are tested everywhere against a machine in
-memory: every single change it makes is let fail once, and the program
-ended before every one. Of `docs/windows-trial.md`, the commands, the
-self-test's output and the names of slots, registry values and directories
-are held against the setup's own; most of the other messages it quotes are
-not. Attaching to a real microphone is not tested automatically.
+(`views-on-windows`). A test loads the built library, the debug build and the
+release build, and drives it the way the audio engine does, on its own and as a
+part of another object, once through the `windows` crate and once through slot
+numbers taken from Microsoft's headers; two processes exchange settings, meters
+and measured frames through the shared block; and the setup's directory is
+checked for what it accepts and its lock for who can take it (these tests need
+administrator rights and are skipped without `-- --include-ignored`). The
+library of the package, which is built on Linux, is loaded and driven the same
+way, and the setup of the package is checked for carrying that very file. The
+setup's decisions are tested everywhere against a machine in memory: every
+single change it makes is let fail once, and the program ended before every
+one. Of `docs/windows-trial.md`, the commands, the self-test's output and the
+names of slots, registry values and directories are held against the setup's
+own; most of the other messages it quotes are not. Attaching to a real
+microphone is not tested automatically.
 
 Dependencies are kept up to date by Dependabot (`.github/dependabot.yml`):
 once a week it proposes newer crates (also the ones that only come in

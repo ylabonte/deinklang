@@ -191,7 +191,24 @@ microphone it was on, is not there any more.";
 /// Said when the installation before is put back and the self-test cannot
 /// tell whether it runs.
 pub const BACK_UNTESTED: &str = "\
-Whether it runs could not be seen, but it is in place again exactly as it was.";
+Whether it runs could not be seen, but it is attached again exactly as it was.";
+
+/// Said when the installation before is put back and its settings are not.
+pub fn settings_not_put_back(error: &io::Error) -> String {
+    format!(
+        "The mode and the settings it had could not be put back ({error}). It goes by what is in \
+         the shared block now: `status` shows the mode, and `mode` sets it."
+    )
+}
+
+/// Said when the installation before is put back with its settings, but they
+/// may not outlive a power failure.
+pub fn settings_not_on_the_disk(error: &io::Error) -> String {
+    format!(
+        "The mode and the settings it had are back, but Windows could not write them to the disk \
+         ({error}): after a power failure they may be gone."
+    )
+}
 
 /// Said when neither the new installation nor the one before is there.
 pub const NONE_LEFT: &str = "\
