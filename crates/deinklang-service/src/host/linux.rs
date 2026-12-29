@@ -504,6 +504,10 @@ mod tests {
             }
         }
 
+        fn waits(host: &Linux) -> (Duration, Duration) {
+            (host.patience, host.stall)
+        }
+
         fn for_others(&self) -> Linux {
             let host = self.host();
             Linux {

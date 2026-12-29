@@ -11,7 +11,7 @@ use std::process::{Child, Command, Stdio};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use super::{Closed, Dial, Dialer, Fault, Halves, Host, Listener, STALL, Stream};
+use super::{CLAIM_PATIENCE, Closed, Dial, Dialer, Fault, Halves, Host, Listener, STALL, Stream};
 use crate::audio::Scripted;
 use crate::config::Config;
 use crate::core::Core;
@@ -38,9 +38,13 @@ pub trait Place: Sized {
 pub trait SystemPlace: Place {
     /// What another process finds it by, and a host there.
     fn name(&self) -> OsString;
+    /// It is made as the one of a program is, with nothing set by a test.
     fn named(name: &OsStr) -> Self::Host;
     /// A host whose claim waits this long for a service that is just ending.
     fn patient(&self, patience: Duration) -> Self::Host;
+    /// How long the claim of `host` waits, and how long a write of its
+    /// streams.
+    fn waits(host: &Self::Host) -> (Duration, Duration);
     /// A host whose service lets in somebody else and not this user.
     fn for_others(&self) -> Self::Host;
     /// A host whose clients expect the service of somebody else.
@@ -75,6 +79,7 @@ macro_rules! every_system {
     ($place:ty) => {
         $crate::host::contract::tests_of!($place:
             a_claim_waits_for_a_service_that_is_just_ending,
+            an_ordinary_host_has_the_patience_every_host_has,
             somebody_else_is_not_let_in,
             the_service_of_somebody_else_is_a_stranger,
             a_service_finds_its_place_by_name,
@@ -279,12 +284,15 @@ pub fn a_write_to_a_peer_that_does_not_read_fails_after_the_stall_time<P: Place>
     let host = place.host();
     let claim = host.claim().unwrap();
     let listener = host.listen(&claim).unwrap();
-    let (_client, service) = connected(&host, &listener);
-    let mut writer = service.writer;
-    let started = Instant::now();
-    let stalled = in_time(move || fill(&mut writer).kind());
-    assert_eq!(stalled, ErrorKind::WouldBlock);
-    assert!(started.elapsed() >= stall);
+    let (client, service) = connected(&host, &listener);
+    // From either end.
+    for mut writer in [service.writer, client.writer] {
+        let started = Instant::now();
+        let stalled = in_time(move || fill(&mut writer).kind());
+        assert_eq!(stalled, ErrorKind::WouldBlock);
+        // And not only after the time an ordinary host gives it.
+        assert!((stall..STALL).contains(&started.elapsed()));
+    }
 }
 
 pub fn a_connection_that_is_turned_away_is_told_why_and_never_waited_for<P: Place>() {
@@ -510,6 +518,14 @@ pub fn a_claim_waits_for_a_service_that_is_just_ending<P: SystemPlace>() {
     assert!(ended(waiting));
 }
 
+/// The other tests show what comes of these times, with hosts that were
+/// given shorter or longer ones.
+pub fn an_ordinary_host_has_the_patience_every_host_has<P: SystemPlace>() {
+    let place = P::new();
+    let ordinary = P::named(&place.name());
+    assert_eq!(P::waits(&ordinary), (CLAIM_PATIENCE, STALL));
+}
+
 pub fn somebody_else_is_not_let_in<P: SystemPlace>() {
     let place = P::new();
     let host = place.host();
@@ -522,11 +538,9 @@ pub fn somebody_else_is_not_let_in<P: SystemPlace>() {
     let close = listener.closer();
     let accepting = std::thread::spawn(move || listener.accept().err());
     let dialed = host.dialer().unwrap().dial();
-    let turned_away = dialed.map_or_else(
-        |refused| refused == Dial::Stranger,
-        |stream| rest(&mut stream.split().unwrap()).is_empty(),
-    );
-    assert!(turned_away);
+    let heard = dialed.map(|stream| rest(&mut stream.split().unwrap()));
+    let heard = heard.as_deref();
+    assert!(matches!(heard, Ok([]) | Err(Dial::Stranger)), "{heard:?}");
     close();
     assert_eq!(ended(accepting), Some(Closed));
 }
@@ -582,7 +596,8 @@ pub fn a_service_can_follow_one_that_was_killed<P: SystemPlace>(other: &str) {
 /// service that gets killed.
 pub fn the_other_process<P: SystemPlace>() {
     let name = std::env::var_os(PLACE_VARIABLE);
-    name.iter().for_each(|name| serve_one::<P>(name));
+    let name = name.iter().map(OsString::as_os_str);
+    name.for_each(serve_one::<P>);
 }
 
 /// A service at the place called `name` that greets one client, and stays

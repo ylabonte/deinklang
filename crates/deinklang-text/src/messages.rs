@@ -572,6 +572,14 @@ messages! {
         de: "{directory} gehört nicht dir allein, also ließe sich der \
              Dienst dort nicht vor anderen schützen",
     }
+    /// `name` is the name of a pipe on Windows. Whoever comes first gets it,
+    /// also another user.
+    NameOfServiceTaken { name: &'a str } => {
+        en: "another program holds the name {name}, which the service \
+             needs, so the service cannot start",
+        de: "ein anderes Programm hat den Namen {name} belegt, den der \
+             Dienst braucht, also kann der Dienst nicht starten",
+    }
     /// Said when a window is closed that could not tell the service what
     /// was set in it last, because the service was gone at that moment.
     NotHandedOver => {

@@ -24,7 +24,7 @@
 //!   out no stream of anybody else, and a [`Dialer`] answers
 //!   [`Dial::Stranger`] if somebody else listens. (Linux: a Unix socket
 //!   in a directory of the user's own. Windows: a named pipe with an
-//!   access list for the user, whose owner the client looks at.) Waiting
+//!   access list for the user, at which both ends look.) Waiting
 //!   for a client can be ended from another thread without a way to that
 //!   place, which may be gone by then. (Linux: `poll` on the socket and on
 //!   a line of the listener's own, which works on every Unix. Windows: an
@@ -238,4 +238,7 @@ pub enum NoPlace {
     NotSet(&'static str),
     /// The place is not the user's alone.
     NotPrivate(PathBuf),
+    /// The name of the place is common to all users, and something holds it
+    /// that is not a service of this user's alone.
+    NameTaken(PathBuf),
 }

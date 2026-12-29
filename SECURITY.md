@@ -50,16 +50,19 @@ on Windows part of it runs inside the audio engine. So these matter most:
   it yet, but the code is there and tested
   (`crates/deinklang-service/src/host/windows.rs`), and it is to promise the
   same: Windows lets only that user open it, nobody through the network and
-  no program below the ordinary integrity level, and a client says nothing
-  before it has seen that the pipe belongs to its own user. Three things
-  differ from Linux. The service leaves it to Windows' access list to keep
-  others out and does not ask once more who a client is. The names of pipes
-  are common to all users of the machine, so another user can take this one
-  first; then the service does not start, and a client treats what it finds as
-  a stranger. And a program of the same user below the ordinary level, which
-  cannot open the service's pipe, could make one of that name while no service
-  runs. What is in use on Windows is the shared memory block between the
-  effect and the tools: every user logged on to the machine can write it and
+  no program below the ordinary integrity level. The service listens only at
+  a pipe with exactly the owner, the access list and the integrity level it
+  gives one itself, and a client says nothing before it has seen that all
+  three are so. Two things differ from Linux. The service leaves it to that
+  access list to keep others out and does not ask once more who a client is.
+  And the names of pipes are common to all users of the machine, so while no
+  service runs another user, or a program below the ordinary level, can take
+  this one. That keeps the service from starting for as long as they hold it,
+  and gets them nothing else: a client that reaches such a pipe treats it as
+  a stranger. If the pipe is busy, a client cannot look at it and takes it
+  for one that is left over, so it reports that no service runs, or starts
+  one, which then refuses the pipe. What is in use on Windows is the shared
+  memory block between the effect and the tools: every user logged on to the machine can write it and
   so change the settings, or keep others from changing them by writing without
   a pause,
   and can read numbers about the sound: with every block of audio (usually

@@ -10,10 +10,18 @@
 //!
 //! The access list of the pipe admits the user and nobody else, and Windows
 //! applies it when a client opens the pipe, so whoever the listener hears
-//! of has passed it. A client asks who owns the pipe before it says a word:
-//! the name of a pipe is free for whoever comes first, and only an owner
-//! cannot be made up, because Windows lets nobody name another user as
-//! one without special rights.
+//! of has passed it. That list is one for all instances of a pipe, and the
+//! name of a pipe is free for whoever comes first: another program may have
+//! made the pipe, with a list of its own. So both ends look at what is in
+//! force, the service before it listens and with every further instance, a
+//! client before it says a word. Owner, access list and label all have to be
+//! what this module gives a pipe. Nobody whom they shut out can make one like
+//! that: Windows lets nobody name another user as the owner without special
+//! rights, or give a label above their own level.
+//!
+//! So programs find each other only if they agree on all three. Whoever
+//! changes the description in [`Pipe::new`] parts the windows of one version
+//! from the services of another, which are strangers to each other then.
 //!
 //! # Why the pipe's name is not claimed
 //!
@@ -23,7 +31,7 @@
 //! a connection, and a window whose service crashed may hold one for
 //! a while. The next service would then find its name taken by nobody. What
 //! makes a service the only one is the lock; whoever holds that adds an
-//! instance to what is there, and looks who owns it.
+//! instance to what is there, and looks whose it is.
 
 use std::fs::{File, TryLockError};
 use std::io::{ErrorKind, Read, Write};
@@ -35,7 +43,7 @@ use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-use deinklang_windows::security::{self, Descriptor};
+use deinklang_windows::security::{self, Access, Descriptor};
 use windows::Win32::Foundation::{
     ERROR_ACCESS_DENIED, ERROR_BROKEN_PIPE, ERROR_FILE_NOT_FOUND, ERROR_IO_PENDING, ERROR_NO_DATA,
     ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, GENERIC_READ, GENERIC_WRITE, HANDLE,
@@ -212,9 +220,7 @@ struct Pipe {
     /// `\\.\pipe\...`, for Windows and for people.
     name: HSTRING,
     path: PathBuf,
-    /// Whom the pipe has to belong to.
-    owner: String,
-    /// Who may open it, in Windows' notation.
+    /// Whose it is and who may open it, in Windows' notation.
     access: String,
 }
 
@@ -226,7 +232,6 @@ impl Pipe {
         Self {
             name: HSTRING::from(&path),
             path: path.into(),
-            owner: owner.to_owned(),
             // The owner is named, because a process with administrator
             // rights would otherwise make the group of the administrators the
             // owner, and no client would know whose it is. `P`: nothing is
@@ -240,7 +245,10 @@ impl Pipe {
             // reading and writing. It is said, so that the pipe of a service
             // with administrator rights has no higher one and is open to an
             // ordinary window.
-            access: format!("O:{owner}D:P(D;;GA;;;NU)(A;;GA;;;{user})S:(ML;;NWNR;;;ME)"),
+            //
+            // The rights are those Windows keeps for "everything" (`FA`),
+            // so that what is in force can be compared with this.
+            access: format!("O:{owner}D:P(D;;FA;;;NU)(A;;FA;;;{user})S:(ML;;NWNR;;;ME)"),
         }
     }
 
@@ -253,16 +261,31 @@ impl Pipe {
     }
 
     fn not_ours(&self) -> Fault {
-        Fault::NoPlace(NoPlace::NotPrivate(self.path.clone()))
+        Fault::NoPlace(NoPlace::NameTaken(self.path.clone()))
     }
 
-    /// Whether the pipe that was opened is the user's.
+    /// Whether the pipe that was opened is the user's, and open to nobody
+    /// to whom ours would not be.
     fn is_ours(&self, opened: &OwnedHandle) -> std::io::Result<bool> {
-        Ok(security::owner_sid(opened.as_handle())? == self.owner)
+        let ours = Descriptor::new(&self.access)?.access()?;
+        Ok(Access::to(opened.as_handle())? == ours)
     }
 
-    /// One more instance, for one more client.
+    /// One more instance, for one more client, of a pipe that is ours.
     fn instance(&self) -> Result<OwnedHandle, Fault> {
+        let made = self.create()?;
+        // The access list counts for the first instance only. If the pipe
+        // was there and somebody else made it, theirs is in force. A client
+        // that comes in between is hung up on.
+        match self.is_ours(&made) {
+            Ok(true) => Ok(made),
+            Ok(false) => Err(self.not_ours()),
+            Err(error) => Err(self.fault(&error)),
+        }
+    }
+
+    /// One more instance, of whatever pipe has the name.
+    fn create(&self) -> Result<OwnedHandle, Fault> {
         let access = Descriptor::new(&self.access).map_err(|error| self.fault(&error))?;
         // All instances of a pipe have to agree on its kind, their number
         // and the time-out, those of an older service that are still there
@@ -285,15 +308,7 @@ impl Pipe {
             return Err(self.fault(&std::io::Error::last_os_error()));
         }
         // SAFETY: it was just made, for us.
-        let made = unsafe { owned(made) };
-        // The access list counts for the first instance only. If the pipe
-        // was there and somebody else made it, theirs is in force, and it
-        // may well let us in.
-        match self.is_ours(&made) {
-            Ok(true) => Ok(made),
-            Ok(false) => Err(self.not_ours()),
-            Err(error) => Err(self.fault(&error)),
-        }
+        Ok(unsafe { owned(made) })
     }
 
     /// Opens a client's end.
@@ -614,7 +629,9 @@ impl Dialer for PipeDialer {
             }
             // The pipe is there and nobody waits at it: a service that has
             // gone, of whose connections somebody still holds an end, or one
-            // that lives and is just about to make the next instance.
+            // that lives and is just about to make the next instance. Or it
+            // is a stranger's: nobody can look at a pipe that is busy. That
+            // counts as nobody, and a service that is started then finds out.
             if !claimed(&self.lock).map_err(Dial::Fault)? {
                 return Err(Dial::Nobody);
             }
@@ -720,13 +737,17 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use windows::Win32::Security::{
-        CreateWellKnownSid, DuplicateTokenEx, ImpersonateLoggedOnUser, PSID, RevertToSelf,
-        SECURITY_MAX_SID_SIZE, SID_AND_ATTRIBUTES, SecurityImpersonation, SetTokenInformation,
-        TOKEN_ADJUST_DEFAULT, TOKEN_DUPLICATE, TOKEN_IMPERSONATE, TOKEN_MANDATORY_LABEL,
-        TOKEN_QUERY, TokenImpersonation, TokenIntegrityLevel, WinLowLabelSid,
+        CreateWellKnownSid, DuplicateTokenEx, GetTokenInformation, ImpersonateLoggedOnUser, PSID,
+        RevertToSelf, SECURITY_IMPERSONATION_LEVEL, SECURITY_MAX_SID_SIZE, SID_AND_ATTRIBUTES,
+        SecurityIdentification, SecurityImpersonation, SetTokenInformation, TOKEN_ADJUST_DEFAULT,
+        TOKEN_DUPLICATE, TOKEN_IMPERSONATE, TOKEN_MANDATORY_LABEL, TOKEN_QUERY, TokenImpersonation,
+        TokenImpersonationLevel, TokenIntegrityLevel, WinLowLabelSid,
     };
+    use windows::Win32::System::Pipes::ImpersonateNamedPipeClient;
     use windows::Win32::System::SystemServices::SE_GROUP_INTEGRITY;
-    use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+    use windows::Win32::System::Threading::{
+        GetCurrentProcess, GetCurrentThread, OpenProcessToken, OpenThreadToken,
+    };
 
     use super::*;
     use crate::host::contract::{self, Place as _, SystemPlace as _, connected, ended};
@@ -783,6 +804,10 @@ mod tests {
             }
         }
 
+        fn waits(host: &Windows) -> (Duration, Duration) {
+            (host.patience, host.stall)
+        }
+
         fn for_others(&self) -> Windows {
             let mut host = self.host();
             // It belongs to this user all the same: to make a pipe in the
@@ -794,7 +819,8 @@ mod tests {
 
         fn of_others(&self) -> Windows {
             let mut host = self.host();
-            host.pipe.owner = SOMEBODY_ELSE.into();
+            let user = security::own_sid().unwrap();
+            host.pipe = Pipe::new(&pipe_of(&self.0), SOMEBODY_ELSE, &user);
             host
         }
     }
@@ -871,7 +897,7 @@ mod tests {
 
     fn not_ours(host: &Windows) -> Option<Fault> {
         let path = host.pipe.path.clone();
-        Some(Fault::NoPlace(NoPlace::NotPrivate(path)))
+        Some(Fault::NoPlace(NoPlace::NameTaken(path)))
     }
 
     #[test]
@@ -897,6 +923,129 @@ mod tests {
         // One at which nobody waits at this moment.
         let _held = left_over(&host);
         assert_eq!(expecting_others.listen(&claim).err(), not_ours(&host));
+        // A client cannot look at it, and takes it for left over: that leads
+        // to a new service, which is refused as above.
+        drop(claim);
+        let dialed = expecting_others.dialer().unwrap().dial().err();
+        assert_eq!(dialed, Some(Dial::Nobody));
+    }
+
+    #[test]
+    fn a_pipe_of_our_user_that_is_open_to_others_is_not_used() {
+        let user = security::own_sid().unwrap();
+        let ours = format!("(D;;FA;;;NU)(A;;FA;;;{user})");
+        for access in [
+            // Everybody, or one more than ours.
+            format!("O:{user}D:P(A;;FA;;;WD)S:(ML;;NWNR;;;ME)"),
+            format!("O:{user}D:P{ours}(A;;FR;;;WD)S:(ML;;NWNR;;;ME)"),
+            // Programs below the ordinary level, for everything or for
+            // reading.
+            format!("O:{user}D:P{ours}S:(ML;;NWNR;;;LW)"),
+            format!("O:{user}D:P{ours}S:(ML;;NW;;;ME)"),
+        ] {
+            let place = Place::new();
+            let host = place.host();
+            let claim = host.claim().unwrap();
+            let loose = Pipe {
+                access: access.clone(),
+                ..host.pipe.clone()
+            };
+            let waiting = loose.create().unwrap();
+            let dialed = host.dialer().unwrap().dial().err();
+            assert_eq!(dialed, Some(Dial::Stranger), "{access}");
+            drop(waiting);
+            let waiting = loose.create().unwrap();
+            assert_eq!(host.listen(&claim).err(), not_ours(&host), "{access}");
+            drop(waiting);
+            // Whoever made it keeps it busy, so nobody can look at it from
+            // a client's end.
+            let held = (loose.create().unwrap(), loose.open().unwrap());
+            assert_eq!(host.listen(&claim).err(), not_ours(&host), "{access}");
+            drop(held);
+            let listener = host.listen(&claim).unwrap();
+            connected(&host, &listener);
+        }
+    }
+
+    /// How far whoever listens at the other end of `service`, which has read
+    /// something from it, may go in the client's name.
+    fn power_over_the_client(service: &OwnedHandle) -> SECURITY_IMPERSONATION_LEVEL {
+        let mut level = SECURITY_IMPERSONATION_LEVEL::default();
+        let (mut token, mut length) = (HANDLE::default(), 0);
+        // SAFETY: the pipe is open, the token is closed by its owner, and
+        // the place for the answer is as long as is said. This thread gives
+        // the client's rights back before anything can fail.
+        unsafe {
+            ImpersonateNamedPipeClient(HANDLE(service.as_raw_handle())).unwrap();
+            let opened = OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, true, &mut token);
+            RevertToSelf().unwrap();
+            opened.unwrap();
+            let _token = owned(token);
+            GetTokenInformation(
+                token,
+                TokenImpersonationLevel,
+                Some((&raw mut level).cast()),
+                size_of_val(&level) as u32,
+                &mut length,
+            )
+            .unwrap();
+        }
+        level
+    }
+
+    #[test]
+    fn whoever_listens_learns_who_a_client_is_and_cannot_act_in_its_name() {
+        let place = Place::new();
+        let host = place.host();
+        let service = host.pipe.instance().unwrap();
+        let client = host.dialer().unwrap().dial().ok().unwrap();
+        // Windows allows it only after something was read.
+        let mut client = client.split().unwrap();
+        client.writer.write_all(b"x").unwrap();
+        let heard = PipeStream::new(service, STALL).unwrap();
+        let service = heard.line.pipe().unwrap();
+        let mut heard = heard.split().unwrap();
+        heard.reader.read_exact(&mut [0]).unwrap();
+        assert_eq!(power_over_the_client(&service), SecurityIdentification);
+    }
+
+    #[test]
+    fn a_long_line_goes_in_pieces_that_a_slow_reader_gets_through_in_time() {
+        let place = Place::new();
+        let host = place.host();
+        let claim = host.claim().unwrap();
+        let listener = host.listen(&claim).unwrap();
+        let (_client, mut service) = connected(&host, &listener);
+        let line = [b'x'; BUFFER as usize];
+        assert_eq!(service.writer.write(&line).unwrap(), PIECE);
+    }
+
+    #[test]
+    fn what_was_read_in_the_moment_it_was_given_up_is_not_lost() {
+        let place = Place::new();
+        let host = place.host();
+        let service = host.pipe.instance().unwrap();
+        let client = host.pipe.open().unwrap();
+        let mut client = PipeStream::new(client, STALL).unwrap().split().unwrap();
+        let (done, unseen, stop) = (Event::new(), Event::new(), Event::new());
+        let (done, unseen, stop) = (done.unwrap(), unseen.unwrap(), stop.unwrap());
+        let mut heard = [0; 4];
+        let outcome = perform(&service, &done, &stop, None, |pipe, work| {
+            // Its end is told to another event, so that whoever waits sees
+            // the request to stop and not that it is over already.
+            //
+            // SAFETY: as in `stays`; nobody else looks at the structure yet.
+            let started = unsafe {
+                (*work).hEvent = unseen.handle();
+                ReadFile(pipe, Some(&mut heard), None, Some(work))
+            };
+            client.writer.write_all(b"bye\n").unwrap();
+            assert!(unseen.wait(PATIENCE));
+            stop.set();
+            started
+        });
+        assert!(matches!(outcome, Outcome::Done(4)));
+        assert_eq!(&heard, b"bye\n");
     }
 
     #[test]

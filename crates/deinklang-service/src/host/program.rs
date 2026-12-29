@@ -58,7 +58,7 @@ impl Launcher for ProgramLauncher {
 
 #[cfg(test)]
 mod tests {
-    use std::io::Read;
+    use std::io::{Read, Write};
     use std::path::PathBuf;
 
     use super::*;
@@ -84,6 +84,11 @@ mod tests {
 
     #[test]
     fn a_program_is_started_as_ordered_and_waited_for() {
+        // Something to read, which must not get to the program. The input
+        // of the test itself may be empty, and would show nothing.
+        let (typed, mut typing) = std::io::pipe().unwrap();
+        typing.write_all(b"typed").unwrap();
+        drop(typing);
         let name = format!("deinklang-started-{}", std::process::id());
         let report = std::env::temp_dir().join(name);
         let launcher = ProgramLauncher::new({
@@ -92,6 +97,7 @@ mod tests {
                 let mut command = Command::new(std::env::current_exe().unwrap());
                 let (_, module) = module_path!().split_once("::").unwrap();
                 command.args(["--exact", &format!("{module}::the_program_that_is_started")]);
+                command.stdin(typed.try_clone().unwrap());
                 command.env(REPORT_VARIABLE, &report);
                 command.env("ORDERED", order.config_file.as_ref().unwrap());
                 command

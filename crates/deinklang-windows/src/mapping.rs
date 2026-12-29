@@ -16,7 +16,6 @@ use std::fs::File;
 use std::io;
 use std::os::windows::io::FromRawHandle;
 use std::path::{Path, PathBuf};
-use std::ptr;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use windows::Win32::Foundation::{
@@ -24,10 +23,10 @@ use windows::Win32::Foundation::{
 };
 use windows::Win32::Security::Authorization::{SE_FILE_OBJECT, SetSecurityInfo};
 use windows::Win32::Security::{
-    ACL, CreateWellKnownSid, DACL_SECURITY_INFORMATION, GetSecurityDescriptorDacl,
-    GetSecurityDescriptorSacl, IsWellKnownSid, LABEL_SECURITY_INFORMATION,
-    PROTECTED_DACL_SECURITY_INFORMATION, PSID, SECURITY_MAX_SID_SIZE, SetTokenInformation,
-    TOKEN_ADJUST_DEFAULT, TOKEN_OWNER, TokenOwner, WinBuiltinAdministratorsSid, WinLocalSystemSid,
+    CreateWellKnownSid, DACL_SECURITY_INFORMATION, IsWellKnownSid, LABEL_SECURITY_INFORMATION,
+    OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION, PSID, SECURITY_MAX_SID_SIZE,
+    SetTokenInformation, TOKEN_ADJUST_DEFAULT, TOKEN_OWNER, TokenOwner,
+    WinBuiltinAdministratorsSid, WinLocalSystemSid,
 };
 use windows::Win32::Storage::FileSystem::{
     BY_HANDLE_FILE_INFORMATION, CreateDirectoryW, CreateFileW, FILE_ATTRIBUTE_DIRECTORY,
@@ -41,12 +40,12 @@ use windows::Win32::System::Memory::{
     MapViewOfFile, PAGE_READWRITE, UnmapViewOfFile,
 };
 use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
-use windows::core::{BOOL, HSTRING, PCWSTR};
+use windows::core::{HSTRING, PCWSTR};
 
 use crate::block::{BYTES, Block, Control, Mismatch, Words};
 use crate::identity::{BLOCK_FILE, BLOCK_PATH_VARIABLE, DIRECTORY};
 use crate::older;
-use crate::security::{Descriptor, OwnerOf, done};
+use crate::security::{Descriptor, done};
 use crate::trust::{self, Expected, Found, Owner, Refusal};
 
 /// The directory: it belongs to the administrators (`O:BA`), who with the
@@ -100,22 +99,15 @@ impl Descriptor {
     /// if it has one. The handle has to carry `WRITE_DAC`, and for a label
     /// `WRITE_OWNER` (Learn, "SetSecurityInfo").
     fn apply(&self, handle: &Owned) -> io::Result<()> {
-        let mut present = BOOL::default();
-        let mut defaulted = BOOL::default();
-        let mut list: *mut ACL = ptr::null_mut();
-        let mut labelled = BOOL::default();
-        let mut label: *mut ACL = ptr::null_mut();
-        // SAFETY: the descriptor is valid and the places for results are
-        // too. The lists point into the descriptor, which outlives the last
+        let (list, label) = self.lists()?;
+        if list.is_null() {
+            return Err(io::Error::other("the access list is missing"));
+        }
+        let label = (!label.is_null()).then_some(label);
+        // SAFETY: the lists point into the descriptor, which outlives the
         // call.
         unsafe {
-            GetSecurityDescriptorDacl(self.0, &mut present, &mut list, &mut defaulted)?;
-            if !present.as_bool() || list.is_null() {
-                return Err(io::Error::other("the access list is missing"));
-            }
-            GetSecurityDescriptorSacl(self.0, &mut labelled, &mut label, &mut defaulted)?;
             let mut what = DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION;
-            let label = (labelled.as_bool() && !label.is_null()).then_some(label.cast_const());
             if label.is_some() {
                 what |= LABEL_SECURITY_INFORMATION;
             }
@@ -125,7 +117,7 @@ impl Descriptor {
                 what,
                 None,
                 None,
-                Some(list.cast_const()),
+                Some(list),
                 label,
             ))
         }
@@ -184,10 +176,11 @@ fn has(information: &BY_HANDLE_FILE_INFORMATION, attribute: u32) -> bool {
 /// `READ_CONTROL` and `FILE_READ_ATTRIBUTES`.
 fn inspect(handle: &Owned) -> io::Result<Found> {
     let information = attributes(handle)?;
-    let owner = OwnerOf::new(handle.0, SE_FILE_OBJECT)?;
-    // SAFETY: the owner is a valid identifier for as long as `owner` lives.
-    let is = |known| unsafe { IsWellKnownSid(owner.sid(), known) }.as_bool();
-    let owner = if owner.sid().0.is_null() {
+    let found = Descriptor::of(handle.0, SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION)?;
+    let owner = found.owner()?;
+    // SAFETY: the owner is a valid identifier for as long as `found` lives.
+    let is = |known| unsafe { IsWellKnownSid(owner, known) }.as_bool();
+    let owner = if owner.0.is_null() {
         Owner::Other
     } else if is(WinBuiltinAdministratorsSid) {
         Owner::Administrators
