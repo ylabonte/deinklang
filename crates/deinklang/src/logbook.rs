@@ -197,7 +197,7 @@ fn warning(record: &log::Record<'_>) -> String {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::process::Command;
 
     use deinklang_engine::identity::ID;
     use deinklang_service::audio::Scripted;
@@ -317,35 +317,69 @@ mod tests {
         assert!(!Warnings.enabled(&level(log::Level::Info)));
     }
 
-    /// Whether the crash this test is about reached the hook that was
-    /// there before the logbook's.
-    static USUAL: AtomicBool = AtomicBool::new(false);
+    /// Names the directory of the logbook to the process that keeps it.
+    const DIRECTORY_VARIABLE: &str = "DEINKLANG_TEST_LOGBOOK";
     const CRASH: &str = "this crash is part of a test";
 
-    /// The one test that touches what the process keeps: before it, there
-    /// is none, and a complaint goes to the error output.
+    /// What a process keeps is for all of its threads, and here those are
+    /// other tests: they open windows and crash on purpose as well. So the
+    /// process that keeps a logbook is another one, with nothing else in
+    /// it, and every line is known.
     #[test]
     fn a_process_that_keeps_a_logbook_writes_its_warnings_and_crashes_there() {
+        let sandbox = Sandbox::new("kept");
+        let keeper = "logbook::tests::the_process_that_keeps_a_logbook";
+        let ended = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", keeper, "--nocapture"])
+            .env(DIRECTORY_VARIABLE, &sandbox.0)
+            .output()
+            .unwrap();
+        let errors = String::from_utf8_lossy(&ended.stderr);
+        assert!(ended.status.success(), "{errors}");
+
+        let mut lines = sandbox.lines("window.log");
+        let place = lines.remove(4);
+        assert!(place.starts_with("panicked at "), "{place}");
+        assert!(place.contains("logbook.rs:"), "{place}");
+        let lost = Texts::new(Language::En).say(Message::NotHandedOver);
+        let expected = [
+            "Deinklang 1",
+            "on a system",
+            "a complaint",
+            "warn from a_library: careful",
+            CRASH,
+            "Graphics: unknown",
+            &format!("{ID}: {lost}"),
+        ];
+        assert_eq!(lines, expected);
+
+        // Without a logbook complaints go to the error output, and whoever
+        // reads that still finds the crash there.
+        assert!(errors.contains("an early complaint\n"), "{errors}");
+        assert!(errors.contains(CRASH), "{errors}");
+        assert!(!errors.contains("a complaint"), "{errors}");
+        assert!(!errors.contains("nobody hears this"), "{errors}");
+    }
+
+    /// Does nothing as a test of its own; started by the test above, it is
+    /// the one that touches what the process keeps.
+    #[test]
+    fn the_process_that_keeps_a_logbook() {
+        let Some(directory) = std::env::var_os(DIRECTORY_VARIABLE).map(PathBuf::from) else {
+            return;
+        };
         assert_eq!(file(), None);
         note("nobody hears this");
         keep(None, "window", "no place");
         assert_eq!(file(), None);
-        assert!(pen().flush().is_ok());
+        writeln!(pen(), "an early complaint").unwrap();
 
-        let before = std::panic::take_hook();
-        std::panic::set_hook(Box::new(move |crash| {
-            if crash.payload_as_str() == Some(CRASH) {
-                USUAL.store(true, Ordering::SeqCst);
-            }
-            before(crash);
-        }));
-        let sandbox = Sandbox::new("kept");
         keep(
-            Some(sandbox.0.clone()),
+            Some(directory.clone()),
             "window",
             "Deinklang 1\non a system",
         );
-        assert_eq!(file(), Some(sandbox.0.join("window.log").as_path()));
+        assert_eq!(file(), Some(directory.join("window.log").as_path()));
         writeln!(pen(), "a complaint").unwrap();
         log::warn!(target: "a_library", "careful");
         log::info!(target: "a_library", "nothing of note");
@@ -357,8 +391,6 @@ mod tests {
         log::logger().log(&unasked);
         let crash = std::thread::spawn(|| panic!("{CRASH}"));
         assert!(crash.join().is_err());
-        // Whoever reads the error output still finds it there.
-        assert!(USUAL.load(Ordering::SeqCst));
 
         // The window says there what draws it, and what is lost as it goes.
         let context = eframe::egui::Context::default();
@@ -372,26 +404,6 @@ mod tests {
         eframe::App::on_exit(&mut window);
         log::logger().flush();
         // There is one for each process.
-        keep(Some(sandbox.0.clone()), "service", "another");
-
-        // Other tests may crash on purpose meanwhile.
-        let lines = sandbox.lines("window.log");
-        let expected = [
-            "Deinklang 1",
-            "on a system",
-            "a complaint",
-            "warning from a_library: careful",
-        ];
-        assert_eq!(
-            lines[..4],
-            expected.map(|line| line.replace("warning", "warn"))
-        );
-        assert!(lines.contains(&CRASH.to_owned()), "{lines:?}");
-        assert!(lines.contains(&"Graphics: unknown".to_owned()), "{lines:?}");
-        let lost = Texts::new(Language::En).say(Message::NotHandedOver);
-        assert!(lines.contains(&format!("{ID}: {lost}")), "{lines:?}");
-        let place = |line: &String| line.contains("panicked at") && line.contains("logbook.rs");
-        assert!(lines.iter().any(place), "{lines:?}");
-        assert!(!lines.iter().any(|line| line.contains("nothing of note")));
+        keep(Some(directory), "service", "another");
     }
 }
