@@ -20,7 +20,10 @@ pub struct Config {
     /// The language the user is spoken to in: the system's, or one that
     /// was set.
     pub language: Preference,
-    /// What becomes of the program when its last window is closed.
+    /// What becomes of the program when its last window is closed. A file
+    /// without it, also one that an older program has written and dropped
+    /// it from, stands for [`OnClose::Background`]: with that, closing does
+    /// what it did before there was a choice.
     pub on_close: OnClose,
     pub calibration: Calibration,
     pub macros: Macros,

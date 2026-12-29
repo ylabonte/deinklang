@@ -312,9 +312,21 @@ enum Help {
     /// Open the microphone again.
     Microphone,
     /// Nothing but to have read it: a click puts it away.
-    PutAway,
+    PutAway(Read),
     /// Nothing. It goes when what it speaks of does.
     Nothing,
+}
+
+/// Which message a click on the banner puts away: the one on display, and
+/// not another that waits behind it.
+#[derive(Clone, Copy)]
+enum Read {
+    /// That the system did not show the folder with the logs.
+    Logs,
+    /// [`App::notice`].
+    Notice,
+    /// [`App::left_behind`].
+    LeftBehind,
 }
 
 /// What the window is waiting for while its service has not said yet
@@ -1202,11 +1214,20 @@ impl App {
         }
     }
 
-    /// What the banner has to say, if anything: what keeps the voice from
-    /// being processed first, then what became of the settings, and last
-    /// what is no fault.
+    /// What the banner has to say, if anything: first the answer to a click
+    /// a moment ago, which would otherwise seem to have done nothing, and
+    /// which a click puts away; then what keeps the voice from being
+    /// processed, what became of the settings, and last what is no fault.
     fn problem(&self) -> Option<Problem> {
         let texts = self.texts;
+        if let Some(logs) = self.logs.as_ref().filter(|logs| logs.not_shown()) {
+            let folder = &logs.folder().display().to_string();
+            return Some(Problem {
+                words: texts.say(Message::LogFolderNotShown { folder }),
+                color: theme::BAD,
+                help: Help::PutAway(Read::Logs),
+            });
+        }
         let (color, words, help) = match (self.status(), &self.notice) {
             (Status::Offline(outage), _) => {
                 let reason = &explain::outage(texts, &outage);
@@ -1230,10 +1251,11 @@ impl App {
             (_, Some(Notice::NotSaved(error))) => {
                 let reason = &explain::configuration(texts, error);
                 let words = texts.say(Message::NotSaved { reason });
-                (theme::BAD, words, Help::PutAway)
+                (theme::BAD, words, Help::PutAway(Read::Notice))
             }
             (_, None) if self.left_behind => {
-                (theme::BAD, texts.say(Message::LeftBehind), Help::PutAway)
+                let words = texts.say(Message::LeftBehind);
+                (theme::BAD, words, Help::PutAway(Read::LeftBehind))
             }
             (Status::NotAttached, None) => {
                 let words = texts.say(Message::NotSetUp {
@@ -1499,7 +1521,7 @@ impl App {
         let remedy = match help {
             Help::Line(message) => Some(*message),
             Help::Microphone => Some(Message::Reconnect),
-            Help::PutAway | Help::Nothing => None,
+            Help::PutAway(_) | Help::Nothing => None,
         };
         let button = Rect::from_min_max(
             pos2(rect.right() - 138.0, rect.top() + 4.0),
@@ -1537,7 +1559,7 @@ impl App {
                     Sense::hover(),
                 )
             }
-            Help::PutAway => (rect, Sense::click()),
+            Help::PutAway(_) => (rect, Sense::click()),
             Help::Nothing => (rect, Sense::hover()),
         };
         let mut response = ui.allocate_rect(area, sense);
@@ -1554,10 +1576,13 @@ impl App {
                     self.link.send(Request::RestartAudio);
                 }
             }
-        } else if response.clicked() {
-            // What was on display: the one, or else the other.
-            if self.notice.take().is_none() {
-                self.left_behind = false;
+        } else if let Help::PutAway(read) = help
+            && response.clicked()
+        {
+            match read {
+                Read::Logs => self.logs.iter().for_each(native::Logs::put_away),
+                Read::Notice => self.notice = None,
+                Read::LeftBehind => self.left_behind = false,
             }
         }
     }

@@ -467,6 +467,13 @@ messages! {
         en: "Could not save the settings: {reason}",
         de: "Einstellungen konnten nicht gespeichert werden: {reason}",
     }
+    /// The system did not show the folder with the logs when it was asked
+    /// to ([`Self::OpenLogFolder`]). It names the folder, so that the user
+    /// can go there without that. A click puts it away.
+    LogFolderNotShown { folder: &'a str } => {
+        en: "The log folder could not be opened: {folder}",
+        de: "Der Protokollordner ließ sich nicht öffnen: {folder}",
+    }
     /// Something went wrong with a file; `detail` is what the operating
     /// system or the library that reads the file said.
     FileProblem { file: &'a str, detail: &'a str } => {

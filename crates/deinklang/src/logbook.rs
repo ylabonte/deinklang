@@ -208,6 +208,7 @@ mod tests {
     use super::*;
     use crate::app::furnished;
     use crate::line::local;
+    use crate::native::Logs;
 
     /// A directory of its own for one test, removed at the end.
     struct Sandbox(PathBuf);
@@ -404,8 +405,8 @@ mod tests {
         let furnished = furnished(&context, |_| Box::new(line));
         let mut window = furnished.window(config, None, None, Vec::new());
         // The settings lead to the folder where the system can show it.
-        let folder = window.logs.as_ref().map(|logs| logs.folder.clone());
-        assert_eq!(folder, cfg!(windows).then(|| directory.clone()));
+        let folder = window.logs.as_ref().map(Logs::folder);
+        assert_eq!(folder, cfg!(windows).then_some(directory.as_path()));
         window.left_behind = true;
         eframe::App::on_exit(&mut window);
         log::logger().flush();

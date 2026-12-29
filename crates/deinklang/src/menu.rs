@@ -114,18 +114,19 @@ fn closing(app: &mut App, ui: &mut Ui, texts: Texts) {
 fn log_folder(logs: &Logs, ui: &mut Ui, texts: Texts) {
     let entry = widgets::folder_entry(ui, WIDTH, &texts.say(Message::OpenLogFolder));
     if entry.clicked() {
-        (logs.show)(&logs.folder);
+        // Should the system not show it, the banner says so.
+        logs.open(ui.ctx());
         ui.close();
     }
-    // Should the system not show it, this says where it is.
-    entry.on_hover_text(logs.folder.display().to_string());
+    entry.on_hover_text(logs.folder().display().to_string());
 }
 
-/// Names the entries below it.
+/// Names the entries below it. Brighter than the captions of the cards:
+/// what is chosen here is only clear with it, also while it is dimmed.
 fn heading(ui: &mut Ui, text: &str) {
     let (rect, _) = ui.allocate_exact_size(vec2(WIDTH, 26.0), Sense::hover());
     let left = rect.left_center() + vec2(widgets::ENTRY_PADDING, 0.0);
-    widgets::caption(ui, left, egui::Align2::LEFT_CENTER, text);
+    widgets::caption_in(ui, left, egui::Align2::LEFT_CENTER, text, theme::TEXT_DIM);
 }
 
 /// Sets what follows apart from what came before.

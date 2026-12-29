@@ -23,8 +23,13 @@ pub fn card(ui: &Ui, rect: Rect) {
     );
 }
 
-/// `text` in small spaced-out capitals, laid out and not yet painted.
-fn caption_galley(ui: &Ui, text: &str, color: Color32) -> std::sync::Arc<egui::Galley> {
+/// Small spaced-out capitals that name a card or a group.
+pub fn caption(ui: &Ui, pos: Pos2, anchor: Align2, text: &str) {
+    caption_in(ui, pos, anchor, text, theme::TEXT_MUTED);
+}
+
+/// The same in another colour than that of the cards.
+pub fn caption_in(ui: &Ui, pos: Pos2, anchor: Align2, text: &str, color: Color32) {
     let mut job = egui::text::LayoutJob::default();
     job.append(
         &text.to_uppercase(),
@@ -36,14 +41,9 @@ fn caption_galley(ui: &Ui, text: &str, color: Color32) -> std::sync::Arc<egui::G
             ..Default::default()
         },
     );
-    ui.painter().layout_job(job)
-}
-
-/// Small spaced-out capitals that name a card or a group.
-pub fn caption(ui: &Ui, pos: Pos2, anchor: Align2, text: &str) {
-    let galley = caption_galley(ui, text, theme::TEXT_MUTED);
+    let galley = ui.painter().layout_job(job);
     let rect = anchor.anchor_size(pos, galley.size());
-    ui.painter().galley(rect.min, galley, theme::TEXT_MUTED);
+    ui.painter().galley(rect.min, galley, color);
 }
 
 /// The gear behind which the settings are: a button without a body, for

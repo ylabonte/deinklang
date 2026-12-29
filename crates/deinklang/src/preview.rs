@@ -435,6 +435,10 @@ fn views(language: Language) -> Vec<(&'static str, App)> {
     let older = version(0, "0.0.9");
     let newer = version(PROTOCOL + 1, "10.12.3");
     let elsewhere = Outage::OtherConfiguration(ELSEWHERE.into());
+    // The logs are wanted most when there is no service: what became of the
+    // click is said also then.
+    let without_logs = with_logs_not_shown(speaking(speaks(language)));
+    let without_either = with_logs_not_shown(offline(Outage::Ended));
 
     let wizard = move |prepare: fn(&mut Wizard)| {
         let mut app = speaking(speaks(language));
@@ -455,6 +459,8 @@ fn views(language: Language) -> Vec<(&'static str, App)> {
         ("connecting", connecting),
         ("not-saved", unsaved),
         ("left-behind", left_behind),
+        ("logs-not-shown", without_logs),
+        ("logs-not-shown-offline", without_either),
         ("service-ended", offline(Outage::Ended)),
         ("service-older", offline(older)),
         ("service-newer", offline(newer)),
@@ -513,12 +519,21 @@ fn with_everything_to_set(language: Language, delivery: Delivery) -> App {
     with_logs(app)
 }
 
-/// `app` on a system that keeps logs. Nothing shows the folder.
+/// Where the logs are on such a system: only Windows is one so far.
+const LOGS: &str = r"C:\Users\Anna\AppData\Local\deinklang";
+
+/// `app` on a system that keeps logs, and does not show the folder when it
+/// is asked to.
 fn with_logs(mut app: App) -> App {
-    app.logs = Some(Logs {
-        folder: "/home/anna/logs/deinklang".into(),
-        show: |_| {},
-    });
+    app.logs = Some(Logs::new(LOGS.into(), |_, not_shown| not_shown()));
+    app
+}
+
+/// `app` on such a system after it was asked.
+fn with_logs_not_shown(app: App) -> App {
+    let app = with_logs(app);
+    let logs = app.logs.as_ref().unwrap();
+    logs.open(&egui::Context::default());
     app
 }
 
@@ -2022,8 +2037,10 @@ fn a_click_on_the_banner_puts_away_the_message_on_display_and_not_the_one_behind
         fault: deinklang_service::config::Fault::System("read-only".into()),
     }));
     app.left_behind = true;
-    let mut harness = harness(app, false);
+    let mut harness = harness(with_logs_not_shown(app), false);
     settle(&mut harness);
+    let folder = LOGS;
+    let not_shown = said(&harness, Message::LogFolderNotShown { folder });
     let not_saved = said(&harness, Message::NotSaved { reason: "" });
     let left_behind = said(&harness, Message::LeftBehind);
     let click = |harness: &mut Harness<'_, App>, message: &str| {
@@ -2032,6 +2049,9 @@ fn a_click_on_the_banner_puts_away_the_message_on_display_and_not_the_one_behind
         harness.drop_at(banner.left_center() + vec2(5.0, 0.0));
         settle(harness);
     };
+    assert!(find_painted(&harness, &not_saved).is_none());
+    click(&mut harness, &not_shown);
+    assert!(find_painted(&harness, &not_shown).is_none());
     assert!(find_painted(&harness, &left_behind).is_none());
     click(&mut harness, &not_saved);
     // The user has not read the other one yet.
@@ -2769,7 +2789,7 @@ fn names_from_outside(app: &App) -> Vec<String> {
     // A microphone that is not plugged in is shown by its identifier.
     names.extend(app.config.input.clone());
     let logs = app.logs.iter();
-    names.extend(logs.map(|logs| logs.folder.display().to_string()));
+    names.extend(logs.map(|logs| logs.folder().display().to_string()));
     if let Status::Failed(error) = app.status() {
         names.extend(explain::words_of_the_system(&error).map(str::to_owned));
     }
@@ -2931,6 +2951,7 @@ fn every_text_on_display_comes_from_the_message_tables() {
             Message::OnCloseQuitVirtual,
             Message::OnCloseQuitInPlace,
             Message::OpenLogFolder,
+            Message::LogFolderNotShown { folder: LOGS },
             Message::SystemDefault,
             Message::SystemLanguage {
                 language: &proof.say(Message::English),
@@ -3259,6 +3280,27 @@ fn quitting_says_what_others_get_to_hear_then() {
     }
 }
 
+#[test]
+fn what_a_choice_is_about_stands_out_from_the_captions_of_the_cards() {
+    let app = with_everything_to_set(Language::En, Delivery::Direct);
+    let harness = with_settings_open(app);
+    let colour = |name| {
+        let caption = said(&harness, name).to_uppercase();
+        let mut texts = shapes(&harness)
+            .into_iter()
+            .filter_map(|shape| match shape {
+                Shape::Text(text) if text.galley.text() == caption => {
+                    Some(text.galley.job.sections[0].format.color)
+                }
+                _ => None,
+            });
+        texts.next().unwrap()
+    };
+    assert_eq!(colour(Message::Levels), theme::TEXT_MUTED);
+    assert_eq!(colour(Message::LanguageSetting), theme::TEXT_DIM);
+    assert_eq!(colour(Message::OnCloseSetting), theme::TEXT_DIM);
+}
+
 /// Makes the explanations under the pointer come up at once.
 fn explain_at_once(harness: &Harness<'_, App>) {
     harness.ctx.all_styles_mut(|style| {
@@ -3385,31 +3427,77 @@ fn the_folder_with_the_logs_is_shown_on_a_click_where_there_is_one() {
         static SHOWN: Cell<usize> = const { Cell::new(0) };
     }
     let mut app = speaking(Config::default());
-    app.logs = Some(Logs {
-        folder: "/home/anna/logs/deinklang".into(),
-        show: |folder| {
-            assert_eq!(folder, std::path::Path::new("/home/anna/logs/deinklang"));
-            SHOWN.set(SHOWN.get() + 1);
-        },
-    });
+    app.logs = Some(Logs::new(LOGS.into(), |folder, _| {
+        assert_eq!(folder, std::path::Path::new(LOGS));
+        SHOWN.set(SHOWN.get() + 1);
+    }));
     let mut harness = with_settings_open(app);
     let entry = said(&harness, Message::OpenLogFolder);
-    // Should nothing come of the click, the place is there to be read.
-    let folder = "/home/anna/logs/deinklang";
-    assert!(!shows_whole(&harness, folder));
+    // Where it is can be read before anything is clicked.
+    assert!(!shows_whole(&harness, LOGS));
     explain_at_once(&harness);
     let place = harness.get_by_label(&entry).rect().center();
     harness.hover_at(place);
     harness.run_steps(2);
-    assert!(shows_whole(&harness, folder));
+    assert!(shows_whole(&harness, LOGS));
     harness.get_by_label(&entry).click();
     settle(&mut harness);
     assert_eq!(SHOWN.get(), 1);
     // There is nothing more to do in the settings.
     assert!(!egui::Popup::is_any_open(&harness.ctx));
+    let folder = LOGS;
+    let failed = said(&harness, Message::LogFolderNotShown { folder });
+    assert!(find_painted(&harness, &failed).is_none());
 
     let harness = with_settings_open(speaking(Config::default()));
     assert!(harness.query_by_label(&entry).is_none());
+}
+
+#[test]
+fn a_log_folder_that_the_system_does_not_show_is_named_until_it_is_read_or_shown() {
+    thread_local! {
+        static WORKS: Cell<bool> = const { Cell::new(false) };
+    }
+    // Without a service, when the logs are wanted most. What there is to say
+    // about that waits behind the answer to the click.
+    let mut app = App::preview(Config::default(), Status::Offline(Outage::Ended));
+    app.logs = Some(Logs::new(LOGS.into(), |_, not_shown| {
+        if !WORKS.get() {
+            // As on Windows: the answer comes from another thread.
+            let elsewhere = std::thread::spawn(move || not_shown());
+            elsewhere.join().unwrap();
+        }
+    }));
+    let mut harness = harness(app, false);
+    settle(&mut harness);
+    let folder = LOGS;
+    let failed = said(&harness, Message::LogFolderNotShown { folder });
+    let reconnect = said(&harness, Message::Reconnect);
+    let click_the_entry = |harness: &mut Harness<'_, App>| {
+        for name in [Message::Settings, Message::OpenLogFolder] {
+            harness.get_by_label(&said(harness, name)).click();
+            settle(harness);
+        }
+    };
+    assert!(find_painted(&harness, &failed).is_none());
+    assert!(harness.query_by_label(&reconnect).is_some());
+
+    click_the_entry(&mut harness);
+    let banner = find_painted(&harness, &failed).unwrap();
+    assert!(harness.query_by_label(&reconnect).is_none());
+    // Read, it makes room for what was there before.
+    harness.drag_at(banner.left_center() + vec2(5.0, 0.0));
+    harness.drop_at(banner.left_center() + vec2(5.0, 0.0));
+    settle(&mut harness);
+    assert!(find_painted(&harness, &failed).is_none());
+    assert!(harness.query_by_label(&reconnect).is_some());
+
+    // It comes again with the next click, and goes with one that helps.
+    click_the_entry(&mut harness);
+    assert!(find_painted(&harness, &failed).is_some());
+    WORKS.set(true);
+    click_the_entry(&mut harness);
+    assert!(find_painted(&harness, &failed).is_none());
 }
 
 #[test]
@@ -4854,10 +4942,8 @@ mod with_a_service {
         let host = Memory::new();
         let _service = Serving::start(&host, english(), Lifetime::Stays);
         let mut window = window_on(&host, None, Config::default());
-        window.state_mut().logs = Some(Logs {
-            folder: "/home/anna/logs/deinklang".into(),
-            show: |_| SHOWN.set(SHOWN.get() + 1),
-        });
+        let logs = Logs::new(LOGS.into(), |_, _| SHOWN.set(SHOWN.get() + 1));
+        window.state_mut().logs = Some(logs);
         frames_until(&mut window, "the service", |app| {
             (app.status() == Status::Running).then_some(())
         });

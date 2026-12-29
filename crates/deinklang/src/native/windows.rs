@@ -49,7 +49,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{HSTRING, PCWSTR, w};
 
 use super::placement::{Edges, Refit, Shown, within};
-use super::{Dialog, ShowFolder, graphics, paths};
+use super::{Dialog, NotShown, ShowFolder, graphics, paths};
 use crate::logbook;
 
 /// The number of the icon among the resources of the program file, as the
@@ -448,16 +448,21 @@ pub fn folders() -> Option<ShowFolder> {
 /// On a thread of its own: Windows may take its time, load what other
 /// programs have added to its file manager and hand out messages
 /// meanwhile, and the window is in the middle of a frame.
-fn show_folder(folder: &Path) {
+fn show_folder(folder: &Path, not_shown: NotShown) {
     let folder = HSTRING::from(folder);
+    let failed = move |error: &dyn std::fmt::Display| {
+        logbook::note(&format!("The log folder was not shown: {error}"));
+        not_shown();
+    };
+    let there = failed.clone();
     // Dropped, the thread goes on by itself.
     let started = std::thread::Builder::new().spawn(move || {
         if let Err(error) = explore(&folder) {
-            logbook::note(&format!("The log folder was not shown: {error}"));
+            there(&error);
         }
     });
     if let Err(error) = started {
-        logbook::note(&format!("The log folder was not shown: {error}"));
+        failed(&error);
     }
 }
 
@@ -471,8 +476,9 @@ fn explore(folder: &HSTRING) -> windows::core::Result<()> {
         cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
         // The thread ends right after the call and hands out no messages,
         // so nothing may be left to be done behind its back. And what goes
-        // wrong is for the log: a box of Windows' own would come up beside
-        // the window, from a thread that knows nothing of it.
+        // wrong is said by the window and the log: a box of Windows' own
+        // would come up beside the window, from a thread that knows
+        // nothing of it.
         fMask: SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI,
         // Something only folders can do. With "open", Windows could take
         // the name for that of a program next to the folder.
@@ -535,6 +541,16 @@ mod tests {
         let folder = HSTRING::from(std::env::temp_dir().join(name).as_path());
         let answer = std::thread::spawn(move || explore(&folder));
         assert!(answer.join().unwrap().is_err());
+    }
+
+    #[test]
+    fn whoever_asked_for_a_folder_that_is_gone_is_told() {
+        let name = format!("deinklang-no-such-folder-{}", std::process::id());
+        let (tell, told) = std::sync::mpsc::channel();
+        let not_shown = Arc::new(move || tell.send(()).unwrap());
+        show_folder(&std::env::temp_dir().join(name), not_shown);
+        let patience = std::time::Duration::from_secs(60);
+        assert_eq!(told.recv_timeout(patience), Ok(()));
     }
 
     /// A window that is never shown, `width` and `height` pixels large, of a
