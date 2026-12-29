@@ -753,6 +753,7 @@ fn the_last_word_is_tried_again_if_others_keep_it_out() {
     // They may never stop, and the program has to end.
     let held = bench.effect.held.as_mut().unwrap();
     assert!(!held.write_last(|_| false));
+    assert_eq!(bench.effect.in_the_way(), "others kept writing to it");
 }
 
 #[test]
@@ -857,7 +858,11 @@ fn a_block_that_is_spoilt_at_the_end_is_opened_anew_and_told() {
 
 #[test]
 fn quitting_comes_to_an_end_if_the_block_never_opens() {
-    for there in [None, Some(Err(ErrorKind::PermissionDenied))] {
+    let refused = std::io::Error::from(ErrorKind::PermissionDenied).to_string();
+    for (there, reason) in [
+        (None, "it did not open"),
+        (Some(Err(ErrorKind::PermissionDenied)), refused.as_str()),
+    ] {
         let mut bench = Bench::new();
         let shared = bench.world().shared;
         let sequence = shared.sequence();
@@ -870,6 +875,8 @@ fn quitting_comes_to_an_end_if_the_block_never_opens() {
         let waited = bench.world().now - begun;
         // As the README has it: the window stands still for that long.
         assert_eq!(waited.as_secs(), 15, "{waited:?}");
+        // This is what the log says.
+        assert_eq!(bench.effect.in_the_way(), reason);
         assert_eq!(bench.last_recording(), None);
         assert_eq!(
             bench.world().recorded.len(),

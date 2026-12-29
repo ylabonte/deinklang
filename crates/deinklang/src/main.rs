@@ -196,8 +196,7 @@ fn window(start: line::Start, input: Option<String>) -> Result<(), String> {
     let (config, wanted) = (start.config.clone(), start.wanted.clone());
     let place = Native::for_this_user().and_then(|host| host.dialer());
     // Before there is a window, so that a second one never shows.
-    let place =
-        line::arranged(place, native::claim).map_err(|fault| explain::claim(texts, &fault))?;
+    let place = explain::claimed(texts, line::arranged(place, native::claim))?;
     // The file the window has read, by the name a service would give it.
     let read = start.path.as_ref().map(|path| path.display().to_string());
     let launcher = NativeLauncher::new(line::starting(this_program, &start));
@@ -211,10 +210,12 @@ fn window(start: line::Start, input: Option<String>) -> Result<(), String> {
 /// What is wrong with choosing a microphone here, where that is done with the
 /// setup (`elsewhere`). It would be done without, and the user would talk
 /// into the wrong one.
-fn input_refused(texts: Texts, input: Option<&str>, elsewhere: bool) -> Option<String> {
+fn check_input(texts: Texts, input: Option<&str>, elsewhere: bool) -> Result<(), String> {
     let setup = explain::SETUP;
-    let refused = || texts.say(Message::InputBySetup { setup });
-    input.filter(|_| elsewhere).map(|_| refused())
+    if input.is_some() && elsewhere {
+        return Err(texts.say(Message::InputBySetup { setup }));
+    }
+    Ok(())
 }
 
 /// Does what the arguments ask for, and says what the program ends with.
@@ -238,9 +239,7 @@ fn run(arguments: Arguments, wanted: Vec<String>) -> Result<ExitCode, Complaint>
     let texts = Texts::new(config.language.resolve(&wanted));
     let failed = |problem: String| Complaint::new(texts, Failure::Failed(problem));
     let input = arguments.input.as_deref();
-    if let Some(refused) = input_refused(texts, input, native::SET_UP_ELSEWHERE) {
-        return Err(failed(refused));
-    }
+    check_input(texts, input, native::SET_UP_ELSEWHERE).map_err(failed)?;
     if let Some(input) = &arguments.input {
         // Nothing that could not name a microphone gets as far as the
         // audio system.
@@ -254,7 +253,7 @@ fn run(arguments: Arguments, wanted: Vec<String>) -> Result<ExitCode, Complaint>
     }
     let out = &mut std::io::stdout();
     let native = || Native::for_this_user().map_err(|fault| explain::place(texts, &fault));
-    let claim = || native::claim().map_err(|fault| explain::claim(texts, &fault));
+    let claim = || explain::claimed(texts, native::claim());
     let command = arguments.command.as_deref();
     if arguments.for_window && command != Some("service") {
         let mistake = Mistake::UnexpectedArgument("--for-window".into());
@@ -527,9 +526,9 @@ mod tests {
     fn a_microphone_is_not_chosen_in_vain_where_the_setup_does_that() {
         for language in Language::ALL {
             let texts = Texts::new(language);
-            assert_eq!(input_refused(texts, Some("usb"), false), None);
-            assert_eq!(input_refused(texts, None, true), None);
-            let refused = input_refused(texts, Some("usb"), true).unwrap();
+            assert_eq!(check_input(texts, Some("usb"), false), Ok(()));
+            assert_eq!(check_input(texts, None, true), Ok(()));
+            let refused = check_input(texts, Some("usb"), true).unwrap_err();
             assert!(refused.contains("--input") && refused.contains(explain::SETUP));
         }
     }

@@ -330,16 +330,26 @@ impl<S: Senses> Effect<S> {
             // Somebody else may be in front of the machine by now. And what is
             // still being opened, or could not be, is tried further.
             self.look();
-            match &self.held {
-                Some(held) if held.write_last(|block| block.write_control(&last)) => return true,
-                Some(_) => {}
-                None if self.nothing_to_give_back() => return true,
-                None => {}
+            let done = match &self.held {
+                Some(held) => held.write_last(|block| block.write_control(&last)),
+                None => self.nothing_to_give_back(),
+            };
+            if done {
+                return true;
             }
             if self.senses.now() >= give_up {
                 return false;
             }
             self.senses.wait(LAST_PAUSE);
+        }
+    }
+
+    /// What keeps this process from telling the effect anything, for the log.
+    fn in_the_way(&self) -> &str {
+        match &self.way {
+            Way::Opening => "it did not open",
+            Way::Open => "others kept writing to it",
+            Way::Blocked(_, words) => words,
         }
     }
 
@@ -522,16 +532,12 @@ impl<S: Senses> Audio for Effect<S> {
         // Nobody looks any more, and the microphone is not to be opened now.
         self.listening = false;
         if why == Leaving::Asked && !self.give_back() {
-            log::warn!(
+            let (time, reason) = (LAST_PATIENCE.as_secs(), self.in_the_way());
+            let words = format!(
                 "Other programs still get the processed voice: the block shared with the effect \
-                 could not be written to within {} seconds ({}).",
-                LAST_PATIENCE.as_secs(),
-                match &self.way {
-                    Way::Opening => "it did not open",
-                    Way::Open => "others kept writing to it",
-                    Way::Blocked(_, words) => words,
-                }
+                 could not be written to within {time} seconds ({reason})."
             );
+            log::warn!("{words}");
         }
         self.left = true;
         self.held = None;

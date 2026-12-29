@@ -90,9 +90,8 @@ impl<P: Platform, C> Threads<P, C> {
         };
         let claimed = this._claim.is_some();
         let (for_looking, seen) = (platform.clone(), shared.clone());
-        spawn("machine", move || {
-            look(&*for_looking, directory.as_deref(), claimed, began, &seen);
-        })?;
+        let looking = move || look(&*for_looking, directory.as_deref(), claimed, began, &seen);
+        spawn("machine", looking)?;
         spawn("recording", move || record(&*platform, began, &shared))?;
         Ok(this)
     }
@@ -177,10 +176,9 @@ impl<P: Platform, C> Senses for Threads<P, C> {
             None => {
                 let (send, result) = channel();
                 let (platform, control) = (self.platform.clone(), *control);
-                spawn("shared block", move || {
-                    // If nobody waits for it any more it is closed again.
-                    let _ = send.send(platform.map(&control));
-                })?;
+                // If nobody waits for it any more it is closed again.
+                let open = move || drop(send.send(platform.map(&control)));
+                spawn("shared block", open)?;
                 Opening {
                     installation,
                     result,

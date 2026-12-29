@@ -224,7 +224,8 @@ impl<M: Microphones> Recorder<M> {
                 }
             }
         }
-        if self.listen() {
+        let taken = &mut self.taken;
+        if self.stream.as_mut().is_some_and(|it| listen(it, taken)) {
             let taken = std::mem::take(&mut self.taken);
             self.tell(heard, |heard| heard.keep(&taken));
             self.taken = taken;
@@ -235,30 +236,6 @@ impl<M: Microphones> Recorder<M> {
         self.stream = None;
         self.tell(heard, |heard| heard.hearing = Hearing::Closed);
         Some(self.again(now()))
-    }
-
-    /// Takes what has arrived. Whether the stream goes on.
-    fn listen(&mut self) -> bool {
-        self.taken.clear();
-        let Some(stream) = &mut self.stream else {
-            return false;
-        };
-        let format = stream.format();
-        let known = format.is_known();
-        let taken = &mut self.taken;
-        let mut take = |packet: Packet<'_>| match packet {
-            _ if !known => {}
-            Packet::Audio(bytes) => format.first_channel(bytes, taken),
-            Packet::Silence(frames) => taken.resize(taken.len() + frames, 0.0),
-        };
-        for _ in 0..IN_A_ROW {
-            match stream.next(&mut take) {
-                Ok(true) => {}
-                Ok(false) => break,
-                Err(_) => return false,
-            }
-        }
-        true
     }
 
     /// How long to wait for the next try, counted from `now`.
@@ -276,6 +253,27 @@ impl<M: Microphones> Recorder<M> {
             what(&mut heard);
         }
     }
+}
+
+/// Takes what has arrived, in place of what is in `taken`. Whether the stream
+/// goes on.
+fn listen(stream: &mut impl Stream, taken: &mut Vec<f32>) -> bool {
+    taken.clear();
+    let format = stream.format();
+    let known = format.is_known();
+    let mut take = |packet: Packet<'_>| match packet {
+        _ if !known => {}
+        Packet::Audio(bytes) => format.first_channel(bytes, taken),
+        Packet::Silence(frames) => taken.resize(taken.len() + frames, 0.0),
+    };
+    for _ in 0..IN_A_ROW {
+        match stream.next(&mut take) {
+            Ok(true) => {}
+            Ok(false) => break,
+            Err(_) => return false,
+        }
+    }
+    true
 }
 
 #[cfg(test)]
@@ -551,11 +549,15 @@ mod tests {
         assert_ne!(locked(&bench.heard).number(), bench.recorder.number());
         // What a turn still brings that began before is dropped.
         let old = Recorder::new(Scripted(bench.script.clone()));
-        old.tell(&bench.heard, |heard| heard.keep(&[0.5]));
+        let late = |heard: &mut Heard| heard.samples.push(0.5);
+        old.tell(&bench.heard, late);
         assert_eq!(bench.taken(), [0.0; 0]);
         bench.arrives(&[[0.7, 0.0]]);
         bench.turn();
         assert_eq!(bench.taken(), [0.7]);
+        // Of the wish that stands it is kept.
+        bench.recorder.tell(&bench.heard, late);
+        assert_eq!(bench.taken(), [0.5]);
         assert_eq!(bench.script.streams.get(), 1);
     }
 

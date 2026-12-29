@@ -363,13 +363,13 @@ mod tests {
     #[test]
     fn only_a_window_that_is_alone_needs_to_be_the_only_one() {
         let alone = || Fault::NoPlace(NoPlace::Unsupported);
-        let with_a_service = arranged(Ok::<_, Fault>("there"), || -> Result<(), Fault> {
-            panic!("the service has that claim")
-        });
+        // The service has that claim: whoever asks for it is refused.
+        let taken = || Err::<(), _>(Fault::Taken);
+        let with_a_service = arranged(Ok::<_, Fault>("there"), taken);
         assert!(matches!(with_a_service, Ok(Ok("there"))));
         let first = arranged(Err::<(), _>(alone()), || Ok("claim"));
         assert!(matches!(first, Ok(Err(Alone { claim: "claim", why })) if why == alone()));
-        let second = arranged(Err::<(), _>(alone()), || Err::<(), _>(Fault::Taken));
+        let second = arranged(Err::<(), _>(alone()), taken);
         assert!(matches!(second, Err(Fault::Taken)));
     }
 

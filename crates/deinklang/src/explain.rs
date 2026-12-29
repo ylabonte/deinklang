@@ -115,12 +115,12 @@ pub fn place(texts: Texts, fault: &HostFault) -> String {
     }
 }
 
-/// Why this program must not do the processing itself.
-pub fn claim(texts: Texts, fault: &HostFault) -> String {
-    match fault {
+/// The claim to do the processing in this program, or why it must not.
+pub fn claimed<T>(texts: Texts, claim: Result<T, HostFault>) -> Result<T, String> {
+    claim.map_err(|fault| match fault {
         HostFault::Taken => texts.say(Message::AlreadyOpen { name: NAME }),
-        other => place(texts, other),
-    }
+        other => place(texts, &other),
+    })
 }
 
 /// Whether the service an outage is about is older than this program, so
@@ -382,13 +382,16 @@ mod tests {
             (Language::De, "Deinklang ist schon geöffnet."),
         ] {
             let texts = Texts::new(language);
-            assert_eq!(claim(texts, &HostFault::Taken), words);
+            assert_eq!(claimed(texts, Ok("claim")), Ok("claim"));
+            let taken = claimed::<()>(texts, Err(HostFault::Taken));
+            assert_eq!(taken.unwrap_err(), words);
             // Anything else is no other program.
             let refused = HostFault::System {
                 path: PathBuf::new(),
                 words: "too many threads".into(),
             };
-            assert_eq!(claim(texts, &refused), "too many threads");
+            let refused = claimed::<()>(texts, Err(refused));
+            assert_eq!(refused.unwrap_err(), "too many threads");
         }
     }
 
