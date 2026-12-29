@@ -3600,6 +3600,15 @@ mod with_a_service {
         fn audio(&self, index: usize) -> Scripted {
             self.services.lock().unwrap()[index].audio.clone()
         }
+
+        /// Ends the services and waits until they have: only then is all
+        /// written. To drop this does not do it, because the launcher of
+        /// a window has it as well, on the thread that looks after the
+        /// window's line, and that thread goes in its own time.
+        fn end(self) {
+            let services = std::mem::take(&mut *self.services.lock().unwrap());
+            drop(services);
+        }
     }
 
     /// Starts services on `host` the way the program starts itself. With
@@ -4037,7 +4046,8 @@ mod with_a_service {
         assert_eq!(*welcome.config, warmer(0.11));
         assert!(!welcome.status.bypass);
         // When all is over and written, each file holds what it held.
-        drop((first, next));
+        drop(first);
+        next.end();
         assert_eq!(warmth_in(&usual), 0.11);
         assert_eq!(warmth_in(&podcast), 0.91);
         for file in [usual, podcast] {
@@ -4058,7 +4068,8 @@ mod with_a_service {
         frames_until(&mut window, "the service", |app| {
             (app.status() == Status::Running).then_some(())
         });
-        // Something the service is told and has not written yet.
+        // Something the service is told and has not written when it dies.
+        host.lose_what_is_written();
         window.state_mut().config.macros.air = 0.7;
         let wanted = window.state().config.clone();
         frames_until(&mut window, "the service to hear of it", |_| {
@@ -4082,7 +4093,8 @@ mod with_a_service {
         assert_eq!(closed(&mut window), "");
         assert_eq!(*looked_in(&host).config, wanted);
         // The usual file is none of this window's business.
-        drop((first, started));
+        drop(first);
+        started.end();
         assert_eq!(Config::load(&podcast).unwrap(), wanted);
         assert_eq!(Config::load(&usual).unwrap(), warmer(0.11));
         for file in [usual, podcast] {
@@ -4226,7 +4238,7 @@ mod with_a_service {
         let welcome = looked_in(&host);
         assert!(welcome.service.untouched);
         assert_eq!(*welcome.config, warmer(0.9));
-        drop(started);
+        started.end();
         assert_eq!(warmth_in(&file), 0.9);
         std::fs::remove_file(file).unwrap();
     }
@@ -4283,7 +4295,7 @@ mod with_a_service {
         let welcome = looked_in(&host);
         assert!(welcome.service.untouched);
         assert_eq!(*welcome.config, warmer(0.2));
-        drop(started);
+        started.end();
         assert_eq!(warmth_in(&file), 0.2);
         std::fs::remove_file(file).unwrap();
     }
@@ -4331,6 +4343,7 @@ mod with_a_service {
         };
         // Something is set that the service has not written yet when it
         // dies.
+        host.lose_what_is_written();
         shown.state_mut().config.macros.air = 0.7;
         let mut wanted = shown.state().config.clone();
         both_until(&mut shown, &mut hidden, &wanted);
@@ -4360,7 +4373,8 @@ mod with_a_service {
         assert_eq!(shown.state().config, wanted);
         assert_eq!(closed(&mut shown), "");
         assert_eq!(*looked_in(&host).config, wanted);
-        drop((first, started));
+        drop(first);
+        started.end();
         assert_eq!(Config::load(&file).unwrap(), wanted);
         std::fs::remove_file(file).unwrap();
     }

@@ -976,6 +976,15 @@ mod tests {
         fn count(&self) -> usize {
             locked(&self.asked).len()
         }
+
+        /// Ends the services and waits until they have: only then is all
+        /// written. To drop this does not do it, because the launcher of
+        /// a window has it as well, on the thread that looks after the
+        /// window's line, and that thread goes in its own time.
+        fn end(self) {
+            let services = std::mem::take(&mut *locked(&self.services));
+            drop(services);
+        }
     }
 
     /// A launcher that starts real services on `host`, the way the
@@ -1564,7 +1573,8 @@ mod tests {
             assert_eq!(*locked(&started.asked), std::slice::from_ref(&order));
             assert_eq!(welcome.service.config_file, order.config_file);
             // Nothing was changed, so nothing was written.
-            drop((first, link, started));
+            drop((first, link));
+            started.end();
             assert!(!std::path::Path::new(&file).exists());
         }
     }
