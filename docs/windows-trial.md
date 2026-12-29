@@ -94,9 +94,12 @@ way; the first window says in short what came of it.
 
 What happens:
 
-* First your microphone is opened once for a moment, before anything is
-  changed. If it cannot be recorded from, the setup says why and ends with
-  `Nothing was changed.`
+* First your microphone is opened four times for a moment, before anything is
+  changed: once for each kind of recording in the table below. If an ordinary
+  program cannot record from it, the setup says why and ends with
+  `Nothing was changed.` If only one of the other kinds does not open, it says
+  `Nothing was changed yet, and recordings of the kind` with its name, and goes
+  on. Note that: it was so without the effect, and is not held against it.
 * **All sound stops** for a few seconds, at least once and again for every
   place in which the effect is tried (four at most). Programs that were
   playing or recording may have to be started again.
@@ -133,7 +136,12 @@ Other answers for a kind of stream:
   recording does not open`. If it is another kind and the effect ran for
   the rest, it adds `The effect runs in this slot, but a recording of the
   kind` and names it. Either way it tries the next place: no place is kept
-  in which programs may be left without the microphone. Note the reason.
+  in which programs lose the microphone. Only if that other kind did not open
+  before the installation either, the place is kept all the same. The setup
+  then says at the end, for the kind `raw` for instance, `Recordings of the
+  kind "raw" do not open on this microphone, and did not before this
+  installation either`, and in the first window `Recordings of the kind "raw"
+  did not open when this installation was tested`. Note the reason.
 * `could not be tested`, with the reason.
 
 The first kind, `default`, is how an ordinary program records. If hardly any
@@ -161,7 +169,9 @@ Then it says `The audio engine did not run the effect in any slot.` and
 If it says `The audio engine ran the effect, but in no slot that leaves every
 kind of recording working` instead, everything was taken back as well, but the
 rest of this section does not help: the effect did load. The driver's own
-effects may be the cause. Send `setup.log` (section 9).
+effects may be the cause. Send `setup.log` (section 9). If it adds `Because an
+earlier installation or removal had not finished, it was not tried first`, run
+the same command once more.
 
 Unless Windows named another reason in the lines above, the likely one is
 that it refuses effects that are not signed by Microsoft. There is a switch
