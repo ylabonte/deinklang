@@ -316,7 +316,8 @@ trial, switch it on again.
   then runs no effect. The endpoint effect (EFX) was seen to run all the
   same, on one version of Windows 11; the rest of the message says whether
   yours was seen to run. If it does not run, `install` switches the
-  enhancements on again.
+  enhancements on again. Installing another build or with `--replace` does
+  that in any case.
 * **The microphone does not open any more in any program.** If Windows cannot
   load the installed effect, for instance after an update of Windows,
   `install` notices that and installs it anew. `uninstall` removes it.

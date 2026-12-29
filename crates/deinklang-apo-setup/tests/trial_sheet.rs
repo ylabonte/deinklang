@@ -145,6 +145,10 @@ fn the_sheet_names_what_the_setup_names() {
             text::ONLY_LOCKS_OUT,
         ),
         (
+            "The audio engine did not run the effect in any slot.",
+            text::NO_SLOT_RUNS,
+        ),
+        (
             "The library of another build stays for now",
             &text::other_file_stays("library", &std::io::Error::other("")),
         ),

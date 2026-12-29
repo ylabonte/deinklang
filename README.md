@@ -585,7 +585,11 @@ because installing anew is the repair. Then it
    open and Windows' error does not tell whether the effect or the
    microphone is to blame; then it says so. An older installation is put
    back in all these cases, unless its test shows that it does not run or
-   that a plain recording does not open with it either.
+   that Windows cannot load it. If a plain recording does not open with it
+   and Windows' error does not tell why, it is not put back if that was so
+   at the beginning too and the microphone opened with the new effect in
+   its place; otherwise it is, and the setup says that `uninstall` removes
+   it.
 
 A microphone has four slots for effects, and none works with every driver.
 The setup starts with the one Windows applies to every stream and says
@@ -610,7 +614,11 @@ program still had them open or because the setup was ended too early; the
 sound does not stop for that. If anything is not in order, it installs
 anew, which repairs it.
 `--replace` does that in any case. A newer version is only replaced with
-`--downgrade`.
+`--downgrade`. An update has to pass the same test as a first
+installation: if one of the four kinds of recording is refused in every
+slot, for instance because of an effect of the driver, no new build stays,
+even if the older one has the same fault. The older one comes back, and
+each `install` tries all slots again, with a pause of the sound for each.
 
 If something goes wrong on the way:
 
@@ -654,9 +662,13 @@ If something goes wrong on the way:
   when it takes an attempt or the installation back. Not every slot obeys
   the switch: on Windows 11 26H2 the endpoint slot ran the effect all the
   same, and the other three did not. So `status` and `selftest` say that
-  the switch is off and whether the effect was seen to run, and `install`
-  only switches the effects on again if its test does not see it run (or
-  with `--no-verify`, which tests nothing).
+  the switch is off and whether the effect was seen to run. If the same
+  build is installed and nothing else is to be done, `install` leaves the
+  switch alone if its test sees the effect run. Whenever it installs (the
+  first time, an update, a repair, `--replace`, another slot, or with
+  `--no-verify`, which tests nothing), it switches the effects on, and with
+  them the driver's own; `uninstall` puts back what the switch was before
+  the first installation.
 * **`%ProgramData%\Deinklang` is refused.** `install` and `uninstall` work
   with administrator rights and follow the backup they find there. So the
   directory and the files in it have to belong to the administrators or

@@ -130,13 +130,42 @@ pub fn locked_out(kind: &str, reason: &str) -> String {
     )
 }
 
-/// Said when the audio engine ran the effect in at least one slot, but in
-/// none without some kind of recording that did not open.
+/// Said when all slots were tried and the audio engine ran the effect in
+/// none.
+pub const NO_SLOT_RUNS: &str = "The audio engine did not run the effect in any slot.";
+
+/// The same when --slot named the only one that was to be tried.
+pub const THIS_SLOT_DOES_NOT_RUN: &str = "\
+The audio engine did not run the effect in the slot that --slot names. No \
+other slot was tried; `install` without --slot tries them in turn.";
+
+/// Said when all slots were tried and the audio engine ran the effect in at
+/// least one, but in none without some kind of recording that did not open.
 pub const ONLY_LOCKS_OUT: &str = "\
 The audio engine ran the effect, but in no slot that leaves every kind of \
 recording working (Windows' reasons are in the lines above). It is not kept: \
 some programs would be without the microphone. The driver's own effects may be \
 the cause as well as this one.";
+
+/// The same when --slot named the only one that was to be tried.
+pub const THIS_SLOT_LOCKS_OUT: &str = "\
+The audio engine ran the effect in the slot that --slot names, but not every \
+kind of recording works there (Windows' reasons are in the lines above). It is \
+not kept: some programs would be without the microphone. The driver's own \
+effects may be the cause as well as this one. No other slot was tried; \
+`install` without --slot tries them in turn.";
+
+/// Why the effect stays in no slot. `ran` is whether it ran in one that
+/// keeps some recordings from opening, `one` whether --slot named the only
+/// one to try.
+pub fn no_slot(ran: bool, one: bool) -> &'static str {
+    match (ran, one) {
+        (false, false) => NO_SLOT_RUNS,
+        (false, true) => THIS_SLOT_DOES_NOT_RUN,
+        (true, false) => ONLY_LOCKS_OUT,
+        (true, true) => THIS_SLOT_LOCKS_OUT,
+    }
+}
 
 /// Said when an ordinary recording does not open before the first change,
 /// and Deinklang's effect is on the microphone. `certain` is whether the
@@ -285,6 +314,27 @@ microphone it was on, is not there any more.";
 pub const BACK_UNTESTED: &str = "\
 Whether it works could not be told, but it is in place again exactly as it was.";
 
+/// Said when the installation before is put back, an ordinary recording does
+/// not open with it, and neither the error nor anything seen before tells
+/// why.
+pub const BACK_UNCLEAR: &str = "\
+It is in place again exactly as it was, but an ordinary recording does not \
+open now, and Windows' reason does not tell whether that is the effect's \
+fault or the microphone's. If the microphone does not work in other programs \
+either, `uninstall` takes the effect away altogether.";
+
+/// Said when the same happens and it was seen that the effect is to blame.
+pub const SHUT_AGAIN: &str = "\
+Windows' reason does not tell the cause, but an ordinary recording did not \
+open with this effect before the installation either, and did open in \
+between, without it. So it does not stay.";
+
+/// Said when the installation before is put back and cannot be watched, and
+/// an ordinary recording does not open with it.
+pub fn does_not_open(reason: &str) -> String {
+    format!("An ordinary recording does not open with it. Windows' reason: {reason}")
+}
+
 /// Said when neither the new installation nor the one before is there.
 pub const NONE_LEFT: &str = "\
 Deinklang is not installed any more, neither the new build nor the one before.";
@@ -396,9 +446,10 @@ pub fn came_to(outcome: Outcome) -> &'static str {
             "Windows does not let this program use the microphone. Nothing was changed."
         }
         Outcome::MicrophoneUnavailable => {
-            "The microphone could not be tested, so nothing new stays installed on it. That need \
-             not be its own fault: Windows may have refused the effect. The end of \
-             %ProgramData%\\Deinklang\\setup.log says what is known and what to try."
+            "The microphone could not be tested, so nothing new stays installed on it. It may be \
+             unplugged, switched off or in use, or Windows may have refused an effect that was \
+             on it. The end of %ProgramData%\\Deinklang\\setup.log says what is known and what \
+             to try."
         }
         Outcome::PlaceRefused => "The directory of the setup cannot be used. Nothing was changed.",
         Outcome::NewerInstalled => {
@@ -475,10 +526,24 @@ by hand.";
 pub const ENHANCEMENTS_OFF_BUT_RUNS: &str = "\
 Audio enhancements are switched off for this microphone (the registry \
 value Disable_SysFx), but Deinklang's effect runs all the same. The \
-endpoint slot (EFX) was seen to do so on Windows 11 26H2. There is \
-nothing to repair. Should the effect stop running after an update of \
+endpoint slot (EFX) was seen to do so on Windows 11 26H2. The switch alone \
+is nothing to repair. Should the effect stop running after an update of \
 Windows, the switch may be why; it is \"Audio enhancements\" in the \
 microphone's Windows sound settings.";
+
+/// Said by `selftest` when some kind of recording did not open because of an
+/// effect.
+pub const KEEPS_SHUT: &str = "\
+Programs whose recordings do not open are without the microphone. `install` \
+looks for a slot in which all of them open; `uninstall` takes Deinklang's \
+effect away.";
+
+/// Said by `selftest` when an ordinary recording did not open and the error
+/// does not tell why.
+pub const MAY_KEEP_SHUT: &str = "\
+Windows' reason does not tell whether it is the effect's fault or the \
+microphone's that an ordinary recording does not open. If the microphone does \
+not work in other programs either, `uninstall` takes Deinklang's effect away.";
 
 /// What to do after an installation in which no slot loaded.
 pub fn nothing_loaded(switch_set: bool) -> &'static str {
@@ -598,7 +663,17 @@ mod tests {
         ] {
             assert!(came_to(outcome).contains("setup.log"), "{outcome:?}");
         }
-        assert!(came_to(Outcome::MicrophoneUnavailable).contains("refused the effect"));
+        assert!(came_to(Outcome::MicrophoneUnavailable).contains("refused an effect"));
+        // The same exit code as for one that is not connected at all.
+        assert!(came_to(Outcome::MicrophoneUnavailable).contains("unplugged"));
+        for back in [BACK_UNCLEAR, KEEPS_SHUT, MAY_KEEP_SHUT] {
+            assert!(back.contains("`uninstall`"), "{back}");
+        }
+        for ran in [false, true] {
+            assert!(!no_slot(ran, false).contains("--slot"));
+            assert!(no_slot(ran, true).contains("No other slot was tried"));
+            assert!(no_slot(ran, true).contains("`install` without --slot"));
+        }
         assert!(ENHANCEMENTS_RESTORED.contains("on again"));
     }
 

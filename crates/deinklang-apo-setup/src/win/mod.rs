@@ -582,14 +582,15 @@ fn run_self_test(out: &mut dyn Write) -> Looked {
         }),
     )?;
     print(out, selftest::table(&results));
-    let runs = selftest::loaded(&results);
     let guid = journal.backup.endpoint_guid();
-    let note = report::enhancements_note(&WindowsRegistry::machine(), guid, runs);
+    let notes = report::after_self_test(&WindowsRegistry::machine(), guid, &results);
     print(
         out,
-        explained("Reading the registry", note)?.map(str::to_owned),
+        explained("Reading the registry", notes)?
+            .into_iter()
+            .map(str::to_owned),
     );
-    // Not if it runs but keeps recordings from opening: the table says so.
+    // Not if it runs but keeps recordings from opening.
     Ok(selftest::judge(&results) == Judgement::Loaded)
 }
 

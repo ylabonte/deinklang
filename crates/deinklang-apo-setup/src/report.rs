@@ -11,6 +11,7 @@ use crate::journal::Journal;
 use crate::names;
 use crate::plan::Slot;
 use crate::registry::Registry;
+use crate::selftest::{self, Judgement, ModeResult};
 use crate::text;
 
 /// The microphones, numbered the way `install --endpoint` counts them.
@@ -49,6 +50,25 @@ pub fn enhancements_note(
         } else {
             text::ENHANCEMENTS_OFF
         }))
+}
+
+/// What `selftest` says after its table: what it means that the microphone's
+/// effects are switched off, if they are, and what to do if recordings do
+/// not open.
+pub fn after_self_test(
+    registry: &dyn Registry,
+    guid: &str,
+    results: &[ModeResult],
+) -> io::Result<Vec<&'static str>> {
+    let note = enhancements_note(registry, guid, selftest::loaded(results))?;
+    let advice = if selftest::refusal(results).is_some() {
+        Some(text::KEEPS_SHUT)
+    } else if selftest::judge(results) == Judgement::Unclear {
+        Some(text::MAY_KEEP_SHUT)
+    } else {
+        None
+    };
+    Ok(note.into_iter().chain(advice).collect())
 }
 
 /// The shared block, read twice a moment apart.
@@ -267,9 +287,44 @@ mod tests {
     use crate::names::pid;
     use crate::registry::Value;
     use crate::registry::memory::MemoryRegistry;
-    use crate::selftest::StreamMode;
+    use crate::selftest::tests::{no_library, results};
+    use crate::selftest::{StreamMode, Verdict, not_opened};
     use deinklang_dsp::{Meters, Settings};
     use deinklang_windows::{Block, Mode};
+
+    #[test]
+    fn after_a_self_test_nothing_contradicts_its_table() {
+        let effects = names::fx_key(GUID);
+        let on = MemoryRegistry::default().with(&effects, &[]);
+        let off =
+            MemoryRegistry::default().with(&effects, &[(names::DISABLE_EFFECTS, Value::dword(1))]);
+        let with = |mode: usize, verdict: Verdict| {
+            let mut results = results(&StreamMode::ALL);
+            results[mode].verdict = verdict;
+            results
+        };
+        let unclear = || not_opened(0x8000_4005, "Unspecified error".to_owned());
+        for (results, runs, advice) in [
+            (results(&StreamMode::ALL), true, None),
+            (results(&[]), false, None),
+            (with(1, no_library()), true, Some(text::KEEPS_SHUT)),
+            (with(0, no_library()), true, Some(text::KEEPS_SHUT)),
+            (with(0, unclear()), true, Some(text::MAY_KEEP_SHUT)),
+            (with(1, unclear()), true, None),
+        ] {
+            let says = |registry| after_self_test(registry, GUID, &results).unwrap();
+            assert_eq!(says(&on), Vec::from_iter(advice), "{results:?}");
+            let note = if runs {
+                text::ENHANCEMENTS_OFF_BUT_RUNS
+            } else {
+                text::ENHANCEMENTS_OFF
+            };
+            let both: Vec<_> = std::iter::once(note).chain(advice).collect();
+            assert_eq!(says(&off), both, "{results:?}");
+        }
+        // It speaks of the switch, and not of recordings that do not open.
+        assert!(!text::ENHANCEMENTS_OFF_BUT_RUNS.contains("There is nothing to repair"));
+    }
 
     #[test]
     fn microphones_are_listed_with_their_effects() {

@@ -30,7 +30,9 @@
 //!    the block of the one before go.
 //! 6. If no slot works, or anything fails on the way, take everything
 //!    back. If there was an installation before, attach that one again, by
-//!    the same steps 3 and 4.
+//!    the same steps 3 and 4. It gets the benefit of the doubt if its test
+//!    does not tell, unless an ordinary recording did not open with it at
+//!    the beginning either and did with the new one.
 //!
 //! So there are never two installations in the registry, and between the
 //! two there is none: the originals are read when the older one is taken
@@ -266,6 +268,18 @@ struct Job {
     /// back. It ran before, so only the proof that it does not run any more
     /// speaks against it. None to install the one at hand.
     previous: Option<Previous>,
+    /// Whether that one kept an ordinary recording from opening before the
+    /// first change, as was seen when one opened without it later.
+    shut: bool,
+}
+
+/// What an attempt finds out about the microphone, however it ends.
+#[derive(Default)]
+struct Learnt {
+    /// What its key held before, as soon as that is known.
+    original: Option<FxState>,
+    /// Whether an ordinary recording opened in any slot.
+    opens: bool,
 }
 
 /// Why the installation did not begin: the outcome, and the reason in
@@ -536,6 +550,7 @@ fn prepare(
         verify: request.verify,
         control: Some(control),
         previous: None,
+        shut: false,
     };
 
     let whole = there_already.and_then(|there| there.slot.clone());
@@ -695,9 +710,9 @@ pub fn install(system: &mut dyn System, backup: &Path, request: &Request) -> Out
         }
     }
 
-    let mut original = None;
+    let mut learnt = Learnt::default();
     let mut ran = false;
-    let attempt = stopped.and_then(|()| attach(system, &mut journal, &job, &mut original));
+    let attempt = stopped.and_then(|()| attach(system, &mut journal, &job, &mut learnt));
     let ended = match attempt {
         Ok(Attempt::Installed(slot)) => {
             tidy(system, &journal.backup);
@@ -714,11 +729,7 @@ pub fn install(system: &mut dyn System, backup: &Path, request: &Request) -> Out
         }
         Ok(Attempt::NotLoaded { locks_out }) => {
             ran = locks_out;
-            system.say(if ran {
-                text::ONLY_LOCKS_OUT
-            } else {
-                "The audio engine did not run the effect in any slot."
-            });
+            system.say(text::no_slot(ran, job.only.is_some()));
             Outcome::NothingLoaded {
                 consent: switch_is_set(system),
             }
@@ -737,11 +748,18 @@ pub fn install(system: &mut dyn System, backup: &Path, request: &Request) -> Out
         }
     };
 
-    let replaced = journal.backup.previous.is_some();
-    if replaced && let Some(outcome) = go_back(system, &mut journal, before, &mut original, ended) {
+    let previous = journal.backup.previous.as_ref();
+    let replaced = previous.is_some();
+    // Only of the microphone that was tried can this be said.
+    let shut = !opened
+        && learnt.opens
+        && previous.is_some_and(|previous| same_name(&previous.endpoint, &job.endpoint));
+    if replaced
+        && let Some(outcome) = go_back(system, &mut journal, before, shut, &mut learnt, ended)
+    {
         return outcome;
     }
-    let back = roll_back(system, journal, original.as_ref(), replaced);
+    let back = roll_back(system, journal, learnt.original.as_ref(), replaced);
     if let Outcome::NothingLoaded { consent } = ended
         && !ran
     {
@@ -773,18 +791,20 @@ fn leave_as_it_is(
 }
 
 /// Puts back the installation that was to be replaced, whose library and
-/// block are still there. `ended` is what came of the new one. None if the
-/// one before cannot be had either; then there is only taking everything
+/// block are still there. `shut` is whether it was seen to keep recordings
+/// from opening ([`Job::shut`]), `ended` what came of the new one. None if
+/// the one before cannot be had either; then there is only taking everything
 /// back.
 fn go_back(
     system: &mut dyn System,
     journal: &mut Journal,
     before: Option<Control>,
-    original: &mut Option<FxState>,
+    shut: bool,
+    learnt: &mut Learnt,
     ended: Outcome,
 ) -> Option<Outcome> {
     system.stage(Stage::PuttingBack);
-    let Some(job) = way_back(system, journal, before) else {
+    let Some(job) = way_back(system, journal, before, shut) else {
         system.say(text::NO_WAY_BACK);
         return None;
     };
@@ -799,7 +819,7 @@ fn go_back(
     if !take_back(system, journal, Undo::Everything) {
         return Some(left_incomplete(system));
     }
-    match attach(system, journal, &job, original) {
+    match attach(system, journal, &job, learnt) {
         Ok(Attempt::Installed(_)) => {
             tidy(system, &journal.backup);
             // Why is said already, and is not always that it did not run.
@@ -823,7 +843,12 @@ fn go_back(
 
 /// How to put back the installation that is being replaced, if everything
 /// for it is still there. `before` is what its shared block held.
-fn way_back(system: &dyn System, journal: &Journal, before: Option<Control>) -> Option<Job> {
+fn way_back(
+    system: &dyn System,
+    journal: &Journal,
+    before: Option<Control>,
+    shut: bool,
+) -> Option<Job> {
     let previous = journal.backup.previous.clone()?;
     let slot = Slot::from_name(&previous.slot)?;
     let guid = journal::guid_of(&previous.endpoint);
@@ -848,6 +873,7 @@ fn way_back(system: &dyn System, journal: &Journal, before: Option<Control>) -> 
         verify: true,
         control,
         previous: Some(previous),
+        shut,
     })
 }
 
@@ -924,13 +950,12 @@ fn slots(job: &Job, original: &FxState) -> Vec<Slot> {
 }
 
 /// Steps 3 to 5, with the audio services stopped and nothing of Deinklang
-/// in the registry that is on record. `original` becomes what the
-/// microphone's key held before, as soon as that is known.
+/// in the registry that is on record.
 fn attach(
     system: &mut dyn System,
     journal: &mut Journal,
     job: &Job,
-    original: &mut Option<FxState>,
+    learnt: &mut Learnt,
 ) -> io::Result<Attempt> {
     match sweep(system) {
         Ok(notes) => notes.iter().for_each(|note| system.say(note)),
@@ -942,7 +967,7 @@ fn attach(
         Err(error) => return Err(error),
     }
     let guid = journal::guid_of(&job.endpoint);
-    let original: &FxState = original.insert(FxState::read(system, guid)?);
+    let original: &FxState = learnt.original.insert(FxState::read(system, guid)?);
     let enhancements = original.get(names::DISABLE_EFFECTS);
     // Before the backup names it: until then the settings are taken from the
     // block before, and not from whatever is in this file.
@@ -1003,7 +1028,7 @@ fn attach(
         }
         system.start_audio()?;
 
-        match test(system, journal, job)? {
+        match test(system, journal, job, &mut learnt.opens)? {
             Judgement::Loaded => {
                 journal.finish(system, slot.name())?;
                 return Ok(Attempt::Installed(slot));
@@ -1020,8 +1045,14 @@ fn attach(
     Ok(Attempt::NotLoaded { locks_out })
 }
 
-/// Runs the self-test, if the job asks for it, and notes down what it saw.
-fn test(system: &mut dyn System, journal: &mut Journal, job: &Job) -> io::Result<Judgement> {
+/// Runs the self-test, if the job asks for it, and notes down what it saw;
+/// `opens` becomes true if an ordinary recording opened.
+fn test(
+    system: &mut dyn System,
+    journal: &mut Journal,
+    job: &Job,
+    opens: &mut bool,
+) -> io::Result<Judgement> {
     if !job.verify {
         system.say("Not tested, as asked. Run `selftest` to see whether it works.");
         return Ok(Judgement::Loaded);
@@ -1032,6 +1063,7 @@ fn test(system: &mut dyn System, journal: &mut Journal, job: &Job) -> io::Result
         for line in selftest::table(&results) {
             system.say(&line);
         }
+        *opens |= selftest::opens(&results);
         let judged = selftest::judge(&results);
         let refusal = selftest::refusal(&results);
         match refusal {
@@ -1045,12 +1077,16 @@ fn test(system: &mut dyn System, journal: &mut Journal, job: &Job) -> io::Result
         system.keep_log();
         journal.backup.reaches = Some(Reaches::of(&results));
         match (judged, refusal) {
-            // The one that is put back may have been like that all along,
-            // and ordinary recordings open.
+            // The one that is put back may have been like that all along.
+            // What counts is whether ordinary recordings open.
             (Judgement::LocksOut, Some((mode, _)))
                 if job.previous.is_some() && mode != StreamMode::Default =>
             {
-                Judgement::Loaded
+                if selftest::unclear(&results) {
+                    Judgement::Unclear
+                } else {
+                    Judgement::Loaded
+                }
             }
             _ => judged,
         }
@@ -1058,15 +1094,38 @@ fn test(system: &mut dyn System, journal: &mut Journal, job: &Job) -> io::Result
     let Some(previous) = &job.previous else {
         return judgement;
     };
-    match judgement {
-        Ok(Judgement::Untestable | Judgement::Unclear) => {}
+    let judged = judgement.unwrap_or_else(|error| {
         // The block of another version, for one, cannot be watched.
-        Err(error) => system.say(&format!("It cannot be tested: {error}")),
-        judged => return judged,
+        system.say(&format!("It cannot be tested: {error}"));
+        unwatched(system, &job.endpoint)
+    });
+    match judged {
+        Judgement::Untestable => system.say(text::BACK_UNTESTED),
+        Judgement::Unclear if job.shut => {
+            system.say(text::SHUT_AGAIN);
+            return Ok(Judgement::NotLoaded);
+        }
+        Judgement::Unclear => system.say(text::BACK_UNCLEAR),
+        judged => return Ok(judged),
     }
-    system.say(text::BACK_UNTESTED);
     journal.backup.reaches = previous.reaches;
     Ok(Judgement::Loaded)
+}
+
+/// What can be said of an effect that cannot be watched at work: whether an
+/// ordinary recording opens with it.
+fn unwatched(system: &mut dyn System, endpoint: &str) -> Judgement {
+    match system.try_microphone(endpoint) {
+        Err(StreamFault::Refused(reason)) => {
+            system.say(&text::refused(&reason));
+            Judgement::NotLoaded
+        }
+        Err(StreamFault::Unclear(reason) | StreamFault::Denied(reason)) => {
+            system.say(&text::does_not_open(&reason));
+            Judgement::Unclear
+        }
+        Ok(()) | Err(StreamFault::Unavailable(_)) => Judgement::Untestable,
+    }
 }
 
 /// Puts the registry back to what the backup recorded. Returns whether
@@ -2942,6 +3001,34 @@ pub(crate) mod tests {
             assert!(!system.said(text::nothing_loaded(consent)));
             assert_eq!(system.registry.contents(), vendor_machine().contents());
             assert!(!scratch.file().exists());
+        }
+    }
+
+    #[test]
+    fn if_only_one_slot_was_to_be_tried_nothing_is_said_of_the_others() {
+        for locks_out in [false, true] {
+            let scratch = Scratch::new();
+            // Another slot would do.
+            let working = [(Slot::Endpoint, EVERY_STREAM), (Slot::Mode, EVERY_STREAM)];
+            let mut system = FakeSystem::new(vendor_machine(), &working[1 - locks_out as usize..]);
+            let chats = &[StreamMode::Communications];
+            system.shut.push((Slot::Endpoint, chats, no_library()));
+            if !locks_out {
+                system.shut.clear();
+            }
+            let microphone = microphone();
+            let mut asked = request(&microphone);
+            asked.slot = Some(Slot::Endpoint);
+            assert_eq!(
+                install(&mut system, &scratch.file(), &asked),
+                Outcome::NothingLoaded { consent: false }
+            );
+            assert_eq!(system.tests, 1);
+            assert!(system.said(text::no_slot(locks_out, true)));
+            assert!(!system.said(text::NO_SLOT_RUNS) && !system.said(text::ONLY_LOCKS_OUT));
+            // And what is suggested works.
+            asked.slot = None;
+            assert!(installed(&mut system, &scratch.file(), &asked));
         }
     }
 
