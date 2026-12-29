@@ -23,8 +23,13 @@ pub fn card(ui: &Ui, rect: Rect) {
     );
 }
 
-/// `text` in small spaced-out capitals, laid out and not yet painted.
-fn caption_galley(ui: &Ui, text: &str, color: Color32) -> std::sync::Arc<egui::Galley> {
+/// Small spaced-out capitals that name a card or a group.
+pub fn caption(ui: &Ui, pos: Pos2, anchor: Align2, text: &str) {
+    caption_in(ui, pos, anchor, text, theme::TEXT_MUTED);
+}
+
+/// The same in another colour than that of the cards.
+pub fn caption_in(ui: &Ui, pos: Pos2, anchor: Align2, text: &str, color: Color32) {
     let mut job = egui::text::LayoutJob::default();
     job.append(
         &text.to_uppercase(),
@@ -36,61 +41,135 @@ fn caption_galley(ui: &Ui, text: &str, color: Color32) -> std::sync::Arc<egui::G
             ..Default::default()
         },
     );
-    ui.painter().layout_job(job)
-}
-
-/// Small spaced-out capitals that name a card or a group.
-pub fn caption(ui: &Ui, pos: Pos2, anchor: Align2, text: &str) {
-    let galley = caption_galley(ui, text, theme::TEXT_MUTED);
+    let galley = ui.painter().layout_job(job);
     let rect = anchor.anchor_size(pos, galley.size());
-    ui.painter().galley(rect.min, galley, theme::TEXT_MUTED);
+    ui.painter().galley(rect.min, galley, color);
 }
 
-/// A button without a body, for what is rarely needed: a small globe and
-/// `text` in the capitals of a caption. `name` is what it is for, which
-/// screen readers read and a pointer resting on it shows. Takes the space
-/// it needs from the layout it is in.
-pub fn quiet_button(ui: &mut Ui, text: &str, name: &str) -> Response {
-    const GLOBE_RADIUS: f32 = 6.0;
-    const GLOBE_GAP: f32 = 6.0;
-    let width = 2.0 * GLOBE_RADIUS + GLOBE_GAP + caption_galley(ui, text, theme::TEXT).size().x;
-    let (rect, response) = ui.allocate_exact_size(vec2(width, 30.0), Sense::click());
+/// The gear behind which the settings are: a button without a body, for
+/// what is rarely needed. `name` is what it is for, which screen readers
+/// read and a pointer resting on it shows. Takes the space it needs from
+/// the layout it is in.
+pub fn gear(ui: &mut Ui, name: &str) -> Response {
+    let (rect, response) = ui.allocate_exact_size(vec2(22.0, 30.0), Sense::click());
     let response = response.on_hover_cursor(CursorIcon::PointingHand);
     response.widget_info(|| WidgetInfo::labeled(Role::Button, true, name));
-    let color = if response.hovered() || response.has_focus() {
-        theme::TEXT_DIM
+    let open = egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(&response));
+    let color = if open || response.hovered() || response.has_focus() {
+        theme::TEXT
     } else {
-        theme::TEXT_MUTED
+        theme::TEXT_DIM
     };
-
-    // The globe: its outline, the equator and one meridian.
-    let painter = ui.painter();
-    let center = pos2(rect.left() + GLOBE_RADIUS, rect.center().y);
-    let stroke = Stroke::new(1.0, color);
-    painter.circle_stroke(center, GLOBE_RADIUS, stroke);
-    painter.line_segment(
-        [
-            center - vec2(GLOBE_RADIUS, 0.0),
-            center + vec2(GLOBE_RADIUS, 0.0),
-        ],
-        stroke,
-    );
-    let meridian: Vec<Pos2> = arc(Pos2::ZERO, 1.0, 0.0, 2.0 * PI)
-        .into_iter()
-        .map(|point| center + vec2(0.42 * GLOBE_RADIUS * point.x, GLOBE_RADIUS * point.y))
-        .collect();
-    painter.add(Shape::closed_line(meridian, stroke));
-
-    let galley = caption_galley(ui, text, color);
-    painter.galley(
-        pos2(
-            rect.right() - galley.size().x,
-            rect.center().y - galley.size().y / 2.0,
-        ),
-        galley,
-        color,
-    );
+    // A ring and eight teeth: at this size an outline would be a blur.
+    let (painter, center) = (ui.painter(), rect.center());
+    painter.circle_stroke(center, 4.4, Stroke::new(2.4, color));
+    for tooth in 0..8 {
+        let angle = 2.0 * PI * tooth as f32 / 8.0;
+        let outwards = vec2(angle.cos(), angle.sin());
+        painter.line_segment(
+            [center + 5.0 * outwards, center + 7.8 * outwards],
+            Stroke::new(2.6, color),
+        );
+    }
+    // While the menu is open the toolkit does not show this: what was opened
+    // says what it is, and lies where the name would.
     response.on_hover_text(name)
+}
+
+/// Room between the edge of an entry of a menu and what is in it.
+pub const ENTRY_PADDING: f32 = 10.0;
+/// Where the texts of the entries begin, behind a mark or a sign.
+const ENTRY_TEXT: f32 = 36.0;
+
+/// One of several things of which one is chosen, as an entry of a menu.
+pub struct Choice<'a> {
+    /// What the choice is about, as it stands above the entries.
+    pub about: &'a str,
+    pub name: &'a str,
+    /// What choosing it means, below the name.
+    pub detail: Option<&'a str>,
+    pub chosen: bool,
+}
+
+/// An entry of a menu with a mark that says whether it is the chosen one.
+pub fn choice(ui: &mut Ui, width: f32, choice: &Choice<'_>) -> Response {
+    let Choice {
+        about,
+        name,
+        detail,
+        chosen,
+    } = *choice;
+    let (rect, first_line, response) = entry(ui, width, name, detail);
+    response.widget_info(|| WidgetInfo::selected(Role::RadioButton, true, chosen, name));
+    // By its name alone nobody knows what it is that is chosen here.
+    let description =
+        detail.map_or_else(|| about.to_owned(), |detail| format!("{about}\n{detail}"));
+    ui.ctx().accesskit_node_builder(response.id, |node| {
+        node.set_description(description);
+    });
+    let mark = pos2(rect.left() + ENTRY_PADDING + 7.0, first_line);
+    let painter = ui.painter();
+    if chosen {
+        painter.circle_stroke(mark, 6.5, Stroke::new(1.5, theme::ACCENT));
+        painter.circle_filled(mark, 3.25, theme::ACCENT);
+    } else {
+        painter.circle_stroke(mark, 6.5, Stroke::new(1.5, theme::TEXT_MUTED));
+    }
+    response
+}
+
+/// An entry of a menu that opens a folder.
+pub fn folder_entry(ui: &mut Ui, width: f32, name: &str) -> Response {
+    let (rect, line, response) = entry(ui, width, name, None);
+    response.widget_info(|| WidgetInfo::labeled(Role::Button, true, name));
+    // A folder, seen from the front, with its tab at the left.
+    let at = |x: f32, y: f32| pos2(rect.left() + ENTRY_PADDING + x, line + y);
+    let outline = vec![
+        at(0.5, 5.0),
+        at(0.5, -5.0),
+        at(5.0, -5.0),
+        at(6.5, -3.0),
+        at(13.5, -3.0),
+        at(13.5, 5.0),
+    ];
+    let stroke = Stroke::new(1.3, theme::TEXT_DIM);
+    ui.painter().add(Shape::closed_line(outline, stroke));
+    response
+}
+
+/// What the entries of a menu have in common: the ground that shows where
+/// the pointer is, and the texts. The place of the entry, the height at
+/// which its name stands, and what the user did with it.
+fn entry(ui: &mut Ui, width: f32, name: &str, detail: Option<&str>) -> (Rect, f32, Response) {
+    /// The height of an entry without a sentence below its name.
+    const HEIGHT: f32 = 30.0;
+    let painter = ui.painter();
+    let name = painter.layout_no_wrap(name.to_owned(), theme::medium(13.5), theme::TEXT);
+    let detail = detail.map(|detail| {
+        let room = width - ENTRY_TEXT - ENTRY_PADDING;
+        painter.layout(
+            detail.to_owned(),
+            theme::regular(11.5),
+            theme::TEXT_DIM,
+            room,
+        )
+    });
+    let below = detail.as_ref().map_or(0.0, |detail| detail.size().y + 4.0);
+    let (rect, response) = ui.allocate_exact_size(vec2(width, HEIGHT + below), Sense::click());
+    let response = response.on_hover_cursor(CursorIcon::PointingHand);
+    let painter = ui.painter();
+    if response.hovered() || response.has_focus() {
+        painter.rect_filled(rect, 8.0, theme::RAISED);
+    }
+    let left = rect.left() + ENTRY_TEXT;
+    let first_line = rect.top() + HEIGHT / 2.0;
+    let place = pos2(left, first_line - name.size().y / 2.0);
+    painter.galley(place, name, theme::TEXT);
+    if let Some(detail) = detail {
+        let place = pos2(left, rect.top() + HEIGHT - 3.0);
+        painter.galley(place, detail, theme::TEXT_DIM);
+    }
+    (rect, first_line, response)
 }
 
 fn arc(center: Pos2, radius: f32, from: f32, to: f32) -> Vec<Pos2> {

@@ -185,12 +185,16 @@ pub enum Role {
     Tool,
 }
 
-/// How long a service goes on.
+/// What a service was started for. That alone does not say when it ends:
+/// what the user has set and an icon in the tray count as well
+/// ([`crate::hub::goes_on_alone`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Lifetime {
-    /// Until it is asked to end.
+    /// Somebody started it for its own sake: it stays until it is asked to
+    /// end, unless the user has set that closing the last window does that.
     Stays,
-    /// Until its last window has gone: a window started it for itself.
+    /// A window started it for itself: it ends with its last window, unless
+    /// an icon in the tray stands for it then.
     WithWindows,
 }
 
@@ -202,6 +206,10 @@ pub struct ServiceInfo {
     /// The version of the program it is.
     pub program: String,
     pub lifetime: Lifetime,
+    /// Whether it goes on without a window. While there is one, that is
+    /// how things are now; once the service has decided that it goes on, it
+    /// is what was decided, whatever has become of the tray since.
+    pub goes_on: bool,
     /// How many windows are connected, the one that is told included.
     pub windows: u32,
     /// Where it keeps the configuration, as text for showing and
@@ -268,6 +276,11 @@ pub struct Status {
     /// Whether every program gets the processed voice, or some may go past
     /// it. Only in question for a microphone that is processed in place.
     pub reach: Reach,
+    /// Whether an icon in the tray stands for the program: then it can go
+    /// on without a window, and is still seen and can be ended. Nothing
+    /// shows such an icon yet, so no service says that there is one
+    /// ([`crate::hub::Hub::set_tray`]).
+    pub tray: bool,
 }
 
 /// One moment of what the displays show.
@@ -351,6 +364,7 @@ mod tests {
             process: 1,
             program: "0.1.0".into(),
             lifetime: Lifetime::Stays,
+            goes_on: true,
             windows: 0,
             config_file: file.map(str::to_owned),
             untouched: true,
