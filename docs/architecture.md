@@ -325,9 +325,12 @@ A slot in which Windows refuses some kind of recording because of an effect is
 not kept for the new build, unless that is no worse than before or `--no-verify`
 leaves out the test: the four kinds are tried before the first change as well
 (`Baseline` in `selftest.rs`). An older installation that is put back stays if
-an ordinary recording is not refused. A slot that is only no worse, or in which
-a kind fails without a telling reason, is `GoodEnough`: a plain `install` keeps
-it, `--replace` and a repair try the others first. A kind that stayed shut is
+an ordinary recording is not refused. A slot in which Windows refuses only what it
+refused before is `NoWorse`: a plain `install` keeps it, `--replace` and a repair
+try the others first. One in which a kind fails without a telling reason, or
+hardly delivers, is `GoodEnough` and kept in any case: over a broken effect of the
+driver another slot can cost the microphone for good (the head of `install.rs`).
+A kind that stayed shut is
 noted in the backup as `still-shut`, so that the next `install` does not repair
 it again. The note never excuses a kind that the same run saw open.
 

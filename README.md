@@ -601,8 +601,12 @@ installed is still on the microphone, `install` goes on whatever the recording
 fails with, because that may be the cause and the older installation can come
 back; only a microphone that Windows does not offer at all still ends it.
 It also tries which of the other three kinds of recording of step 5 open
-before the installation, and names those that do not: the new effect cannot be
-blamed for that, and it does not keep it out. Not in the two cases in which it
+before the installation, and names those that do not or that deliver hardly any
+audio. If Windows blames an effect for that, or does not tell the cause, the new
+effect cannot be blamed for it, and it does not keep it out. If the microphone
+is said to be in use or away, or delivers hardly anything, nothing is known of
+the kind, and a refusal counts later. A kind the microphone does not offer is not
+named. Nothing is tried in the two cases in which it
 goes on although an ordinary recording fails, nor where an interruption left
 Deinklang's effect on the microphone: that may keep a kind shut that opens
 without it. Then it
@@ -678,10 +682,13 @@ because an effect of the driver is broken, the setup says so before its first
 change and once more at the end, and the effect stays in the first slot that
 makes nothing worse. Deinklang may itself be the cause if it was on the
 microphone before, which `uninstall` shows, or another slot the
-cure: `install --replace` tries all slots for one in which every kind opens,
-with a pause of the sound for each, and if there is none takes the one it would
-have taken without `--replace`. It also does if a plain recording in one of them
-does not tell whether the slot works (step 6), and tries no more then. The next
+cure: if Windows says that it could not load or start an effect, `install
+--replace` tries all slots for one in which every kind opens, with a pause of the
+sound for each, and if there is none takes the one it would have taken without
+`--replace`. It also does if the test in one of them does not tell clearly what is
+wrong, and tries no more then. If Windows' reason is not that clear, or the kind
+delivers hardly any audio, `--replace` stays in the first slot that will do as
+well: it works, and leaving it can cost the microphone ("Known limits"). The next
 `install` of the same build knows what did not open and leaves the installation
 alone. If another kind is refused since, it looks for a better slot by itself,
 once. It forgets that a kind did not open once its test sees it open with audio
@@ -693,7 +700,8 @@ hardly any audio or is not offered any more, the effect stays and the setup name
 the kind in its window. Another slot can then be tried by hand:
 `install --replace --slot` with `efx`, `lfx`, `sfx` or `mfx` tries that one and
 no other, with the mode and the settings there are, and its test shows what opens
-there. The effect stays in that slot if it runs there. `setup.log` has the result for each kind.
+there. The effect stays in that slot if it runs there. `list` shows in which slots
+the driver has effects; try `mfx` before `sfx` if it has one there. `setup.log` has the result for each kind.
 
 If something goes wrong on the way:
 
@@ -831,15 +839,32 @@ was; `uninstall` puts that back.
   open because of an effect, whosever it is, or for a reason that does not tell
   whether an effect is to blame, also where `install` leaves the installation
   as it is. It does as well if the effect runs for no kind, or if a plain
-  recording tells too little.
-* An `install` without `--replace` does not try another slot because a kind of
-  recording that opened before now fails for a reason that does not tell whether
-  an effect is to blame, delivers hardly any audio or is not offered any more,
-  unless a test of the effect that was there showed that it does not run or
-  that recordings do not open with it, although audio enhancements are on. The
-  effect stays in that slot, and the setup names the kind ("Installing
+  recording tells too little, or another kind delivers hardly any audio.
+* `install` does not try another slot because a kind of recording fails for a
+  reason that does not tell whether an effect is to blame, delivers hardly any
+  audio or is not offered any more, not even with `--replace`. The effect stays
+  in that slot, and the setup names the kind if it opened before ("Installing
   and removing" says what can be tried).
-  If no slot opens every kind, `--replace` returns to the first that was good
+* A broken effect of the driver can cost the microphone altogether while other
+  slots are tried. Seen on Windows 11 26H2 with one in the mode slot (MFX) that
+  kept voice chats shut: with Deinklang in the stream slot (SFX) no recording
+  opened at all, and none did in any program after that, not even after
+  `uninstall` or a restart, because Windows had dropped the formats it keeps for
+  the microphone. It opened again with audio enhancements switched off, and for
+  good once Deinklang had taken the place of the broken effect (`install
+  --endpoint 1 --slot mfx`, with enhancements off if it does not begin
+  otherwise) or that effect worked again. The setup does not see this and may say
+  that everything is as it was. It can happen with `--slot sfx`, and if a new
+  build is refused in every slot; the search of `--replace` ends in the mode slot,
+  unless the microphone is taken away in the middle.
+* What a slot leaves out, as seen on Windows 11 26H2 with and without an effect of
+  the driver in the other slots: in the endpoint slot (EFX) the effect ran for
+  every kind of recording. In the stream and the mode slot raw recordings, with or
+  without the category of voice chats, opened and went past it. In the legacy slot
+  (LFX) the microphone did not offer raw recordings any more, every time;
+  programs then record in another way. In the other three slots Deinklang never
+  took a kind away by itself.
+* If no slot opens every kind, `--replace` returns to the first that was good
   enough, even if a later one lost fewer kinds.
 * What was so before the installation is not known in every case. If a broken
   effect of the driver does no harm because audio enhancements are switched
