@@ -276,7 +276,7 @@ pub struct Control {
     /// with the chain running on unheard: the first channel, on all of them.
     /// It matters only in [`Mode::Chain`], and counts only while the
     /// service's beat moves ([`Block::beat_as_service`]). Only the service's
-    /// audio side for Windows sets it, which no program uses yet.
+    /// audio side for Windows sets it, which the window uses.
     pub original: bool,
     pub settings: Settings,
 }

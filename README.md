@@ -478,7 +478,9 @@ every window, the voice is processed without the program, and the choice is
 about that: with `"background"` it stays processed, with `"quit"` the microphone
 is given back. The latter can take up to 15 seconds, in which the window stands
 still, if something keeps the program from its file; if that is in the way for
-longer, the voice stays processed and the log says so. Logging off with the
+longer, the voice stays processed and the log says so. It does that at once if
+the installation is damaged, unfinished or of another version, which the window
+has shown before: the program can tell such an effect nothing. Logging off with the
 window open leaves the voice processed in either case.
 
 The settings in the window will offer this choice as soon as there is an

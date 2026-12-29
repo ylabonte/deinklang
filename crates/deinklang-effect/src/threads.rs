@@ -494,6 +494,7 @@ mod tests {
         eventually("the second", || {
             side.map_block(9, &control()).is_ready().then_some(())
         });
+        assert_eq!(locked(&world.0.mapped).len(), 3, "it is not the one for 8");
         eventually("both to go", || {
             (world.0.held.load(Ordering::SeqCst) == 0).then_some(())
         });
@@ -501,21 +502,31 @@ mod tests {
 
     #[test]
     fn the_claim_is_held_for_as_long_as_the_audio_side_is_there() {
-        let directory = Directory::new();
-        let world = Scripted::with(block());
-        let claim = Arc::new(());
-        let mut side = start(&world, &directory, Some(claim.clone()));
-        side.record(Some(&recording()));
-        eventually("the recording", || {
-            (world.0.streams.load(Ordering::SeqCst) == 1).then_some(())
-        });
-        assert_eq!(Arc::strong_count(&claim), 2);
-        drop(side);
-        assert_eq!(Arc::strong_count(&claim), 1);
-        // And the threads end, the one that looks as well: each has a copy.
-        eventually("the threads to end", || {
-            (Arc::strong_count(&world.0) == 1).then_some(())
-        });
+        for records in [true, false] {
+            let directory = Directory::new();
+            let world = Scripted::with(block());
+            let claim = Arc::new(());
+            let mut side = start(&world, &directory, Some(claim.clone()));
+            side.record(Some(&recording()));
+            eventually("the recording", || {
+                (world.0.streams.load(Ordering::SeqCst) == 1).then_some(())
+            });
+            if !records {
+                side.record(None);
+                eventually("the end of the recording", || {
+                    (world.0.streams.load(Ordering::SeqCst) == 0).then_some(())
+                });
+                // By now its thread waits, and only being told wakes it.
+                thread::sleep(Duration::from_millis(50));
+            }
+            assert_eq!(Arc::strong_count(&claim), 2);
+            drop(side);
+            assert_eq!(Arc::strong_count(&claim), 1);
+            // And the threads end, the one that looks as well: each has a copy.
+            eventually("the threads to end", || {
+                (Arc::strong_count(&world.0) == 1).then_some(())
+            });
+        }
     }
 
     #[test]

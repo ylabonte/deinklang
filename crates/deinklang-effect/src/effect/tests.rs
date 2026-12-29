@@ -1,4 +1,4 @@
-use std::cell::RefMut;
+use std::cell::{RefCell, RefMut};
 use std::io::ErrorKind;
 use std::sync::atomic::Ordering;
 
@@ -18,6 +18,25 @@ use crate::scripted::{
     BUILD, ENDPOINT, OURS, Scripted, World, block, endpoint, healthy, slots, stream, whole,
 };
 
+thread_local! {
+    /// What was logged on this thread, which is that of one test.
+    static LOGGED: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+}
+
+struct Log;
+
+impl log::Log for Log {
+    fn enabled(&self, _: &log::Metadata<'_>) -> bool {
+        true
+    }
+
+    fn log(&self, record: &log::Record<'_>) {
+        LOGGED.with_borrow_mut(|lines| lines.push(record.args().to_string()));
+    }
+
+    fn flush(&self) {}
+}
+
 /// An audio side in its world, and the test's hand in that.
 struct Bench {
     effect: Effect<Scripted>,
@@ -26,6 +45,10 @@ struct Bench {
 
 impl Bench {
     fn new() -> Self {
+        // Every test but the first finds it in place.
+        let _ = log::set_logger(&Log);
+        log::set_max_level(log::LevelFilter::Warn);
+        LOGGED.take();
         let world = Scripted::new();
         let effect = Effect::new(world.clone(), Some(BUILD));
         Self { effect, world }
@@ -830,6 +853,7 @@ fn quitting_while_the_block_does_not_open_waits_until_it_does() {
         assert_eq!(told.settings, settings(3.0), "{name}");
         assert!(!bench.world().is_open(), "{name}");
         assert_eq!(bench.last_recording(), None, "{name}");
+        assert_eq!(LOGGED.take(), [""; 0], "{name}");
         // That was the last word.
         let sequence = shared.sequence();
         bench.pass(20, |_| {});
@@ -871,12 +895,18 @@ fn quitting_comes_to_an_end_if_the_block_never_opens() {
         bench.effect.listen(true);
         let recordings = bench.world().recorded.len();
         let begun = bench.world().now;
+        // Windows does not show the microphone in use while it is waited for.
+        bench.world().meanwhile = Some(|world| assert_eq!(world.recorded.last(), Some(&None)));
         bench.effect.leave(Leaving::Asked);
         let waited = bench.world().now - begun;
         // As the README has it: the window stands still for that long.
         assert_eq!(waited.as_secs(), 15, "{waited:?}");
-        // This is what the log says.
-        assert_eq!(bench.effect.in_the_way(), reason);
+        // Nothing else tells the user that the voice stays processed.
+        let logged = LOGGED.take();
+        assert_eq!(logged.len(), 1);
+        for words in ["still get the processed voice", "15 seconds", reason] {
+            assert!(logged[0].contains(words), "{logged:?}");
+        }
         assert_eq!(bench.last_recording(), None);
         assert_eq!(
             bench.world().recorded.len(),
@@ -893,21 +923,40 @@ fn quitting_comes_to_an_end_if_the_block_never_opens() {
     }
 }
 
+fn of_another_block() -> Installation {
+    Installation::Whole(Whole {
+        block: Some(VERSION + 1),
+        ..whole()
+    })
+}
+
 #[test]
 fn nothing_is_waited_for_at_the_end_that_is_not_ours_to_tell() {
-    let not_ours: [fn(&mut Seen); 5] = [
-        |seen| seen.claimed = false,
-        |seen| seen.session_active = false,
-        |seen| seen.installation = Installation::Nothing,
-        |seen| seen.installation = Installation::Changing,
-        |seen| {
-            seen.installation = Installation::Whole(Whole {
-                block: Some(VERSION + 1),
-                ..whole()
-            });
-        },
+    // And whether an effect may be there that goes on, which the log says.
+    let not_ours: [(Change, bool); 9] = [
+        (|seen| seen.claimed = false, false),
+        (|seen| seen.session_active = false, false),
+        (|seen| seen.installation = Installation::Nothing, false),
+        (|seen| seen.installation = Installation::Changing, false),
+        (|seen| seen.installation = Installation::Unfinished, true),
+        (|seen| seen.installation = Installation::Unreadable, true),
+        (|seen| seen.installation = of_another_block(), true),
+        (
+            |seen| {
+                seen.installation = Installation::Unreadable;
+                seen.claimed = false;
+            },
+            false,
+        ),
+        (
+            |seen| {
+                seen.installation = Installation::Unreadable;
+                seen.session_active = false;
+            },
+            false,
+        ),
     ];
-    for change in not_ours {
+    for (change, goes_on) in not_ours {
         let mut bench = Bench::new();
         bench.world().block = None;
         change(bench.world().seen());
@@ -915,6 +964,8 @@ fn nothing_is_waited_for_at_the_end_that_is_not_ours_to_tell() {
         let begun = bench.world().now;
         bench.effect.leave(Leaving::Asked);
         assert_eq!(bench.world().now, begun);
+        let logged = LOGGED.take();
+        assert_eq!(logged.len(), usize::from(goes_on), "{logged:?}");
     }
     // Without a block the effect leaves the voice alone.
     let mut bench = Bench::new();

@@ -363,6 +363,19 @@ impl<S: Senses> Effect<S> {
             .is_some_and(|seen| missing || in_our_care(seen).is_none())
     }
 
+    /// Whether an effect may be at work that it would be for this process to
+    /// tell, but that it cannot: no whole installation says how.
+    fn out_of_reach(&self) -> bool {
+        self.seen.as_ref().is_some_and(|seen| {
+            let there = match &seen.installation {
+                Installation::Nothing | Installation::Changing => false,
+                Installation::Unfinished | Installation::Unreadable => true,
+                Installation::Whole(whole) => whole.block != Some(VERSION),
+            };
+            there && seen.claimed && seen.session_active
+        })
+    }
+
     /// Puts what was just set into the block without waiting for the next
     /// look.
     fn write(&mut self) {
@@ -526,8 +539,9 @@ impl<S: Senses> Audio for Effect<S> {
     /// Only a block that is open can be told. While it is still being opened,
     /// or if that failed or it is found spoilt, this waits and tries again, for
     /// `LAST_PATIENCE` at the most. If the block cannot be told by then the
-    /// voice stays processed, and the log says so. While a setup is at work
-    /// nothing is waited for or written: it keeps the mode there was.
+    /// voice stays processed, and the log says so, as it does at once for an
+    /// installation that is not whole or has another block. While a setup is at
+    /// work nothing is waited for or written: it keeps the mode there was.
     fn leave(&mut self, why: Leaving) {
         // Nobody looks any more, and the microphone is not to be opened now.
         self.listening = false;
@@ -538,6 +552,11 @@ impl<S: Senses> Audio for Effect<S> {
                  could not be written to within {time} seconds ({reason})."
             );
             log::warn!("{words}");
+        } else if why == Leaving::Asked && self.out_of_reach() {
+            log::warn!(
+                "Other programs may still get the processed voice: the installation of the effect \
+                 is damaged, unfinished or of another version, so it could not be told to stop."
+            );
         }
         self.left = true;
         self.held = None;

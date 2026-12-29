@@ -300,8 +300,8 @@ words that all sides map into memory. The number in its name,
   settings within the limits again and bounds what it puts out.
 * There is a place in it for the wish to hear the microphone as it is
   (`original`), and one for the beat of a service that looks after the
-  settings. The effect goes by both. The audio side for Windows sets them, but
-  no program uses it yet.
+  settings. The effect goes by both. The audio side for Windows sets them, and
+  with it the window.
 
 | File | Has |
 | --- | --- |
@@ -372,7 +372,9 @@ is refused the audio API.
   opened at that moment, or failed to open, it goes on trying for 15 seconds;
   the window stands still for that long. If the block cannot be had by then, or
   other programs write to it all the time, the voice stays processed, and the
-  log says so. It writes nothing while a setup is at work, or where there is
+  log says so. It says so at once if the installation is damaged, unfinished or
+  of another version of the block, because it can tell that one nothing.
+  It writes nothing while a setup is at work, or where there is
   nothing of its user's to give back. If only the session ends it writes
   nothing either, and the voice stays processed.
 

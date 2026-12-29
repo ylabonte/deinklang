@@ -47,8 +47,9 @@ pub struct Format {
 }
 
 impl Format {
-    /// Whether it is what the Windows audio engine works with. Of any other
-    /// there is no spectrum.
+    /// Whether it is what the Windows audio engine works with. Any other is
+    /// taken for silence: there is no spectrum, but it is known that the
+    /// microphone delivers.
     fn is_known(&self) -> bool {
         let float =
             self.tag == FLOAT || self.tag == EXTENSIBLE && self.identifier == Some(FLOAT_ID);
@@ -262,7 +263,10 @@ fn listen(stream: &mut impl Stream, taken: &mut Vec<f32>) -> bool {
     let format = stream.format();
     let known = format.is_known();
     let mut take = |packet: Packet<'_>| match packet {
-        _ if !known => {}
+        Packet::Audio(bytes) if !known => {
+            let frames = bytes.len().checked_div(format.frame.into());
+            taken.resize(taken.len() + frames.unwrap_or(0), 0.0);
+        }
         Packet::Audio(bytes) => format.first_channel(bytes, taken),
         Packet::Silence(frames) => taken.resize(taken.len() + frames, 0.0),
     };
@@ -459,7 +463,7 @@ mod tests {
     }
 
     #[test]
-    fn of_a_format_that_is_not_the_audio_engine_s_there_is_no_sound_but_a_recording() {
+    fn a_format_that_is_not_the_audio_engine_s_is_silence_that_arrives() {
         let plain = Format {
             tag: FLOAT,
             identifier: None,
@@ -491,7 +495,9 @@ mod tests {
             bench.arrives(&[[0.1, 0.1]]);
             bench.script.packets.borrow_mut().push_back(Some(vec![]));
             assert_eq!(bench.turn(), Some(EVERY));
-            assert_eq!(bench.taken(), [0.0; 0], "{format:?}");
+            // One frame, if it says how long that is, and ten of silence.
+            let frames = if format.frame == 0 { 10 } else { 11 };
+            assert_eq!(bench.taken(), vec![0.0; frames], "{format:?}");
             assert_eq!(bench.hearing(), Hearing::Open { rate: 48_000 });
             assert!(bench.script.packets.borrow().is_empty(), "it is taken");
         }
