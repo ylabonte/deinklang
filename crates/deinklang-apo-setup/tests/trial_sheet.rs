@@ -231,6 +231,10 @@ fn the_sheet_names_what_the_setup_names() {
             text::shut("", &denied, true),
         ),
         ("stays in the backup", text::stays_in_the_backup("", "")),
+        (
+            "opened for an ordinary recording when this setup last tried it",
+            text::opened_since(""),
+        ),
     ] {
         assert!(sheet.contains(&format!("`{quoted}`")), "{quoted}");
         assert!(said.contains(quoted), "{said}");

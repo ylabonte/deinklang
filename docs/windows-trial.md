@@ -163,7 +163,9 @@ microphone did not open or could not be tried, and
 its formats could be compared with. Lines near the end then name each microphone
 and what was seen of it: that it
 `did not open for an ordinary recording when this setup last tried it`, with
-the reason, or `Not looked at in the end`. After
+the reason, or `Not looked at in the end`. If a later line says that the
+microphone `opened for an ordinary recording when this setup last tried it`, that
+one counts. After
 `Deinklang's effect is off the microphone, but the backup was kept` it is not
 certain that every microphone will open; the last lines say of each this is
 about that something `stays in the backup`. Send `setup.log` (section 9); if the

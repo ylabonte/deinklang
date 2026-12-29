@@ -473,6 +473,16 @@ pub fn formats_put_back(name: &str, count: usize) -> String {
     )
 }
 
+/// The same of a microphone without a record, for values that were there
+/// until the setup recorded from it.
+pub fn formats_given_back(name: &str, count: usize) -> String {
+    format!(
+        "While this setup recorded from {name}, Windows dropped {count} of the values it keeps of \
+         its formats. They are written back as they were right before that. The backup has no \
+         record of them, and whether they last over the next start of Windows was not tried."
+    )
+}
+
 /// Said when that fails.
 pub fn formats_not_put_back(name: &str, error: &io::Error) -> String {
     format!("Could not put back what Windows keeps of the formats of {name}: {error}.")
@@ -512,10 +522,20 @@ pub fn not_looked_at(name: &str, why: &str, on_record: bool) -> String {
     )
 }
 
+/// Said at the end of a microphone that opened after it was said not to, or
+/// not to have been looked at: the installation went on, or was taken back.
+pub fn opened_since(name: &str) -> String {
+    format!(
+        "{name} opened for an ordinary recording when this setup last tried it. What is said above \
+         of its not opening, or not being looked at, was before that."
+    )
+}
+
 pub const NOT_OFFERED: &str = "Windows does not offer it now";
 pub const NO_SOUND: &str = "The audio services do not run";
-/// Without the test, or where only a leftover was removed.
-pub const NOT_TRIED: &str = "This run did not try it";
+/// Without the test, or where only a leftover was removed. It may have been
+/// tried earlier in the same run, with other effects on it.
+pub const NOT_TRIED: &str = "This setup did not try it with the effects that are on it now";
 
 /// Said when an installation is taken back and the backup has nothing of the
 /// formats of these microphones. `opens` is whether every microphone it was on
@@ -568,6 +588,14 @@ pub fn stays_in_the_backup(name: &str, why: &str) -> String {
     format!(
         "What Windows keeps of the formats of {name} stays in the backup: {why}. `uninstall` \
          looks at it again."
+    )
+}
+
+/// Said when that was said of it, and is not so any more.
+pub fn need_not_stay(name: &str) -> String {
+    format!(
+        "What Windows keeps of the formats of {name} does not have to stay in the backup after \
+         all, unlike said above."
     )
 }
 

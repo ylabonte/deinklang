@@ -298,7 +298,7 @@ its own, apart from the version of the program:
 | --- | --- | --- |
 | The line between window and service | `PROTOCOL` in `crates/deinklang-service/src/wire.rs` | Said there under "Growing"; among others with every new key of the configuration |
 | The shared block of the Windows effect | `VERSION` in `crates/deinklang-windows/src/block.rs` | With every change of the layout: the order or number of the settings' words, a new meter or counter, a word that comes to mean something else |
-| The backup of the Windows setup | `VERSION` in `crates/deinklang-apo-setup/src/journal.rs` | When an older setup would follow the file wrongly; it refuses a higher number, and then cannot remove the effect either, and so does the service's audio side, which reads the file too (`crates/deinklang-effect/src/installation.rs`). So not for a key both can ignore and still do what they always did, as with `formats` |
+| The backup of the Windows setup | `VERSION` in `crates/deinklang-apo-setup/src/journal.rs` | When an older setup would follow the file wrongly; it refuses a higher number, and then cannot remove the effect either, and so does the service's audio side, which reads the file too (`crates/deinklang-effect/src/installation.rs`). So not for a key both can ignore and still do what they always did, as with `formats` and `unseen` |
 
 The service's pipe on Windows has no number, but who may open it has to be
 exactly the same for both ends (`Pipe::new` in

@@ -3,15 +3,17 @@
 //!
 //! A run can deal with several of them, and end in many ways. So what a look
 //! finds goes into the entry of that microphone and nowhere else, and only a
-//! new look at the same one changes it. The end of the run, whichever it is,
-//! says of every entry what is not plainly good ([`Seen::tell`]), and what is
-//! said of the whole ("everything is as it was before") goes by the whole
-//! list. Handed from step to step as a result, the finding about one
+//! new look at the same one changes it. That goes for every recording the
+//! setup makes, those of the checks and of the self-test too. The end of the
+//! run, whichever it is, says of every entry what is not plainly good
+//! ([`Seen::tell`]), and what is said of the whole ("everything is as it was
+//! before") goes by the whole list. Some of it is said earlier; what has become
+//! good since is then said to be good. Handed from step to step as a result, the finding about one
 //! microphone took the place of that about another, and nobody heard of it.
 
 use crate::endpoint::NO_NAME;
 use crate::install::System;
-use crate::journal::{Backup, guid_of};
+use crate::journal::{Journal, guid_of};
 use crate::registry::same_name;
 use crate::selftest::StreamFault;
 use crate::text;
@@ -32,8 +34,15 @@ pub struct Microphone {
     pub unlooked: Option<&'static str>,
     /// Why the backup has to keep its formats.
     pub kept: Option<String>,
-    /// Whether all this was said, and nobody looked since.
+    /// Whether what came of the last recording was said, and the same of the
+    /// backup; both no longer once somebody looked again.
     told: bool,
+    told_kept: bool,
+    /// Whether the user was told something bad that was not taken back since:
+    /// that it does not open or was not looked at, and that its formats stay
+    /// in the backup.
+    complained: bool,
+    complained_of_the_backup: bool,
 }
 
 impl Microphone {
@@ -41,13 +50,28 @@ impl Microphone {
     pub fn tried(&mut self, opened: Result<(), StreamFault>) {
         self.shut = opened.err();
         self.unlooked = None;
-        self.told = false;
+        // That nobody saw it open is no reason any more.
+        if self.shut.is_none() && self.kept.as_deref() == Some(text::NOT_SEEN) {
+            self.kept = None;
+        }
+        self.untold();
     }
 
     /// Notes that none was tried, and why.
     pub fn not_tried(&mut self, why: &'static str) {
         self.unlooked = Some(why);
+        self.untold();
+    }
+
+    fn untold(&mut self) {
         self.told = false;
+        self.told_kept = false;
+    }
+
+    /// Notes that the user hears by other words what came of the recording.
+    pub fn is_told(&mut self) {
+        self.told = true;
+        self.complained = !self.opens();
     }
 
     pub fn opens(&self) -> bool {
@@ -78,20 +102,20 @@ impl Seen {
         &mut self.microphones[at]
     }
 
-    /// Takes in a microphone by its full identifier. The first name it is
-    /// given stays: Windows may not tell one any more.
+    /// Takes in a microphone. The first name it is given stays: Windows may
+    /// not tell one any more.
     pub fn know(&mut self, endpoint: &str, name: Option<&str>) {
         let known = self.of(endpoint);
-        endpoint.clone_into(&mut known.endpoint);
         if known.name.is_none() {
             known.name = name.filter(|name| *name != NO_NAME).map(str::to_owned);
         }
     }
 
     /// Takes in all that a backup names.
-    pub fn know_all(&mut self, backup: &Backup) {
-        for (endpoint, name) in backup.microphones() {
+    pub fn know_all(&mut self, journal: &Journal) {
+        for (endpoint, name) in journal.backup.microphones() {
             self.know(endpoint, name);
+            self.of(endpoint).on_record = !journal.formats_of(endpoint).is_empty();
         }
     }
 
@@ -145,27 +169,38 @@ impl Seen {
         name.unwrap_or_else(|| text::unnamed(endpoint))
     }
 
-    /// Says of every microphone, by its name, what is not plainly good. That is
-    /// the end of every run, and comes before the backup forgets a microphone
-    /// too: if the run is ended after that, no other one knows of it.
+    /// Says of every microphone, by its name, what is not plainly good, and
+    /// what has become good since it was said not to be. That is the end of
+    /// every run, and comes before the backup forgets a microphone too: if the
+    /// run is ended after that, no other one knows of it.
     pub fn tell(&mut self, system: &mut dyn System) {
-        let untold = self.microphones.iter_mut().filter(|known| !known.told);
-        let untold: Vec<_> = untold
-            .map(|known| {
-                known.told = true;
-                known.clone()
-            })
-            .collect();
-        for microphone in untold {
-            let name = self.name_of(system, &microphone.endpoint);
-            if let Some(fault) = &microphone.shut {
-                system.say(&text::shut(&name, fault, microphone.on_record));
+        for at in 0..self.microphones.len() {
+            let known = &mut self.microphones[at];
+            let before = known.clone();
+            if !known.told {
+                known.is_told();
             }
-            if let Some(why) = microphone.unlooked {
-                system.say(&text::not_looked_at(&name, why, microphone.on_record));
+            known.told_kept = true;
+            known.complained_of_the_backup = known.kept.is_some();
+
+            let name = self.name_of(system, &before.endpoint);
+            if !before.told {
+                if let Some(fault) = &before.shut {
+                    system.say(&text::shut(&name, fault, before.on_record));
+                }
+                if let Some(why) = before.unlooked {
+                    system.say(&text::not_looked_at(&name, why, before.on_record));
+                }
+                if before.complained && before.opens() {
+                    system.say(&text::opened_since(&name));
+                }
             }
-            if let Some(why) = &microphone.kept {
-                system.say(&text::stays_in_the_backup(&name, why));
+            if !before.told_kept {
+                if let Some(why) = &before.kept {
+                    system.say(&text::stays_in_the_backup(&name, why));
+                } else if before.complained_of_the_backup {
+                    system.say(&text::need_not_stay(&name));
+                }
             }
         }
     }

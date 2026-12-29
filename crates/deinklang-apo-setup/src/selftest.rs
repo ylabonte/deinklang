@@ -292,6 +292,17 @@ pub fn ordinary(results: &[ModeResult]) -> Result<(), StreamFault> {
     }
 }
 
+/// Whether every kind of recording there is on the microphone opened. One that
+/// does not can make Windows drop what it keeps of the formats.
+pub fn all_open(results: &[ModeResult]) -> bool {
+    !results.iter().any(|result| {
+        matches!(
+            result.verdict,
+            Verdict::Refused(_) | Verdict::Unavailable(_) | Verdict::Unclear(_)
+        )
+    })
+}
+
 /// Whether an ordinary recording did not open and the error does not tell why.
 pub fn unclear(results: &[ModeResult]) -> bool {
     results.iter().any(|result| {
@@ -675,6 +686,39 @@ pub(crate) mod tests {
                 .find(|result| matches!(result.verdict, Verdict::Refused(_)))
                 .map(|result| result.mode);
             assert_eq!(refusal(&results).map(|(mode, _)| mode), refused);
+        }
+    }
+
+    #[test]
+    fn an_ordinary_recording_that_hardly_delivers_is_not_said_to_open() {
+        let mut all = results(&[]);
+        assert_eq!(ordinary(&all), Ok(()));
+        all[0].verdict = Verdict::NoAudio;
+        let hardly = "hardly any audio arrived".to_owned();
+        assert_eq!(ordinary(&all), Err(StreamFault::Unavailable(hardly)));
+        // Whatever became of the others.
+        all[0].verdict = Verdict::Ran;
+        all[1].verdict = no_library();
+        assert_eq!(ordinary(&all), Ok(()));
+    }
+
+    #[test]
+    fn a_kind_of_recording_that_does_not_open_is_noticed_among_those_that_do() {
+        use Verdict::{Busy, DidNotRun, NoAudio, NotOffered, Ran};
+        for open in [Busy, DidNotRun, NoAudio, NotOffered, Ran] {
+            let mut results = results(&StreamMode::ALL);
+            results[1].verdict = open;
+            assert!(all_open(&results), "{results:?}");
+        }
+        let words = || "words".to_owned();
+        for shut in [
+            no_library(),
+            Verdict::Unavailable(words()),
+            Verdict::Unclear(words()),
+        ] {
+            let mut results = results(&StreamMode::ALL);
+            results[1].verdict = shut;
+            assert!(!all_open(&results), "{results:?}");
         }
     }
 

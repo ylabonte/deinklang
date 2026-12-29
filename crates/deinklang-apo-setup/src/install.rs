@@ -411,18 +411,21 @@ fn unreadable(error: io::Error) -> Refusal {
 /// left it there and the older installation can come back, that goes for
 /// whatever the microphone runs into, as long as Windows offers it at all.
 /// Not if it is the older one that is on it: that is what would come back.
-/// Returns whether it opened.
+/// Returns whether it opened, which is also in the list.
 fn can_be_tested(
     system: &mut dyn System,
+    seen: &mut Seen,
     endpoint: &Endpoint,
     there: Option<&Backup>,
 ) -> Result<bool, Refusal> {
     let name = &endpoint.name;
     let offered = system.wait_for_microphone(&endpoint.id);
     let away = offered.is_err();
-    let tried = offered
-        .map_err(StreamFault::Unavailable)
-        .and_then(|()| system.try_microphone(&endpoint.id, StreamMode::Default));
+    let tried = offered.map_err(StreamFault::Unavailable).and_then(|()| {
+        let opened = system.try_microphone(&endpoint.id, StreamMode::Default);
+        seen.of(&endpoint.id).tried(opened.clone());
+        opened
+    });
     let Err(fault) = tried else {
         return Ok(true);
     };
@@ -467,6 +470,11 @@ fn can_be_tested(
             silent_since,
         ),
     };
+    // That names the microphone and says why. If it was not tried now, what an
+    // earlier look found is still to be said.
+    if !away {
+        seen.of(&endpoint.id).is_told();
+    }
     Err((
         outcome,
         format!("{name} cannot be {what}: {reason}.{helps}"),
@@ -487,22 +495,21 @@ fn older_is_on(there: &Backup, endpoint: &Endpoint, state: &FxState) -> bool {
 /// is nothing to do: everything is in place, and the audio engine runs it.
 /// Then what an older build left behind goes, which needs no pause of the
 /// sound: it was in use when it was to be removed, or that was interrupted.
-/// `opened` is whether an ordinary recording opens with it.
 fn replacing(
     system: &mut dyn System,
-    there: &Backup,
+    seen: &mut Seen,
+    journal: &mut Journal,
     request: &Request,
     endpoint: &Endpoint,
     build: u64,
     block: Option<&Control>,
-    opened: bool,
 ) -> Result<String, Refusal> {
-    let reason =
-        replace::why_replace(system, there, request, endpoint, build, block).map_err(unreadable)?;
+    let reason = replace::why_replace(system, &journal.backup, request, endpoint, build, block)
+        .map_err(unreadable)?;
     if let Some(reason) = reason {
         return Ok(reason);
     }
-    if !opened {
+    if !seen.of(&endpoint.id).opens() {
         return Ok("an ordinary recording does not open with it".to_owned());
     }
     let state = FxState::read(system, endpoint.guid()).map_err(unreadable)?;
@@ -516,14 +523,20 @@ fn replacing(
     if request.verify {
         system.say(text::testing(off));
         system.stage(Stage::Testing);
-        let results = match system.self_test(&endpoint.id, there.block_file()) {
+        let results = match self_test(system, journal, seen, &endpoint.id) {
             Ok(results) => results,
             Err(error) => return Ok(format!("it cannot be tested ({error})")),
         };
         for line in selftest::table(&results) {
             system.say(&line);
         }
-        match selftest::judge(&results) {
+        let judged = selftest::judge(&results);
+        // Otherwise it is installed anew, and looked at after that.
+        let ends = !matches!(judged, Judgement::LocksOut | Judgement::NotLoaded);
+        if ends && !selftest::all_open(&results) {
+            formats::look_if_there(system, journal, seen, &endpoint.id);
+        }
+        match judged {
             Judgement::Loaded => {}
             Judgement::LocksOut => {
                 return Ok("with it some recordings do not open".to_owned());
@@ -545,7 +558,7 @@ fn replacing(
     if off {
         system.say(text::ENHANCEMENTS_OFF_BUT_RUNS);
     }
-    tidy(system, there);
+    tidy(system, &journal.backup);
     Err((Outcome::AlreadyThere, text::ALREADY_THERE.to_owned()))
 }
 
@@ -578,6 +591,7 @@ fn after_an_interruption(
 /// while.
 fn prepare(
     system: &mut dyn System,
+    seen: &mut Seen,
     backup: &Path,
     mut there: Option<Journal>,
     request: &Request,
@@ -592,7 +606,8 @@ fn prepare(
     }
     let there_already = there.as_ref().map(|journal| &journal.backup);
     let endpoint = choose(system, request, there_already)?;
-    let opened = !request.verify || can_be_tested(system, &endpoint, there_already)?;
+    seen.know(&endpoint.id, Some(&endpoint.name));
+    let opened = !request.verify || can_be_tested(system, seen, &endpoint, there_already)?;
 
     let before = block_before(system, there_already);
     // A block without an installation is a leftover: its settings are as
@@ -632,12 +647,12 @@ fn prepare(
     if let Some(journal) = &mut there {
         let reason = replacing(
             system,
-            &journal.backup,
+            seen,
+            journal,
             request,
             &endpoint,
             build,
             before.as_ref(),
-            opened,
         )?;
         job.unsigned |= journal.backup.sets_switch();
         journal
@@ -748,7 +763,7 @@ fn install_and_look(
         }
     };
     if let Some(journal) = &there {
-        seen.know_all(&journal.backup);
+        seen.know_all(journal);
     }
     let unfinished = there
         .as_ref()
@@ -767,7 +782,7 @@ fn install_and_look(
         job,
         before,
         opened,
-    } = match begun.and_then(|()| prepare(system, backup, there, request)) {
+    } = match begun.and_then(|()| prepare(system, seen, backup, there, request)) {
         Ok(ready) => ready,
         Err((outcome, reason)) => {
             let machine = if unfinished {
@@ -787,7 +802,6 @@ fn install_and_look(
         journal::guid_of(&job.endpoint)
     ));
     system.say(&text::keep_open(journal.backup.keeps_older()));
-    seen.know(&job.endpoint, Some(&job.endpoint_name));
 
     let stopped = system.stop_audio();
     if found {
@@ -1223,7 +1237,26 @@ fn attach(
     Ok(Attempt::NotLoaded { locks_out })
 }
 
-/// Runs the self-test, if the job asks for it, and notes down what it saw.
+/// Runs the self-test and notes what came of the ordinary recording. What its
+/// recordings cost a microphone without a record is written back.
+fn self_test(
+    system: &mut dyn System,
+    journal: &Journal,
+    seen: &mut Seen,
+    endpoint: &str,
+) -> io::Result<Vec<ModeResult>> {
+    let held = formats::held(system, journal, endpoint);
+    let results = system.self_test(endpoint, journal.backup.block_file())?;
+    seen.of(endpoint).tried(selftest::ordinary(&results));
+    if !selftest::all_open(&results) {
+        formats::give_back_held(system, seen, endpoint, &held);
+    }
+    Ok(results)
+}
+
+/// Runs the self-test, if the job asks for it, and notes down what it saw. If
+/// the effect may stay although some kind of recording did not open, that may
+/// have cost what Windows keeps of the formats, so there is a look at them.
 fn test(
     system: &mut dyn System,
     journal: &mut Journal,
@@ -1240,8 +1273,8 @@ fn test(
         return Ok(Judgement::Loaded);
     }
     system.stage(Stage::Testing);
-    let block = journal.backup.block_file().to_owned();
-    let results = match (system.self_test(&job.endpoint, &block), &job.previous) {
+    let tested = self_test(system, journal, seen, &job.endpoint);
+    let results = match (tested, &job.previous) {
         (Ok(results), _) => results,
         (Err(error), None) => return Err(error),
         (Err(error), Some(previous)) => {
@@ -1252,12 +1285,33 @@ fn test(
             return Ok(unwatched(system, seen, &job.endpoint));
         }
     };
-    for line in selftest::table(&results) {
+    let judged = conclude(system, journal, job, &results);
+    if judged == Judgement::Loaded && !selftest::all_open(&results) {
+        // There was no start since the look before this test, so a second one
+        // that finds nothing missing does not show that they last.
+        let late = seen.of(&job.endpoint).kept.as_deref() == Some(text::DROPPED_LATE);
+        formats::look_if_there(system, journal, seen, &job.endpoint);
+        if late {
+            let kept = &mut seen.of(&job.endpoint).kept;
+            kept.get_or_insert_with(|| text::DROPPED_LATE.to_owned());
+        }
+    }
+    Ok(judged)
+}
+
+/// Says what the self-test showed, and notes in the backup which kinds of
+/// recording the effect reaches. Returns what follows for this job.
+fn conclude(
+    system: &mut dyn System,
+    journal: &mut Journal,
+    job: &Job,
+    results: &[ModeResult],
+) -> Judgement {
+    for line in selftest::table(results) {
         system.say(&line);
     }
-    seen.of(&job.endpoint).tried(selftest::ordinary(&results));
-    let judged = selftest::judge(&results);
-    let refusal = selftest::refusal(&results);
+    let judged = selftest::judge(results);
+    let refusal = selftest::refusal(results);
     let shut = matches!(refusal, Some((StreamMode::Default, _)));
     match refusal {
         Some((StreamMode::Default, reason)) => system.say(&text::refused(reason)),
@@ -1268,30 +1322,30 @@ fn test(
     }
     // The one thing that cannot be found out again afterwards.
     system.keep_log();
-    journal.backup.reaches = Some(Reaches::of(&results));
+    journal.backup.reaches = Some(Reaches::of(results));
     let Some(previous) = &job.previous else {
-        return Ok(judged);
+        return judged;
     };
     // The one that is put back may have been like that all along, or need a
     // reboot: only that ordinary recordings do not open speaks against it.
     if shut {
-        return Ok(judged);
+        return judged;
     }
-    let unknown = if selftest::unclear(&results) {
+    let unknown = if selftest::unclear(results) {
         text::BACK_UNCLEAR
     } else {
         match judged {
             Judgement::NotLoaded => {
                 system.say(&text::back_not_run(switch_is_set(system)));
-                return Ok(Judgement::Loaded);
+                return Judgement::Loaded;
             }
-            Judgement::Loaded | Judgement::LocksOut => return Ok(Judgement::Loaded),
+            Judgement::Loaded | Judgement::LocksOut => return Judgement::Loaded,
             Judgement::Untestable | Judgement::Unclear => text::BACK_UNTESTED,
         }
     };
     system.say(unknown);
     journal.backup.reaches = previous.reaches;
-    Ok(Judgement::Loaded)
+    Judgement::Loaded
 }
 
 /// The same for the effect that is put back if it cannot be watched at work:
@@ -1607,7 +1661,7 @@ fn uninstall_and_look(system: &mut dyn System, backup: &Path, seen: &mut Seen) -
         }
     };
     if let Some(journal) = &journal {
-        seen.know_all(&journal.backup);
+        seen.know_all(journal);
     }
     // Asked before the sound stops, while the list can tell.
     let away = away(system, seen);
@@ -1745,6 +1799,13 @@ pub(crate) mod tests {
         pub recordings_that_open: usize,
         /// What an ordinary recording runs into.
         pub microphone_fault: Option<StreamFault>,
+        /// After so many of them it no longer does.
+        pub fault_ends_after: Option<usize>,
+        /// The microphone offers no raw mode.
+        pub no_raw: bool,
+        /// A value Windows drops because it needs it no more, when it works out
+        /// the formats: at the first ordinary recording after a start.
+        pub out_of_date: Option<&'static str>,
         /// From the self-test of this number (from 1) on, no stream can be
         /// judged, for this reason.
         pub unheard_from_test: Option<(usize, Verdict)>,
@@ -1818,8 +1879,8 @@ pub(crate) mod tests {
         /// Whether an ordinary recording opened, the last time one was tried
         /// since that.
         pub opened: Option<bool>,
-        /// Whether one did not open at any time.
-        pub ever_shut: bool,
+        /// The same, whatever was changed since.
+        pub last: Option<bool>,
         /// Its formats were written, and it was not seen to open after
         /// another start: then whether there was that start.
         pub written: Option<bool>,
@@ -1857,6 +1918,8 @@ pub(crate) mod tests {
         WithTheRecordingThatFails,
         /// The same every time. This was not seen.
         WithEveryRecordingThatFails,
+        /// When an ordinary one fails, for whatever reason. Nor was this.
+        WithAnOrdinaryOneThatFails,
     }
 
     /// The values Windows keeps of the microphone's formats, as in the dumps
@@ -1951,7 +2014,9 @@ pub(crate) mod tests {
             let formats = self.formats.as_mut()?;
             let fails = mode == StreamMode::Communications && formats.cost.contains(endpoint);
             let drops = match formats.again {
-                LostAgain::Never | LostAgain::AtTheStart => false,
+                LostAgain::Never
+                | LostAgain::AtTheStart
+                | LostAgain::WithAnOrdinaryOneThatFails => false,
                 LostAgain::WithTheRecordingThatFails => fails && formats.cost.remove(endpoint),
                 LostAgain::WithEveryRecordingThatFails => fails,
             };
@@ -2000,13 +2065,36 @@ pub(crate) mod tests {
         fn recorded(&mut self, endpoint: &str, opened: bool) {
             let one = self.history.entry(endpoint.to_owned()).or_default();
             one.opened = Some(opened);
-            one.ever_shut |= !opened;
+            one.last = Some(opened);
             if opened && one.written == Some(true) {
                 one.written = None;
             }
         }
 
+        fn works_out_formats(&mut self, endpoint: &str) {
+            let started = self.steps.iter().any(|step| step == "start audio");
+            if let Some(name) = self.out_of_date.filter(|_| started) {
+                let key = names::properties_key(journal::guid_of(endpoint));
+                self.registry.delete_value(&key, name).unwrap();
+            }
+        }
+
         fn recording(&mut self, endpoint: &str, mode: StreamMode) -> Result<(), StreamFault> {
+            let came_to = self.recording_only(endpoint, mode);
+            let costs = |it: &KeptFormats| it.again == LostAgain::WithAnOrdinaryOneThatFails;
+            if mode == StreamMode::Default {
+                if came_to.is_err() && self.formats.as_ref().is_some_and(costs) {
+                    self.drop_formats(endpoint);
+                }
+                self.works_out_formats(endpoint);
+            }
+            came_to
+        }
+
+        fn recording_only(&mut self, endpoint: &str, mode: StreamMode) -> Result<(), StreamFault> {
+            if self.no_raw && mode.raw() {
+                return Err(StreamFault::Unclear("no raw mode".to_owned()));
+            }
             if self.shut_whatever.iter().any(|shut| shut == endpoint) {
                 return Err(StreamFault::Unclear("shut".to_owned()));
             }
@@ -2017,7 +2105,10 @@ pub(crate) mod tests {
                 return Ok(());
             }
             self.recordings += 1;
-            if self.recordings <= self.recordings_that_open {
+            let over = |after| self.recordings > after;
+            if self.recordings <= self.recordings_that_open
+                || self.fault_ends_after.is_some_and(over)
+            {
                 return Ok(());
             }
             self.microphone_fault.clone().map_or(Ok(()), Err)
@@ -2141,6 +2232,9 @@ pub(crate) mod tests {
         }
 
         fn get(&self, key: &str, name: &str) -> io::Result<Option<Value>> {
+            if self.failing.contains(&"read a value") {
+                return Err(io::Error::other("cannot read"));
+            }
             self.registry.get(key, name)
         }
 
@@ -2381,6 +2475,7 @@ pub(crate) mod tests {
                     self.registry.set(&key, name, &value).unwrap();
                 }
             }
+            self.works_out_formats(endpoint);
             let opened = selftest::ordinary(&results).is_ok();
             self.recorded(endpoint, opened);
             self.failing.append(&mut self.failing_after_test);

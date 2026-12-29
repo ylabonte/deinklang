@@ -746,10 +746,13 @@ If something goes wrong on the way:
   an interruption, it leaves each value that is there as it is and writes the
   missing ones from that record. So a format chosen since stays where Windows
   kept its values, and where Windows dropped them, those from before the first
-  installation come. Then it opens the microphone in the four ways of step 5
-  and looks once more; if it has to write again, `uninstall` starts the audio
-  services a second time to see whether the values last. So `uninstall`, too,
-  records for a moment; nothing of it is kept.
+  installation come. Then it opens the microphone in the four ways of step 5,
+  looks once more, and opens it a last time as a plain recording does. What it
+  says of the microphone goes by that last recording. If it has to write again,
+  `uninstall` starts the audio services a second time to see whether the values
+  last. So `uninstall`, too, records for a moment; nothing of it is kept. The
+  setup looks at the microphone in the same way if an effect stays although one
+  of the four recordings of its test did not open.
 
   Once values were missing, the backup only goes after an ordinary recording
   opened with the audio services started since the values were written. If one
@@ -765,15 +768,28 @@ If something goes wrong on the way:
   are gone for good: it may hold the only copy of what the others need. If
   nothing was missing, nobody has to see the microphone work, and the backup
   goes also while it is unplugged; it only stays if the services did not stop
-  or start. However a run ends, it names at the end every microphone the effect
-  was on, as far as the setup knows, that did not open, that nobody looked at
-  in the end, or whose formats have to stay in the backup, each with the
-  reason. After an installation that is taken back, the setup says that
-  everything is as it was before only if all of these microphones opened and
-  there is such a record of each. If one did not open or could not be tried, it
-  speaks of the registry alone; without a record it says that it is not known
-  whether the formats are as they were. The one case in which it does not know
-  of a microphone is under "Known limits".
+  or start.
+
+  At its end, a run names every microphone it recorded from or changed that did
+  not open the last time, that nobody looked at after the last change, or whose
+  formats have to stay in the backup, each with the reason. If such a line came
+  earlier and is not so any more, that is said too. A run that changes nothing
+  does not look at every microphone the effect is or was on. That is so when it
+  refuses, finds everything in place, or cannot stop the audio services: then it
+  only speaks of those it recorded from, and says nothing of the others. Should
+  only one of the two services have stopped, Windows reads the effects anew when
+  it starts again, and nobody looks after that either.
+
+  After an installation that is taken back, the setup says that everything is as
+  it was before only if all the microphones it knows the effect was on opened
+  and there is such a record of each. If one did not open or could not be tried,
+  it speaks of the registry alone; without a record it says that it is not known
+  whether the formats are as they were. When it does not know of a microphone at
+  all is under "Known limits".
+
+  Remove Deinklang with this version of the setup or a later one. An earlier
+  one does not know of these values, and its `uninstall` deletes the backup
+  with them, also one that was kept because it may hold the only copy.
 * **`%ProgramData%\Deinklang` is refused.** `install` and `uninstall` work
   with administrator rights and follow the backup they find there. So the
   directory and the files in it have to belong to the administrators or
@@ -844,14 +860,21 @@ was; `uninstall` puts that back.
   formats either, and an update does not add one, because Windows may hold
   others while the effect is there. The setup still looks whether the
   microphone opens once the effect is off, also if the effect moved to another
-  one, and says so if it does not, or if it could not look. If the setup is
-  ended while it takes everything back, the next run knows only the microphone
-  the effect was on last and those on record. It then says nothing of one that
-  the effect was on before that and that has no record, and "everything" and
-  "the registry" do not include it. Where there is no backup at all, `uninstall`
-  removes the effect, names the microphone and does not look whether it opens.
-  `uninstall` and then `install` makes a record, if the microphone works in
-  between.
+  one, and says so if it does not, or if it could not look. What its own
+  recordings cost such a microphone it writes back, from what was there right
+  before them. That is not kept in the backup, and the setup does not try
+  whether it lasts over another start of Windows. `uninstall` and then
+  `install` makes a record, if the microphone works in between.
+* A run knows only the microphones the backup names: the one the effect was on
+  last, the one an unfinished update took it from, and those on record. So a
+  microphone without a record can be forgotten in two ways: the setup is ended
+  while it takes everything back, after the effect was moved away from that
+  microphone; or an installation on it did not finish, and the next one, on
+  another microphone, is ended too, after it has begun its own backup. The next
+  run then says nothing of the forgotten one, and "everything" and "the
+  registry" do not include it.
+* Where there is no backup at all, `uninstall` removes the effect, names the
+  microphone and does not look whether it opens.
 * An effect of the driver could keep a recording from ever coming back; this
   was not seen in the trials. When the setup only looks whether the microphone
   opens, as during `uninstall`, it gives each recording up after 10 seconds.
