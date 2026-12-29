@@ -870,11 +870,13 @@ mod tests {
             for mistake in mistakes() {
                 let typed = mistake.typed().to_owned();
                 let complaint = Complaint::new(texts, Failure::Misused(mistake)).printed();
-                let stray = proof::stray_besides(&complaint, &[ID, &typed]);
+                // On Windows the help that follows names the setup as well.
+                let names = [ID, explain::SETUP];
+                let stray = proof::stray_besides(&complaint, &[ID, explain::SETUP, &typed]);
                 assert_eq!(stray, None, "{complaint}");
                 // What was typed is all that is excused.
                 if !typed.is_empty() {
-                    assert!(proof::stray_besides(&complaint, &[ID]).is_some());
+                    assert!(proof::stray_besides(&complaint, &names).is_some());
                 }
             }
             let failed = Complaint::new(texts, Failure::Failed(String::new()));
