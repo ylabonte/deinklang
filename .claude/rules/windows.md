@@ -3,6 +3,7 @@ paths:
   - "crates/deinklang-apo/**"
   - "crates/deinklang-apo-setup/**"
   - "crates/deinklang-windows/**"
+  - "crates/deinklang-service/src/host/**"
   - "crates/deinklang/src/native/**"
   - "crates/deinklang/tests/command_line.rs"
   - "crates/deinklang-text/src/locale.rs"
@@ -10,12 +11,18 @@ paths:
   - "docs/windows-trial.md"
 ---
 
-# The Windows effect and its setup
+# The Windows effect, its setup, and the service's layer for Windows
 
 - After touching code under `cfg(windows)`, run the skill `check`.
 - What to do in what order is decided outside `src/win`, behind the interfaces
   the tests have a stand-in for:
   [The Windows effect and its setup](../../docs/architecture.md#the-windows-effect-and-its-setup).
+- What a host of the service has to do on every system is tested in
+  `host/contract.rs`, once for all of them. Only what one system has is
+  tested in its own file.
+- Changed who may open the service's pipe (`Pipe::new` in `host/windows.rs`)?
+  Programs of the version before are strangers then, and `SECURITY.md` says
+  who is let in.
 - After changing a message of the setup, search `docs/windows-trial.md` for the
   old wording.
 - Before touching an exit code, the shared block's layout or the backup:

@@ -496,8 +496,27 @@ pub fn on_thread(process: impl FnOnce() + Send + 'static) -> Box<dyn Launched> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::host::contract;
     use crate::proto::Lifetime;
     use crate::server::testing::eventually;
+
+    impl contract::Place for Memory {
+        type Host = Self;
+
+        fn stalling(stall: Duration) -> Self {
+            Self::with_pipes(256 * 1024, stall)
+        }
+
+        fn host(&self) -> Self {
+            self.clone()
+        }
+    }
+
+    mod held_to_the_contract {
+        use super::*;
+
+        contract::every_host!(Memory);
+    }
 
     /// A service that listens, with its claim, and one connection to it:
     /// the client's end and the service's.

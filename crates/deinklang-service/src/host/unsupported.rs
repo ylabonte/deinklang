@@ -1,6 +1,7 @@
 //! Placeholder for platforms without a layer for the background service,
 //! so that everything else still builds there. A window then runs the
-//! audio in its own process.
+//! audio in its own process. Windows is one of them until its layer is
+//! complete.
 
 use std::process::Command;
 
