@@ -120,8 +120,8 @@ fn the_sheet_names_what_the_setup_names() {
             text::UNTESTABLE,
         ),
         (
-            "The microphone opened before the installation and does not open",
-            &text::unclear(false),
+            "An ordinary recording opened before the installation and does not open",
+            &text::unclear(false, true),
         ),
         (
             "Audio enhancements are switched off for this microphone",
@@ -134,6 +134,15 @@ fn the_sheet_names_what_the_setup_names() {
         (
             "With the effect in this slot an ordinary recording does not open",
             &text::refused(""),
+        ),
+        (
+            "The effect runs in this slot, but a recording of the kind",
+            &text::locked_out("raw", ""),
+        ),
+        (
+            "The audio engine ran the effect, but in no slot that leaves every kind of recording \
+             working",
+            text::ONLY_LOCKS_OUT,
         ),
         (
             "The library of another build stays for now",

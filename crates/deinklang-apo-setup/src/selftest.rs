@@ -54,14 +54,18 @@ impl StreamMode {
     }
 }
 
-/// Why the microphone could not be recorded from at all; the reasons are
-/// for the user.
+/// Why the microphone could not be recorded from; the reasons are for the
+/// user.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum StreamFault {
     /// Windows does not let this program use the microphone.
     Denied(String),
     /// It is not there, in use by somebody alone, or delivers nothing.
     Unavailable(String),
+    /// Windows could not load or start an effect that is on it.
+    Refused(String),
+    /// The error fits the microphone as well as an effect.
+    Unclear(String),
 }
 
 /// What the test found for one kind of stream.
@@ -147,7 +151,7 @@ pub fn verdict(calls_before: u32, calls_during: u32, packets: u32) -> Verdict {
     }
 }
 
-/// What it says that a stream could not be opened, from the error's number
+/// Why a stream could not be opened, from the error's number
 /// (an `HRESULT`); `reason` is what Windows says about it.
 ///
 /// The audio engine passes on why it could not load an effect, so the kind
@@ -156,20 +160,22 @@ pub fn verdict(calls_before: u32, calls_during: u32, packets: u32) -> Verdict {
 /// effect `0x800401F9` (seen on Windows 11 26H2). The others are sorted by
 /// what they mean and have not been seen here: those of loading a library
 /// or starting an effect, and those of a device that is gone or in use.
-/// Whatever is in neither list is not guessed at: "access denied", for one,
-/// can be about either.
-pub fn not_opened(code: u32, reason: String) -> Verdict {
+/// Whatever is in neither list is not guessed at.
+pub fn stream_fault(code: u32, reason: String) -> StreamFault {
+    use StreamFault::{Denied, Refused, Unavailable, Unclear};
     match code {
+        // E_ACCESSDENIED.
+        0x8007_0005 => Denied(reason),
         // No such class, no such library, an error in it (REGDB_E_CLASSNOTREG,
         // CLASS_E_CLASSNOTAVAILABLE, CO_E_DLLNOTFOUND, CO_E_ERRORINDLL).
         0x8004_0154 | 0x8004_0111 | 0x800401F8 | 0x800401F9
         // The errors of the audio effects themselves (APOERR_...), and those
         // about signatures (TRUST_E_..., CERT_E_...).
         | 0x887D_0000..=0x887D_FFFF
-        | 0x800B_0000..=0x800B_FFFF => Verdict::Refused(reason),
+        | 0x800B_0000..=0x800B_FFFF => Refused(reason),
         // AUDCLNT_E_DEVICE_INVALIDATED, _DEVICE_IN_USE,
         // _ENDPOINT_CREATE_FAILED and _RESOURCES_INVALIDATED.
-        0x8889_0004 | 0x8889_000A | 0x8889_000F | 0x8889_0026 => Verdict::Unavailable(reason),
+        0x8889_0004 | 0x8889_000A | 0x8889_000F | 0x8889_0026 => Unavailable(reason),
         // The errors of Windows itself, as an HRESULT.
         0x8007_0000..=0x8007_FFFF => match code & 0xFFFF {
             // A module or a function in it is missing, the file is no
@@ -177,29 +183,46 @@ pub fn not_opened(code: u32, reason: String) -> Verdict {
             // signature is not good, its start failed, a policy or Smart App
             // Control forbids it, its manifest is broken.
             126 | 127 | 193 | 216 | 225 | 577 | 1114 | 1154 | 1260 | 4551 | 4556..=4559
-            | 4580..=4582 | 14001 => Verdict::Refused(reason),
+            | 4580..=4582 | 14001 => Refused(reason),
             // No such device, not connected, not found, removed.
-            433 | 1167 | 1168 | 1617 => Verdict::Unavailable(reason),
-            _ => Verdict::Unclear(reason),
+            433 | 1167 | 1168 | 1617 => Unavailable(reason),
+            _ => Unclear(reason),
         },
-        _ => Verdict::Unclear(reason),
+        _ => Unclear(reason),
+    }
+}
+
+/// The same as what the self-test makes of it. The microphone could be
+/// recorded from before, so that access is denied now can be about an effect
+/// as well.
+pub fn not_opened(code: u32, reason: String) -> Verdict {
+    match stream_fault(code, reason) {
+        StreamFault::Refused(reason) => Verdict::Refused(reason),
+        StreamFault::Unavailable(reason) => Verdict::Unavailable(reason),
+        StreamFault::Denied(reason) | StreamFault::Unclear(reason) => Verdict::Unclear(reason),
     }
 }
 
 /// What the results say about the audio engine and the object.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Judgement {
-    /// The engine loaded it. A busy object counts: something is calling it.
+    /// The engine loaded it, and no kind of stream was kept from opening. A
+    /// busy object counts: something is calling it.
     Loaded,
+    /// The engine loaded it, but some kind of stream does not open because
+    /// of an effect. The programs that ask for that kind would have no
+    /// microphone, which is worse than one without this effect.
+    LocksOut,
     /// A stream that every slot serves went past it or did not open because
     /// of an effect, or all streams there are did, and none went through it.
     NotLoaded,
     /// Too little was heard to tell. The object may well run in this slot,
     /// so trying another could end in one that serves fewer programs.
     Untestable,
-    /// The same, because the stream that every slot serves did not open and
-    /// the error does not tell whether that is the microphone's fault or the
-    /// object's.
+    /// The stream that every slot serves did not open, and the error does not
+    /// tell whether that is the microphone's fault or an effect's. Whether
+    /// other streams went through the object makes no difference: without
+    /// this one the installation is of no use.
     Unclear,
 }
 
@@ -212,8 +235,17 @@ pub fn judge(results: &[ModeResult]) -> Judgement {
             Verdict::NoAudio | Verdict::Unavailable(_) | Verdict::Unclear(_)
         )
     };
+    let unclear = results.iter().any(|result| {
+        result.mode == StreamMode::Default && matches!(result.verdict, Verdict::Unclear(_))
+    });
     if loaded(results) {
-        return Judgement::Loaded;
+        return if refusal(results).is_some() {
+            Judgement::LocksOut
+        } else if unclear {
+            Judgement::Unclear
+        } else {
+            Judgement::Loaded
+        };
     }
     // Some slots leave out raw streams, or those of voice chats, and work
     // all the same: that such a stream missed the object says nothing as
@@ -225,21 +257,21 @@ pub fn judge(results: &[ModeResult]) -> Judgement {
     let all_heard = results.iter().any(|result| missed(&result)) && !results.iter().any(unheard);
     if plain || all_heard {
         Judgement::NotLoaded
-    } else if results.iter().any(|result| {
-        result.mode == StreamMode::Default && matches!(result.verdict, Verdict::Unclear(_))
-    }) {
+    } else if unclear {
         Judgement::Unclear
     } else {
         Judgement::Untestable
     }
 }
 
-/// Why an ordinary recording, which every slot serves, did not open, if
-/// that was because of an effect.
-pub fn refusal(results: &[ModeResult]) -> Option<&str> {
-    results.iter().find_map(|result| match &result.verdict {
-        Verdict::Refused(reason) if result.mode == StreamMode::Default => Some(reason.as_str()),
-        _ => None,
+/// The first kind of stream that did not open because of an effect, and
+/// Windows' reason. The ordinary one, which every slot serves, comes first.
+pub fn refusal(results: &[ModeResult]) -> Option<(StreamMode, &str)> {
+    StreamMode::ALL.into_iter().find_map(|mode| {
+        results.iter().find_map(|result| match &result.verdict {
+            Verdict::Refused(reason) if result.mode == mode => Some((mode, reason.as_str())),
+            _ => None,
+        })
     })
 }
 
@@ -489,22 +521,38 @@ pub(crate) mod tests {
     fn the_error_tells_an_effect_from_a_microphone_or_is_not_guessed_at() {
         let says = |code| not_opened(code, "words".to_owned());
         let words = || "words".to_owned();
-        for effect in [
+        let windows = |numbers: &[u32]| -> Vec<u32> {
+            numbers.iter().map(|number| 0x8007_0000 | number).collect()
+        };
+        let effects = [
             0x8007_00C1, // seen: a text file
             0x8004_01F9, // seen: a library that is no effect
             0x8004_0154, // the class is not registered
+            0x8004_0111,
             0x8004_01F8,
-            0x8007_007E, // module not found
-            0x8007_0241, // the signature
-            0x8007_11C7, // Smart App Control
-            0x800B_0100, // no signature
-            0x887D_0003, // the format, says the effect
-        ] {
+            0x800B_0000, // signatures, the first, "none" and the last
+            0x800B_0100,
+            0x800B_FFFF,
+            0x887D_0000, // from the effect, the same
+            0x887D_0003,
+            0x887D_FFFF,
+        ];
+        let loading = windows(&[
+            126, 127, 193, 216, 225, 577, 1114, 1154, 1260, 4551, 4556, 4557, 4558, 4559, 4580,
+            4581, 4582, 14001,
+        ]);
+        for effect in effects.into_iter().chain(loading) {
             assert_eq!(says(effect), Verdict::Refused(words()), "{effect:#X}");
+            let fault = stream_fault(effect, words());
+            assert_eq!(fault, StreamFault::Refused(words()), "{effect:#X}");
         }
-        for microphone in [0x8889_0004, 0x8889_000A, 0x8889_000F, 0x8007_0490] {
+        let microphones = [0x8889_0004, 0x8889_000A, 0x8889_000F, 0x8889_0026];
+        let devices = windows(&[433, 1167, 1168, 1617]);
+        for microphone in microphones.into_iter().chain(devices) {
             let gone = Verdict::Unavailable(words());
             assert_eq!(says(microphone), gone, "{microphone:#X}");
+            let fault = stream_fault(microphone, words());
+            assert_eq!(fault, StreamFault::Unavailable(words()), "{microphone:#X}");
         }
         // Access denied, file not found, unspecified, the audio service is
         // not running, out of memory.
@@ -516,6 +564,14 @@ pub(crate) mod tests {
             0x8007_000E,
         ] {
             assert_eq!(says(either), Verdict::Unclear(words()), "{either:#X}");
+            // Before there is an effect to blame, the first is about the
+            // microphone.
+            let wanted = if either == 0x8007_0005 {
+                StreamFault::Denied(words())
+            } else {
+                StreamFault::Unclear(words())
+            };
+            assert_eq!(stream_fault(either, words()), wanted, "{either:#X}");
         }
     }
 
@@ -542,14 +598,19 @@ pub(crate) mod tests {
                 [NoAudio, no_library(), NoAudio, NoAudio],
                 Judgement::Untestable,
             ),
-            ([Ran, no_library(), Ran, Ran], Judgement::Loaded),
+            // It runs, and yet programs would lose the microphone.
+            ([no_library(), no_library(), Ran, Ran], Judgement::LocksOut),
+            ([Ran, no_library(), Ran, Ran], Judgement::LocksOut),
+            ([Ran, Ran, Ran, no_library()], Judgement::LocksOut),
+            ([Ran, gone(), NoAudio, unclear()], Judgement::Loaded),
+            ([gone(), Ran, Ran, Ran], Judgement::Loaded),
             (
                 [unclear(), unclear(), unclear(), unclear()],
                 Judgement::Unclear,
             ),
             ([unclear(), DidNotRun, gone(), gone()], Judgement::Unclear),
             ([gone(), unclear(), gone(), gone()], Judgement::Untestable),
-            ([unclear(), Ran, gone(), gone()], Judgement::Loaded),
+            ([unclear(), Ran, Ran, Ran], Judgement::Unclear),
         ] {
             let results: Vec<_> = StreamMode::ALL
                 .into_iter()
@@ -557,8 +618,11 @@ pub(crate) mod tests {
                 .map(|(mode, verdict)| ModeResult { mode, verdict })
                 .collect();
             assert_eq!(judge(&results), wanted, "{results:?}");
-            let refused = matches!(results[0].verdict, Verdict::Refused(_));
-            assert_eq!(refusal(&results).is_some(), refused, "{results:?}");
+            let refused = results
+                .iter()
+                .find(|result| matches!(result.verdict, Verdict::Refused(_)))
+                .map(|result| result.mode);
+            assert_eq!(refusal(&results).map(|(mode, _)| mode), refused);
         }
     }
 

@@ -15,8 +15,8 @@ use windows::core::HSTRING;
 
 use super::endpoints::enumerator;
 use crate::selftest::{
-    ModeResult, StreamFault, StreamMode, Verdict, delivers, not_opened, ran_enough, verdict,
-    waited_enough,
+    ModeResult, StreamFault, StreamMode, Verdict, delivers, not_opened, ran_enough, stream_fault,
+    verdict, waited_enough,
 };
 
 /// How long the object is watched before a stream is opened, to see
@@ -124,8 +124,7 @@ pub fn deliver(endpoint: &str) -> Result<(), StreamFault> {
         Ok(_) => Err(StreamFault::Unavailable(
             "it opens, but hardly any audio arrives from it, or none".to_owned(),
         )),
-        Err(error) if error.code() == E_ACCESSDENIED => Err(StreamFault::Denied(reason(&error))),
-        Err(error) => Err(StreamFault::Unavailable(reason(&error))),
+        Err(error) => Err(stream_fault(error.code().0 as u32, reason(&error))),
     }
 }
 

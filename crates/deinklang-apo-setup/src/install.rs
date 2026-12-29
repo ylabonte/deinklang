@@ -21,10 +21,11 @@
 //! 4. Attach the object to one slot of the microphone, start the audio
 //!    services, and run the self-test. If the audio engine did not run the
 //!    object, take the slot back and try the next
-//!    ([`crate::plan::order`]). The same if the microphone does not open
-//!    because Windows could not load or start an effect. If it does not
-//!    open for any other reason, or delivers too little to tell by, that
-//!    says nothing certain about the slot, and no other one is tried.
+//!    ([`crate::plan::order`]). The same if some kind of recording does not
+//!    open because Windows could not load or start an effect, even if the
+//!    object ran for the others. If an ordinary one does not open for any
+//!    other reason, or too little is delivered to tell by, that says nothing
+//!    certain about the slot, and no other one is tried.
 //! 5. If the object runs, the installation is whole, and the library and
 //!    the block of the one before go.
 //! 6. If no slot works, or anything fails on the way, take everything
@@ -71,7 +72,7 @@ use crate::names;
 use crate::plan::{self, Slot};
 use crate::registry::{Registry, Value, same_name};
 use crate::replace::{self, PROGRAM, is_newer};
-use crate::selftest::{self, Judgement, ModeResult, Reaches, StreamFault};
+use crate::selftest::{self, Judgement, ModeResult, Reaches, StreamFault, StreamMode};
 use crate::text;
 
 /// The machine as installing sees it: the registry and everything else it
@@ -243,6 +244,9 @@ struct Ready {
     job: Job,
     /// What the shared block of the earlier installation held.
     before: Option<Control>,
+    /// Whether an ordinary recording opened before the first change, or was
+    /// not tried.
+    opened: bool,
 }
 
 /// One installation to bring about.
@@ -355,28 +359,59 @@ fn unreadable(error: io::Error) -> Refusal {
 }
 
 /// Refuses if the microphone cannot be recorded from: then nothing could be
-/// tested on it.
-fn can_be_tested(system: &mut dyn System, endpoint: &Endpoint, there: bool) -> Result<(), Refusal> {
+/// tested on it. Unless Deinklang's effect is on it and may be what keeps it
+/// from opening: a new installation is what repairs that. Returns whether it
+/// opened.
+fn can_be_tested(
+    system: &mut dyn System,
+    endpoint: &Endpoint,
+    there: bool,
+) -> Result<bool, Refusal> {
     let name = &endpoint.name;
-    let (outcome, reason) = match system.try_microphone(&endpoint.id) {
-        Ok(()) => return Ok(()),
-        Err(StreamFault::Denied(reason)) => (
+    let Err(fault) = system.try_microphone(&endpoint.id) else {
+        return Ok(true);
+    };
+    let certain = matches!(fault, StreamFault::Refused(_));
+    let silent_since = if there { text::SILENT_SINCE } else { "" };
+    let (outcome, what, reason, helps) = match fault {
+        StreamFault::Refused(reason) | StreamFault::Unclear(reason)
+            if FxState::read(system, endpoint.guid())
+                .map_err(unreadable)?
+                .names_ours() =>
+        {
+            system.say(&text::shut_before(name, certain, &reason));
+            return Ok(false);
+        }
+        StreamFault::Denied(reason) => (
             Outcome::MicrophoneDenied,
-            format!("{name} cannot be recorded from: {reason}."),
+            "recorded from",
+            reason,
+            silent_since,
         ),
-        Err(StreamFault::Unavailable(reason)) => (
+        StreamFault::Refused(reason) => (
             Outcome::MicrophoneUnavailable,
-            format!("{name} cannot be tested: {reason}."),
+            "tested",
+            reason,
+            text::SHUT_BY_ANOTHER,
+        ),
+        StreamFault::Unavailable(reason) | StreamFault::Unclear(reason) => (
+            Outcome::MicrophoneUnavailable,
+            "tested",
+            reason,
+            silent_since,
         ),
     };
-    let helps = if there { text::SILENT_SINCE } else { "" };
-    Err((outcome, format!("{reason}{helps}")))
+    Err((
+        outcome,
+        format!("{name} cannot be {what}: {reason}.{helps}"),
+    ))
 }
 
 /// Why the installation that is there is replaced, or the refusal if there
 /// is nothing to do: everything is in place, and the audio engine runs it.
 /// Then what an older build left behind goes, which needs no pause of the
 /// sound: it was in use when it was to be removed, or that was interrupted.
+/// `opened` is whether an ordinary recording opens with it.
 fn replacing(
     system: &mut dyn System,
     there: &Backup,
@@ -384,11 +419,15 @@ fn replacing(
     endpoint: &Endpoint,
     build: u64,
     block: Option<&Control>,
+    opened: bool,
 ) -> Result<String, Refusal> {
     let reason =
         replace::why_replace(system, there, request, endpoint, build, block).map_err(unreadable)?;
     if let Some(reason) = reason {
         return Ok(reason);
+    }
+    if !opened {
+        return Ok("an ordinary recording does not open with it".to_owned());
     }
     let state = FxState::read(system, endpoint.guid()).map_err(unreadable)?;
     // What a test sees goes before what the switch says: the endpoint slot
@@ -410,6 +449,9 @@ fn replacing(
         }
         match selftest::judge(&results) {
             Judgement::Loaded => {}
+            Judgement::LocksOut => {
+                return Ok("with it some recordings do not open".to_owned());
+            }
             Judgement::NotLoaded if off => return Ok(switched_off()),
             Judgement::NotLoaded => return Ok("the audio engine does not run it".to_owned()),
             Judgement::Untestable | Judgement::Unclear => {
@@ -417,7 +459,7 @@ fn replacing(
                     Outcome::MicrophoneUnavailable,
                     format!(
                         "{} cannot be tested at the moment, so it is not known whether the \
-                         effect runs.",
+                         effect works.",
                         endpoint.name
                     ),
                 ));
@@ -466,9 +508,7 @@ fn prepare(
     }
     let there_already = there.as_ref().map(|journal| &journal.backup);
     let endpoint = choose(system, request, there_already)?;
-    if request.verify {
-        can_be_tested(system, &endpoint, there_already.is_some())?;
-    }
+    let opened = !request.verify || can_be_tested(system, &endpoint, there_already.is_some())?;
 
     let before = block_before(system, there_already);
     // A block without an installation is a leftover: its settings are as
@@ -507,6 +547,7 @@ fn prepare(
             &endpoint,
             build,
             before.as_ref(),
+            opened,
         )?;
         job.unsigned |= journal.backup.sets_switch();
         journal
@@ -553,6 +594,7 @@ fn prepare(
         whole,
         job,
         before,
+        opened,
     })
 }
 
@@ -617,6 +659,7 @@ pub fn install(system: &mut dyn System, backup: &Path, request: &Request) -> Out
         whole,
         job,
         before,
+        opened,
     } = match begun.and_then(|()| prepare(system, backup, there, request)) {
         Ok(ready) => ready,
         Err((outcome, reason)) => {
@@ -653,6 +696,7 @@ pub fn install(system: &mut dyn System, backup: &Path, request: &Request) -> Out
     }
 
     let mut original = None;
+    let mut ran = false;
     let attempt = stopped.and_then(|()| attach(system, &mut journal, &job, &mut original));
     let ended = match attempt {
         Ok(Attempt::Installed(slot)) => {
@@ -668,8 +712,13 @@ pub fn install(system: &mut dyn System, backup: &Path, request: &Request) -> Out
                 tested: request.verify,
             };
         }
-        Ok(Attempt::NotLoaded) => {
-            system.say("The audio engine did not run the effect in any slot.");
+        Ok(Attempt::NotLoaded { locks_out }) => {
+            ran = locks_out;
+            system.say(if ran {
+                text::ONLY_LOCKS_OUT
+            } else {
+                "The audio engine did not run the effect in any slot."
+            });
             Outcome::NothingLoaded {
                 consent: switch_is_set(system),
             }
@@ -679,7 +728,7 @@ pub fn install(system: &mut dyn System, backup: &Path, request: &Request) -> Out
             Outcome::MicrophoneUnavailable
         }
         Ok(Attempt::Unclear) => {
-            system.say(&text::unclear(switch_is_set(system)));
+            system.say(&text::unclear(switch_is_set(system), opened));
             Outcome::MicrophoneUnavailable
         }
         Err(error) => {
@@ -693,7 +742,9 @@ pub fn install(system: &mut dyn System, backup: &Path, request: &Request) -> Out
         return outcome;
     }
     let back = roll_back(system, journal, original.as_ref(), replaced);
-    if let Outcome::NothingLoaded { consent } = ended {
+    if let Outcome::NothingLoaded { consent } = ended
+        && !ran
+    {
         system.say(text::nothing_loaded(consent));
     }
     back.unwrap_or(ended)
@@ -760,7 +811,7 @@ fn go_back(
             })
         }
         Ok(_) => {
-            system.say("The effect that was there before does not run any more either.");
+            system.say("The effect that was there before does not work any more either.");
             None
         }
         Err(error) => {
@@ -850,8 +901,11 @@ fn restore_enhancements(
 /// What came of trying the slots.
 enum Attempt {
     Installed(Slot),
-    /// No slot works. The audio services are stopped.
-    NotLoaded,
+    /// No slot works. The audio services are stopped. `locks_out` is whether
+    /// the object ran in one, but some kind of recording did not open there.
+    NotLoaded {
+        locks_out: bool,
+    },
     /// The microphone did not open for the test, or hardly delivered.
     Untestable,
     /// It did not open, and that may be the effect's fault or its own.
@@ -933,6 +987,7 @@ fn attach(
     let fx_key = names::fx_key(guid);
     let slots = slots(job, original);
     let of = slots.len() as u32;
+    let mut locks_out = false;
     for (n, slot) in (1..).zip(slots) {
         system.stage(Stage::Trying { n, of });
         // The audio services are stopped at this point, and the key holds
@@ -955,13 +1010,14 @@ fn attach(
             }
             Judgement::Untestable => return Ok(Attempt::Untestable),
             Judgement::Unclear => return Ok(Attempt::Unclear),
+            Judgement::LocksOut => locks_out = true,
             Judgement::NotLoaded => {}
         }
         system.stop_audio()?;
         restore_enhancements(system, &fx_key, enhancements)?;
         journal.undo_to(system, mark)?;
     }
-    Ok(Attempt::NotLoaded)
+    Ok(Attempt::NotLoaded { locks_out })
 }
 
 /// Runs the self-test, if the job asks for it, and notes down what it saw.
@@ -976,13 +1032,28 @@ fn test(system: &mut dyn System, journal: &mut Journal, job: &Job) -> io::Result
         for line in selftest::table(&results) {
             system.say(&line);
         }
-        if let Some(reason) = selftest::refusal(&results) {
-            system.say(&text::refused(reason));
+        let judged = selftest::judge(&results);
+        let refusal = selftest::refusal(&results);
+        match refusal {
+            Some((StreamMode::Default, reason)) => system.say(&text::refused(reason)),
+            Some((mode, reason)) if judged == Judgement::LocksOut => {
+                system.say(&text::locked_out(mode.label(), reason));
+            }
+            _ => {}
         }
         // The one thing that cannot be found out again afterwards.
         system.keep_log();
         journal.backup.reaches = Some(Reaches::of(&results));
-        selftest::judge(&results)
+        match (judged, refusal) {
+            // The one that is put back may have been like that all along,
+            // and ordinary recordings open.
+            (Judgement::LocksOut, Some((mode, _)))
+                if job.previous.is_some() && mode != StreamMode::Default =>
+            {
+                Judgement::Loaded
+            }
+            _ => judged,
+        }
     });
     let Some(previous) = &job.previous else {
         return judgement;
@@ -1258,7 +1329,7 @@ pub(crate) mod tests {
     use crate::registry::memory::MemoryRegistry;
     use crate::report::{Snapshot, status};
     use crate::selftest::tests::{no_library, results};
-    use crate::selftest::{StreamMode, Verdict, not_opened};
+    use crate::selftest::{Verdict, not_opened, stream_fault};
     use crate::shared_block::Installation;
     use deinklang_windows::identity::library_name;
     use std::collections::{BTreeMap, BTreeSet};
@@ -1306,6 +1377,9 @@ pub(crate) mod tests {
         /// Streams that do not open with such a build in this slot, and
         /// what comes of them instead.
         pub refused: Vec<(Slot, &'static [StreamMode], Verdict)>,
+        /// The same with any build, as if an effect of the driver were to
+        /// blame.
+        pub shut: Vec<(Slot, &'static [StreamMode], Verdict)>,
         /// Whether the endpoint slot, too, runs nothing while the
         /// microphone's effects are switched off. The others never do.
         pub endpoint_obeys: bool,
@@ -1604,8 +1678,9 @@ pub(crate) mod tests {
                 .effects_disabled()
                 && (self.endpoint_obeys || attached != [Slot::Endpoint]);
             let mut results = results(if broken || off { &[] } else { &ran });
-            for (slot, modes, verdict) in &self.refused {
-                if broken && attached == [*slot] {
+            let refused = self.refused.iter().filter(|_| broken);
+            for (slot, modes, verdict) in refused.chain(&self.shut) {
+                if attached == [*slot] {
                     for result in &mut results {
                         if modes.contains(&result.mode) {
                             result.verdict = verdict.clone();
@@ -2682,6 +2757,19 @@ pub(crate) mod tests {
         let said = assert_refused(system, GUID, Outcome::MicrophoneDenied);
         assert!(said.contains("cannot be recorded from: privacy."));
 
+        // An effect that is not Deinklang's, and so not repaired by it.
+        let mut system = machine();
+        system.microphone_fault = Some(stream_fault(0x8007_00C1, "no library".to_owned()));
+        let said = assert_refused(system, GUID, Outcome::MicrophoneUnavailable);
+        assert!(said.contains("cannot be tested: no library."));
+        assert!(said.contains(text::SHUT_BY_ANOTHER));
+
+        let mut system = machine();
+        system.microphone_fault = Some(stream_fault(0x8000_4005, "unspecified".to_owned()));
+        let said = assert_refused(system, GUID, Outcome::MicrophoneUnavailable);
+        assert!(said.contains("cannot be tested: unspecified."));
+        assert!(!said.contains(text::SHUT_BY_ANOTHER));
+
         let mut system = machine();
         system.failing.push("list microphones");
         let said = assert_refused(system, GUID, Outcome::Failed);
@@ -2797,11 +2885,79 @@ pub(crate) mod tests {
                 Outcome::MicrophoneUnavailable
             );
             assert_eq!(system.tests, 1, "no further slot was tried");
-            assert!(system.said(&text::unclear(consent)));
+            assert!(system.said(&text::unclear(consent, true)));
             assert!(!system.said(text::UNTESTABLE));
             assert_eq!(system.registry.contents(), vendor_machine().contents());
             assert!(!scratch.file().exists());
         }
+    }
+
+    const ORDINARY: &[StreamMode] = &[StreamMode::Default, StreamMode::Communications];
+
+    /// The driver's own effect is broken, for which Windows had switched the
+    /// microphone's effects off; with Deinklang's in the endpoint slot it
+    /// comes back.
+    #[test]
+    fn a_slot_in_which_recordings_no_longer_open_is_not_kept_though_the_effect_runs() {
+        for streams in [ORDINARY, &ORDINARY[1..]] {
+            let scratch = Scratch::new();
+            let working = [(Slot::Endpoint, EVERY_STREAM), (Slot::Mode, ORDINARY)];
+            let mut system = FakeSystem::new(vendor_machine(), &working);
+            system.shut.push((Slot::Endpoint, streams, no_library()));
+            let microphone = microphone();
+            assert_eq!(
+                install(&mut system, &scratch.file(), &request(&microphone)),
+                Outcome::Done {
+                    reach: Reach::NotEvery,
+                    tested: true
+                }
+            );
+            assert_eq!(system.attached(&microphone.id), [Slot::Mode]);
+            assert!(!system.said("Installed as endpoint effect"));
+            let words = "%1 is not a valid Win32 application. (0x800700C1)";
+            let ordinary = streams == ORDINARY;
+            let other = text::locked_out("communications", words);
+            assert_eq!(system.said(&text::refused(words)), ordinary);
+            assert_eq!(system.said(&other), !ordinary);
+        }
+    }
+
+    #[test]
+    fn if_recordings_are_locked_out_in_every_slot_nothing_stays() {
+        for consent in [false, true] {
+            let scratch = Scratch::new();
+            let mut system = FakeSystem::new(vendor_machine(), &[(Slot::Endpoint, EVERY_STREAM)]);
+            system.shut.push((Slot::Endpoint, ORDINARY, no_library()));
+            let microphone = microphone();
+            let mut request = request(&microphone);
+            request.allow_unsigned = consent;
+            assert_eq!(
+                install(&mut system, &scratch.file(), &request),
+                Outcome::NothingLoaded { consent }
+            );
+            assert_eq!(system.tests, 4, "every slot was tried");
+            assert!(system.said(text::ONLY_LOCKS_OUT));
+            // It ran, so its signature is not what is in the way.
+            assert!(!system.said("did not run the effect in any slot"));
+            assert!(!system.said(text::nothing_loaded(consent)));
+            assert_eq!(system.registry.contents(), vendor_machine().contents());
+            assert!(!scratch.file().exists());
+        }
+    }
+
+    #[test]
+    fn an_ordinary_recording_that_does_not_open_is_not_passed_over_because_others_do() {
+        let scratch = Scratch::new();
+        let mut system = FakeSystem::new(vendor_machine(), &[(Slot::Endpoint, EVERY_STREAM)]);
+        let unknown = not_opened(0x8000_4005, "Unspecified error".to_owned());
+        system.shut.push((Slot::Endpoint, &ORDINARY[..1], unknown));
+        let microphone = microphone();
+        assert_eq!(
+            install(&mut system, &scratch.file(), &request(&microphone)),
+            Outcome::MicrophoneUnavailable
+        );
+        assert!(system.said(&text::unclear(false, true)));
+        assert_eq!(system.registry.contents(), vendor_machine().contents());
     }
 
     #[test]

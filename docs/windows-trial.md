@@ -130,7 +130,10 @@ Other answers for a kind of stream:
 * `did NOT open, Windows could not load or start an effect`, with Windows'
   reason. The microphone is not to blame. If the first kind, `default`,
   says so, the setup adds `With the effect in this slot an ordinary
-  recording does not open` and tries the next place. Note the reason.
+  recording does not open`. If it is another kind and the effect ran for
+  the rest, it adds `The effect runs in this slot, but a recording of the
+  kind` and names it. Either way it tries the next place: no place is kept
+  in which programs may be left without the microphone. Note the reason.
 * `could not be tested`, with the reason.
 
 If too little was heard to say whether the effect runs, the setup says `Not
@@ -138,8 +141,8 @@ enough audio arrived from the microphone`. No further place is tried then,
 and everything is taken back. Check that the microphone works in another
 program, for instance the Windows sound settings, and install again.
 
-The same happens after `The microphone opened before the installation and does
-not open`: there Windows' reason fits the effect as well as the microphone,
+The same happens after `An ordinary recording opened before the installation
+and does not open`: there Windows' reason fits the effect as well as the microphone,
 and the setup says how to find out which it is.
 
 Installed? Go on with section 6.
@@ -148,6 +151,11 @@ Installed? Go on with section 6.
 
 Then it says `The audio engine did not run the effect in any slot.` and
 `Everything is as it was before.` You can stop here; that is a result.
+
+If it says `The audio engine ran the effect, but in no slot that leaves every
+kind of recording working` instead, everything was taken back as well, but the
+rest of this section does not help: the effect did load. The driver's own
+effects may be the cause. Send `setup.log` (section 9).
 
 Unless Windows named another reason in the lines above, the likely one is
 that it refuses effects that are not signed by Microsoft. There is a switch
@@ -309,6 +317,9 @@ trial, switch it on again.
   same, on one version of Windows 11; the rest of the message says whether
   yours was seen to run. If it does not run, `install` switches the
   enhancements on again.
+* **The microphone does not open any more in any program.** If Windows cannot
+  load the installed effect, for instance after an update of Windows,
+  `install` notices that and installs it anew. `uninstall` removes it.
 * **An earlier package is still installed.** `install` replaces it, and
   keeps the microphone, the mode and the settings. If the new effect does
   not run, the setup puts the earlier one back and says so. `The library of

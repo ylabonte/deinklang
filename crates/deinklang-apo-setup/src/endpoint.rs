@@ -174,6 +174,14 @@ impl FxState {
             .is_some_and(|value| value.as_dword() != Some(0))
     }
 
+    /// Whether Deinklang's effect is on the endpoint, in whichever slot.
+    pub fn names_ours(&self) -> bool {
+        self.values
+            .iter()
+            .filter_map(|(_, value)| value.as_string())
+            .any(|class| is_ours(&class))
+    }
+
     /// Whether an effect of the kind introduced with Windows 8.1 (stream,
     /// mode or endpoint effect, single or as a list) is registered. If one
     /// is, Windows ignores the two legacy slots.

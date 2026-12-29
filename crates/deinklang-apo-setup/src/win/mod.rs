@@ -46,7 +46,7 @@ use crate::journal::{self, Journal};
 use crate::library::{self, Library};
 use crate::registry::{Registry, Value};
 use crate::report::{self, BlockReport, Snapshot};
-use crate::selftest::{self, ModeResult, StreamFault};
+use crate::selftest::{self, Judgement, ModeResult, StreamFault};
 use crate::services::AudioServices;
 use crate::shared_block::{self, Installation};
 use crate::{chain_settings, exit_code, lock, names, retry, text};
@@ -589,7 +589,8 @@ fn run_self_test(out: &mut dyn Write) -> Looked {
         out,
         explained("Reading the registry", note)?.map(str::to_owned),
     );
-    Ok(runs)
+    // Not if it runs but keeps recordings from opening: the table says so.
+    Ok(selftest::judge(&results) == Judgement::Loaded)
 }
 
 /// Switches on the two privileges that let the registry work get past

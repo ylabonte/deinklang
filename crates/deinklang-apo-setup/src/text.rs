@@ -119,19 +119,66 @@ pub fn refused(reason: &str) -> String {
     )
 }
 
-/// Said when the microphone opened before the installation, does not open
-/// now, and the error does not tell why. `switch_set` is whether unsigned
-/// effects can load.
-pub fn unclear(switch_set: bool) -> String {
+/// The same for a kind of recording that was not tried before the
+/// installation, in a slot in which the effect ran for others.
+pub fn locked_out(kind: &str, reason: &str) -> String {
+    format!(
+        "The effect runs in this slot, but a recording of the kind \"{kind}\" does not open: \
+         Windows could not load or start an effect. Whether it opened before is not known; only \
+         an ordinary one was tried. Programs that ask for this kind get no sound from the \
+         microphone. Windows' reason: {reason}"
+    )
+}
+
+/// Said when the audio engine ran the effect in at least one slot, but in
+/// none without some kind of recording that did not open.
+pub const ONLY_LOCKS_OUT: &str = "\
+The audio engine ran the effect, but in no slot that leaves every kind of \
+recording working (Windows' reasons are in the lines above). It is not kept: \
+some programs would be without the microphone. The driver's own effects may be \
+the cause as well as this one.";
+
+/// Said when an ordinary recording does not open before the first change,
+/// and Deinklang's effect is on the microphone. `certain` is whether the
+/// error is one of loading or starting an effect.
+pub fn shut_before(name: &str, certain: bool, reason: &str) -> String {
+    let why = if certain {
+        "Windows could not load or start an effect on it, and Deinklang's is on it"
+    } else {
+        "Deinklang's effect is on it, and the reason Windows gives does not tell whether that is \
+         to blame or the microphone"
+    };
+    format!(
+        "{name} does not open for an ordinary recording: {why}. Installing the effect anew may \
+         put that right, so this goes on. Windows' reason: {reason}"
+    )
+}
+
+/// Added when the same happens without Deinklang's effect on it.
+pub const SHUT_BY_ANOTHER: &str = " \
+Windows could not load or start an effect that is on it, and Deinklang's is \
+not. It may open with \"Audio enhancements\" switched off in its Windows sound \
+settings; then run `install` again.";
+
+/// Said when an ordinary recording does not open with the effect, and the
+/// error does not tell why. `switch_set` is whether unsigned effects can
+/// load, `opened_before` whether it opened before the installation.
+pub fn unclear(switch_set: bool, opened_before: bool) -> String {
     let likely = if switch_set {
         "Smart App Control, for one, blocks unsigned libraries and has to be off."
     } else {
         "Windows may refuse it because it is not signed. Then run `install` again with \
          --allow-unsigned (read above what that means)."
     };
+    let before = if opened_before {
+        "An ordinary recording opened before the installation and does not open with the effect \
+         in this slot."
+    } else {
+        "An ordinary recording does not open with the effect in this slot, and did not before \
+         with the one that was there. (`uninstall` takes the effect away altogether.)"
+    };
     format!(
-        "The microphone opened before the installation and does not open with the effect in \
-         this slot. The reason Windows gives, in the lines above, does not tell whether that \
+        "{before} The reason Windows gives, in the lines above, does not tell whether that \
          is the effect's fault or the microphone's. No other slot is tried, and the \
          installation does not stay without a test. Check whether the microphone works in \
          another program once this is done. If it does not, it is the microphone. If it does, \
@@ -236,7 +283,7 @@ microphone it was on, is not there any more.";
 /// Said when the installation before is put back and the self-test cannot
 /// tell whether it runs.
 pub const BACK_UNTESTED: &str = "\
-Whether it runs could not be seen, but it is in place again exactly as it was.";
+Whether it works could not be told, but it is in place again exactly as it was.";
 
 /// Said when neither the new installation nor the one before is there.
 pub const NONE_LEFT: &str = "\
@@ -327,13 +374,14 @@ pub fn came_to(outcome: Outcome) -> &'static str {
         }
         Outcome::Declined => "Administrator rights were not granted. Nothing was changed.",
         Outcome::NothingLoaded { consent: false } => {
-            "The audio engine did not run the effect, and it was taken back. Unless Windows \
-             named another reason (it is in setup.log then), the likely one is that it refuses \
-             unsigned effects (--allow-unsigned)."
+            "The audio engine did not run the effect, or some recordings did not open with it, \
+             so it was taken back. Unless Windows named another reason (it is in setup.log \
+             then), the likely one is that it refuses unsigned effects (--allow-unsigned)."
         }
         Outcome::NothingLoaded { consent: true } => {
-            "The audio engine did not run the effect, although unsigned effects can load. It \
-             was taken back."
+            "The audio engine did not run the effect although unsigned effects can load, or some \
+             recordings did not open with it. It was taken back. The end of \
+             %ProgramData%\\Deinklang\\setup.log says more."
         }
         Outcome::WentBack => "The new effect is not installed. The one before it is back in place.",
         Outcome::UndoIncomplete => {
@@ -348,7 +396,9 @@ pub fn came_to(outcome: Outcome) -> &'static str {
             "Windows does not let this program use the microphone. Nothing was changed."
         }
         Outcome::MicrophoneUnavailable => {
-            "The microphone cannot be tested, so nothing new stays installed on it."
+            "The microphone could not be tested, so nothing new stays installed on it. That need \
+             not be its own fault: Windows may have refused the effect. The end of \
+             %ProgramData%\\Deinklang\\setup.log says what is known and what to try."
         }
         Outcome::PlaceRefused => "The directory of the setup cannot be used. Nothing was changed.",
         Outcome::NewerInstalled => {
@@ -531,10 +581,24 @@ mod tests {
         assert!(ENHANCEMENTS_OFF.contains("`uninstall`"));
         assert!(ENHANCEMENTS_OFF_BUT_RUNS.contains("nothing to repair"));
         for switch_set in [false, true] {
-            let unclear = unclear(switch_set);
-            assert!(unclear.contains("does not tell whether"), "{unclear}");
-            assert_eq!(unclear.contains("--allow-unsigned"), !switch_set);
+            for opened_before in [false, true] {
+                let unclear = unclear(switch_set, opened_before);
+                assert!(unclear.contains("does not tell whether"), "{unclear}");
+                assert_eq!(unclear.contains("--allow-unsigned"), !switch_set);
+                assert_eq!(unclear.contains("recording opened before"), opened_before);
+                assert_eq!(unclear.contains("`uninstall`"), !opened_before);
+            }
         }
+        // All that is left to read when the window with the reason is closed.
+        for outcome in [
+            Outcome::MicrophoneUnavailable,
+            Outcome::NothingLoaded { consent: false },
+            Outcome::NothingLoaded { consent: true },
+            Outcome::Failed,
+        ] {
+            assert!(came_to(outcome).contains("setup.log"), "{outcome:?}");
+        }
+        assert!(came_to(Outcome::MicrophoneUnavailable).contains("refused the effect"));
         assert!(ENHANCEMENTS_RESTORED.contains("on again"));
     }
 

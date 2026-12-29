@@ -115,7 +115,7 @@ mod tests {
     use crate::names;
     use crate::registry::{Registry, Value};
     use crate::selftest::tests::no_library;
-    use crate::selftest::{StreamFault, StreamMode, Verdict, not_opened};
+    use crate::selftest::{StreamFault, StreamMode, Verdict, not_opened, stream_fault};
     use crate::text;
     use deinklang_dsp::Settings;
     use deinklang_service::attach::{Outcome, Reach, Stage};
@@ -695,7 +695,7 @@ mod tests {
             Outcome::MicrophoneUnavailable
         );
         assert_eq!(system.steps, ["self-test"]);
-        assert!(system.said("not known whether the effect runs. Nothing was changed."));
+        assert!(system.said("not known whether the effect works. Nothing was changed."));
     }
 
     #[test]
@@ -821,10 +821,131 @@ mod tests {
             install(&mut system, &scratch.file(), &plain()),
             Outcome::MicrophoneUnavailable
         );
-        assert!(system.said(&text::unclear(true)));
+        assert!(system.said(&text::unclear(true, true)));
         assert!(!system.said(text::UNTESTABLE));
         assert_installed(&system, &scratch.file(), OLDER, "back");
         assert_no_verdict(&system);
+    }
+
+    /// The error of a library that cannot be loaded, and one that tells
+    /// nothing.
+    const SHUT: [(u32, bool); 2] = [(0x8007_00C1, true), (0x8000_4005, false)];
+
+    #[test]
+    fn an_effect_that_keeps_the_microphone_from_opening_is_repaired() {
+        for (code, certain) in SHUT {
+            let fault = || Some(stream_fault(code, "Windows' words".to_owned()));
+            let said = text::shut_before(&microphone().name, certain, "Windows' words");
+            let replace = Request {
+                replace: true,
+                ..plain()
+            };
+            let unsigned = Request {
+                allow_unsigned: true,
+                ..plain()
+            };
+            for (asked, reason) in [
+                (plain(), "an ordinary recording does not open with it"),
+                (unsigned, "an ordinary recording does not open with it"),
+                (replace, "with --replace"),
+            ] {
+                let (mut system, scratch) = up_to_date();
+                system.microphone_fault = fault();
+                let outcome = install(&mut system, &scratch.file(), &asked);
+                assert_eq!(outcome, Outcome::FINISHED, "{reason}");
+                assert!(system.said(&said), "{:?}", system.said);
+                assert!(system.said(reason), "{reason}");
+                assert_eq!(system.tests, 1, "only the new one");
+                assert_installed(&system, &scratch.file(), BUILD, reason);
+            }
+            // The same for a new build.
+            let (mut system, scratch) = Older::new(BlockOf::This).another();
+            system.microphone_fault = fault();
+            let outcome = install(&mut system, &scratch.file(), &plain());
+            assert_eq!(outcome, Outcome::FINISHED);
+            assert!(system.said("because it is another build"));
+            assert_installed(&system, &scratch.file(), BUILD, "updated");
+
+            // On another microphone Deinklang's effect is not to blame.
+            let (mut system, scratch) = up_to_date();
+            system.microphone_fault = fault();
+            let second = second_microphone();
+            let outcome = install(&mut system, &scratch.file(), &request(&second));
+            assert_eq!(outcome, Outcome::MicrophoneUnavailable);
+            assert_eq!(system.changes, 0);
+        }
+    }
+
+    #[test]
+    fn an_effect_that_kept_the_microphone_from_opening_does_not_come_back() {
+        let (mut system, scratch) = Older::new(BlockOf::This).another();
+        system.broken = vec![OLDER, BUILD];
+        for slot in Slot::ALL {
+            system.refused.push((slot, EVERY_STREAM, no_library()));
+        }
+        let words = "no library".to_owned();
+        system.microphone_fault = Some(stream_fault(0x8007_00C1, words));
+        assert_eq!(
+            install(&mut system, &scratch.file(), &plain()),
+            Outcome::NothingLoaded { consent: true }
+        );
+        assert!(system.said(text::NONE_LEFT));
+        assert_original(&system, "neither");
+    }
+
+    #[test]
+    fn if_the_error_tells_nothing_the_one_before_is_back_and_its_removal_is_named() {
+        let (mut system, scratch) = Older::new(BlockOf::This).another();
+        let (code, _) = SHUT[1];
+        system.microphone_fault = Some(stream_fault(code, "unspecified".to_owned()));
+        let unspecified = not_opened(code, "unspecified".to_owned());
+        system.unheard_from_test = Some((1, unspecified));
+        assert_eq!(
+            install(&mut system, &scratch.file(), &plain()),
+            Outcome::MicrophoneUnavailable
+        );
+        assert!(system.said(&text::unclear(true, false)));
+        assert!(!system.said("opened before the installation"));
+        assert_installed(&system, &scratch.file(), OLDER, "back");
+    }
+
+    #[test]
+    fn a_replacement_that_locks_recordings_out_brings_the_one_before_back() {
+        // Voice chats could not open the microphone with the older one
+        // either; ordinary recordings could.
+        for (streams, stays) in [
+            (&[StreamMode::Communications] as &[StreamMode], true),
+            (&[StreamMode::Default], false),
+        ] {
+            let (mut system, scratch) = Older::new(BlockOf::This).another();
+            for slot in Slot::ALL {
+                system.shut.push((slot, streams, no_library()));
+            }
+            let outcome = install(&mut system, &scratch.file(), &plain());
+            assert!(system.said(text::ONLY_LOCKS_OUT));
+            assert_eq!(system.tests, 5, "every slot, and the one before");
+            if stays {
+                assert_eq!(outcome, Outcome::WentBack);
+                assert!(!system.said(text::BACK_UNTESTED));
+                assert_installed(&system, &scratch.file(), OLDER, "back");
+            } else {
+                assert_eq!(outcome, Outcome::NothingLoaded { consent: true });
+                assert_original(&system, "locked out");
+            }
+        }
+    }
+
+    #[test]
+    fn an_installation_with_which_recordings_do_not_open_is_not_called_in_place() {
+        let (mut system, scratch) = up_to_date();
+        let streams = &[StreamMode::Communications];
+        system.shut.push((Slot::Stream, streams, no_library()));
+        assert!(matches!(
+            install(&mut system, &scratch.file(), &plain()),
+            Outcome::Done { tested: true, .. }
+        ));
+        assert!(system.said("because with it some recordings do not open"));
+        assert_eq!(system.attached(&microphone().id), [Slot::Mode]);
     }
 
     #[test]
@@ -843,7 +964,7 @@ mod tests {
                 Outcome::NothingLoaded { consent: true }
             );
             assert_eq!(system.said(text::NO_WAY_BACK), gone);
-            assert_eq!(system.said("does not run any more either"), !gone);
+            assert_eq!(system.said("does not work any more either"), !gone);
             assert!(system.said(text::NONE_LEFT));
             assert_original(&system, "neither");
             assert!(system.audio_running);

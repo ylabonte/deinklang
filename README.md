@@ -561,7 +561,10 @@ deinklang-apo-setup start-audio             start Windows' sound again
 only one of them works at a time. `install` first checks what it can
 without a change: that the microphone is connected, that it can be recorded
 from, and what is installed already. If something is in the way, it says so
-and the sound does not stop. Then it
+and the sound does not stop. There is one exception: if the microphone does
+not open while Deinklang's effect is on it, and Windows' error says that an
+effect could not be loaded or does not tell the cause, `install` goes on,
+because installing anew is the repair. Then it
 
 1. stops the Windows audio services (all sound pauses for a few seconds),
 2. takes back what an older installation changed, if there is one,
@@ -573,13 +576,16 @@ and the sound does not stop. Then it
 5. starts the services and opens the microphone in four ways (plain, as a
    voice chat does, "raw", and both) to see whether the audio engine
    really runs the effect,
-6. tries the next slot if not, or if the microphone does not open because
-   Windows could not load or start an effect, and takes everything back if
-   no slot works. It also does that, without trying another slot, if the
-   microphone is gone or hardly delivers any audio, which says nothing
-   about the slot, or if Windows' error does not tell whether the effect
-   or the microphone is to blame; then it says so. An older installation
-   is put back in all these cases.
+6. tries the next slot if not, or if one of the four does not open because
+   Windows could not load or start an effect (even if the effect ran for
+   the others: some programs would be without the microphone), and takes
+   everything back if no slot works. It also does that, without trying
+   another slot, if the microphone is gone or hardly delivers any audio,
+   which says nothing about the slot, or if a plain recording does not
+   open and Windows' error does not tell whether the effect or the
+   microphone is to blame; then it says so. An older installation is put
+   back in all these cases, unless its test shows that it does not run or
+   that a plain recording does not open with it either.
 
 A microphone has four slots for effects, and none works with every driver.
 The setup starts with the one Windows applies to every stream and says
