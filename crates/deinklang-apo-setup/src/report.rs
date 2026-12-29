@@ -801,6 +801,70 @@ mod tests {
         assert_eq!(lines.last().unwrap(), "  Last error: 0x887D0003");
     }
 
+    /// The trial in the virtual machine goes by what `status` prints, and runs
+    /// nowhere else.
+    #[test]
+    fn the_trial_in_the_virtual_machine_looks_for_words_the_status_has() {
+        let script = include_str!("../../../ci/vm/windows-trial.ps1");
+        let looked_for: std::collections::BTreeSet<_> = script
+            .split("Test-Status \"")
+            .skip(1)
+            .filter_map(|rest| rest.split('"').next())
+            .collect();
+
+        let registry = bare_machine();
+        let scratch = Scratch::new();
+        let mut journal = Journal::create(&scratch.file(), &microphone().id, "Mic", None).unwrap();
+        journal.backup.slot = Some("efx".to_owned());
+        let said = |backup, block| {
+            let snapshot = Snapshot {
+                backup: Ok(backup),
+                carried: None,
+                library_present: true,
+                block: Ok(block),
+            };
+            status(&registry, &snapshot).unwrap().join("\n")
+        };
+        let (chain, bypass) = (Mode::Chain, Mode::Bypass);
+        let quiet = |mode| read_with(mode, false, None).0;
+        let mut at_work = busy_block();
+        at_work.now.state = State::Chain;
+        // What the machine is like where the script looks for the words, and
+        // where it must not find them.
+        let installed = said(Some(&journal), quiet(chain));
+        let removed = said(None, quiet(bypass));
+        let original = said(None, read_with(chain, true, Some(1)).0);
+        let abandoned = said(None, read_with(chain, true, None).0);
+        let processing = said(None, at_work);
+        let cases = [
+            ("Installed on ", vec![&installed], &removed),
+            (
+                "Not installed (there is no backup).",
+                vec![&removed],
+                &installed,
+            ),
+            ("Shared block: mode chain", vec![&installed], &removed),
+            ("Shared block: mode bypass", vec![&removed], &installed),
+            (
+                "processing audio right now: the voice chain",
+                vec![&processing],
+                &installed,
+            ),
+            (
+                "The original is asked for",
+                vec![&original, &abandoned],
+                &installed,
+            ),
+        ];
+        assert_eq!(looked_for, cases.iter().map(|case| case.0).collect());
+        for (words, there, not_there) in cases {
+            for said in there {
+                assert!(said.contains(words), "{words}: {said}");
+            }
+            assert!(!not_there.contains(words), "{words}: {not_there}");
+        }
+    }
+
     /// What `status` reads from a block in which `original` is wanted or not
     /// and the service beats after `beat_after` waits, and how long it took.
     fn read_with(mode: Mode, original: bool, beat_after: Option<u32>) -> (BlockReport, Duration) {
