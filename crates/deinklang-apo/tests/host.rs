@@ -16,7 +16,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 
 use deinklang_dsp::{Calibration, Macros, Settings};
-use deinklang_windows::block::{Counter, PROBE_GAIN};
+use deinklang_windows::block::{Counter, FrameReader, PROBE_GAIN};
 use deinklang_windows::identity::{
     APO_FLAGS, BLOCK_PATH_VARIABLE, CLSID, COPYRIGHT, DLL_NAME, FRIENDLY_NAME,
     IID_AUDIO_PROCESSING_OBJECT,
@@ -59,7 +59,7 @@ struct Host {
     get_class_object: GetClassObject,
     can_unload_now: CanUnloadNow,
     /// The test's own view of the block the library maps.
-    block: Block,
+    block: Block<'static>,
     /// Tests that depend on what the block says take turns.
     turn: Mutex<()>,
 }
@@ -128,10 +128,12 @@ fn host() -> &'static Host {
             &path,
             &Control {
                 mode: Mode::Probe,
+                original: false,
                 settings: chain_settings(),
             },
         )
-        .unwrap();
+        .unwrap()
+        .keep();
         // SAFETY: nothing else reads the environment at this point: every
         // test comes through here first, one at a time.
         unsafe { std::env::set_var(BLOCK_PATH_VARIABLE, &path) };
@@ -157,16 +159,17 @@ fn host() -> &'static Host {
 }
 
 /// The block in the given mode, for one test at a time.
-fn in_mode(mode: Mode) -> (Block, MutexGuard<'static, ()>) {
+fn in_mode(mode: Mode) -> (Block<'static>, MutexGuard<'static, ()>) {
     let host = host();
     let turn = host
         .turn
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    host.block.write_control(&Control {
+    assert!(host.block.write_control(&Control {
         mode,
+        original: false,
         settings: chain_settings(),
-    });
+    }));
     (host.block, turn)
 }
 
@@ -975,13 +978,50 @@ fn new_settings_reach_a_running_stream() {
     assert_eq!(buffer, vec![0.5; 480]);
     assert_eq!(block.status().state, State::Bypassed);
 
-    block.write_control(&Control {
+    assert!(block.write_control(&Control {
         mode: Mode::Probe,
+        original: false,
         settings: chain_settings(),
-    });
+    }));
     process(&object, &mut buffer, None, 480, false);
     assert_eq!(buffer, vec![0.5 * PROBE_GAIN; 480]);
     assert_eq!(unlock(&object), S_OK);
+}
+
+#[test]
+fn every_object_has_an_entry_and_one_of_them_hands_out_what_it_measures() {
+    let (block, _turn) = in_mode(Mode::Bypass);
+    let before = block.status();
+    let mut reader = FrameReader::new(block);
+    let format = float(2, 48_000.0);
+    let objects = [object(), object()];
+    for object in &objects {
+        assert_eq!(lock(object, &format, 480), S_OK);
+    }
+    let input = stereo_tone(480);
+    for _ in 0..100 {
+        for object in &objects {
+            let mut buffer = input.clone();
+            process(object, &mut buffer, None, 480, false);
+            assert_eq!(buffer, input);
+        }
+    }
+    let status = block.status();
+    let running: Vec<_> = status.running_since(&before).collect();
+    assert_eq!(running.len(), 2);
+    for entry in running {
+        assert_eq!((entry.process, entry.rate), (std::process::id(), 48_000));
+        assert_eq!(entry.state, State::Bypassed);
+    }
+    // A second of audio from one of them, at 50 a second.
+    let mut frames = Vec::new();
+    reader.read(block, &mut frames);
+    assert_eq!(frames.len(), 50);
+    assert!(frames.iter().all(|frame| frame.peak > 0.99), "{frames:?}");
+    for object in &objects {
+        assert_eq!(unlock(object), S_OK);
+    }
+    assert_eq!(block.status().entries.iter().flatten().count(), 0);
 }
 
 #[test]

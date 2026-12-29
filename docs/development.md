@@ -131,14 +131,15 @@ tests of the sound system, and in `command_line.rs` those of the service and a
 few others. A test loads the built library, the debug build and the release
 build, and drives it the way the audio engine does, on its own and as a part
 of another object, once through the `windows` crate and once through slot
-numbers taken from Microsoft's headers; two processes exchange settings and
-meters through the shared block; and the setup's directory is checked for
-what it accepts and its lock for who can take it. The library of the package,
-which is built on Linux, is loaded and driven the same way, and the setup of
-the package is checked for carrying that very file. The setup's decisions are
-tested everywhere against a machine in memory: every single change it makes
-is let fail once, and the program ended before every one. Attaching to a real
-microphone is not tested automatically; that is tried in a virtual machine.
+numbers taken from Microsoft's headers; two processes exchange settings,
+meters and measured frames through the shared block; and the setup's
+directory is checked for what it accepts and its lock for who can take it.
+The library of the package, which is built on Linux, is loaded and driven the
+same way, and the setup of the package is checked for carrying that very
+file. The setup's decisions are tested everywhere against a machine in
+memory: every single change it makes is let fail once, and the program ended
+before every one. Attaching to a real microphone is not tested automatically;
+that is tried in a virtual machine.
 
 **The sheet for a trial**, `docs/windows-trial.md`, is held against the
 setup's own words by `crates/deinklang-apo-setup/tests/trial_sheet.rs`: the

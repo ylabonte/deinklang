@@ -5,17 +5,13 @@
 //! order below is a format of its own and not the layout of the `Settings`
 //! struct: a switch is one word (0 = off), a number is the bit pattern of
 //! an `f32`. Changing the order or the number of words needs a new
-//! [`crate::block::VERSION`].
+//! [`crate::block::VERSION`], and [`crate::older`] then has to know the
+//! order of today.
 //!
 //! The words are in the order the signal passes the stages, but for the
 //! leveller, which came later and stands at the end: the words before it
-//! are where they were in version 1. An object that an audio engine loaded
-//! before an update keeps the block mapped, and `install` of the other
-//! version formats that memory anew. The object then goes on reading words
-//! that mean what they meant to it: an old one never gets to the
-//! leveller's, and a new one finds zeros there, which are a leveller that
-//! is off. Nothing else crosses between versions: whoever opens a block
-//! of another version refuses it ([`crate::block::Mismatch`]).
+//! are where they were in version 1, so the settings of every version so far
+//! are read by the same function.
 //!
 //! Every local user may write the block. Decoding therefore trusts nothing:
 //! a number that is not finite becomes the default, and every number is
@@ -350,22 +346,20 @@ mod tests {
     }
 
     /// The leveller came with version 2 of the block and stands behind
-    /// everything version 1 had, so that the two versions cannot take each
-    /// other's words for something else.
+    /// everything version 1 had, so that the settings of that one can still
+    /// be read.
     #[test]
     fn the_words_of_the_first_version_are_where_they_were() {
         const FIRST_VERSION: usize = 41;
         let settings = all_different();
         let words = encode(&settings);
-        // What an object of the first version reads does not depend on
-        // the leveller ...
+        // The words of the first version do not depend on the leveller ...
         let mut without = settings;
         without.leveller = LevellerSettings::default();
         assert_eq!(words[..FIRST_VERSION], encode(&without)[..FIRST_VERSION]);
         assert_ne!(words[FIRST_VERSION..], encode(&without)[FIRST_VERSION..]);
 
-        // ... and where a tool of the first version left zeros, an object
-        // of this one finds the leveller off.
+        // ... and where it left zeros, the leveller is off.
         let mut old = words;
         old[FIRST_VERSION..].fill(0);
         let read = decode(&old);

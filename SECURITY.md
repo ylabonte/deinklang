@@ -47,7 +47,16 @@ on Windows part of it runs inside the audio engine. So these matter most:
   Keeping others out of it does not count, see below. On
   Windows it is the shared memory block between the effect and
   the tools: every user logged on to the machine can write it and so change
-  the settings, by design, and nothing read from it is trusted. What counts
+  the settings, or keep others from changing them by writing without a pause,
+  and can read numbers about the sound: with every block of audio (usually
+  100 times a second, and more often where Windows works with shorter blocks)
+  how loud the microphone is before and after the processing, how likely it
+  is that somebody speaks, and how much each stage turns down or up.
+  No audio is in it. While the audio engine has not opened the block's file
+  yet, a user can also hold up the start of a recording (about ten seconds in
+  a trial, and 50 seconds in the worst try together with a damaged file) or
+  leave a recording unprocessed. All of that is by design, and nothing read
+  from it is trusted. What counts
   is getting more out of it than that: crashing or taking over the audio
   engine, settings beyond their limits, or audio that reaches somebody it
   was not meant for. The registry values the setup writes and the directory
@@ -71,7 +80,10 @@ have not said hello yet), while the service and the sound go on, whoever
 is kept out is told that it takes no more connections, and a signal
 still ends it: the programs of one user are not protected from each
 other, and that is not a boundary Deinklang defends; that
-every user logged on to a Windows machine can change the effect's settings;
+every user logged on to a Windows machine can change the effect's settings,
+keep others from changing them (`mode` then says that it did not get through,
+and `install` stops and puts back what was there before it),
+and read the level of the microphone while the effect runs;
 that installing the Windows effect needs administrator rights; that Windows
 may refuse to load it because it is not signed; and that `install
 --allow-unsigned`, when asked for, takes the audio engine out of its

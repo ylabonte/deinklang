@@ -17,14 +17,19 @@ use std::process::Command;
 
 use deinklang_dsp::Settings;
 use deinklang_windows::{Control, Mode, mapping};
-use windows::Win32::Foundation::{CloseHandle, HANDLE};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, HLOCAL, LocalFree};
+use windows::Win32::Security::Authorization::{
+    ConvertSecurityDescriptorToStringSecurityDescriptorW, GetNamedSecurityInfoW, SDDL_REVISION_1,
+    SE_FILE_OBJECT,
+};
 use windows::Win32::Security::{
     CreateRestrictedToken, CreateWellKnownSid, DISABLE_MAX_PRIVILEGE, ImpersonateLoggedOnUser,
-    PSID, SECURITY_MAX_SID_SIZE, SID_AND_ATTRIBUTES, TOKEN_DUPLICATE, TOKEN_QUERY,
-    WinBuiltinAdministratorsSid,
+    LABEL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SECURITY_MAX_SID_SIZE,
+    SID_AND_ATTRIBUTES, TOKEN_DUPLICATE, TOKEN_QUERY, WinBuiltinAdministratorsSid,
 };
 use windows::Win32::Storage::FileSystem::{READ_CONTROL, WRITE_DAC};
 use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+use windows::core::{HSTRING, PWSTR};
 
 /// A path of this test's own that does not exist yet.
 fn scratch(name: &str) -> PathBuf {
@@ -44,6 +49,7 @@ fn as_the_setup() {
 fn control() -> Control {
     Control {
         mode: Mode::Probe,
+        original: false,
         settings: Settings::default(),
     }
 }
@@ -239,4 +245,59 @@ fn a_link_is_not_followed() {
 
     std::fs::remove_dir(&link).unwrap();
     std::fs::remove_dir_all(&real).unwrap();
+}
+
+/// The integrity label of a file, the way Windows writes it as text.
+fn label(path: &Path) -> String {
+    let mut descriptor = PSECURITY_DESCRIPTOR::default();
+    let mut text = PWSTR::null();
+    // SAFETY: the path is valid for the call. Descriptor and text are
+    // allocated by Windows, copied, and freed the way it asks for.
+    unsafe {
+        GetNamedSecurityInfoW(
+            &HSTRING::from(path),
+            SE_FILE_OBJECT,
+            LABEL_SECURITY_INFORMATION,
+            None,
+            None,
+            None,
+            None,
+            &mut descriptor,
+        )
+        .ok()
+        .unwrap();
+        ConvertSecurityDescriptorToStringSecurityDescriptorW(
+            descriptor,
+            SDDL_REVISION_1,
+            LABEL_SECURITY_INFORMATION,
+            &mut text,
+            None,
+        )
+        .unwrap();
+        let label = text.to_string().unwrap();
+        LocalFree(Some(HLOCAL(text.0.cast())));
+        LocalFree(Some(HLOCAL(descriptor.0)));
+        label
+    }
+}
+
+#[test]
+#[ignore = "needs administrator rights"]
+fn the_block_of_an_elevated_setup_is_labelled_for_ordinary_programs() {
+    as_the_setup();
+    let directory = scratch("block");
+    mapping::secure_directory(&directory).unwrap();
+    // Created by the setup, and found by it with the access the directory
+    // hands down, which is only to read.
+    for found in [false, true] {
+        let path = directory.join(format!("shared-{found}.bin"));
+        if found {
+            std::fs::write(&path, "").unwrap();
+        }
+        let mapped = mapping::open_or_create(&path, &control()).unwrap();
+        assert!(label(&path).contains("(ML;;NW;;;ME)"), "{}", label(&path));
+        assert_eq!(mapped.block().read_control().unwrap().1, control());
+    }
+    // Nothing holds the files any more.
+    std::fs::remove_dir_all(&directory).unwrap();
 }

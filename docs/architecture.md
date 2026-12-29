@@ -15,7 +15,7 @@ this document names the file instead of repeating it.
 | `deinklang-service` | What needs no window: the stored settings, the spectrum analysis, the calibration sequence, and the service that windows connect to, with both ends of the line between them |
 | `deinklang-text` | Everything the program says, in every language it speaks, and the choice of that language; knows nothing of a window |
 | `deinklang` | The window and the command line |
-| `deinklang-windows` | What the Windows effect and its setup share: names, and the block of memory through which settings go in and meters come out |
+| `deinklang-windows` | What the Windows effect and its setup share: names, and the block of memory through which settings go in and meters and measured frames come out |
 | `deinklang-apo` | The Windows effect: the chain as a library for the Windows audio engine |
 | `deinklang-apo-setup` | Attaches the effect to a microphone and removes it again |
 
