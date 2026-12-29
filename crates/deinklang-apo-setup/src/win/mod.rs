@@ -22,7 +22,7 @@ use deinklang_service::attach::{Outcome, Reach, Stage};
 use deinklang_windows::block::BYTES;
 use deinklang_windows::identity::{BLOCK_FILE, DIRECTORY, is_block_name, is_library_name};
 use deinklang_windows::{Block, Control, Mode, mapping, older};
-use windows::Win32::Foundation::ERROR_CANCELLED;
+use windows::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_CANCELLED};
 use windows::Win32::Security::{SE_BACKUP_NAME, SE_RESTORE_NAME};
 use windows::Win32::Storage::FileSystem::{
     MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
@@ -49,6 +49,7 @@ use crate::endpoint::Endpoint;
 use crate::install::{self, Request, System};
 use crate::journal::{self, Journal};
 use crate::library::{self, Library};
+use crate::log::Log;
 use crate::progress::{self, Progress};
 use crate::registry::{Registry, Value};
 use crate::report::{self, BlockReport, Snapshot};
@@ -131,13 +132,17 @@ struct Paths {
 impl Paths {
     fn new() -> io::Result<Self> {
         let directory = known_folder(&FOLDERID_ProgramData)?.join(DIRECTORY);
-        Ok(Self {
+        Ok(Self::within(directory))
+    }
+
+    fn within(directory: PathBuf) -> Self {
+        Self {
             backup: directory.join(journal::BACKUP_FILE),
             log: directory.join("setup.log"),
             lock: directory.join("setup.lock"),
             progress: directory.join(journal::PROGRESS_FILE),
             directory,
-        })
+        }
     }
 
     /// The shared block in the file of this name. The processing object in
@@ -151,12 +156,32 @@ impl Paths {
     /// the setup's own (`deinklang_windows::trust`), before a program with
     /// administrator rights writes there or follows what it finds.
     fn secure(&self) -> Result<(), String> {
-        let secured = mapping::secure_directory(&self.directory).and_then(|()| {
+        self.examine(mapping::secure_directory, mapping::verify_file)
+    }
+
+    /// The same look with the rights of the window, which changes nothing: to
+    /// say what is in the way when the setup has refused. What only
+    /// administrators may open, as the setup's lock, is passed over.
+    fn look(&self) -> Result<(), String> {
+        self.examine(mapping::verify_directory, |file| {
+            mapping::verify_file(file).or_else(|error| {
+                let closed = error.raw_os_error() == Some(ERROR_ACCESS_DENIED.0 as i32);
+                if closed { Ok(()) } else { Err(error) }
+            })
+        })
+    }
+
+    fn examine(
+        &self,
+        directory: fn(&Path) -> io::Result<()>,
+        verify: fn(&Path) -> io::Result<()>,
+    ) -> Result<(), String> {
+        let secured = directory(&self.directory).and_then(|()| {
             [&self.log, &self.lock, &self.progress]
                 .into_iter()
                 .chain(&journal::files(&self.backup))
                 .chain(&library::files(&self.directory, is_block_name)?)
-                .try_for_each(|file| mapping::verify_file(file))
+                .try_for_each(|file| verify(file))
         });
         secured.map_err(|error| {
             format!(
@@ -188,8 +213,7 @@ fn library_at_hand(named: Option<&Path>) -> Result<Library, String> {
 /// The machine as [`install`] sees it.
 struct Machine<'a> {
     out: &'a mut dyn Write,
-    /// `setup.log`, if it can be written.
-    log: Option<File>,
+    log: Log,
     registry: WindowsRegistry,
     services: AudioServices,
     paths: Paths,
@@ -205,14 +229,18 @@ struct Machine<'a> {
 impl<'a> Machine<'a> {
     /// For a setup that holds the lock, so that no other one writes the log
     /// and the progress as well.
-    fn new(out: &'a mut dyn Write, paths: Paths, library: Result<Library, String>) -> Self {
-        let log = File::options().create(true).append(true).open(&paths.log);
+    fn new(
+        out: &'a mut dyn Write,
+        mut log: Log,
+        paths: Paths,
+        library: Result<Library, String>,
+    ) -> Self {
+        let opened = log.open(&paths.log);
         let path = paths.log.display().to_string();
         let progress = Progress::begin(&paths.progress, progress::BEAT);
-        let mut machine = Self::without_log(out, paths, library);
-        match log {
-            Ok(file) => machine.log = Some(file),
-            Err(error) => machine.say(&format!("No log is written: {path}: {error}")),
+        let mut machine = Self::as_it_is(out, log, paths, library);
+        if let Err(error) = opened {
+            machine.say(&format!("No log is written: {path}: {error}"));
         }
         match progress {
             Ok(progress) => machine.progress = Some(progress),
@@ -221,10 +249,16 @@ impl<'a> Machine<'a> {
         machine
     }
 
-    fn without_log(out: &'a mut dyn Write, paths: Paths, library: Result<Library, String>) -> Self {
+    /// Without opening the log and without telling the progress.
+    fn as_it_is(
+        out: &'a mut dyn Write,
+        log: Log,
+        paths: Paths,
+        library: Result<Library, String>,
+    ) -> Self {
         Self {
             out,
-            log: None,
+            log,
             registry: WindowsRegistry::machine(),
             services: AudioServices::default(),
             paths,
@@ -236,17 +270,7 @@ impl<'a> Machine<'a> {
 
     /// Writes a line to the log alone.
     fn record(&mut self, line: &str) {
-        let Some(log) = &mut self.log else {
-            return;
-        };
-        // SAFETY: takes no arguments and cannot fail.
-        let now = unsafe { GetLocalTime() };
-        // A log that cannot be written must not stop the work it records.
-        let _ = writeln!(
-            log,
-            "{:04}-{:02}-{:02} {:02}:{:02}:{:02}  {line}",
-            now.wYear, now.wMonth, now.wDay, now.wHour, now.wMinute, now.wSecond
-        );
+        self.log.record(line);
     }
 
     /// Records a step that changes the machine, and how it ended.
@@ -442,10 +466,7 @@ impl System for Machine<'_> {
     }
 
     fn keep_log(&mut self) {
-        if let Some(log) = &self.log {
-            // As for writing it: nothing depends on it.
-            let _ = log.sync_all();
-        }
+        self.log.keep();
     }
 
     fn say(&mut self, line: &str) {
@@ -486,6 +507,16 @@ impl Drop for Machine<'_> {
         }
         self.keep_log();
     }
+}
+
+/// The time, for the log.
+fn local_time() -> String {
+    // SAFETY: takes no arguments and cannot fail.
+    let now = unsafe { GetLocalTime() };
+    format!(
+        "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
+        now.wYear, now.wMonth, now.wDay, now.wHour, now.wMinute, now.wSecond
+    )
 }
 
 fn print(out: &mut dyn Write, lines: impl IntoIterator<Item = String>) {
@@ -631,15 +662,25 @@ fn refuse(out: &mut dyn Write, outcome: Outcome, reason: String) -> Outcome {
 }
 
 /// Makes sure of the setup's directory and that no other setup is at work.
-/// Until the file that is returned is closed, none can begin.
-fn enter(paths: &Paths) -> Result<File, (Outcome, String)> {
+/// Until the file that is returned is closed, none can begin. A failure is in
+/// the log, unless the directory is not the setup's own: then the window looks
+/// for itself ([`Paths::look`]).
+fn enter(paths: &Paths, log: &mut Log) -> Result<File, (Outcome, String)> {
     // Before anything is created, and before anything that is there
     // already is read or written.
-    explained(
+    let owned = explained(
         "Making the administrators the owner of what the setup creates",
         mapping::own_as_administrators(),
-    )
-    .map_err(|reason| (Outcome::Failed, reason))?;
+    );
+    if let Err(reason) = owned {
+        log.record(&reason);
+        // Only a log that is there: a new one would not be the
+        // administrators', and refused from then on.
+        if paths.log.is_file() && paths.secure().is_ok() {
+            let _ = log.open(&paths.log);
+        }
+        return Err((Outcome::Failed, reason));
+    }
     paths
         .secure()
         .map_err(|reason| (Outcome::PlaceRefused, reason))?;
@@ -647,23 +688,23 @@ fn enter(paths: &Paths) -> Result<File, (Outcome, String)> {
         .and_then(|file| lock::take(file, lock::TRIES, retry::pause(lock::PAUSE)))
         .map_err(|error| {
             let path = paths.lock.display();
-            (
-                Outcome::Failed,
-                format!("{path} cannot be locked: {error}. Nothing was changed."),
-            )
+            let reason = format!("{path} cannot be locked: {error}. Nothing was changed.");
+            log.record(&reason);
+            let _ = log.open(&paths.log);
+            (Outcome::Failed, reason)
         })?
         .ok_or_else(|| (Outcome::AlreadyWorking, text::ALREADY_WORKING.to_owned()))
 }
 
 /// Installs or removes the effect.
-fn change(invocation: &Invocation, out: &mut dyn Write) -> Outcome {
+fn change(invocation: &Invocation, out: &mut dyn Write, mut log: Log) -> Outcome {
     let begun = Instant::now();
     let paths = match Paths::new() {
         Ok(paths) => paths,
         Err(error) => return refuse(out, Outcome::Failed, format!("Paths: {error}")),
     };
     // Held until the work is done.
-    let _lock = match enter(&paths) {
+    let _lock = match enter(&paths, &mut log) {
         Ok(lock) => lock,
         Err((outcome, reason)) => return refuse(out, outcome, reason),
     };
@@ -679,13 +720,13 @@ fn change(invocation: &Invocation, out: &mut dyn Write) -> Outcome {
         library,
     } = &invocation.command
     else {
-        let mut machine = Machine::new(out, paths, Err(String::new()));
+        let mut machine = Machine::new(out, log, paths, Err(String::new()));
         machine.record("uninstall");
         enable_privileges(&mut machine);
         return install::uninstall(&mut machine, &backup);
     };
-    let mut machine = Machine::new(out, paths, library_at_hand(library.as_deref()));
-    machine.deadline = invocation.for_window.then(|| begun + install::LIMIT);
+    let mut machine = Machine::new(out, log, paths, library_at_hand(library.as_deref()));
+    machine.deadline = invocation.deadline(begun);
     machine.record(&match endpoint {
         Some(endpoint) => format!("install on {endpoint}"),
         None => "install where it is".to_owned(),
@@ -710,20 +751,20 @@ fn change(invocation: &Invocation, out: &mut dyn Write) -> Outcome {
 /// Starts the audio services. Not while another setup is at work, which has
 /// stopped them for a reason; but a directory that is not in order is no
 /// reason to leave the machine without sound.
-fn start_sound(out: &mut dyn Write) -> Outcome {
+fn start_sound(out: &mut dyn Write, mut log: Log) -> Outcome {
     let paths = match Paths::new() {
         Ok(paths) => paths,
         Err(error) => return refuse(out, Outcome::Failed, format!("Paths: {error}")),
     };
     let nothing = Err(String::new());
-    match enter(&paths) {
+    match enter(&paths, &mut log) {
         Ok(_lock) => {
-            let mut machine = Machine::new(out, paths, nothing);
+            let mut machine = Machine::new(out, log, paths, nothing);
             machine.record("start-audio");
             install::start_sound(&mut machine)
         }
         Err((Outcome::AlreadyWorking, reason)) => refuse(out, Outcome::AlreadyWorking, reason),
-        Err(_) => install::start_sound(&mut Machine::without_log(out, paths, nothing)),
+        Err(_) => install::start_sound(&mut Machine::as_it_is(out, log, paths, nothing)),
     }
 }
 
@@ -781,11 +822,11 @@ fn elevate(command: &Command, out: &mut dyn Write) -> Outcome {
 
 /// Carries out a command that needs administrator rights, or has it carried
 /// out.
-fn with_rights(invocation: &Invocation, out: &mut dyn Write) -> Outcome {
+fn with_rights(invocation: &Invocation, out: &mut dyn Write, log: Log) -> Outcome {
     if elevation::is_elevated() {
         match &invocation.command {
-            Command::StartAudio => start_sound(out),
-            _ => change(invocation, out),
+            Command::StartAudio => start_sound(out, log),
+            _ => change(invocation, out, log),
         }
     } else if invocation.relaunched || invocation.for_window {
         refuse(
@@ -807,25 +848,30 @@ pub fn run(invocation: &Invocation, out: &mut dyn Write) -> u8 {
         Command::SelfTest => run_self_test(out),
         Command::Mode { mode, config } => set_mode(out, *mode, config.as_deref()),
         Command::Install { .. } | Command::Uninstall | Command::StartAudio => {
+            let mut log = Log::new(local_time);
+            let mut warn = |out: &mut dyn Write, line: String| {
+                log.record(&line);
+                print(out, [line]);
+            };
             // Not in the program that only waits for the one with the
             // rights: there is nothing to protect in that one.
             if (invocation.relaunched || elevation::is_elevated())
                 && let Err(error) = services::guard_console()
             {
-                print(
+                warn(
                     out,
-                    [format!(
+                    format!(
                         "Closing this window cannot be noticed ({error}): leave it open until \
                          the setup says what came of it, and close it with Enter."
-                    )],
+                    ),
                 );
             }
             if invocation.for_window
                 && let Err(error) = session::guard()
             {
-                print(out, [format!("Logging off cannot be noticed: {error}.")]);
+                warn(out, format!("Logging off cannot be noticed: {error}."));
             }
-            let code = exit_code::exit_code(with_rights(invocation, out));
+            let code = exit_code::exit_code(with_rights(invocation, out, log));
             services::done(code);
             if invocation.relaunched {
                 // The window closes with the program.
@@ -843,5 +889,25 @@ pub fn run(invocation: &Invocation, out: &mut dyn Write) -> u8 {
             print(out, [reason]);
             exit_code::FAILED
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::journal::tests::Scratch;
+
+    #[test]
+    fn the_window_sees_what_is_in_the_way_of_the_setup() {
+        let scratch = Scratch::new();
+        let place = scratch.0.join("Deinklang");
+        let paths = Paths::within(place.clone());
+        // Nothing there is in nobody's way, and looking changes nothing.
+        paths.look().unwrap();
+        assert!(!place.exists());
+        std::fs::write(&place, "").unwrap();
+        let reason = paths.look().unwrap_err();
+        assert!(reason.contains(&place.display().to_string()), "{reason}");
+        assert!(reason.contains("is a file where a directory"), "{reason}");
     }
 }

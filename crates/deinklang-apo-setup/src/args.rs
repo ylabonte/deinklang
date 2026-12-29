@@ -1,10 +1,12 @@
 //! The command line.
 
 use std::path::PathBuf;
+use std::time::Instant;
 
 use deinklang_windows::Mode;
 
 use crate::endpoint::is_guid;
+use crate::install::LIMIT;
 use crate::plan::Slot;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -59,6 +61,14 @@ pub struct Invocation {
     /// The window of Deinklang started the program, with administrator
     /// rights and out of sight ([`crate::helper`]).
     pub for_window: bool,
+}
+
+impl Invocation {
+    /// When a setup that has `begun` is to try no further slot; never where
+    /// the user sees what is going on.
+    pub fn deadline(&self, begun: Instant) -> Option<Instant> {
+        self.for_window.then(|| begun + LIMIT)
+    }
 }
 
 /// The flag by which the program tells its elevated self apart.
@@ -140,6 +150,10 @@ pub fn parse(arguments: impl IntoIterator<Item = String>) -> Result<Invocation, 
     };
     let (relaunched, for_window) = (take(RELAUNCHED), take(FOR_WINDOW));
     let command = command(arguments)?;
+    if for_window && relaunched {
+        // It would wait for a key nobody can press.
+        return Err(format!("{FOR_WINDOW} does not go with {RELAUNCHED}"));
+    }
     if for_window {
         fit_for_window(&command)?;
     }
@@ -479,8 +493,12 @@ mod tests {
         ] {
             let read = parsed(&line).unwrap();
             assert!(read.for_window && !read.relaunched, "{line}");
+            let begun = Instant::now();
+            assert_eq!(read.deadline(begun), Some(begun + LIMIT));
         }
-        assert!(!parsed("uninstall").unwrap().for_window);
+        let in_a_terminal = parsed("uninstall").unwrap();
+        assert!(!in_a_terminal.for_window);
+        assert_eq!(in_a_terminal.deadline(Instant::now()), None);
         for (line, reason) in [
             ("--for-window", "commands that change"),
             ("status --for-window", "commands that change"),
@@ -488,6 +506,10 @@ mod tests {
             ("install --endpoint 1 --for-window", "needs the GUID"),
             ("install --endpoint Scarlett --for-window", "needs the GUID"),
             ("install --library x.dll --for-window", "no other library"),
+            (
+                "uninstall --for-window --relaunched-as-administrator",
+                "does not go with",
+            ),
         ] {
             let refused = parsed(line).unwrap_err();
             assert!(refused.contains(reason), "{line}: {refused}");

@@ -4,9 +4,10 @@
 //! The window starts the setup with administrator rights and without a
 //! window of its own. Windows gives it nothing of such a program but the
 //! exit code ([`crate::exit_code`]); how far the setup is, it reads in a file
-//! ([`crate::progress`]). And because the setup can be ended while Windows'
-//! sound is stopped, the last thing is always to ask Windows whether that
-//! runs.
+//! ([`crate::progress`]). Why it did not begin is in its log, unless the place
+//! of that is not its own; then the window looks what is in the way. And
+//! because the setup can be ended while Windows' sound is stopped, the last
+//! thing is to ask Windows whether that runs.
 //!
 //! The order of all that is here and tested everywhere. Asking Windows is
 //! behind [`Starter`]; the real one is `crate::win::helper`.
@@ -22,6 +23,7 @@ use crate::exit_code;
 use crate::journal::guid_of;
 use crate::progress::Seen;
 use crate::services::Sound;
+use crate::text;
 
 /// Numbers of Windows, by its names. Here, so that what they mean is tested
 /// everywhere.
@@ -35,6 +37,10 @@ mod windows_codes {
 /// down: ten seconds, at four looks a second.
 const LOOKS: u32 = 40;
 
+/// How long to look for the beat of another setup: two seconds, in which it
+/// goes up at least once ([`crate::progress::BEAT`]).
+const LOOKS_FOR_A_BEAT: u32 = 8;
+
 /// What it takes to have the setup work.
 pub trait Starter {
     /// Asks the user for administrator rights and starts the setup with
@@ -46,6 +52,10 @@ pub trait Starter {
 
     /// What the setup's file says, if there is one to be trusted.
     fn progress(&mut self) -> Option<Seen>;
+
+    /// What is in the way where the setup keeps its files, and what to do
+    /// about it, as far as it can be seen without administrator rights.
+    fn in_the_way(&mut self) -> Option<String>;
 
     /// Which programs the installation that is there now reaches.
     fn reach(&mut self) -> Reach;
@@ -105,15 +115,33 @@ fn not_started(error: &io::Error) -> Outcome {
 /// same. Only another setup at work has stopped it for a reason.
 pub fn run(starter: &mut dyn Starter, job: &Job, tell: &dyn Fn(Stage)) -> Outcome {
     let outcome = work(starter, job, tell);
-    if outcome == Outcome::AlreadyWorking || sound_runs(starter) {
+    if matches!(outcome, Outcome::AlreadyWorking | Outcome::SoundNotStarted)
+        || sound_runs(starter)
+        || another_works(starter)
+    {
         return outcome;
     }
-    if outcome != Outcome::SoundNotStarted {
-        starter.note(&format!(
-            "Windows' sound does not run. The setup came to: {outcome:?}"
-        ));
-    }
+    starter.note(&format!(
+        "Windows' sound does not run. The setup came to: {outcome:?}"
+    ));
     Outcome::SoundNotStarted
+}
+
+/// Whether a setup is at work now that the one of this job has ended: its beat
+/// goes up. What one that was ended has left does not change.
+fn another_works(starter: &mut dyn Starter) -> bool {
+    let mut before = None;
+    for _ in 0..LOOKS_FOR_A_BEAT {
+        // No news is no change: the file is read in the middle of a write.
+        if let Some(seen) = starter.progress() {
+            if before.is_some_and(|before| before != seen) {
+                return true;
+            }
+            before = Some(seen);
+        }
+        starter.pause();
+    }
+    false
 }
 
 fn work(starter: &mut dyn Starter, job: &Job, tell: &dyn Fn(Stage)) -> Outcome {
@@ -152,7 +180,12 @@ fn work(starter: &mut dyn Starter, job: &Job, tell: &dyn Fn(Stage)) -> Outcome {
         // Nothing to reach, as `Outcome::FINISHED` has it.
         Job::Remove | Job::StartSound => Reach::Every,
     };
-    exit_code::outcome(code, reach)
+    let outcome = exit_code::outcome(code, reach);
+    if outcome == Outcome::PlaceRefused {
+        let reason = starter.in_the_way();
+        starter.note(reason.as_deref().unwrap_or(text::NOT_SEEN_IN_THE_WAY));
+    }
+    outcome
 }
 
 /// Whether Windows' sound runs. If Windows does not say, the setup's word
@@ -193,6 +226,7 @@ mod tests {
         progress: VecDeque<Option<Seen>>,
         /// None if it cannot be waited for.
         code: Option<u32>,
+        in_the_way: Option<String>,
         reach: Reach,
         /// At each look; the last one stays.
         sound: VecDeque<Option<Sound>>,
@@ -207,6 +241,7 @@ mod tests {
                 refused: None,
                 progress: VecDeque::new(),
                 code: Some(code),
+                in_the_way: None,
                 reach: Reach::NotEvery,
                 sound: [Some(Sound::Runs)].into(),
                 pauses: 0,
@@ -241,6 +276,10 @@ mod tests {
 
         fn progress(&mut self) -> Option<Seen> {
             self.progress.pop_front().flatten()
+        }
+
+        fn in_the_way(&mut self) -> Option<String> {
+            self.in_the_way.clone()
         }
 
         fn reach(&mut self) -> Reach {
@@ -413,20 +452,54 @@ mod tests {
 
     #[test]
     fn services_on_their_way_are_waited_for_but_not_for_ever() {
-        for (then, outcome) in [
-            (Sound::Runs, Outcome::Stopped),
-            (Sound::Stopped, Outcome::SoundNotStarted),
+        for (then, outcome, more) in [
+            (Sound::Runs, Outcome::Stopped, 0),
+            (Sound::Stopped, Outcome::SoundNotStarted, LOOKS_FOR_A_BEAT),
         ] {
             let mut script = Script::ending_with(1);
             let changing = Some(Sound::Changing);
             script.sound = [changing, changing, Some(then)].into();
             assert_eq!(script.does(&Job::Remove).0, outcome);
-            assert_eq!(script.pauses, 2);
+            assert_eq!(script.pauses, 2 + more);
         }
         let mut stuck = Script::ending_with(1);
         stuck.sound = [Some(Sound::Changing)].into();
         assert_eq!(stuck.does(&Job::Remove).0, Outcome::SoundNotStarted);
-        assert_eq!(stuck.pauses, LOOKS);
+        assert_eq!(stuck.pauses, LOOKS + LOOKS_FOR_A_BEAT);
+    }
+
+    #[test]
+    fn sound_that_another_setup_has_stopped_is_not_said_to_be_missing() {
+        let seen = |beat| {
+            Some(Seen {
+                process: PROCESS + 1,
+                beat,
+                stage: Stage::Testing,
+            })
+        };
+        let after_declining = |progress: &[Option<Seen>]| {
+            let mut script = Script::ending_with(0);
+            script.refused = Some(1223);
+            script.sound = [Some(Sound::Stopped)].into();
+            script.progress = progress.to_vec().into();
+            script.does(&Job::Remove).0
+        };
+        let working = [seen(7), None, seen(7), seen(8)];
+        assert_eq!(after_declining(&working), Outcome::Declined);
+        // Left by one that was ended.
+        let left = [None, seen(7), None, seen(7)];
+        assert_eq!(after_declining(&left), Outcome::SoundNotStarted);
+    }
+
+    #[test]
+    fn what_is_in_the_way_of_the_setup_is_in_the_log_of_the_window() {
+        let foreign = "backup.toml belongs to somebody else";
+        for (seen, noted) in [(Some(foreign), foreign), (None, text::NOT_SEEN_IN_THE_WAY)] {
+            let mut script = Script::ending_with(9);
+            script.in_the_way = seen.map(str::to_owned);
+            assert_eq!(script.does(&attach(None)).0, Outcome::PlaceRefused);
+            assert_eq!(script.notes[1..], [noted]);
+        }
     }
 
     #[test]
