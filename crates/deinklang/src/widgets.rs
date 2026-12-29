@@ -7,7 +7,7 @@ use std::ops::RangeInclusive;
 use deinklang_text::{Amount, Message, Texts, Unit};
 use eframe::egui::{
     self, Align2, Color32, CursorIcon, Pos2, Rect, Response, Role, Sense, Shape, Stroke,
-    StrokeKind, Ui, WidgetInfo, pos2, vec2,
+    StrokeKind, Ui, Vec2, WidgetInfo, pos2, vec2,
 };
 
 use crate::theme;
@@ -227,13 +227,47 @@ const HINT_SIZE: f32 = 10.5;
 const KNOB_WIDTH: f32 = 104.0;
 
 /// The place a rotary control takes with a name of that many lines.
-pub fn knob_size(label_lines: usize) -> egui::Vec2 {
+pub fn knob_size(label_lines: usize) -> Vec2 {
     vec2(KNOB_WIDTH, 132.0 + more_lines(label_lines))
 }
 
 /// The room that names of `label_lines` lines take beyond a single line.
 pub fn more_lines(label_lines: usize) -> f32 {
     LABEL_LINE_HEIGHT * label_lines.saturating_sub(1) as f32
+}
+
+/// By how much the pointer has moved a control since it was asked last.
+///
+/// egui says so only of a drag it knows of, and leaves out how far the pointer
+/// went before it took the movement for one, and what lies between the last
+/// frame and the release. At sixty frames a second that is nothing. Where the
+/// processor draws the window a frame takes a fifth of a second, and a quick
+/// turn went by without setting anything. What begins and ends within one
+/// frame still does.
+fn turned(ui: &Ui, response: &Response) -> Option<Vec2> {
+    // Where the pointer was when that was last taken into account.
+    let place = response.id.with("turned to");
+    let (pressed_at, at, released) = ui.input(|i| {
+        let pointer = &i.pointer;
+        (
+            pointer.press_origin(),
+            pointer.interact_pos(),
+            pointer.any_released(),
+        )
+    });
+    let before = ui.data_mut(|data| data.remove_temp::<Pos2>(place));
+    if response.is_pointer_button_down_on() {
+        let before = before.or(pressed_at)?;
+        let at = at.filter(|_| response.dragged());
+        ui.data_mut(|data| data.insert_temp(place, at.unwrap_or(before)));
+        return at.map(|at| at - before);
+    }
+    // A click is no turn, however little the hand holds still in it.
+    let turned = released && !response.clicked();
+    before
+        .zip(at)
+        .filter(|_| turned)
+        .map(|(before, at)| at - before)
 }
 
 /// A rotary control. Drag up and down to turn (Shift for fine steps),
@@ -246,13 +280,13 @@ pub fn knob(ui: &mut Ui, rect: Rect, value: &mut f32, knob: &Knob, texts: Texts)
         Sense::hover()
     };
     let mut response = ui.allocate_rect(rect, sense);
-    if response.dragged() {
+    if let Some(way) = turned(ui, &response) {
         let fine = if ui.input(|i| i.modifiers.shift) {
             0.2
         } else {
             1.0
         };
-        let delta = -response.drag_delta().y / 170.0 * (max - min) * fine;
+        let delta = -way.y / 170.0 * (max - min) * fine;
         if delta != 0.0 {
             *value = (*value + delta).clamp(min, max);
             response.mark_changed();
@@ -706,13 +740,13 @@ pub fn slider(
         Sense::hover()
     };
     let mut response = ui.allocate_rect(track.expand2(vec2(6.0, 0.0)), sense);
-    if response.dragged() {
+    if let Some(way) = turned(ui, &response) {
         let fine = if ui.input(|i| i.modifiers.shift) {
             0.2
         } else {
             1.0
         };
-        let delta = response.drag_delta().x / track.width() * fine;
+        let delta = way.x / track.width() * fine;
         // Without a movement along the track the value stays exactly what
         // it is: going to its place on the track and back rounds it.
         if delta != 0.0 {

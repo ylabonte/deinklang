@@ -1637,6 +1637,93 @@ fn tone(hz: f32, amplitude: f32, seconds: f32) -> Vec<f32> {
         .collect()
 }
 
+/// Reads one of the simple settings.
+type Setting = fn(&Macros) -> f32;
+
+/// The controls of the simple view, and where each keeps what it is set to.
+const SIMPLE: [(Message<'static>, Setting); 7] = [
+    (Message::Noise, |macros| macros.denoise),
+    (Message::Sibilants, |macros| macros.deess),
+    (Message::Density, |macros| macros.density),
+    (Message::Levelling, |macros| macros.levelling_db),
+    (Message::Warmth, |macros| macros.warmth),
+    (Message::Presence, |macros| macros.presence),
+    (Message::Air, |macros| macros.air),
+];
+
+#[test]
+fn every_control_of_the_simple_view_reaches_the_audio_side_however_quickly_it_is_turned() {
+    for (name, of) in SIMPLE {
+        // Half a turn, with many frames on the way and with few, as where the
+        // processor draws them.
+        let turned = [5, 1, 0].map(|frames| {
+            let mut harness = started();
+            let before = (
+                of(&harness.state().config.macros),
+                harness.state().script().settings,
+            );
+            let center = harness
+                .get_by_label(&control(&harness, name))
+                .rect()
+                .center();
+            // Away from the end it may stand at.
+            let way = if before.0 > 0.5 { 85.0 } else { -85.0 };
+            let at = |part: f32| center + vec2(0.0, way * part);
+            let pressed = |pos, pressed| egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            // Everything that has happened since the last frame.
+            let mut frame = |events: &[egui::Event]| {
+                harness.input_mut().events.extend_from_slice(events);
+                harness.step();
+            };
+            let moved = egui::Event::PointerMoved;
+            // It comes from elsewhere.
+            frame(&[moved(center - vec2(0.0, 300.0))]);
+            if frames == 0 {
+                let begun = at(0.2);
+                frame(&[moved(center), pressed(center, true), moved(begun)]);
+            } else {
+                frame(&[moved(center), pressed(center, true)]);
+                for number in 1..=frames {
+                    frame(&[moved(at(number as f32 / 5.0))]);
+                }
+            }
+            frame(&[moved(at(1.0)), pressed(at(1.0), false)]);
+            settle(&mut harness);
+            let app = harness.state();
+            let after = of(&app.config.macros);
+            assert_ne!(after, before.0, "{name:?} in {frames} frames");
+            let settings = app.script().settings;
+            assert_ne!(settings, before.1, "{name:?} is heard");
+            assert_eq!(settings, app.config.effective_settings(), "{name:?}");
+            after
+        });
+        for quick in &turned[1..] {
+            assert!((quick - turned[0]).abs() < 1e-3, "{name:?}: {turned:?}");
+        }
+    }
+}
+
+#[test]
+fn a_click_on_a_control_turns_nothing_also_if_the_hand_is_not_still() {
+    let mut harness = started();
+    let before = harness.state().config.clone();
+    let center = harness
+        .get_by_label(&control(&harness, Message::Density))
+        .rect()
+        .center();
+    harness.hover_at(center);
+    harness.drag_at(center);
+    harness.hover_at(center + vec2(0.0, 3.0));
+    harness.drop_at(center + vec2(0.0, 3.0));
+    settle(&mut harness);
+    assert_eq!(harness.state().config, before);
+}
+
 #[test]
 fn what_is_set_in_the_window_reaches_the_audio_side() {
     let mut harness = started();
