@@ -315,7 +315,8 @@ that attach the effect. The rules, in the heads of `lib.rs` and
 audio engine is shown to run the effect by a self-test, and the registry is
 never taken as proof; whatever fails is taken back, together with what Windows
 itself keeps of the microphone's formats and drops when effects change
-(`formats.rs`). In an update the
+(`formats.rs`). What a run sees of each microphone goes into one list, which
+is said at the end of every run (`seen.rs`). In an update the
 installation that was there then comes back, also if the self-test does not
 see it run. It is given up only if its library, its microphone or its slot
 is not to be had, or if Windows cannot load or start an effect for an

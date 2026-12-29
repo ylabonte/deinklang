@@ -278,6 +278,20 @@ pub fn judge(results: &[ModeResult]) -> Judgement {
     }
 }
 
+/// What came of the ordinary recording.
+pub fn ordinary(results: &[ModeResult]) -> Result<(), StreamFault> {
+    let ordinary = |result: &&ModeResult| result.mode == StreamMode::Default;
+    match results.iter().find(ordinary).map(|result| &result.verdict) {
+        Some(Verdict::Refused(reason)) => Err(StreamFault::Refused(reason.clone())),
+        Some(Verdict::Unclear(reason)) => Err(StreamFault::Unclear(reason.clone())),
+        Some(Verdict::Unavailable(reason)) => Err(StreamFault::Unavailable(reason.clone())),
+        Some(Verdict::NoAudio) => Err(StreamFault::Unavailable(
+            "hardly any audio arrived".to_owned(),
+        )),
+        _ => Ok(()),
+    }
+}
+
 /// Whether an ordinary recording did not open and the error does not tell why.
 pub fn unclear(results: &[ModeResult]) -> bool {
     results.iter().any(|result| {

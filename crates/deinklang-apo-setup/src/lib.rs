@@ -34,6 +34,7 @@ pub mod registry;
 pub mod replace;
 pub mod report;
 pub mod retry;
+pub mod seen;
 pub mod selftest;
 pub mod services;
 pub mod shared_block;

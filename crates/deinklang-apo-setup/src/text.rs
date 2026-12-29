@@ -6,6 +6,7 @@ use deinklang_service::attach::Outcome;
 use deinklang_windows::Mode;
 
 use crate::retry::in_use;
+use crate::selftest::StreamFault;
 use crate::shared_block::Installation;
 
 pub const USAGE: &str = "\
@@ -463,58 +464,58 @@ pub fn other_file_stays(what: &str, error: &io::Error) -> String {
     )
 }
 
-/// Said when values Windows keeps of the microphone's formats were missing
+/// Said when values Windows keeps of a microphone's formats were missing
 /// and are back ([`crate::formats`]).
-pub fn formats_put_back(count: usize) -> String {
+pub fn formats_put_back(name: &str, count: usize) -> String {
     format!(
-        "Windows had dropped {count} of the values it keeps of the microphone's formats. They \
-         are written back."
+        "Windows had dropped {count} of the values it keeps of the formats of {name}. They are \
+         written back."
     )
 }
 
 /// Said when that fails.
-pub fn formats_not_put_back(error: &io::Error) -> String {
-    format!("Could not put back what Windows keeps of the microphone's formats: {error}.")
+pub fn formats_not_put_back(name: &str, error: &io::Error) -> String {
+    format!("Could not put back what Windows keeps of the formats of {name}: {error}.")
 }
 
-/// Said of the microphone the effect is not on any more.
-pub fn other_microphone_shut(name: &str, reason: &str) -> String {
+/// Said at the end of a microphone that did not open, or did not deliver, when
+/// it was last tried ([`crate::seen`]). `on_record` is whether the backup had
+/// its formats.
+pub fn shut(name: &str, fault: &StreamFault, on_record: bool) -> String {
+    let (StreamFault::Denied(reason)
+    | StreamFault::Unavailable(reason)
+    | StreamFault::Refused(reason)
+    | StreamFault::Unclear(reason)) = fault;
+    // Where Windows denies the access, the reason itself says what to do.
+    let advice = match fault {
+        StreamFault::Denied(_) => String::new(),
+        _ if on_record => format!(" {AFTER_SHUT}"),
+        _ => format!(" {NO_RECORD} {AFTER_SHUT}"),
+    };
     format!(
-        "{name}, which the effect was on or tried on before, does not open for an ordinary \
-         recording now: {reason}"
+        "{name} did not open for an ordinary recording when this setup last tried it: \
+         {reason}.{advice}"
     )
 }
 
-/// Said when the effect is off the microphone and it does not open.
-pub fn shut_without_us(reason: &str) -> String {
-    format!(
-        "What the installation changed is taken back, but an ordinary recording from the \
-         microphone does not open: {reason}"
-    )
-}
-
-/// Said of a microphone the effect is or was on that nobody could try.
-/// `on_record` is whether the backup has its formats.
-pub fn not_looked_at(name: &str, on_record: bool) -> String {
+/// Said at the end of a microphone the effect is or was on that nobody tried
+/// since; `why` is one of the three reasons below.
+pub fn not_looked_at(name: &str, why: &str, on_record: bool) -> String {
     let no_record = if on_record {
         String::new()
     } else {
         format!(" {NO_RECORD}")
     };
     format!(
-        "Not looked at: {name}. Windows does not offer it now, so whether it opens for an \
-         ordinary recording is not known.{no_record}"
+        "Not looked at in the end: {name}. {why}, so whether it opens for an ordinary recording \
+         is not known.{no_record}"
     )
 }
 
-/// Said where a removal ends without the audio services.
-pub const NOBODY_LOOKED: &str = "\
-Without them no microphone could be tried, so whether the ones the effect was \
-on open is not known.";
-
-/// Added where a leftover is removed: no backup says what belongs there.
-pub const LEFTOVER_NOT_LOOKED_AT: &str = "\
-This step does not look whether that microphone opens.";
+pub const NOT_OFFERED: &str = "Windows does not offer it now";
+pub const NO_SOUND: &str = "The audio services do not run";
+/// Without the test, or where only a leftover was removed.
+pub const NOT_TRIED: &str = "This run did not try it";
 
 /// Said when an installation is taken back and the backup has nothing of the
 /// formats of these microphones. `opens` is whether every microphone it was on
@@ -549,24 +550,25 @@ cause: a newer driver may help, or \"Audio enhancements\" switched off in the \
 microphone's Windows sound settings.";
 
 /// Said when the effect is gone and the backup stays, because it may hold the
-/// only copy of the formats. The reason names every microphone that is about
-/// ([`about`]): it may be another one than the effect was on last.
-pub fn formats_kept(reason: &str) -> String {
-    format!(
-        "Deinklang's effect is off the microphone, but the backup was kept. It holds what \
-         Windows keeps of the microphone's formats, without which programs may be without the \
-         microphone, and it is not certain that all of that is in place to stay. {reason}. Run \
-         `uninstall` to try again. If it comes to the same again, an effect of the driver may \
-         be the cause: \"Audio enhancements\" switched off in the microphone's Windows sound \
-         settings may help, or a newer driver. Only if every microphone named here is gone for \
-         good, delete %ProgramData%\\Deinklang\\backup.toml instead: nothing else in it is needed \
-         any more."
-    )
-}
+/// only copy of the formats. [`stays_in_the_backup`] names every microphone
+/// that is about: it may be another one than the effect was on last.
+pub const FORMATS_KEPT: &str = "\
+Deinklang's effect is off the microphone, but the backup was kept. It holds \
+what Windows keeps of the microphone's formats, without which programs may be \
+without the microphone, and it is not certain that all of that is in place to \
+stay. The microphones this is about are named below. Run `uninstall` to try \
+again. If it comes to the same again, an effect of the driver may be the \
+cause: \"Audio enhancements\" switched off in the microphone's Windows sound \
+settings may help, or a newer driver. Only if every microphone named below is \
+gone for good, delete %ProgramData%\\Deinklang\\backup.toml instead: nothing \
+else in it is needed any more.";
 
-/// A reason, and the microphones it is about.
-pub fn about(names: &str, reason: &str) -> String {
-    format!("{names}: {reason}")
+/// Said at the end of a microphone whose formats have to stay in the backup.
+pub fn stays_in_the_backup(name: &str, why: &str) -> String {
+    format!(
+        "What Windows keeps of the formats of {name} stays in the backup: {why}. `uninstall` \
+         looks at it again."
+    )
 }
 
 /// Why a microphone does not open if nothing comes back at all.
@@ -577,22 +579,13 @@ pub fn no_answer() -> String {
     )
 }
 
-/// Reasons for keeping the backup.
-pub const NOT_OFFERED: &str = "values had to be written back, and Windows does not offer the \
-    microphone, so it was not tried";
+/// Reasons for that.
+pub const NOT_SEEN: &str = "the microphone was not seen to open with it";
 pub const DID_NOT_STOP: &str = "the audio services did not stop, so Windows has not read the \
     effects anew";
 pub const DID_NOT_START: &str = "the audio services did not start";
-pub const DROPPED_AGAIN: &str = "Windows dropped values again after they were written back";
-
-/// Said after an installation of another microphone's formats.
-pub fn other_formats_kept(name: &str) -> String {
-    format!(
-        "What Windows keeps of the formats of {name}, which the effect was on or tried on \
-         before, stays in the backup, because that microphone was not seen to work with it. \
-         `uninstall` looks at it again."
-    )
-}
+pub const DROPPED_LATE: &str = "Windows dropped values after the audio services had started. They \
+    are written back, but the services have not started since to show whether they stay";
 
 /// Said when Ctrl-C is pressed in the middle of the work.
 pub const NOT_STOPPING: &str = "\

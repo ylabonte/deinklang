@@ -5,7 +5,7 @@
 
 use deinklang_apo_setup::args::{self, Command};
 use deinklang_apo_setup::plan::Slot;
-use deinklang_apo_setup::selftest::{ModeResult, StreamMode, Verdict, table};
+use deinklang_apo_setup::selftest::{ModeResult, StreamFault, StreamMode, Verdict, table};
 use deinklang_apo_setup::{names, text};
 use deinklang_service::attach::Outcome;
 use deinklang_windows::Mode;
@@ -158,12 +158,15 @@ fn the_sheet_names_what_the_setup_names() {
         ),
         (
             "Deinklang's effect is off the microphone, but the backup was kept",
-            &text::formats_kept(""),
+            text::FORMATS_KEPT,
         ),
-        ("Not looked at", &text::not_looked_at("Microphone", true)),
         (
-            "What the installation changed is taken back, but",
-            &text::shut_without_us(""),
+            "Not looked at in the end",
+            &text::not_looked_at("Microphone", text::NOT_OFFERED, true),
+        ),
+        (
+            "What the installation changed is taken back.",
+            &text::taken_back_without_a_record("Microphone", true),
         ),
         (
             "It is in place again, but the test did not see it run",
@@ -219,6 +222,18 @@ fn the_sheet_names_what_the_setup_names() {
         let quoted = format!("`{quoted}`");
         assert!(sheet.contains(&quoted), "{quoted}");
         assert!(said.starts_with(quoted.trim_matches('`')), "{said}");
+    }
+    // These two begin with the microphone's name.
+    let denied = StreamFault::Denied(String::new());
+    for (quoted, said) in [
+        (
+            "did not open for an ordinary recording when this setup last tried it",
+            text::shut("", &denied, true),
+        ),
+        ("stays in the backup", text::stays_in_the_backup("", "")),
+    ] {
+        assert!(sheet.contains(&format!("`{quoted}`")), "{quoted}");
+        assert!(said.contains(quoted), "{said}");
     }
     let way_out = "net start audiosrv";
     assert!(sheet.contains(way_out) && text::AUDIO_NOT_STARTED.contains(way_out));

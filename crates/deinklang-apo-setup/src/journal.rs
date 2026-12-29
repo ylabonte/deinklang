@@ -83,7 +83,7 @@ use deinklang_windows::identity::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::endpoint::{NO_NAME, is_guid};
+use crate::endpoint::is_guid;
 use crate::formats::is_kept;
 use crate::names;
 use crate::registry::{Registry, Value, same_name};
@@ -318,6 +318,19 @@ pub fn guid_of(endpoint: &str) -> &str {
 }
 
 impl Backup {
+    /// The microphones it names, some more than once, and what they are called
+    /// where it says so: the effect is or was on them. An earlier setup
+    /// recorded no formats, and then only a look tells whether one opens.
+    pub fn microphones(&self) -> impl Iterator<Item = (&str, Option<&str>)> {
+        let previous = self.previous.iter();
+        let unseen = self.unseen.iter();
+        let formats = self.formats.iter();
+        std::iter::once((&*self.endpoint, Some(&*self.endpoint_name)))
+            .chain(previous.map(|it| (&*it.endpoint, Some(&*it.endpoint_name))))
+            .chain(unseen.map(|it| (&*it.endpoint, it.name.as_deref())))
+            .chain(formats.map(|it| (&*it.endpoint, None)))
+    }
+
     /// What the backup of an installation says before anything is changed.
     fn begin(endpoint: &str, endpoint_name: &str, enhancements: Option<&Value>) -> Self {
         Self {
@@ -492,10 +505,6 @@ pub struct Journal {
     pub backup: Backup,
     /// Whether the file is damaged and this is its copy.
     pub recovered: bool,
-    /// The microphones the backup named since this run has it, and what they
-    /// are called: the effect is or was on them. The file forgets one while
-    /// the run still has to look at it.
-    named: Vec<(String, String)>,
 }
 
 /// Where the copy is.
@@ -660,7 +669,6 @@ impl Journal {
             path: path.to_owned(),
             recovered: false,
             backup: Backup::begin(endpoint, endpoint_name, enhancements),
-            named: vec![(endpoint.to_owned(), endpoint_name.to_owned())],
         };
         if let Err(error) = journal.save_with(settle) {
             // Nothing has begun that it could tell of. The file itself can
@@ -757,16 +765,10 @@ impl Journal {
         let backup = parse(&text).map_err(|error| {
             io::Error::new(error.kind(), format!("{}: {error}", path.display()))
         })?;
-        let previous = backup.previous.iter();
-        let named = std::iter::once((&backup.endpoint, &backup.endpoint_name))
-            .chain(previous.map(|it| (&it.endpoint, &it.endpoint_name)))
-            .map(|(endpoint, name)| (endpoint.clone(), name.clone()))
-            .collect();
         Ok(Some(Self {
             path: path.to_owned(),
             backup,
             recovered: false,
-            named,
         }))
     }
 
@@ -882,8 +884,6 @@ impl Journal {
             self.backup = fresh;
             self.save()?;
         }
-        self.named
-            .push((endpoint.to_owned(), endpoint_name.to_owned()));
         Ok(())
     }
 
@@ -905,19 +905,6 @@ impl Journal {
         for format in &self.backup.formats {
             if !found.iter().any(|known| same_name(known, &format.endpoint)) {
                 found.push(format.endpoint.clone());
-            }
-        }
-        found
-    }
-
-    /// The microphones to look at when the sound is back: those, and every
-    /// one the effect is or was on in this run. An earlier setup recorded no
-    /// formats, and then only a look tells whether one opens.
-    pub fn microphones(&self) -> Vec<String> {
-        let mut found = self.microphones_with_formats();
-        for (endpoint, _) in &self.named {
-            if !found.iter().any(|known| same_name(known, endpoint)) {
-                found.push(endpoint.clone());
             }
         }
         found
@@ -961,16 +948,6 @@ impl Journal {
     pub fn is_in_doubt(&self, endpoint: &str) -> bool {
         let mut unseen = self.backup.unseen.iter();
         unseen.any(|known| same_name(&known.endpoint, endpoint))
-    }
-
-    /// What a microphone is called, if the backup says so.
-    pub fn name_of(&self, endpoint: &str) -> Option<&str> {
-        let named = self.named.iter().map(|(endpoint, name)| (endpoint, name));
-        let unseen = self.backup.unseen.iter();
-        named
-            .chain(unseen.filter_map(|it| Some((&it.endpoint, it.name.as_ref()?))))
-            .find(|(known, name)| same_name(known, endpoint) && *name != NO_NAME)
-            .map(|(_, name)| name.as_str())
     }
 
     /// Notes that all of Deinklang is about to go: the installation is not

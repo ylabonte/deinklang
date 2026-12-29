@@ -1469,10 +1469,7 @@ mod tests {
     /// The way back says that the older one is back, and nothing of a new
     /// one that did not run.
     fn assert_no_verdict(system: &FakeSystem) {
-        assert_eq!(
-            system.said.last().unwrap(),
-            text::came_to(Outcome::WentBack)
-        );
+        assert!(system.said(text::came_to(Outcome::WentBack)));
         assert!(!system.said("did not run"), "{:?}", system.said);
     }
 
@@ -1599,7 +1596,8 @@ mod tests {
                 };
                 let said = system.said.iter().filter(|line| line.starts_with(says));
                 assert_eq!(said.count(), 1, "{when}");
-                assert_eq!(place(says), Some(system.said.len() - 2), "{when}");
+                let last = place(text::came_to(Outcome::WentBack)).unwrap();
+                assert_eq!(place(says), Some(last - 1), "{when}");
                 if let Some(shown) = &shown {
                     assert!(place(shown).unwrap() < place(says).unwrap(), "{when}");
                 }
@@ -1884,8 +1882,8 @@ mod tests {
                 let when = format!("ended before change {at}: {:?}", system.said);
                 assert_eq!(outcome, wanted, "{when}");
                 assert_eq!(system.said[0], text::GOING_ON, "{when}");
-                let last = system.said.last().unwrap();
-                assert!(last.ends_with(&text::still_unfinished(true)), "{when}");
+                let refusal = |line: &String| line.ends_with(&text::still_unfinished(true));
+                assert!(system.said.iter().any(refusal), "{when}");
                 assert!(!system.said("Nothing was changed"), "{when}");
                 assert!(!system.said("Deinklang is installed"), "{when}");
                 let silent = wanted == Outcome::SoundNotStarted;
@@ -1944,7 +1942,7 @@ mod tests {
         system.microphone_fault = Some(silent);
         let outcome = install(&mut system, &scratch.file(), &moved);
         assert_eq!(outcome, Outcome::MicrophoneUnavailable);
-        assert!(!system.said("may be the cause"), "{:?}", system.said);
+        assert!(!refusal(&system).contains("may be the cause"));
         assert!(!system.steps.contains(&"stop audio".to_owned()));
     }
 
@@ -2301,6 +2299,12 @@ mod tests {
         }
     }
 
+    /// Why nothing was installed. What was seen of the microphones follows it.
+    fn refusal(system: &FakeSystem) -> &String {
+        let mut said = system.said.iter();
+        said.find(|line| line.contains("still unfinished")).unwrap()
+    }
+
     #[test]
     fn a_microphone_that_is_really_away_leaves_the_unfinished_as_it_is() {
         type Spoil = fn(&mut FakeSystem);
@@ -2315,7 +2319,7 @@ mod tests {
                 spoil(&mut system);
                 let outcome = install(&mut system, &scratch.file(), &plain());
                 assert_eq!(outcome, Outcome::MicrophoneUnavailable);
-                let last = system.said.last().unwrap();
+                let last = refusal(&system);
                 assert!(last.contains("active") && !last.contains("may be the cause"));
                 assert!(last.ends_with(&text::still_unfinished(true)), "{last}");
                 assert!(!last.contains(text::SILENT_SINCE), "{last}");
@@ -2340,7 +2344,7 @@ mod tests {
         system.microphone_fault = Some(StreamFault::Unavailable("it is silent".to_owned()));
         let outcome = install(&mut system, &scratch.file(), &plain());
         assert_eq!(outcome, Outcome::MicrophoneUnavailable);
-        let last = system.said.last().unwrap();
+        let last = refusal(&system);
         assert!(last.contains(text::SILENT_SINCE), "{last}");
         assert!(last.ends_with(&text::still_unfinished(false)), "{last}");
         assert!(!system.steps.contains(&"stop audio".to_owned()));
