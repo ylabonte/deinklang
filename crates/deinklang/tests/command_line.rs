@@ -29,6 +29,13 @@ const GERMAN: (&str, &str) = if cfg!(windows) {
 /// The variable that takes the place of what the system says.
 const SYSTEM_LANGUAGES: &str = "DEINKLANG_SYSTEM_LANGUAGES";
 
+/// What `--input` gets on Windows, where the setup chooses the microphone,
+/// whatever it is given.
+const NO_INPUT: &str = "--input has no effect on this system: \"deinklang-apo-setup install\" \
+                        chooses the microphone that is processed\n";
+const NO_INPUT_IN_GERMAN: &str = "--input wirkt auf diesem System nicht: Welches Mikrofon \
+                                  bearbeitet wird, legt „deinklang-apo-setup install“ fest\n";
+
 /// Where the program looks for its configuration in a [`Sandbox`].
 const CONFIG: &str = if cfg!(windows) {
     "config/deinklang/config/config.toml"
@@ -872,6 +879,12 @@ fn the_configuration_is_found_where_it_belongs() {
 #[test]
 fn the_microphone_option_takes_the_next_argument_with_it() {
     let sandbox = Sandbox::new();
+    if cfg!(windows) {
+        // It is refused there, and this is still no request for the help.
+        let output = sandbox.run(&["--input", "--help"]);
+        assert_eq!(failed(&output), NO_INPUT);
+        return;
+    }
     sandbox.write(CONFIG, &only_gain(-20.0));
     let signal = tone(0.1, 24_000);
     // Neither is the ID mistaken for the command, nor does it matter to a
@@ -962,7 +975,6 @@ fn the_help_is_in_the_language_of_the_system() {
         "service",
         "status",
         "quit",
-        "--input ID",
         "--config DATEI",
         "--for-window",
         "--help",
@@ -970,6 +982,8 @@ fn the_help_is_in_the_language_of_the_system() {
     ] {
         assert!(text.contains(word), "{word} is missing in {text}");
     }
+    // On Windows it is refused.
+    assert_eq!(text.contains("--input ID"), !cfg!(windows), "{text}");
     assert_ne!(text, stdout(&sandbox.run(&["--help"])));
     // What takes the place of the system's answer takes it everywhere.
     let help = sandbox
@@ -1215,23 +1229,27 @@ fn what_makes_no_sense_with_the_service_is_said_before_anything_is_started() {
         assert!(help.starts_with(ENGLISH_HELP), "{arguments:?}: {help}");
     }
     // A microphone that nothing could be called is not passed on to
-    // anybody.
+    // anybody. On Windows none is, and that is what is said.
+    let said = |elsewhere, on_windows| if cfg!(windows) { on_windows } else { elsewhere };
     for command in [&["devices"][..], &["service"], &[]] {
         let arguments = [&["--input", "usb\nmic"], command].concat();
         assert_eq!(
             failed(&sandbox.run(&arguments)),
-            "--input: input contains a control character\n"
+            said("--input: input contains a control character\n", NO_INPUT)
         );
         let arguments = [&["--input", "usb\tmic"], command].concat();
         assert_eq!(
             failed(&sandbox.run_in_german(&arguments)),
-            "--input: input enthält ein Steuerzeichen\n"
+            said(
+                "--input: input enthält ein Steuerzeichen\n",
+                NO_INPUT_IN_GERMAN
+            )
         );
     }
     let long = "x".repeat(2000);
     assert_eq!(
         failed(&sandbox.run(&["--input", &long, "status"])),
-        "--input: input is too long\n"
+        said("--input: input is too long\n", NO_INPUT)
     );
     let entries = std::fs::read_dir(sandbox.path("runtime")).unwrap();
     assert_eq!(entries.count(), 0);
@@ -1253,11 +1271,7 @@ fn on_windows_a_program_for_the_desktop_answers_all_the_same() {
             sandbox.run_in_german(&["status"]),
             "auf diesem System wird der Dienst noch nicht unterstützt\n",
         ),
-        (
-            sandbox.run(&["devices", "--input", "usb"]),
-            "--input has no effect on this system: \"deinklang-apo-setup install\" chooses \
-             the microphone that is processed\n",
-        ),
+        (sandbox.run(&["devices", "--input", "usb"]), NO_INPUT),
     ] {
         assert_eq!(failed(&output), message);
     }
