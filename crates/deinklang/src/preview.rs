@@ -12,6 +12,7 @@ use deinklang_dsp::{Calibration, Macros, Settings, Stage};
 use deinklang_engine::identity::NAME;
 use deinklang_engine::{InputDevice, MeterSnapshot, SAMPLE_RATE};
 use deinklang_service::attach::Reach;
+use deinklang_service::audio::Leaving;
 use deinklang_service::config::{Error as ConfigError, Fault, OnClose};
 use deinklang_service::link::Outage;
 use deinklang_service::proto::{AudioState, Delivery, Lifetime, Notice, ProcessorTrouble};
@@ -3141,18 +3142,55 @@ fn with_settings_open(app: App) -> Harness<'static, App> {
 }
 
 /// Whether the entry `name` of the settings is there, and whether it is the
-/// chosen one.
+/// chosen one: for whoever has the screen read out, and for the eye, which
+/// has only the mark in front of the name to go by.
+#[track_caller]
 fn chosen(harness: &Harness<'_, App>, name: Message<'_>) -> Option<bool> {
     let name = said(harness, name);
     let entry = harness.query_by_label(&name)?;
-    Some(entry.accesskit_node().toggled() == Some(egui::accesskit::Toggled::True))
+    let chosen = entry.accesskit_node().toggled() == Some(egui::accesskit::Toggled::True);
+    let (_, text) = painted(harness)
+        .into_iter()
+        .find(|(text, _)| *text == name)
+        .unwrap();
+    // The ring, and the dot in it.
+    let mark: Vec<(Color32, Color32)> = shapes(harness)
+        .into_iter()
+        .filter_map(|shape| match shape {
+            Shape::Circle(part) => {
+                let gap = text.left() - part.center.x;
+                let beside = (0.0..30.0).contains(&gap) && text.y_range().contains(part.center.y);
+                beside.then_some((part.fill, part.stroke.color))
+            }
+            _ => None,
+        })
+        .collect();
+    let nothing = Color32::TRANSPARENT;
+    let expected = if chosen {
+        vec![(nothing, theme::ACCENT), (theme::ACCENT, nothing)]
+    } else {
+        vec![(nothing, theme::TEXT_MUTED)]
+    };
+    assert_eq!(mark, expected, "the mark of {name}");
+    Some(chosen)
+}
+
+/// Closes the window, and says why the service in it let go of the
+/// microphone. The service goes by what it was told, not by what the
+/// window shows.
+fn left_because(harness: &mut Harness<'_, App>) -> Vec<Leaving> {
+    harness.state_mut().leave(&mut Vec::new());
+    harness.state().script().leavings.clone()
 }
 
 #[test]
 fn what_closing_does_is_offered_only_where_the_window_can_leave_something_behind() {
-    let name = "Deinklang Microphone".into();
-    let app = App::preview_with_tray(Config::default(), Delivery::Virtual { name });
-    let mut harness = with_settings_open(app);
+    let open = || {
+        let name = "Deinklang Microphone".into();
+        let app = App::preview_with_tray(Config::default(), Delivery::Virtual { name });
+        with_settings_open(app)
+    };
+    let mut harness = open();
     let (background, quit) = (Message::OnCloseBackground, Message::OnCloseQuit);
     // As it comes, the program goes on.
     assert_eq!(chosen(&harness, background), Some(true));
@@ -3161,14 +3199,22 @@ fn what_closing_does_is_offered_only_where_the_window_can_leave_something_behind
     let on_quit = said(&harness, quit);
     harness.get_by_label(&on_quit).click();
     settle(&mut harness);
-    // The mark is seen to move, and the service has been told.
+    // The mark is seen to move.
     assert_eq!(chosen(&harness, background), Some(false));
     assert_eq!(chosen(&harness, quit), Some(true));
     assert_eq!(harness.state().config.on_close, OnClose::Quit);
     let on_background = said(&harness, background);
     harness.get_by_label(&on_background).click();
     settle(&mut harness);
+    assert_eq!(chosen(&harness, background), Some(true));
+    assert_eq!(chosen(&harness, quit), Some(false));
     assert_eq!(harness.state().config.on_close, OnClose::Background);
+    // The service has been told, of either.
+    assert_eq!(left_because(&mut harness), [Leaving::SessionEnds]);
+    let mut harness = open();
+    harness.get_by_label(&on_quit).click();
+    settle(&mut harness);
+    assert_eq!(left_because(&mut harness), [Leaving::Asked]);
 
     // Without a tray closing does what it does, whatever is set.
     let harness = with_settings_open(speaking(Config::default()));
@@ -3213,6 +3259,17 @@ fn the_folder_with_the_logs_is_shown_on_a_click_where_there_is_one() {
     });
     let mut harness = with_settings_open(app);
     let entry = said(&harness, Message::OpenLogFolder);
+    // Should nothing come of the click, the place is there to be read.
+    let folder = "/home/anna/logs/deinklang";
+    assert!(!shows_whole(&harness, folder));
+    harness.ctx.all_styles_mut(|style| {
+        style.interaction.tooltip_delay = 0.0;
+        style.interaction.show_tooltips_only_when_still = false;
+    });
+    let place = harness.get_by_label(&entry).rect().center();
+    harness.hover_at(place);
+    harness.run_steps(2);
+    assert!(shows_whole(&harness, folder));
     harness.get_by_label(&entry).click();
     settle(&mut harness);
     assert_eq!(SHOWN.get(), 1);

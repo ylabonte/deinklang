@@ -31,9 +31,12 @@ pub fn settings(app: &mut App, ui: &mut Ui) {
         .show(|ui| {
             ui.spacing_mut().item_spacing.y = 2.0;
             languages(app, ui, texts);
-            // Without an icon in the tray nothing goes on in the background
-            // that a window started, whatever is set. A choice that changes
-            // nothing is not offered.
+            // Without an icon in the tray, what a window started ends with
+            // it, whatever is set. The choice would then only be about a
+            // service that somebody started to stay, and "keep running"
+            // would promise an icon that is not there. So it is offered
+            // only with one. Until then the file has it (README, "What
+            // closing the window does").
             if app.tray {
                 rule(ui);
                 closing(app, ui, texts);

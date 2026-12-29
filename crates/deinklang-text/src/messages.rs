@@ -1146,7 +1146,8 @@ Without a command the window opens. The processing is done by a service
 in the background, which the window starts if none is running.
 
 Commands:
-  service                     Run the service until it is told to end
+  service                     Run the service until it is told to end, or, with
+                              on_close = \"quit\", until its last window closes
   status                      Say whether the service is running, and how
   quit                        End the service
   devices                     List the microphones that can be used
@@ -1166,7 +1167,8 @@ Ohne Befehl öffnet sich das Fenster. Die Bearbeitung übernimmt ein Dienst
 im Hintergrund, den das Fenster startet, wenn keiner läuft.
 
 Befehle:
-  service                     Den Dienst laufen lassen, bis er beendet wird
+  service                     Den Dienst laufen lassen, bis er beendet wird;
+                              mit on_close = \"quit\" bis zum letzten Fenster
   status                      Sagen, ob der Dienst läuft und wie
   quit                        Den Dienst beenden
   devices                     Die Mikrofone auflisten, die sich nutzen lassen
@@ -1466,7 +1468,8 @@ mod tests {
         for language in Language::ALL {
             let help = Message::Usage { program: "x" }.text(language, false);
             let explained: Vec<&str> = help.lines().filter(|line| line.starts_with("  ")).collect();
-            assert_eq!(explained.len(), 10);
+            // Six commands, one of them in two lines, and four options.
+            assert_eq!(explained.len(), 11);
             for line in explained {
                 // What a line explains begins in the same column, and the
                 // line fits a terminal.

@@ -608,6 +608,10 @@ mod tests {
         assert!(english.starts_with("Usage: deinklang [COMMAND]\n"));
         // What a terminal gets that says nothing about itself.
         assert!(english.is_ascii());
+        // A service can end without being told to, if that is set.
+        for help in [help, &english] {
+            assert!(help.contains("on_close = \"quit\""), "{help}");
+        }
     }
 
     #[test]

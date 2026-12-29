@@ -161,6 +161,7 @@ impl<A: Audio> Hub<A> {
                 process: std::process::id(),
                 program: crate::wire::PROGRAM.to_owned(),
                 lifetime: self.lifetime,
+                goes_on: self.goes_on || self.would_go_on(),
                 windows: self.windows(),
                 config_file: self.config_file.clone(),
                 untouched: !self.touched,
@@ -349,17 +350,21 @@ impl<A: Audio> Hub<A> {
     /// What becomes of the service without a window, as things are now:
     /// how it ends, if it does.
     fn without_a_window(&self) -> Option<Ending> {
-        let on_close = self.core.config().on_close;
-        let tray = self.core.status().tray;
         if !self.had_a_window {
             Some(Ending::Unused)
-        } else if goes_on_alone(on_close, tray, self.lifetime) {
+        } else if self.would_go_on() {
             None
-        } else if on_close == OnClose::Quit {
+        } else if self.core.config().on_close == OnClose::Quit {
             Some(Ending::Closed)
         } else {
             Some(Ending::Unused)
         }
+    }
+
+    /// What [`goes_on_alone`] says of this service, as things are now.
+    fn would_go_on(&self) -> bool {
+        let on_close = self.core.config().on_close;
+        goes_on_alone(on_close, self.core.status().tray, self.lifetime)
     }
 
     /// How long the next tick can wait: the rate of the displays while
@@ -630,6 +635,7 @@ mod tests {
                 process: std::process::id(),
                 program: env!("CARGO_PKG_VERSION").into(),
                 lifetime: Lifetime::WithWindows,
+                goes_on: false,
                 // The tool is not a window.
                 windows: 1,
                 config_file: None,
@@ -1196,9 +1202,22 @@ mod tests {
         let window = hub.connect(Role::Window);
         hub.disconnect(window);
         hub.tick(0.0);
+        let says = |hub: &mut Hub<Scripted>| {
+            let tool = hub.connect(Role::Tool);
+            let told = told(hub, tool);
+            hub.disconnect(tool);
+            welcome_in(only(&told)).service.goes_on
+        };
+        // Until it is decided, the service says how things are.
+        assert!(says(&mut hub));
+        hub.set_tray(false);
+        assert!(!says(&mut hub));
+        hub.set_tray(true);
         hub.tick(LINGER_S);
         // The desktop's panel starts anew: the icon goes, and comes back.
         hub.set_tray(false);
+        // Whoever asks hears what was decided, not what would be now.
+        assert!(says(&mut hub));
         hub.tick(100.0);
         hub.tick(200.0);
         assert_eq!(hub.ending(), None);

@@ -15,10 +15,10 @@ use deinklang_service::client::{self, Order, Patience, Quit, establish, nobody};
 use deinklang_service::config::Config;
 use deinklang_service::core::{Core, Report};
 use deinklang_service::host::{Fault, Host};
-use deinklang_service::hub::{Hub, goes_on_alone};
+use deinklang_service::hub::Hub;
 use deinklang_service::link::Outage;
 use deinklang_service::proto::{
-    AudioState, Delivery, Lifetime, Live, Notice, ProcessorTrouble, Role, Status, Trouble, Welcome,
+    AudioState, Delivery, Lifetime, Live, Notice, ProcessorTrouble, Role, Status, Trouble,
 };
 use deinklang_service::server::{Ended, Limits, Note, Stop, serve};
 use deinklang_text::{Column, Message, OrList, Texts};
@@ -210,8 +210,9 @@ pub struct ServiceStart {
 }
 
 /// Does the processing for the windows of this user until it is told to
-/// end: by `quit`, by the system, or, if a window started it for itself,
-/// by its last window going. What it has to say for itself goes to `log`.
+/// end, by `quit` or by the system, or until its last window has gone and it
+/// does not go on alone ([`deinklang_service::hub::goes_on_alone`]). What it
+/// has to say for itself goes to `log`.
 pub fn service<H: Host, A: Audio>(
     texts: Texts,
     host: &H,
@@ -297,19 +298,12 @@ fn taken<H: Host>(texts: Texts, host: &H, lifetime: Lifetime) -> Result<(), Stri
     });
     Err(texts.say(match theirs {
         Some((_, welcome))
-            if welcome.service.lifetime == Lifetime::WithWindows && ends_with_windows(&welcome) =>
+            if welcome.service.lifetime == Lifetime::WithWindows && !welcome.service.goes_on =>
         {
             Message::ServiceOfAWindowRuns
         }
         _ => Message::ServiceAlreadyRuns,
     }))
-}
-
-/// Whether the service that said `welcome` ends with its last window, as
-/// things are now. Not only who started it decides that.
-fn ends_with_windows(welcome: &Welcome) -> bool {
-    let (on_close, tray) = (welcome.config.on_close, welcome.status.tray);
-    !goes_on_alone(on_close, tray, welcome.service.lifetime)
 }
 
 /// Says whether a service is running, and how it is doing. Whether one
@@ -374,10 +368,10 @@ pub fn status<H: Host>(texts: Texts, host: &H, out: &mut dyn Write) -> Result<bo
         } else {
             Message::StatusProcessingOn
         },
-        if ends_with_windows(&welcome) {
-            Message::StatusEndsWithWindows
-        } else {
+        if service.goes_on {
             Message::StatusEndsWhenAsked
+        } else {
+            Message::StatusEndsWithWindows
         },
         match &service.config_file {
             Some(file) => Message::StatusConfiguration { file },
@@ -548,9 +542,7 @@ pub mod testing {
                     (ended, String::from_utf8(log).unwrap())
                 })
             };
-            eventually("the service to listen", || {
-                (!matches!(host.dial(), Err(Dial::Nobody))).then_some(())
-            });
+            listening(host);
             Self {
                 host: host.clone(),
                 audio,
@@ -574,6 +566,13 @@ pub mod testing {
                 let _ = thread.join();
             }
         }
+    }
+
+    /// Waits until a service listens on `host`.
+    pub fn listening(host: &Memory) {
+        eventually("the service to listen", || {
+            (!matches!(host.dial(), Err(Dial::Nobody))).then_some(())
+        });
     }
 
     /// A window's line to the service on `host`, once it is up.
@@ -606,7 +605,7 @@ mod tests {
     use deinklang_service::wire::{self, FromService, PROTOCOL, Refusal, Refused};
     use deinklang_text::{Language, proof};
 
-    use super::testing::{Serving, eventually, unheard, window};
+    use super::testing::{Serving, eventually, listening, unheard, window};
     use super::*;
 
     const SHORT: Duration = Duration::from_millis(1);
@@ -996,6 +995,42 @@ mod tests {
             log.lines().last(),
             Some("The service ends: its last window has gone.")
         );
+    }
+
+    #[test]
+    fn a_service_of_a_window_that_stays_in_the_tray_does_not_say_that_it_ends_with_the_window() {
+        let english = Texts::new(Language::En);
+        let host = Memory::new();
+        // Nothing but a test says yet that there is an icon.
+        let serving = {
+            let host = host.clone();
+            std::thread::spawn(move || {
+                let claim = host.claim().unwrap();
+                let listener = host.listen(&claim).unwrap();
+                let audio = Scripted::new(AudioState::Running);
+                let core = Core::new(audio, Config::default(), None);
+                let mut hub = Hub::new(core, None, Lifetime::WithWindows);
+                hub.set_tray(true);
+                let (stop, limits) = (Stop::new(), Limits::default());
+                serve(hub, listener, claim, &stop, limits, &mut |_| {}).unwrap()
+            })
+        };
+        listening(&host);
+        let window = window(&host);
+        let (_, said) = asked(english, &host);
+        let ends = said.lines().nth(4);
+        assert_eq!(ends, Some("Ends: when it is told to (`quit`)"));
+        // Nor is somebody who starts another one told so.
+        let another = ServiceStart {
+            config: Config::default(),
+            path: None,
+            lifetime: Lifetime::Stays,
+        };
+        let refused = service(english, &host, unheard, another, &mut Vec::new());
+        assert_eq!(refused, Err("the service is already running".into()));
+        drop(window);
+        told_to_end(english, &host).0.unwrap();
+        assert_eq!(serving.join().unwrap(), Ended::Asked);
     }
 
     /// The audio side where the system processes the microphone itself.

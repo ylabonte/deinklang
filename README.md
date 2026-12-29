@@ -348,7 +348,8 @@ still there, it says why and ends with 1, so that `deinklang quit &&
 
 ```
 deinklang                     open the window
-deinklang service             run the service until it is told to end
+deinklang service             run the service until it is told to end, or, with
+                              on_close = "quit", until its last window closes
 deinklang status              say whether the service is running, and how
 deinklang quit                end the service
 deinklang devices             list the microphones
@@ -474,9 +475,12 @@ that was closed. A window that does the processing itself, for want of a
 service, takes the program with it in either case.
 
 The settings in the window will offer this choice as soon as there is an
-icon in the tray. Until then only the file has it: a choice that changes
-next to nothing is not shown. To change it, end the service first
-(`deinklang quit`), which writes the file and does not read it again.
+icon in the tray. Until then only the file has it, and the window does not
+show that `"quit"` is set: without the icon the choice makes a difference
+only to a service that was started with `deinklang service`. `deinklang
+status` says what ends the service that is running. To change it, end the
+service first (`deinklang quit`), which writes the file and does not read
+it again.
 
 ## Windows (experimental)
 

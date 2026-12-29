@@ -79,7 +79,8 @@ use crate::wizard::Phase;
 ///    `not_attached`, `trouble` in place of `reason` in the state `failed`,
 ///    `processed` and `reach` in the status, and `delivery` in place of
 ///    `microphone` in the welcome.
-/// 5. `on_close` in the configuration, and `tray` in the status.
+/// 5. `on_close` in the configuration, `tray` in the status, and `goes_on`
+///    in the welcome.
 pub const PROTOCOL: u32 = 5;
 /// The longest line, in bytes, the line feed included.
 pub const MAX_LINE: usize = 65_536;
@@ -226,6 +227,7 @@ enum ServiceLine {
         program: String,
         process: u32,
         lifetime: String,
+        goes_on: bool,
         windows: u32,
         untouched: bool,
         delivery: DeliveryShape,
@@ -654,6 +656,7 @@ fn service_shape(said: &FromService, limit: usize, devices: usize) -> ServiceLin
             program: cut(&welcome.service.program, MAX_PROGRAM),
             process: welcome.service.process,
             lifetime: lifetime_word(welcome.service.lifetime).to_owned(),
+            goes_on: welcome.service.goes_on,
             windows: welcome.service.windows,
             untouched: welcome.service.untouched,
             delivery: match &welcome.delivery {
@@ -1014,6 +1017,7 @@ pub fn decode_service(line: &[u8]) -> Result<FromService, Violation> {
             program,
             process,
             lifetime,
+            goes_on,
             windows,
             untouched,
             delivery,
@@ -1039,6 +1043,7 @@ pub fn decode_service(line: &[u8]) -> Result<FromService, Violation> {
                     "windows" => Lifetime::WithWindows,
                     _ => return Err(Violation::Malformed),
                 },
+                goes_on,
                 windows,
                 config_file: config_file.map(|file| cut(&file, MAX_TEXT)),
                 untouched,
@@ -1200,6 +1205,7 @@ mod tests {
                 process: 4242,
                 program: "0.1.0".into(),
                 lifetime: Lifetime::WithWindows,
+                goes_on: false,
                 windows: 1,
                 config_file: Some("/home/u/.config/deinklang/config.toml".into()),
                 untouched: true,
@@ -1732,7 +1738,7 @@ mod tests {
             r#"{"type":"calibration","id":1,"phase":{"at":"intro"},"progress":0.0}"#
         );
         let welcome = reported(Event::Welcome(Box::new(welcome())));
-        let start = r#"{"type":"welcome","protocol":5,"program":"0.1.0","process":4242,"lifetime":"windows","windows":1,"untouched":true,"delivery":{"as":"virtual","name":"Deinklang Mikrofon"},"config_file":"/home/u/.config/deinklang/config.toml","config":{"#;
+        let start = r#"{"type":"welcome","protocol":5,"program":"0.1.0","process":4242,"lifetime":"windows","goes_on":false,"windows":1,"untouched":true,"delivery":{"as":"virtual","name":"Deinklang Mikrofon"},"config_file":"/home/u/.config/deinklang/config.toml","config":{"#;
         assert!(welcome.starts_with(start), "{welcome}");
         let end = r#"},"status":{"audio":{"state":"running"},"bypass":false,"rate":48000,"processed":null,"reach":"every","tray":false},"notice":null}"#;
         assert!(welcome.ends_with(end), "{welcome}");
@@ -2041,6 +2047,7 @@ stages.highpass stages.leveller stages.limiter";
             b"[\"closing\",\"asked\"]".to_vec(),
             welcome_with("\"lifetime\":\"windows\"", "\"lifetime\":\"forever\""),
             welcome_with("\"protocol\":5,", ""),
+            welcome_with("\"goes_on\":false,", ""),
             welcome_with("\"windows\":1,", "\"windows\":-1,"),
         ];
         for line in malformed {

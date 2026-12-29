@@ -1830,6 +1830,7 @@ mod tests {
                 process: 4711,
                 program: "0.1.0".into(),
                 lifetime: Lifetime::Stays,
+                goes_on: true,
                 windows: 1,
                 config_file: file.map(str::to_owned),
                 untouched,
