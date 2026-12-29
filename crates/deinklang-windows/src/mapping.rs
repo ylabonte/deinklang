@@ -312,6 +312,10 @@ struct View {
     bytes: usize,
 }
 
+// SAFETY: a view belongs to the process and not to the thread that mapped it.
+// Any thread may read, write and unmap it, and what is in it is atomic.
+unsafe impl Send for View {}
+
 impl View {
     /// The words, for as long as the view may be borrowed.
     ///

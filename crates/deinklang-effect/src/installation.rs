@@ -186,7 +186,7 @@ impl Records {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::cell::Cell;
     use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -198,10 +198,10 @@ mod tests {
     use crate::scripted::ENDPOINT;
 
     /// The setup's directory, for one test.
-    struct Directory(PathBuf);
+    pub(crate) struct Directory(pub(crate) PathBuf);
 
     impl Directory {
-        fn new() -> Self {
+        pub(crate) fn new() -> Self {
             static NEXT: AtomicU32 = AtomicU32::new(0);
             let name = format!(
                 "deinklang-effect-test-{}-{}",
@@ -218,7 +218,7 @@ mod tests {
         }
 
         /// The backup of an installation, whole or not.
-        fn install(&self, slot: Option<&str>) -> Journal {
+        pub(crate) fn install(&self, slot: Option<&str>) -> Journal {
             let mut journal = Journal::create(&self.backup(), ENDPOINT, "Scarlett", None).unwrap();
             journal.backup.slot = slot.map(str::to_owned);
             journal.backup.build = Some("00000000000000ab".to_owned());

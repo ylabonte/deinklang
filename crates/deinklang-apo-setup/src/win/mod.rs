@@ -1,12 +1,15 @@
 //! The real machine: everything the setup does that is not a decision.
 //! This module exists on Windows only and is, unlike the rest of the
 //! crate, not covered by the tests that run everywhere.
+//!
+//! The program uses parts of it as well, to look at what the setup has done:
+//! the microphones, the registry, the streams, and the setup's [`directory`].
 
 mod elevation;
-mod endpoints;
-mod registry;
+pub mod endpoints;
+pub mod registry;
 mod services;
-mod streams;
+pub mod streams;
 
 use std::ffi::OsString;
 use std::fmt::Display;
@@ -54,7 +57,7 @@ use crate::{exit_code, lock, mode, names, retry, text};
 /// See `crate::console_width`. One less than there is room for: after a
 /// line that is full Windows' older console begins the next one by itself,
 /// and the end of the line would leave an empty one.
-pub fn console_width() -> Option<usize> {
+pub(crate) fn console_width() -> Option<usize> {
     let mut information = CONSOLE_SCREEN_BUFFER_INFO::default();
     // SAFETY: takes a number and a place for the answer. An output that is
     // no console is refused, which leaves lines as they are.
@@ -70,7 +73,7 @@ pub fn console_width() -> Option<usize> {
 
 /// Puts a file in the place of another. The caller flushes it afterwards
 /// (see `settle` in `crate::journal`).
-pub fn rename_through(from: &Path, to: &Path) -> io::Result<()> {
+pub(crate) fn rename_through(from: &Path, to: &Path) -> io::Result<()> {
     // SAFETY: both paths are valid for the duration of the call. Within
     // one directory this is a rename. With the second flag it is to return
     // when that is on the disk (Learn, "MoveFileExW"), but the last one
@@ -86,7 +89,7 @@ pub fn rename_through(from: &Path, to: &Path) -> io::Result<()> {
 }
 
 /// See `crate::load_from_windows_only`.
-pub fn load_from_windows_only() -> io::Result<()> {
+pub(crate) fn load_from_windows_only() -> io::Result<()> {
     // SAFETY: takes a flag and changes how later calls look for libraries.
     unsafe { SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32) }?;
     Ok(())
@@ -110,9 +113,14 @@ fn known_folder(id: &GUID) -> io::Result<PathBuf> {
     }
 }
 
-/// Where the setup keeps its files.
+/// Where the setup keeps its files: `%ProgramData%\Deinklang`.
+pub fn directory() -> io::Result<PathBuf> {
+    Ok(known_folder(&FOLDERID_ProgramData)?.join(DIRECTORY))
+}
+
+/// The files of the setup.
 struct Paths {
-    /// `%ProgramData%\Deinklang`.
+    /// [`directory`].
     directory: PathBuf,
     backup: PathBuf,
     log: PathBuf,
@@ -122,7 +130,7 @@ struct Paths {
 
 impl Paths {
     fn new() -> io::Result<Self> {
-        let directory = known_folder(&FOLDERID_ProgramData)?.join(DIRECTORY);
+        let directory = directory()?;
         Ok(Self {
             backup: directory.join(journal::BACKUP_FILE),
             log: directory.join("setup.log"),
@@ -760,7 +768,7 @@ fn with_rights(invocation: &Invocation, out: &mut dyn Write) -> Outcome {
 }
 
 /// Carries out a command and returns the exit code.
-pub fn run(invocation: &Invocation, out: &mut dyn Write) -> u8 {
+pub(crate) fn run(invocation: &Invocation, out: &mut dyn Write) -> u8 {
     let looked = match &invocation.command {
         Command::Help => Ok(true),
         Command::List => list(out),

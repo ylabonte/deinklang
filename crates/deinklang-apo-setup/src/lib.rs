@@ -38,7 +38,7 @@ pub mod services;
 pub mod shared_block;
 pub mod text;
 #[cfg(windows)]
-mod win;
+pub mod win;
 pub mod wrap;
 
 use std::io::Write;
