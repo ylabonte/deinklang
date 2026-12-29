@@ -6,7 +6,7 @@ use std::io;
 use deinklang_windows::Control;
 use deinklang_windows::identity::BLOCK_FILE;
 
-use crate::endpoint::{Endpoint, FxState};
+use crate::endpoint::Endpoint;
 use crate::install::{Request, System, registration, switch_is_set};
 use crate::journal::Backup;
 use crate::plan::Slot;
@@ -46,7 +46,9 @@ pub fn described(program: Option<&str>, build: Option<&str>) -> String {
 }
 
 /// Why the installation that is there does not do for what was asked; none
-/// if everything about it that can be seen without a test is in place.
+/// if everything about it that can be seen without a test is in place. That
+/// the microphone's effects are switched off is not among the reasons: only
+/// a test can tell whether this one runs all the same.
 /// `block` is what its shared block holds, if it can be read.
 pub fn why_replace(
     system: &dyn System,
@@ -94,11 +96,6 @@ pub fn why_replace(
             return Ok(Some("its registration is not complete".to_owned()));
         }
     }
-    if FxState::read(system, endpoint.guid())?.effects_disabled() {
-        return Ok(Some(
-            "audio enhancements are switched off for the microphone".to_owned(),
-        ));
-    }
     Ok(there
         .changed_since(system)?
         .map(|value| format!("something else has changed {value}")))
@@ -107,8 +104,8 @@ pub fn why_replace(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::endpoint::Presence;
     use crate::endpoint::tests::{GUID, endpoint};
+    use crate::endpoint::{FxState, Presence};
     use crate::install::tests::{
         BUILD, EVERY_STREAM, FakeSystem, OURS, bare_machine, ended, library_of, microphone,
         removed, request, vendor_machine,
@@ -117,7 +114,8 @@ mod tests {
     use crate::journal::{self, Journal, tests::Scratch};
     use crate::names;
     use crate::registry::{Registry, Value};
-    use crate::selftest::{StreamFault, Verdict};
+    use crate::selftest::tests::no_library;
+    use crate::selftest::{StreamFault, StreamMode, Verdict, not_opened};
     use crate::text;
     use deinklang_dsp::Settings;
     use deinklang_service::attach::{Outcome, Reach, Stage};
@@ -441,15 +439,12 @@ mod tests {
                 install(&mut system, &scratch.file(), &asked),
                 Outcome::AlreadyThere
             );
-            assert_eq!(system.steps, ["self-test"]);
+            // The sound does not stop.
+            let steps = ["self-test", "remove libraries", "remove blocks"];
+            assert_eq!(system.steps, steps);
             assert_eq!(system.stages, [Stage::Preparing, Stage::Testing]);
-            assert!(
-                system
-                    .said
-                    .last()
-                    .unwrap()
-                    .ends_with("Nothing was changed.")
-            );
+            let last = system.said.last().unwrap();
+            assert!(last.ends_with(text::INSTALLATION_KEPT), "{last}");
         }
         let untested = Request {
             verify: false,
@@ -460,10 +455,93 @@ mod tests {
             install(&mut system, &scratch.file(), &untested),
             Outcome::AlreadyThere
         );
-        assert!(system.steps.is_empty());
-        assert_eq!(system.changes, 0);
+        assert_eq!(system.steps, ["remove libraries", "remove blocks"]);
         assert_eq!(system.registry.contents(), there);
         assert_installed(&system, &scratch.file(), BUILD, "once more");
+    }
+
+    /// Nothing but the library and the block of the build that is installed.
+    fn assert_tidy(system: &FakeSystem, build: u64, when: &str) {
+        assert_eq!(system.libraries, [library_of(build)].into(), "{when}");
+        assert_eq!(system.blocks.len(), 1, "{when}");
+    }
+
+    #[test]
+    fn what_an_older_build_left_behind_goes_with_the_next_run_and_the_sound_stays() {
+        for verify in [true, false] {
+            // Another program has the older library open meanwhile.
+            let (mut system, scratch) = Older::new(BlockOf::Before).another();
+            system.failing = vec!["remove libraries", "remove blocks"];
+            assert_eq!(
+                install(&mut system, &scratch.file(), &plain()),
+                Outcome::FINISHED
+            );
+            assert!(system.said("The library of another build stays for now"));
+            assert!(system.said("The shared block of another build stays for now"));
+            assert_eq!((system.libraries.len(), system.blocks.len()), (2, 2));
+
+            let asked = Request { verify, ..plain() };
+            let there = system.registry.contents();
+            system.fresh();
+            // Still open: said again, and no reason to install anew.
+            assert_eq!(
+                install(&mut system, &scratch.file(), &asked),
+                Outcome::AlreadyThere
+            );
+            assert!(system.said("The library of another build stays for now"));
+
+            system.failing.clear();
+            system.fresh();
+            assert_eq!(
+                install(&mut system, &scratch.file(), &asked),
+                Outcome::AlreadyThere
+            );
+            assert_tidy(&system, BUILD, "tidied");
+            assert!(!system.steps.contains(&"stop audio".to_owned()));
+            assert!(!system.said("stays for now"));
+            assert!(!system.said("Nothing was changed"));
+            assert_eq!(system.registry.contents(), there);
+            assert_installed(&system, &scratch.file(), BUILD, "tidied");
+        }
+    }
+
+    #[test]
+    fn an_effect_that_runs_though_effects_are_switched_off_is_left_alone() {
+        for obeys in [false, true] {
+            // Once with a driver whose effects were off before, so that the
+            // backup has the switch among what was changed.
+            for machine in [bare_machine(), vendor_machine()] {
+                let scratch = Scratch::new();
+                let mut system = FakeSystem::new(machine, &[(Slot::Endpoint, EVERY_STREAM)]);
+                let microphone = microphone();
+                let asked = request(&microphone);
+                assert_eq!(
+                    install(&mut system, &scratch.file(), &asked),
+                    Outcome::FINISHED
+                );
+                let off = Value::dword(1);
+                let effects = names::fx_key(GUID);
+                system
+                    .registry
+                    .set(&effects, names::DISABLE_EFFECTS, &off)
+                    .unwrap();
+                system.endpoint_obeys = obeys;
+                system.fresh();
+                let outcome = install(&mut system, &scratch.file(), &plain());
+                let stopped = system.steps.contains(&"stop audio".to_owned());
+                let state = FxState::read(&system, GUID).unwrap();
+                assert!(system.said(text::testing(true)));
+                assert_eq!(system.said(text::ENHANCEMENTS_OFF_BUT_RUNS), !obeys);
+                assert_eq!(stopped, obeys);
+                assert_eq!(state.effects_disabled(), !obeys);
+                if obeys {
+                    assert_eq!(outcome, Outcome::FINISHED);
+                    assert!(system.said("because audio enhancements are switched off"));
+                } else {
+                    assert_eq!(outcome, Outcome::AlreadyThere);
+                }
+            }
+        }
     }
 
     #[test]
@@ -711,6 +789,42 @@ mod tests {
                 assert_original(&system, &when);
             }
         }
+    }
+
+    #[test]
+    fn a_new_library_that_cannot_be_loaded_brings_the_one_before_back() {
+        let some: &[StreamMode] = &[StreamMode::Default, StreamMode::Communications];
+        // As it was seen: in the last slot only, and in the first.
+        for (slot, streams) in [(Slot::PreMix, some), (Slot::Stream, EVERY_STREAM)] {
+            let (mut system, scratch) = Older::new(BlockOf::This).another();
+            system.broken.push(BUILD);
+            system.refused.push((slot, streams, no_library()));
+            assert_eq!(
+                install(&mut system, &scratch.file(), &plain()),
+                Outcome::WentBack
+            );
+            assert_eq!(system.tests, 5, "every slot, and the one before");
+            assert!(system.said("Its reason: %1 is not a valid Win32 application."));
+            assert!(!system.said(text::UNTESTABLE));
+            assert_installed(&system, &scratch.file(), OLDER, "back");
+            assert_tidy(&system, OLDER, "back");
+        }
+    }
+
+    #[test]
+    fn an_error_that_fits_effect_and_microphone_brings_the_one_before_back_and_blames_neither() {
+        let (mut system, scratch) = Older::new(BlockOf::This).another();
+        system.broken.push(BUILD);
+        let denied = not_opened(0x8007_0005, "Access is denied.".to_owned());
+        system.refused.push((Slot::Stream, EVERY_STREAM, denied));
+        assert_eq!(
+            install(&mut system, &scratch.file(), &plain()),
+            Outcome::MicrophoneUnavailable
+        );
+        assert!(system.said(&text::unclear(true)));
+        assert!(!system.said(text::UNTESTABLE));
+        assert_installed(&system, &scratch.file(), OLDER, "back");
+        assert_no_verdict(&system);
     }
 
     #[test]
@@ -1129,6 +1243,7 @@ mod tests {
                     assert!(fine, "{when}: {outcome:?}");
                     let build = if runs { BUILD } else { OLDER };
                     assert_installed(&system, backup, build, when);
+                    assert_tidy(&system, build, when);
                     if runs && settings_known {
                         let control = system.read_block(BLOCK_FILE).unwrap();
                         assert_eq!(control.settings, settings(), "{when}");

@@ -82,8 +82,15 @@ pub enum Verdict {
     /// The microphone does not offer this kind of stream, so no program can
     /// open one. Only raw mode can be missing.
     NotOffered,
-    /// The stream could not be opened; the reason is for the user.
+    /// The stream could not be opened, because the microphone is gone or
+    /// somebody else's; the reason is for the user.
     Unavailable(String),
+    /// The stream could not be opened, because Windows could not load or
+    /// start an effect on it. That is no fault of the microphone.
+    Refused(String),
+    /// The stream could not be opened, and the error fits the microphone as
+    /// well as an effect.
+    Unclear(String),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -140,23 +147,71 @@ pub fn verdict(calls_before: u32, calls_during: u32, packets: u32) -> Verdict {
     }
 }
 
+/// What it says that a stream could not be opened, from the error's number
+/// (an `HRESULT`); `reason` is what Windows says about it.
+///
+/// The audio engine passes on why it could not load an effect, so the kind
+/// of error tells an effect from a microphone that was taken away: a text
+/// file in place of the library gave `0x800700C1`, and a library that is no
+/// effect `0x800401F9` (seen on Windows 11 26H2). The others are sorted by
+/// what they mean and have not been seen here: those of loading a library
+/// or starting an effect, and those of a device that is gone or in use.
+/// Whatever is in neither list is not guessed at: "access denied", for one,
+/// can be about either.
+pub fn not_opened(code: u32, reason: String) -> Verdict {
+    match code {
+        // No such class, no such library, an error in it (REGDB_E_CLASSNOTREG,
+        // CLASS_E_CLASSNOTAVAILABLE, CO_E_DLLNOTFOUND, CO_E_ERRORINDLL).
+        0x8004_0154 | 0x8004_0111 | 0x800401F8 | 0x800401F9
+        // The errors of the audio effects themselves (APOERR_...), and those
+        // about signatures (TRUST_E_..., CERT_E_...).
+        | 0x887D_0000..=0x887D_FFFF
+        | 0x800B_0000..=0x800B_FFFF => Verdict::Refused(reason),
+        // AUDCLNT_E_DEVICE_INVALIDATED, _DEVICE_IN_USE,
+        // _ENDPOINT_CREATE_FAILED and _RESOURCES_INVALIDATED.
+        0x8889_0004 | 0x8889_000A | 0x8889_000F | 0x8889_0026 => Verdict::Unavailable(reason),
+        // The errors of Windows itself, as an HRESULT.
+        0x8007_0000..=0x8007_FFFF => match code & 0xFFFF {
+            // A module or a function in it is missing, the file is no
+            // library or one for another processor, it holds a virus, its
+            // signature is not good, its start failed, a policy or Smart App
+            // Control forbids it, its manifest is broken.
+            126 | 127 | 193 | 216 | 225 | 577 | 1114 | 1154 | 1260 | 4551 | 4556..=4559
+            | 4580..=4582 | 14001 => Verdict::Refused(reason),
+            // No such device, not connected, not found, removed.
+            433 | 1167 | 1168 | 1617 => Verdict::Unavailable(reason),
+            _ => Verdict::Unclear(reason),
+        },
+        _ => Verdict::Unclear(reason),
+    }
+}
+
 /// What the results say about the audio engine and the object.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Judgement {
     /// The engine loaded it. A busy object counts: something is calling it.
     Loaded,
-    /// Audio went past it in a stream that every slot serves, or in all
-    /// that could be opened, and through it in none.
+    /// A stream that every slot serves went past it or did not open because
+    /// of an effect, or all streams there are did, and none went through it.
     NotLoaded,
     /// Too little was heard to tell. The object may well run in this slot,
     /// so trying another could end in one that serves fewer programs.
     Untestable,
+    /// The same, because the stream that every slot serves did not open and
+    /// the error does not tell whether that is the microphone's fault or the
+    /// object's.
+    Unclear,
 }
 
 pub fn judge(results: &[ModeResult]) -> Judgement {
-    let missed = |result: &&ModeResult| result.verdict == Verdict::DidNotRun;
-    let unheard =
-        |result: &ModeResult| matches!(result.verdict, Verdict::NoAudio | Verdict::Unavailable(_));
+    let missed =
+        |result: &&ModeResult| matches!(result.verdict, Verdict::DidNotRun | Verdict::Refused(_));
+    let unheard = |result: &ModeResult| {
+        matches!(
+            result.verdict,
+            Verdict::NoAudio | Verdict::Unavailable(_) | Verdict::Unclear(_)
+        )
+    };
     if loaded(results) {
         return Judgement::Loaded;
     }
@@ -170,9 +225,22 @@ pub fn judge(results: &[ModeResult]) -> Judgement {
     let all_heard = results.iter().any(|result| missed(&result)) && !results.iter().any(unheard);
     if plain || all_heard {
         Judgement::NotLoaded
+    } else if results.iter().any(|result| {
+        result.mode == StreamMode::Default && matches!(result.verdict, Verdict::Unclear(_))
+    }) {
+        Judgement::Unclear
     } else {
         Judgement::Untestable
     }
+}
+
+/// Why an ordinary recording, which every slot serves, did not open, if
+/// that was because of an effect.
+pub fn refusal(results: &[ModeResult]) -> Option<&str> {
+    results.iter().find_map(|result| match &result.verdict {
+        Verdict::Refused(reason) if result.mode == StreamMode::Default => Some(reason.as_str()),
+        _ => None,
+    })
 }
 
 /// Whether the results prove that the audio engine loaded the object at
@@ -214,11 +282,15 @@ impl Reaches {
             let result = results.iter().find(|result| result.mode == mode);
             match result.map(|result| &result.verdict) {
                 Some(Verdict::Ran) => Reached::Ran,
-                Some(Verdict::DidNotRun) => Reached::DidNotRun,
+                Some(Verdict::DidNotRun | Verdict::Refused(_)) => Reached::DidNotRun,
                 Some(Verdict::NotOffered) => Reached::NotOffered,
-                Some(Verdict::Busy | Verdict::NoAudio | Verdict::Unavailable(_)) | None => {
-                    Reached::Unknown
-                }
+                Some(
+                    Verdict::Busy
+                    | Verdict::NoAudio
+                    | Verdict::Unavailable(_)
+                    | Verdict::Unclear(_),
+                )
+                | None => Reached::Unknown,
             }
         };
         Self {
@@ -265,7 +337,12 @@ pub fn table(results: &[ModeResult]) -> Vec<String> {
                 Verdict::NotOffered => {
                     "nothing to test: the microphone does not offer it".to_owned()
                 }
-                Verdict::Unavailable(reason) => format!("could not be tested: {reason}"),
+                Verdict::Unavailable(reason) | Verdict::Unclear(reason) => {
+                    format!("could not be tested: {reason}")
+                }
+                Verdict::Refused(reason) => {
+                    format!("did NOT open, Windows could not load or start an effect: {reason}")
+                }
             };
             format!("  {:<19} {verdict}", result.mode.label())
         })
@@ -402,6 +479,89 @@ pub(crate) mod tests {
         assert_eq!(judged([NoAudio, NoAudio, Ran, NoAudio]), Judgement::Loaded);
     }
 
+    /// What Windows says of a file that is no library.
+    pub fn no_library() -> Verdict {
+        let words = "%1 is not a valid Win32 application. (0x800700C1)";
+        not_opened(0x8007_00C1, words.to_owned())
+    }
+
+    #[test]
+    fn the_error_tells_an_effect_from_a_microphone_or_is_not_guessed_at() {
+        let says = |code| not_opened(code, "words".to_owned());
+        let words = || "words".to_owned();
+        for effect in [
+            0x8007_00C1, // seen: a text file
+            0x8004_01F9, // seen: a library that is no effect
+            0x8004_0154, // the class is not registered
+            0x8004_01F8,
+            0x8007_007E, // module not found
+            0x8007_0241, // the signature
+            0x8007_11C7, // Smart App Control
+            0x800B_0100, // no signature
+            0x887D_0003, // the format, says the effect
+        ] {
+            assert_eq!(says(effect), Verdict::Refused(words()), "{effect:#X}");
+        }
+        for microphone in [0x8889_0004, 0x8889_000A, 0x8889_000F, 0x8007_0490] {
+            let gone = Verdict::Unavailable(words());
+            assert_eq!(says(microphone), gone, "{microphone:#X}");
+        }
+        // Access denied, file not found, unspecified, the audio service is
+        // not running, out of memory.
+        for either in [
+            0x8007_0005,
+            0x8007_0002,
+            0x8000_4005,
+            0x8889_0010,
+            0x8007_000E,
+        ] {
+            assert_eq!(says(either), Verdict::Unclear(words()), "{either:#X}");
+        }
+    }
+
+    #[test]
+    fn a_stream_an_effect_keeps_from_opening_counts_against_the_slot() {
+        use Verdict::{DidNotRun, NoAudio, Ran};
+        let gone = || Verdict::Unavailable("gone".to_owned());
+        let unclear = || Verdict::Unclear("access denied".to_owned());
+        for (verdicts, wanted) in [
+            // As seen in the mode slot, and in the endpoint slot.
+            (
+                [no_library(), no_library(), DidNotRun, DidNotRun],
+                Judgement::NotLoaded,
+            ),
+            (
+                [no_library(), no_library(), no_library(), no_library()],
+                Judgement::NotLoaded,
+            ),
+            // The microphone is taken away after that, or before it.
+            ([no_library(), gone(), gone(), gone()], Judgement::NotLoaded),
+            ([gone(), gone(), gone(), gone()], Judgement::Untestable),
+            // Another stream may have failed by an effect of the driver.
+            (
+                [NoAudio, no_library(), NoAudio, NoAudio],
+                Judgement::Untestable,
+            ),
+            ([Ran, no_library(), Ran, Ran], Judgement::Loaded),
+            (
+                [unclear(), unclear(), unclear(), unclear()],
+                Judgement::Unclear,
+            ),
+            ([unclear(), DidNotRun, gone(), gone()], Judgement::Unclear),
+            ([gone(), unclear(), gone(), gone()], Judgement::Untestable),
+            ([unclear(), Ran, gone(), gone()], Judgement::Loaded),
+        ] {
+            let results: Vec<_> = StreamMode::ALL
+                .into_iter()
+                .zip(verdicts)
+                .map(|(mode, verdict)| ModeResult { mode, verdict })
+                .collect();
+            assert_eq!(judge(&results), wanted, "{results:?}");
+            let refused = matches!(results[0].verdict, Verdict::Refused(_));
+            assert_eq!(refusal(&results).is_some(), refused, "{results:?}");
+        }
+    }
+
     #[test]
     fn every_program_is_reached_only_if_every_kind_of_stream_was_seen_to_be() {
         let all = Reaches::of(&results(&StreamMode::ALL));
@@ -414,6 +574,8 @@ pub(crate) mod tests {
                 (Verdict::Busy, Reached::Unknown),
                 (Verdict::NoAudio, Reached::Unknown),
                 (Verdict::Unavailable(String::new()), Reached::Unknown),
+                (Verdict::Unclear(String::new()), Reached::Unknown),
+                (Verdict::Refused(String::new()), Reached::DidNotRun),
             ] {
                 results[at].verdict = verdict;
                 let reaches = Reaches::of(&results);
@@ -482,6 +644,17 @@ pub(crate) mod tests {
         assert_eq!(
             table(&all)[0],
             "  default             could not be tested: in use"
+        );
+        all[0].verdict = Verdict::Unclear("access denied".to_owned());
+        assert_eq!(
+            table(&all)[0],
+            "  default             could not be tested: access denied"
+        );
+        all[0].verdict = no_library();
+        assert_eq!(
+            table(&all)[0],
+            "  default             did NOT open, Windows could not load or start an effect: \
+             %1 is not a valid Win32 application. (0x800700C1)"
         );
         all[0].verdict = Verdict::NoAudio;
         assert_eq!(

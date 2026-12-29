@@ -34,13 +34,21 @@ pub fn list(registry: &dyn Registry, endpoints: &[Endpoint]) -> io::Result<Vec<S
     Ok(lines)
 }
 
-/// What to tell about a microphone whose effects are switched off
-/// altogether, if they are: nothing the setup registers runs then, and
-/// neither `status` nor a self-test that finds nothing says why.
-pub fn enhancements_note(registry: &dyn Registry, guid: &str) -> io::Result<Option<&'static str>> {
+/// What to tell about a microphone whose effects are switched off, if they
+/// are. `runs` is whether Deinklang's was seen to run all the same; if not,
+/// this may be why, which neither `status` nor a self-test says by itself.
+pub fn enhancements_note(
+    registry: &dyn Registry,
+    guid: &str,
+    runs: bool,
+) -> io::Result<Option<&'static str>> {
     Ok(FxState::read(registry, guid)?
         .effects_disabled()
-        .then_some(text::ENHANCEMENTS_OFF))
+        .then_some(if runs {
+            text::ENHANCEMENTS_OFF_BUT_RUNS
+        } else {
+            text::ENHANCEMENTS_OFF
+        }))
 }
 
 /// The shared block, read twice a moment apart.
@@ -53,6 +61,13 @@ pub struct BlockReport {
     /// Read without starting them afresh: somebody else may be showing
     /// them.
     pub levels: Levels,
+}
+
+impl BlockReport {
+    /// How many blocks of audio the effect processed between the two.
+    fn calls(&self) -> u32 {
+        self.now.calls_since(&self.earlier)
+    }
 }
 
 /// Everything `status` shows that is not in the registry.
@@ -109,7 +124,9 @@ pub fn status(registry: &dyn Registry, snapshot: &Snapshot) -> io::Result<Vec<St
             for line in FxState::read(registry, guid)?.describe() {
                 lines.push(format!("  {line}"));
             }
-            lines.extend(enhancements_note(registry, guid)?.map(|note| format!("  {note}")));
+            let runs = matches!(&snapshot.block, Ok(report) if report.calls() > 0);
+            let note = enhancements_note(registry, guid, runs)?;
+            lines.extend(note.map(|note| format!("  {note}")));
         }
         Ok(None) => lines.push("Not installed (there is no backup).".to_owned()),
         Err(reason) => lines.push(format!("The backup cannot be read: {reason}")),
@@ -159,17 +176,16 @@ pub fn status(registry: &dyn Registry, snapshot: &Snapshot) -> io::Result<Vec<St
 fn block(report: &BlockReport, lines: &mut Vec<String>) {
     let BlockReport {
         control,
-        earlier,
         now,
         levels,
+        ..
     } = report;
     lines.push(match control {
         Some(control) => format!("Shared block: mode {}", control.mode.name()),
         None => "Shared block: somebody is writing the settings".to_owned(),
     });
 
-    let calls = now.calls_since(earlier);
-    if calls == 0 {
+    if report.calls() == 0 {
         lines.push(
             "  The effect is not processing audio right now: no program is recording from the \
              microphone, or Windows did not load the effect (`selftest` tells which)."
@@ -295,6 +311,23 @@ mod tests {
         }
     }
 
+    /// The effect at work between the two readings.
+    fn busy_block() -> BlockReport {
+        let block = Block::in_memory(&Control {
+            mode: Mode::Probe,
+            settings: Settings::default(),
+        });
+        let earlier = block.status();
+        block.stream_started(4242, 48_000, 2, 480);
+        block.beat(480, State::Probe);
+        BlockReport {
+            control: block.read_control().map(|(_, control)| control),
+            earlier,
+            now: block.status(),
+            levels: block.peek_levels(),
+        }
+    }
+
     #[test]
     fn a_machine_without_deinklang_says_so() {
         let registry = bare_machine();
@@ -371,8 +404,10 @@ mod tests {
         }
 
         // Windows gave up on the microphone's effects: the installation is
-        // there and runs nothing, and the status says why.
-        assert_eq!(enhancements_note(&system, GUID).unwrap(), None);
+        // there and is not seen to run, and the status says why that may be.
+        for runs in [false, true] {
+            assert_eq!(enhancements_note(&system, GUID, runs).unwrap(), None);
+        }
         system
             .registry
             .set(
@@ -382,16 +417,25 @@ mod tests {
             )
             .unwrap();
         assert_eq!(
-            enhancements_note(&system, GUID).unwrap(),
+            enhancements_note(&system, GUID, false).unwrap(),
             Some(text::ENHANCEMENTS_OFF)
         );
         let lines = status(&system, &snapshot).unwrap();
         assert_eq!(lines.len(), 13);
-        assert_eq!(
-            lines[4],
-            "  audio enhancements are switched off: no effect runs"
-        );
+        assert_eq!(lines[4], "  audio enhancements are switched off");
         assert_eq!(lines[5], format!("  {}", text::ENHANCEMENTS_OFF));
+
+        // On some versions of Windows the endpoint effect runs all the same.
+        // Then nothing says that it does not.
+        let idle = std::mem::replace(&mut snapshot.block, Ok(busy_block()));
+        let lines = status(&system, &snapshot).unwrap();
+        assert_eq!(lines[4], "  audio enhancements are switched off");
+        assert_eq!(lines[5], format!("  {}", text::ENHANCEMENTS_OFF_BUT_RUNS));
+        assert!(lines[10].contains("The effect is processing audio right now"));
+        let all = lines.join("\n");
+        assert!(!all.contains(text::ENHANCEMENTS_OFF), "{all}");
+        assert!(!all.contains("no effect runs"), "{all}");
+        snapshot.block = idle;
 
         // The copy, in place of a damaged backup.
         std::fs::write(scratch.file(), "").unwrap();

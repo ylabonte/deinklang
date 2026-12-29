@@ -573,10 +573,13 @@ and the sound does not stop. Then it
 5. starts the services and opens the microphone in four ways (plain, as a
    voice chat does, "raw", and both) to see whether the audio engine
    really runs the effect,
-6. tries the next slot if not, and takes everything back if no slot
-   works, or if the microphone does not open any more or hardly delivers
-   any audio, which says nothing about the slot. An older installation is
-   put back then.
+6. tries the next slot if not, or if the microphone does not open because
+   Windows could not load or start an effect, and takes everything back if
+   no slot works. It also does that, without trying another slot, if the
+   microphone is gone or hardly delivers any audio, which says nothing
+   about the slot, or if Windows' error does not tell whether the effect
+   or the microphone is to blame; then it says so. An older installation
+   is put back in all these cases.
 
 A microphone has four slots for effects, and none works with every driver.
 The setup starts with the one Windows applies to every stream and says
@@ -595,8 +598,11 @@ they go at once and there is no way back. Settings that this build cannot
 read are not carried over, and `install` says so: the effect then has its
 default settings, in the mode it was in, or in the voice chain if that is
 not known. If the very same build is
-installed and everything is in place, `install` tests it and changes
-nothing; if anything is not in order, it installs anew, which repairs it.
+installed and everything is in place, `install` tests it and leaves it as
+it is. It only removes files of an older build that had stayed, because a
+program still had them open or because the setup was ended too early; the
+sound does not stop for that. If anything is not in order, it installs
+anew, which repairs it.
 `--replace` does that in any case. A newer version is only replaced with
 `--downgrade`.
 
@@ -639,8 +645,12 @@ If something goes wrong on the way:
   itself when an effect failed to start ten times (the registry value
   `Disable_SysFx`, the switch "Audio enhancements" in the sound settings).
   The setup notes what the value was before it began and puts that back
-  when it takes an attempt or the installation back; `status` and
-  `selftest` say when the effects are off.
+  when it takes an attempt or the installation back. Not every slot obeys
+  the switch: on Windows 11 26H2 the endpoint slot ran the effect all the
+  same, and the other three did not. So `status` and `selftest` say that
+  the switch is off and whether the effect was seen to run, and `install`
+  only switches the effects on again if its test does not see it run (or
+  with `--no-verify`, which tests nothing).
 * **`%ProgramData%\Deinklang` is refused.** `install` and `uninstall` work
   with administrator rights and follow the backup they find there. So the
   directory and the files in it have to belong to the administrators or

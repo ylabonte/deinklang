@@ -85,6 +85,7 @@ fn the_sheet_quotes_the_self_test_as_it_is_printed() {
         Verdict::Busy,
         Verdict::NotOffered,
         Verdict::Unavailable(String::new()),
+        Verdict::Refused(String::new()),
     ] {
         let lines = table(&[ModeResult {
             mode: StreamMode::Default,
@@ -117,6 +118,26 @@ fn the_sheet_names_what_the_setup_names() {
         (
             "Not enough audio arrived from the microphone",
             text::UNTESTABLE,
+        ),
+        (
+            "The microphone opened before the installation and does not open",
+            &text::unclear(false),
+        ),
+        (
+            "Audio enhancements are switched off for this microphone",
+            text::ENHANCEMENTS_OFF,
+        ),
+        (
+            "Audio enhancements are switched off for this microphone",
+            text::ENHANCEMENTS_OFF_BUT_RUNS,
+        ),
+        (
+            "With the effect in this slot an ordinary recording does not open",
+            &text::refused(""),
+        ),
+        (
+            "The library of another build stays for now",
+            &text::other_file_stays("library", &std::io::Error::other("")),
         ),
         ("Not everything could be put back", text::UNDO_INCOMPLETE),
         (

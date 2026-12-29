@@ -167,8 +167,8 @@ impl FxState {
             .map(|(_, value)| value)
     }
 
-    /// Whether "audio enhancements" are switched off for the endpoint, in
-    /// which case no effect runs at all.
+    /// Whether "audio enhancements" are switched off for the endpoint. Most
+    /// slots then run no effect ([`names::DISABLE_EFFECTS`]).
     pub fn effects_disabled(&self) -> bool {
         self.get(names::DISABLE_EFFECTS)
             .is_some_and(|value| value.as_dword() != Some(0))
@@ -283,7 +283,7 @@ impl FxState {
             lines.push("no effects".to_owned());
         }
         if self.effects_disabled() {
-            lines.push("audio enhancements are switched off: no effect runs".to_owned());
+            lines.push("audio enhancements are switched off".to_owned());
         }
         lines
     }
@@ -532,7 +532,7 @@ pub(crate) mod tests {
                 format!("endpoint effect (EFX): {ours} (Deinklang)"),
                 "mode effects, as a list: {a}, {b}".to_owned(),
                 "modes with stream effects: Default, Communications, {x}".to_owned(),
-                "audio enhancements are switched off: no effect runs".to_owned(),
+                "audio enhancements are switched off".to_owned(),
             ]
         );
     }

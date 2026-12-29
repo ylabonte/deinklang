@@ -21,9 +21,10 @@
 //! 4. Attach the object to one slot of the microphone, start the audio
 //!    services, and run the self-test. If the audio engine did not run the
 //!    object, take the slot back and try the next
-//!    ([`crate::plan::order`]). If the microphone does not open any more, or
-//!    delivers too little to tell by, that says nothing about the slot, and
-//!    no other one is tried.
+//!    ([`crate::plan::order`]). The same if the microphone does not open
+//!    because Windows could not load or start an effect. If it does not
+//!    open for any other reason, or delivers too little to tell by, that
+//!    says nothing certain about the slot, and no other one is tried.
 //! 5. If the object runs, the installation is whole, and the library and
 //!    the block of the one before go.
 //! 6. If no slot works, or anything fails on the way, take everything
@@ -374,6 +375,8 @@ fn can_be_tested(system: &mut dyn System, endpoint: &Endpoint, there: bool) -> R
 
 /// Why the installation that is there is replaced, or the refusal if there
 /// is nothing to do: everything is in place, and the audio engine runs it.
+/// Then what an older build left behind goes, which needs no pause of the
+/// sound: it was in use when it was to be removed, or that was interrupted.
 fn replacing(
     system: &mut dyn System,
     there: &Backup,
@@ -387,8 +390,16 @@ fn replacing(
     if let Some(reason) = reason {
         return Ok(reason);
     }
+    let state = FxState::read(system, endpoint.guid()).map_err(unreadable)?;
+    // What a test sees goes before what the switch says: the endpoint slot
+    // may run in spite of it, and then there is nothing to repair.
+    let off = state.effects_disabled();
+    let switched_off = || "audio enhancements are switched off for the microphone".to_owned();
+    if off && !request.verify {
+        return Ok(switched_off());
+    }
     if request.verify {
-        system.say("Everything is in place. Testing whether it runs.");
+        system.say(text::testing(off));
         system.stage(Stage::Testing);
         let results = match system.self_test(&endpoint.id, there.block_file()) {
             Ok(results) => results,
@@ -399,8 +410,9 @@ fn replacing(
         }
         match selftest::judge(&results) {
             Judgement::Loaded => {}
+            Judgement::NotLoaded if off => return Ok(switched_off()),
             Judgement::NotLoaded => return Ok("the audio engine does not run it".to_owned()),
-            Judgement::Untestable => {
+            Judgement::Untestable | Judgement::Unclear => {
                 return Err((
                     Outcome::MicrophoneUnavailable,
                     format!(
@@ -412,6 +424,10 @@ fn replacing(
             }
         }
     }
+    if off {
+        system.say(text::ENHANCEMENTS_OFF_BUT_RUNS);
+    }
+    tidy(system, there);
     Err((Outcome::AlreadyThere, text::ALREADY_THERE.to_owned()))
 }
 
@@ -606,6 +622,8 @@ pub fn install(system: &mut dyn System, backup: &Path, request: &Request) -> Out
         Err((outcome, reason)) => {
             let machine = if unfinished {
                 text::STILL_UNFINISHED
+            } else if outcome == Outcome::AlreadyThere {
+                text::INSTALLATION_KEPT
             } else {
                 "Nothing was changed."
             };
@@ -638,7 +656,7 @@ pub fn install(system: &mut dyn System, backup: &Path, request: &Request) -> Out
     let attempt = stopped.and_then(|()| attach(system, &mut journal, &job, &mut original));
     let ended = match attempt {
         Ok(Attempt::Installed(slot)) => {
-            tidy(system, &journal);
+            tidy(system, &journal.backup);
             system.say(&format!("Installed as {}.", slot.title()));
             system.say(slot.limits());
             if let Some(control) = job.control {
@@ -658,6 +676,10 @@ pub fn install(system: &mut dyn System, backup: &Path, request: &Request) -> Out
         }
         Ok(Attempt::Untestable) => {
             system.say(text::UNTESTABLE);
+            Outcome::MicrophoneUnavailable
+        }
+        Ok(Attempt::Unclear) => {
+            system.say(&text::unclear(switch_is_set(system)));
             Outcome::MicrophoneUnavailable
         }
         Err(error) => {
@@ -728,11 +750,11 @@ fn go_back(
     }
     match attach(system, journal, &job, original) {
         Ok(Attempt::Installed(_)) => {
-            tidy(system, journal);
+            tidy(system, &journal.backup);
             // Why is said already, and is not always that it did not run.
             system.say(text::came_to(Outcome::WentBack));
             Some(match ended {
-                // Nothing speaks against the new one.
+                // Nothing certain speaks against the new one.
                 Outcome::MicrophoneUnavailable => ended,
                 _ => Outcome::WentBack,
             })
@@ -778,11 +800,12 @@ fn way_back(system: &dyn System, journal: &Journal, before: Option<Control>) -> 
     })
 }
 
-/// Removes the libraries and blocks of other builds, now that an
-/// installation is whole. One that Windows does not let go of does no harm.
-fn tidy(system: &mut dyn System, journal: &Journal) {
-    let libraries = system.remove_libraries(journal.backup.library.as_deref());
-    let blocks = system.remove_blocks(Some(journal.backup.block_file()));
+/// Removes the libraries and blocks of other builds than the installation
+/// `there`, which is whole. One that Windows does not let go of does no
+/// harm.
+fn tidy(system: &mut dyn System, there: &Backup) {
+    let libraries = system.remove_libraries(there.library.as_deref());
+    let blocks = system.remove_blocks(Some(there.block_file()));
     for (what, removed) in [("library", libraries), ("shared block", blocks)] {
         if let Err(error) = removed {
             system.say(&text::other_file_stays(what, &error));
@@ -831,6 +854,8 @@ enum Attempt {
     NotLoaded,
     /// The microphone did not open for the test, or hardly delivered.
     Untestable,
+    /// It did not open, and that may be the effect's fault or its own.
+    Unclear,
 }
 
 /// The slots to try for a job on a microphone in this state, in order.
@@ -929,6 +954,7 @@ fn attach(
                 return Ok(Attempt::Installed(slot));
             }
             Judgement::Untestable => return Ok(Attempt::Untestable),
+            Judgement::Unclear => return Ok(Attempt::Unclear),
             Judgement::NotLoaded => {}
         }
         system.stop_audio()?;
@@ -950,6 +976,9 @@ fn test(system: &mut dyn System, journal: &mut Journal, job: &Job) -> io::Result
         for line in selftest::table(&results) {
             system.say(&line);
         }
+        if let Some(reason) = selftest::refusal(&results) {
+            system.say(&text::refused(reason));
+        }
         // The one thing that cannot be found out again afterwards.
         system.keep_log();
         journal.backup.reaches = Some(Reaches::of(&results));
@@ -959,7 +988,7 @@ fn test(system: &mut dyn System, journal: &mut Journal, job: &Job) -> io::Result
         return judgement;
     };
     match judgement {
-        Ok(Judgement::Untestable) => {}
+        Ok(Judgement::Untestable | Judgement::Unclear) => {}
         // The block of another version, for one, cannot be watched.
         Err(error) => system.say(&format!("It cannot be tested: {error}")),
         judged => return judged,
@@ -1228,8 +1257,8 @@ pub(crate) mod tests {
     use crate::names::pid;
     use crate::registry::memory::MemoryRegistry;
     use crate::report::{Snapshot, status};
-    use crate::selftest::tests::results;
-    use crate::selftest::{StreamMode, Verdict};
+    use crate::selftest::tests::{no_library, results};
+    use crate::selftest::{StreamMode, Verdict, not_opened};
     use crate::shared_block::Installation;
     use deinklang_windows::identity::library_name;
     use std::collections::{BTreeMap, BTreeSet};
@@ -1274,6 +1303,12 @@ pub(crate) mod tests {
         pub carries: u64,
         /// Builds the audio engine does not run, in no slot.
         pub broken: Vec<u64>,
+        /// Streams that do not open with such a build in this slot, and
+        /// what comes of them instead.
+        pub refused: Vec<(Slot, &'static [StreamMode], Verdict)>,
+        /// Whether the endpoint slot, too, runs nothing while the
+        /// microphone's effects are switched off. The others never do.
+        pub endpoint_obeys: bool,
         /// How often the self-test ran.
         pub tests: usize,
         /// What Windows itself writes into the microphone's effects key
@@ -1563,7 +1598,21 @@ pub(crate) mod tests {
                 .broken
                 .iter()
                 .any(|build| library_of(*build) == library);
-            let mut results = results(if broken { &[] } else { &ran });
+            let guid = endpoint.rsplit('.').next().unwrap();
+            let off = FxState::read(&self.registry, guid)
+                .unwrap()
+                .effects_disabled()
+                && (self.endpoint_obeys || attached != [Slot::Endpoint]);
+            let mut results = results(if broken || off { &[] } else { &ran });
+            for (slot, modes, verdict) in &self.refused {
+                if broken && attached == [*slot] {
+                    for result in &mut results {
+                        if modes.contains(&result.mode) {
+                            result.verdict = verdict.clone();
+                        }
+                    }
+                }
+            }
             if self.busy {
                 results[0].verdict = Verdict::Busy;
             }
@@ -2682,6 +2731,75 @@ pub(crate) mod tests {
             assert_eq!(system.registry.contents(), vendor_machine().contents());
             assert!(system.audio_running);
             assert!(!system.said("The likely reason"));
+            assert!(!scratch.file().exists());
+        }
+    }
+
+    /// A machine whose audio engine cannot load the library in any slot.
+    fn unloadable(verdict: &Verdict) -> FakeSystem {
+        let mut system = FakeSystem::new(vendor_machine(), &[]);
+        system.broken.push(BUILD);
+        for slot in Slot::ALL {
+            system.refused.push((slot, EVERY_STREAM, verdict.clone()));
+        }
+        system
+    }
+
+    #[test]
+    fn a_library_that_cannot_be_loaded_is_not_taken_for_a_silent_microphone() {
+        for consent in [false, true] {
+            let scratch = Scratch::new();
+            let mut system = unloadable(&no_library());
+            let microphone = microphone();
+            let mut request = request(&microphone);
+            request.allow_unsigned = consent;
+            assert_eq!(
+                install(&mut system, &scratch.file(), &request),
+                Outcome::NothingLoaded { consent }
+            );
+            assert_eq!(system.tests, 4, "every slot was tried");
+            assert!(system.said("did NOT open, Windows could not load or start an effect"));
+            assert!(system.said("Its reason: %1 is not a valid Win32 application."));
+            assert!(system.said(text::nothing_loaded(consent)));
+            assert!(!system.said("Not enough audio arrived"));
+            assert_eq!(system.registry.contents(), vendor_machine().contents());
+            assert!(!scratch.file().exists());
+        }
+    }
+
+    #[test]
+    fn a_microphone_taken_away_after_a_library_that_does_not_load_is_still_told() {
+        let scratch = Scratch::new();
+        let mut system = unloadable(&no_library());
+        let gone = not_opened(0x8889_0004, "it is gone".to_owned());
+        system.unheard_from_test = Some((2, gone));
+        let microphone = microphone();
+        assert_eq!(
+            install(&mut system, &scratch.file(), &request(&microphone)),
+            Outcome::MicrophoneUnavailable
+        );
+        assert_eq!(system.tests, 2);
+        assert!(system.said(text::UNTESTABLE));
+        assert!(!system.said(text::nothing_loaded(false)));
+    }
+
+    #[test]
+    fn an_error_that_fits_the_effect_and_the_microphone_is_said_to_do_so() {
+        for consent in [false, true] {
+            let scratch = Scratch::new();
+            let denied = not_opened(0x8007_0005, "Access is denied.".to_owned());
+            let mut system = unloadable(&denied);
+            let microphone = microphone();
+            let mut request = request(&microphone);
+            request.allow_unsigned = consent;
+            assert_eq!(
+                install(&mut system, &scratch.file(), &request),
+                Outcome::MicrophoneUnavailable
+            );
+            assert_eq!(system.tests, 1, "no further slot was tried");
+            assert!(system.said(&text::unclear(consent)));
+            assert!(!system.said(text::UNTESTABLE));
+            assert_eq!(system.registry.contents(), vendor_machine().contents());
             assert!(!scratch.file().exists());
         }
     }

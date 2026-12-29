@@ -108,6 +108,37 @@ stall, or another program keeps it to itself. No other slot is tried, and \
 the installation does not stay without a test. Check that the microphone \
 works in another program, and run `install` again.";
 
+/// Said when Windows could not load or start an effect for an ordinary
+/// recording, which the microphone delivered without this one. It need not
+/// be Deinklang's: where enhancements were switched off, the driver's own
+/// come back with it.
+pub fn refused(reason: &str) -> String {
+    format!(
+        "With the effect in this slot an ordinary recording does not open: Windows could not \
+         load or start an effect. Its reason: {reason}"
+    )
+}
+
+/// Said when the microphone opened before the installation, does not open
+/// now, and the error does not tell why. `switch_set` is whether unsigned
+/// effects can load.
+pub fn unclear(switch_set: bool) -> String {
+    let likely = if switch_set {
+        "Smart App Control, for one, blocks unsigned libraries and has to be off."
+    } else {
+        "Windows may refuse it because it is not signed. Then run `install` again with \
+         --allow-unsigned (read above what that means)."
+    };
+    format!(
+        "The microphone opened before the installation and does not open with the effect in \
+         this slot. The reason Windows gives, in the lines above, does not tell whether that \
+         is the effect's fault or the microphone's. No other slot is tried, and the \
+         installation does not stay without a test. Check whether the microphone works in \
+         another program once this is done. If it does not, it is the microphone. If it does, \
+         it is probably the effect: {likely}"
+    )
+}
+
 /// Said when the copy of the backup is followed.
 pub const BACKUP_RECOVERED: &str = "\
 The backup file is damaged. Its copy (backup.toml.old) is used instead: both \
@@ -141,6 +172,20 @@ sound, `start-audio` starts the audio services.";
 pub const ALREADY_THERE: &str = "\
 Deinklang is installed already, this very build, and everything is in place \
 (`install --replace` installs it anew, `uninstall` removes it).";
+
+/// Added to that. Not "nothing": files that an older build left are removed.
+pub const INSTALLATION_KEPT: &str = "The installation was not changed.";
+
+/// Said by `install` before it tests an installation that is in place, with
+/// the microphone's effects on or off.
+pub fn testing(enhancements_off: bool) -> &'static str {
+    if enhancements_off {
+        "Audio enhancements are switched off for this microphone; all else is in place. Testing \
+         whether the effect runs in spite of that."
+    } else {
+        "Everything is in place. Testing whether it runs."
+    }
+}
 
 pub const NO_MICROPHONE_NAMED: &str = "\
 Deinklang is not installed yet, so `install` needs --endpoint: the number, \
@@ -201,8 +246,8 @@ Deinklang is not installed any more, neither the new build nor the one before.";
 /// one before, or the new one after a way back.
 pub fn other_file_stays(what: &str, error: &io::Error) -> String {
     format!(
-        "The {what} of another build stays for now: {error}. That is no harm; a later `install` \
-         or `uninstall` removes it."
+        "The {what} of another build stays for now: {error}. That is no harm; the next \
+         `install` or `uninstall` that goes through tries again to remove it."
     )
 }
 
@@ -277,12 +322,14 @@ pub fn came_to(outcome: Outcome) -> &'static str {
             "Installed, but not tested. `selftest` tells whether the effect runs."
         }
         Outcome::AlreadyThere => {
-            "Deinklang is installed already, and everything is in place. Nothing was changed."
+            "Deinklang is installed already, and everything is in place. The installation was \
+             not changed."
         }
         Outcome::Declined => "Administrator rights were not granted. Nothing was changed.",
         Outcome::NothingLoaded { consent: false } => {
-            "The audio engine did not run the effect, and it was taken back. The likely reason \
-             is that Windows refuses unsigned effects (--allow-unsigned)."
+            "The audio engine did not run the effect, and it was taken back. Unless Windows \
+             named another reason (it is in setup.log then), the likely one is that it refuses \
+             unsigned effects (--allow-unsigned)."
         }
         Outcome::NothingLoaded { consent: true } => {
             "The audio engine did not run the effect, although unsigned effects can load. It \
@@ -360,15 +407,28 @@ were not before the installation: Windows does that by itself when an \
 effect failed to start ten times (and a user can, in the sound settings). \
 They are on again, as they were.";
 
-/// Said by `status` and `selftest` when a microphone's effects are off.
+/// Said by `status` and `selftest` when a microphone's effects are switched
+/// off and Deinklang's was not seen to run.
 pub const ENHANCEMENTS_OFF: &str = "\
 Audio enhancements are switched off for this microphone (the registry \
-value Disable_SysFx): Windows runs no effect on it, Deinklang's included. \
+value Disable_SysFx): in most slots Windows then runs no effect, \
+Deinklang's included. Only the endpoint slot (EFX) was seen to run all the \
+same, on Windows 11 26H2. \
 Windows sets this by itself when an effect failed to start ten times. \
-`install` switches them on again; `uninstall` puts back what was there \
-before the installation; the switch \
+If the effect does not run, `install` switches them on again; `uninstall` \
+puts back what was there before the installation; the switch \
 \"Audio enhancements\" in the microphone's Windows sound settings does it \
 by hand.";
+
+/// Said by `status`, `selftest` and `install` when they are switched off
+/// and Deinklang's effect was seen to run in spite of it.
+pub const ENHANCEMENTS_OFF_BUT_RUNS: &str = "\
+Audio enhancements are switched off for this microphone (the registry \
+value Disable_SysFx), but Deinklang's effect runs all the same. The \
+endpoint slot (EFX) was seen to do so on Windows 11 26H2. There is \
+nothing to repair. Should the effect stop running after an update of \
+Windows, the switch may be why; it is \"Audio enhancements\" in the \
+microphone's Windows sound settings.";
 
 /// What to do after an installation in which no slot loaded.
 pub fn nothing_loaded(switch_set: bool) -> &'static str {
@@ -382,10 +442,11 @@ and has to be off; some machines only pick up a new effect after a reboot \
 microphone must be allowed for desktop apps in the privacy settings."
     } else {
         "\
-Nothing loaded. The likely reason is that Windows refuses unsigned effects: \
-run `install` again with --allow-unsigned (read above what that means). If \
-that does not help either: Smart App Control has to be off, and some \
-machines only pick up a new effect after a reboot."
+Nothing loaded. Unless Windows named another reason above, the likely one is \
+that it refuses unsigned effects: run `install` again with --allow-unsigned \
+(read above what that means). If that does not help either: Smart App \
+Control has to be off, and some machines only pick up a new effect after a \
+reboot."
     }
 }
 
@@ -468,6 +529,12 @@ mod tests {
         assert!(NO_LIBRARY.contains("--library"));
         assert!(ENHANCEMENTS_OFF.contains("Disable_SysFx"));
         assert!(ENHANCEMENTS_OFF.contains("`uninstall`"));
+        assert!(ENHANCEMENTS_OFF_BUT_RUNS.contains("nothing to repair"));
+        for switch_set in [false, true] {
+            let unclear = unclear(switch_set);
+            assert!(unclear.contains("does not tell whether"), "{unclear}");
+            assert_eq!(unclear.contains("--allow-unsigned"), !switch_set);
+        }
         assert!(ENHANCEMENTS_RESTORED.contains("on again"));
     }
 

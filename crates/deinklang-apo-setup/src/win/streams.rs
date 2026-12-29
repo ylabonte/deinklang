@@ -15,7 +15,8 @@ use windows::core::HSTRING;
 
 use super::endpoints::enumerator;
 use crate::selftest::{
-    ModeResult, StreamFault, StreamMode, Verdict, delivers, ran_enough, verdict, waited_enough,
+    ModeResult, StreamFault, StreamMode, Verdict, delivers, not_opened, ran_enough, verdict,
+    waited_enough,
 };
 
 /// How long the object is watched before a stream is opened, to see
@@ -139,7 +140,7 @@ fn watch(endpoint: &HSTRING, mode: StreamMode, block: Block) -> windows::core::R
 fn reason(error: &windows::core::Error) -> String {
     if error.code() == E_ACCESSDENIED {
         format!(
-            "Windows denies access to the microphone ({}); see Settings > Privacy & security > \
+            "Windows denies access ({}); see Settings > Privacy & security > \
              Microphone > Let desktop apps access your microphone",
             error.message()
         )
@@ -174,7 +175,7 @@ pub fn test(endpoint: &str, block: Block) -> Vec<ModeResult> {
                         if error.code() == AUDCLNT_E_RAW_MODE_UNSUPPORTED {
                             Verdict::NotOffered
                         } else {
-                            Verdict::Unavailable(reason(&error))
+                            not_opened(error.code().0 as u32, reason(&error))
                         }
                     })
             });

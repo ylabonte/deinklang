@@ -259,9 +259,11 @@ impl Backup {
     }
 
     /// Whether every value holds what the installation wrote; otherwise
-    /// the first that does not.
+    /// the first that does not. Left out is the switch for the microphone's
+    /// effects: whether they run in spite of it is for a test to say.
     pub fn changed_since(&self, registry: &dyn Registry) -> io::Result<Option<String>> {
-        for change in &self.changes {
+        let changes = self.changes.iter();
+        for change in changes.filter(|change| !same_name(&change.name, names::DISABLE_EFFECTS)) {
             let now = registry.get(&change.key, &change.name)?;
             if now.as_ref().map(Stored::from) != change.after {
                 return Ok(Some(format!(r"{}\{}", change.key, change.name)));

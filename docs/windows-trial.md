@@ -127,12 +127,20 @@ Other answers for a kind of stream:
 * `nothing to test: the microphone does not offer it`. Many microphones
   offer no raw mode; that is no fault, and no program misses the effect
   because of it.
+* `did NOT open, Windows could not load or start an effect`, with Windows'
+  reason. The microphone is not to blame. If the first kind, `default`,
+  says so, the setup adds `With the effect in this slot an ordinary
+  recording does not open` and tries the next place. Note the reason.
 * `could not be tested`, with the reason.
 
 If too little was heard to say whether the effect runs, the setup says `Not
 enough audio arrived from the microphone`. No further place is tried then,
 and everything is taken back. Check that the microphone works in another
 program, for instance the Windows sound settings, and install again.
+
+The same happens after `The microphone opened before the installation and does
+not open`: there Windows' reason fits the effect as well as the microphone,
+and the setup says how to find out which it is.
 
 Installed? Go on with section 6.
 
@@ -141,9 +149,10 @@ Installed? Go on with section 6.
 Then it says `The audio engine did not run the effect in any slot.` and
 `Everything is as it was before.` You can stop here; that is a result.
 
-The likely reason is that Windows refuses effects that are not signed by
-Microsoft. There is a switch for that, `DisableProtectedAudioDG`. It is
-never set unless you ask for it. **What it costs:**
+Unless Windows named another reason in the lines above, the likely one is
+that it refuses effects that are not signed by Microsoft. There is a switch
+for that, `DisableProtectedAudioDG`. It is never set unless you ask for it.
+**What it costs:**
 
 * It counts for the whole PC, not only for this microphone.
 * Films, music or programs with copy protection may refuse to play while it
@@ -293,9 +302,18 @@ trial, switch it on again.
   processing out at once, `uninstall` the whole effect.
 * **`Deinklang is installed already`.** This very build is, and it runs;
   there is nothing to do. `install --replace` installs it anew.
+* **`Audio enhancements are switched off for this microphone`.** That is the
+  switch in the microphone's Windows sound settings; Windows also sets it by
+  itself after an effect failed to start ten times. In most places Windows
+  then runs no effect. The endpoint effect (EFX) was seen to run all the
+  same, on one version of Windows 11; the rest of the message says whether
+  yours was seen to run. If it does not run, `install` switches the
+  enhancements on again.
 * **An earlier package is still installed.** `install` replaces it, and
   keeps the microphone, the mode and the settings. If the new effect does
-  not run, the setup puts the earlier one back and says so.
+  not run, the setup puts the earlier one back and says so. `The library of
+  another build stays for now` is no harm: some program still had the old
+  file open, and the next `install` or `uninstall` tries again.
 * **`The setup ended before it was done`.** The second window was closed too
   early or ended by force. Run `uninstall`, and `start-audio` if there is no
   sound.

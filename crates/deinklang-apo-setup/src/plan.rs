@@ -216,7 +216,7 @@ pub fn consequences(slot: Slot, state: &FxState) -> Vec<String> {
         if edit.name == names::DISABLE_EFFECTS {
             notes.push(
                 "Audio enhancements are switched off for this microphone; switching them on, \
-                 since no effect runs without them."
+                 since most slots run no effect without them."
                     .to_owned(),
             );
         } else if let Some(class) = before.as_string() {

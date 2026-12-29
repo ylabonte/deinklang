@@ -582,13 +582,14 @@ fn run_self_test(out: &mut dyn Write) -> Looked {
         }),
     )?;
     print(out, selftest::table(&results));
-    let note =
-        report::enhancements_note(&WindowsRegistry::machine(), journal.backup.endpoint_guid());
+    let runs = selftest::loaded(&results);
+    let guid = journal.backup.endpoint_guid();
+    let note = report::enhancements_note(&WindowsRegistry::machine(), guid, runs);
     print(
         out,
         explained("Reading the registry", note)?.map(str::to_owned),
     );
-    Ok(selftest::loaded(&results))
+    Ok(runs)
 }
 
 /// Switches on the two privileges that let the registry work get past
