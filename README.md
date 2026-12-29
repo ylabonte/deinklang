@@ -788,24 +788,25 @@ was; `uninstall` puts that back.
   open before the installation, the effect stays, but nobody knows whether
   programs that record this way will get it once they can; `selftest` tells
   then. Until then `selftest` goes on to report the kind and ends with a
-  failure. It ends with one whenever a kind of recording does not open,
-  whatever the reason and whoever is to blame, also where `install` leaves the
-  installation as it is, and says what to try. It does as well if the effect
-  runs for none of them, or a plain recording tells too little.
+  failure. It ends with one, and says what to try, whenever a kind does not
+  open because of an effect, whosever it is, or for a reason that does not tell
+  whether an effect is to blame, also where `install` leaves the installation
+  as it is. It does as well if the effect runs for no kind, or if a plain
+  recording tells too little.
 * What was so before the installation is not known in every case. If a broken
   effect of the driver does no harm because audio enhancements are switched
   off, everything opens before, and the installation has to switch them on:
   what is refused then counts against it, and if that is so in every slot,
   Deinklang does not stay. An update then goes back to the older build and
   leaves enhancements switched on, so the next `install` sees for itself what
-  does not open. Where an interruption left
-  Deinklang's effect on the microphone, and where not even a plain recording
-  opens with it there, nothing is compared either, except with what the
-  installation before had noted; if that `install` ends without the effect, the
-  next one compares again. Such a note can be out of date, because a newer
-  driver has cured the kind since, and then excuses a new effect that shuts it.
-  The setup tries the noted kinds first and excuses none that opens, but it
-  cannot tell if the effect that is on the microphone at that moment shuts them.
+  does not open. Where an interruption left Deinklang's effect on the
+  microphone, and where not even a plain recording opens with it there, nothing
+  is compared either, except with what the installation before had noted; if
+  that `install` ends without the effect, the next one compares again. Such a
+  note can be out of date, because a newer driver has cured the kind since, and
+  then excuses a new effect that shuts it. The setup tries the noted kinds first
+  and excuses none that opens, but it cannot tell if the effect that is on the
+  microphone at that moment shuts them.
 * A driver update or a larger Windows update can rewrite the microphone's
   effects; then run `install` again.
 * There are no meters and no calibration for the effect yet, although it
