@@ -658,11 +658,10 @@ enhancements switched on.
 **If a kind that opened before is lost without a telling reason**, because it
 fails with an error that does not say whether an effect is to blame, delivers
 hardly any audio or is not offered any more, the effect stays and the setup names
-the kind in its window. What finds a better slot then, if there is one, is
-`uninstall`, which also drops the mode and the settings, and after that
-`install --replace` with `--endpoint` (and with `--allow-unsigned` if that was
-needed). `--replace` alone may end in the same slot with "Done.", because it
-compares with what opens while the effect is on the microphone.
+the kind in its window. Another slot can then be tried by hand:
+`install --replace --slot` with `efx`, `lfx`, `sfx` or `mfx` tries that one and
+no other, with the mode and the settings there are, and its test shows what opens
+there. `setup.log` has the result for each kind.
 
 If something goes wrong on the way:
 
@@ -801,8 +800,10 @@ was; `uninstall` puts that back.
   recording tells too little.
 * An `install` without `--replace` does not try another slot because a kind of
   recording that opened before now fails for a reason that does not tell whether
-  an effect is to blame, or delivers hardly any audio. The effect stays in that
-  slot, and the setup names the kind ("Installing and removing" says what helps).
+  an effect is to blame, delivers hardly any audio or is not offered any more,
+  unless it repairs an effect with which recordings do not open or that does not
+  run. The effect stays in that slot, and the setup names the kind ("Installing
+  and removing" says what can be tried).
   If no slot opens every kind, `--replace` returns to the first that was good
   enough, even if a later one lost fewer kinds.
 * What was so before the installation is not known in every case. If a broken

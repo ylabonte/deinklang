@@ -224,26 +224,25 @@ pub fn known_to_be_shut(kinds: &[StreamMode]) -> String {
 }
 
 /// Said in a slot that is good enough, of kinds that opened before and do
-/// not now, or deliver nothing, if that does not tell why. `searches` is whether
-/// the other slots are tried for a better one anyway. `install --replace` alone
-/// would try the kinds with this effect on the microphone, where one that is
-/// silent or away is not seen to open, and may so be content with this slot.
-pub fn maybe_locked_out(kinds: &[StreamMode], searches: bool) -> String {
-    let another = if searches {
-        ""
-    } else {
-        ", with its mode and settings. After that `install --replace` looks for a slot in \
-         which every such kind opens: with --endpoint, with --allow-unsigned if that was needed, \
-         and without --slot. Without `uninstall` first it may be content with this slot again"
-    };
+/// not now, or deliver nothing, if that does not tell why.
+pub fn maybe_locked_out(kinds: &[StreamMode]) -> String {
     format!(
         "Recordings of the kind {} opened before the first change and, with the effect in this \
          slot, do not open or deliver hardly any audio. The lines above do not tell whether the \
-         effect is to blame, so that does not speak against the slot. If programs are without \
-         the microphone from now on, `uninstall` takes the effect away{another}.",
+         effect is to blame, so that does not speak against the slot.",
         named(kinds)
     )
 }
+
+/// Said when the effect stays in such a slot. No search is recommended: it
+/// goes by what opens with this effect on the microphone, and ends here again
+/// if some kind stays shut in every slot.
+pub const ANOTHER_SLOT_BY_HAND: &str = "\
+If programs are without the microphone from now on, another slot can be tried \
+by hand: `install --replace --slot SLOT` (efx, lfx, sfx or mfx) tries that one \
+and no other, with the mode and the settings there are, and its test shows \
+what opens there. %ProgramData%\\Deinklang\\setup.log has the result for each \
+kind of recording.";
 
 /// Said in a slot in which the effect runs and some kinds stay as shut as
 /// they were.
@@ -301,9 +300,8 @@ pub fn was_shut_before(kinds: &[StreamMode]) -> String {
 /// stays told nothing certain. Why is not in the backup, only in the log.
 pub fn not_told(kinds: &[StreamMode]) -> String {
     format!(
-        "The test told nothing certain of recordings of the kind {}. If a program is without the \
-         microphone from now on, `uninstall` takes the effect away; \
-         %ProgramData%\\Deinklang\\setup.log says what the test showed.",
+        "The test told nothing certain of recordings of the kind {}. \
+         %ProgramData%\\Deinklang\\setup.log says what it showed.",
         named(kinds)
     )
 }
@@ -1029,10 +1027,6 @@ mod tests {
             assert!(said.contains("Deinklang") && said.contains("`uninstall`"));
         }
         assert!(known_to_be_shut(kinds).contains("is not known"));
-        for yes in [false, true] {
-            let maybe = maybe_locked_out(kinds, yes);
-            assert_eq!(maybe.contains("After that `install --replace`"), !yes);
-        }
         assert!(not_told(kinds).contains("setup.log"));
         assert!(was_shut_before(kinds).contains("setup.log"));
         for advice in [KEEPS_SHUT, MAY_KEEP_ANOTHER_SHUT] {

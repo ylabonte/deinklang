@@ -1350,6 +1350,11 @@ fn attach(
                 let keep = judged == Judgement::Loaded || !job.thorough || slots.is_empty();
                 if keep {
                     journal.finish(system, slot.name())?;
+                    // Never of one that is put back: that is judged as loaded.
+                    let reaches = journal.backup.reaches.unwrap_or_default();
+                    if judged == Judgement::GoodEnough && !reaches.unknown().is_empty() {
+                        system.say(text::ANOTHER_SLOT_BY_HAND);
+                    }
                     return Ok(Attempt::Installed { slot, settings });
                 }
                 system.say(text::LOOKING_ON);
@@ -1418,8 +1423,7 @@ fn test(system: &mut dyn System, journal: &mut Journal, job: &Job) -> io::Result
         }
         let maybe = selftest::maybe_worse(&results, &job.baseline);
         if !maybe.is_empty() {
-            let searches = job.thorough && job.only.is_none();
-            system.say(&text::maybe_locked_out(&maybe, searches));
+            system.say(&text::maybe_locked_out(&maybe));
         }
     }
     // The one thing that cannot be found out again afterwards.
@@ -3691,7 +3695,7 @@ pub(crate) mod tests {
         let outcome = install(&mut system, &scratch.file(), &asked);
         assert!(matches!(outcome, Outcome::Done { tested: true, .. }));
         assert!(system.said(&text::kept_though_shut(CHATS, false)));
-        assert!(!system.said(&text::maybe_locked_out(CHATS, false)));
+        assert!(!system.said(&text::maybe_locked_out(CHATS)));
         let reaches = kept_reaches(&scratch.file());
         assert_eq!(reaches.communications, Reached::StillShut);
         // It was noted, so a clearer answer is nothing to repair.

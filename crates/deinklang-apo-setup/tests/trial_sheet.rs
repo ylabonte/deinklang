@@ -154,7 +154,7 @@ fn the_sheet_names_what_the_setup_names() {
         ),
         (
             "Recordings of the kind \"raw\" opened before the first change",
-            &text::maybe_locked_out(&[StreamMode::Raw], false),
+            &text::maybe_locked_out(&[StreamMode::Raw]),
         ),
         (
             "The test told nothing certain of recordings of the kind \"raw\"",
@@ -238,4 +238,6 @@ fn the_sheet_names_what_the_setup_names() {
     }
     let way_out = "net start audiosrv";
     assert!(sheet.contains(way_out) && text::AUDIO_NOT_STARTED.contains(way_out));
+    let by_hand = "`install --replace --slot";
+    assert!(sheet.contains(by_hand) && text::ANOTHER_SLOT_BY_HAND.contains(by_hand));
 }

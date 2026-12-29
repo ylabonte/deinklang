@@ -117,7 +117,9 @@ mod tests {
     use crate::registry::{Registry, Value};
     use crate::report::{Snapshot, in_the_first_terminal, status};
     use crate::selftest::tests::no_library;
-    use crate::selftest::{Reached, StreamFault, StreamMode, Verdict, not_opened, stream_fault};
+    use crate::selftest::{
+        ModeResult, Reached, StreamFault, StreamMode, Verdict, not_opened, stream_fault, table,
+    };
     use crate::shared_block::Installation;
     use crate::text;
     use deinklang_dsp::Settings;
@@ -1381,7 +1383,7 @@ mod tests {
                 (&[OLDER, BUILD], false, None, Slot::Stream),
                 // Who asks for a slot in which every kind opens gets it.
                 (&[BUILD], true, None, Slot::Mode),
-                // With --slot none is looked for, and the user hears how to.
+                // With --slot none is looked for.
                 (&[BUILD], true, Some(Slot::Stream), Slot::Stream),
             ] {
                 let (mut system, scratch) = Older::new(BlockOf::This).another();
@@ -1404,8 +1406,10 @@ mod tests {
                 let searches = replace && only.is_none();
                 assert_eq!(system.said(text::LOOKING_ON), searches);
                 let worse = builds == [BUILD];
-                let maybe = text::maybe_locked_out(CHATS, searches);
+                let maybe = text::maybe_locked_out(CHATS);
                 assert_eq!(system.said(&maybe), worse, "{verdict:?}");
+                let by_hand = system.said(text::ANOTHER_SLOT_BY_HAND);
+                assert_eq!(by_hand, worse && !searches, "{verdict:?}");
                 let reached = match (worse, searches) {
                     (_, true) => Reached::Ran,
                     (false, false) if matches!(verdict, Verdict::Unclear(_)) => Reached::StillShut,
@@ -1436,44 +1440,50 @@ mod tests {
         }
     }
 
-    /// What the setup and README say about the way out, for every way in which
-    /// a kind can be taken away without a telling reason.
+    /// What is said where such a kind is lost. The driver keeps another one
+    /// shut wherever the effect is, so a search comes back to the same slot.
     #[test]
-    fn a_better_slot_is_found_after_uninstall_and_not_always_without_it() {
+    fn another_slot_can_be_tried_by_hand_and_its_test_names_what_opens_there() {
         let fails = |code| not_opened(code, "words".to_owned());
-        for (verdict, without) in [
-            (fails(0x8000_4005), Slot::Mode),
-            (fails(0x8889_000F), Slot::Stream),
-            (Verdict::NoAudio, Slot::Stream),
-            (Verdict::NotOffered, Slot::Stream),
-        ] {
-            let (mut system, scratch) = Older::new(BlockOf::This).another();
-            system.shut = vec![(Slot::Stream, CHATS, verdict.clone())];
-            uninstall(&mut system, &scratch.file());
-            let microphone = microphone();
-            let first = Request {
-                microphone: Some(microphone.guid()),
-                ..plain()
-            };
-            let search = Request {
-                replace: true,
-                ..first.clone()
-            };
-            let mut comes_to = |asked: &Request| {
-                system.fresh();
-                let outcome = install(&mut system, &scratch.file(), asked);
-                assert!(matches!(outcome, Outcome::Done { tested: true, .. }));
-                let slots = system.attached(&microphone.id);
-                if asked.replace {
-                    uninstall(&mut system, &scratch.file());
-                }
-                slots
-            };
-            assert_eq!(comes_to(&first), [Slot::Stream]);
-            assert_eq!(comes_to(&search), [without], "{verdict:?}");
-            // That one took it off again.
-            assert_eq!(comes_to(&search), [Slot::Mode], "{verdict:?}");
-            assert_eq!(comes_to(&first), [Slot::Stream], "{verdict:?}");
+        let (unclear, gone) = (fails(0x8000_4005), fails(0x8889_000F));
+        for verdict in [unclear, gone, Verdict::NoAudio, Verdict::NotOffered] {
+            for replace in [false, true] {
+                let (mut system, scratch) = Older::new(BlockOf::This).another();
+                system.broken = vec![BUILD];
+                system.refused = vec![
+                    (Slot::Stream, EVERY_STREAM, Verdict::Ran),
+                    (Slot::Stream, CHATS, verdict.clone()),
+                    (Slot::Mode, EVERY_STREAM, Verdict::Ran),
+                ];
+                let raw = &EVERY_STREAM[2..3];
+                system.shut = Slot::ALL.map(|slot| (slot, raw, no_library())).to_vec();
+                let mut comes_to = |replace, slot| {
+                    system.fresh();
+                    let asked = Request {
+                        replace,
+                        slot,
+                        ..plain()
+                    };
+                    let outcome = install(&mut system, &scratch.file(), &asked);
+                    assert!(matches!(outcome, Outcome::Done { tested: true, .. }));
+                    let advised = system.said(text::ANOTHER_SLOT_BY_HAND);
+                    (system.attached(&microphone().id), advised)
+                };
+                let when = format!("{verdict:?}, {replace}");
+                let stays = (vec![Slot::Stream], true);
+                assert_eq!(comes_to(replace, None), stays, "{when}");
+                assert_eq!(comes_to(true, None).0, stays.0, "{when}");
+                let by_hand = comes_to(true, Some(Slot::Mode));
+                assert_eq!(by_hand, (vec![Slot::Mode], false), "{when}");
+                let control = system.read_block(BLOCK_FILE).unwrap();
+                assert_eq!(control.mode, Mode::Chain);
+                assert_eq!(control.settings, settings());
+                let opens = ModeResult {
+                    mode: CHATS[0],
+                    verdict: Verdict::Ran,
+                };
+                assert!(system.said(&table(&[opens])[0]), "{when}");
+            }
         }
     }
 
@@ -1681,8 +1691,14 @@ mod tests {
             .set(&effects, names::DISABLE_EFFECTS, &off)
             .unwrap();
         system.broken.push(BUILD);
+        // That costs voice chats the microphone. What helps is in the last
+        // words, and another slot is not it: the new build runs in none.
+        system.broken_driver = Some((Slot::Mode, CHATS, Verdict::NoAudio));
         let outcome = install(&mut system, &scratch.file(), &plain());
         assert_eq!(outcome, Outcome::WentBack);
+        assert!(system.said(&text::maybe_locked_out(CHATS)));
+        assert!(!system.said("--slot"), "{:?}", system.said);
+        assert_eq!(system.said.last().unwrap(), text::came_to(outcome));
         let now = system.get(&effects, names::DISABLE_EFFECTS).unwrap();
         assert_ne!(now, Some(off));
         assert_installed(&system, &scratch.file(), OLDER, "back");

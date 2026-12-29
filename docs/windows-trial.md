@@ -147,11 +147,11 @@ Other answers for a kind of stream:
 If a kind other than `default` opened before the installation and now could not
 be tested, delivers hardly any audio or is not offered any more, the place is kept
 all the same. The setup then says, for the kind `raw` for instance, `Recordings of
-the kind "raw" opened before the first change`, and what to do if a program is
-without the microphone: first `uninstall`, then `install --replace` with
-`--endpoint`. `install --replace` alone may end in the same place. The first window
-says `The test told nothing certain of recordings of the kind "raw"`. Note which
-kind it was, and what the line in the table said.
+the kind "raw" opened before the first change`, and that another place can be
+tried by hand: `install --replace --slot` with `efx`, `lfx`, `sfx` or `mfx`. The
+first window says `The test told nothing certain of recordings of the kind "raw"`.
+Note which kind it was, and what the line in the table said; it is in `setup.log`
+too.
 
 The first kind, `default`, is how an ordinary program records. If hardly any
 audio arrived there, or it could not be tested, no further place is tried,
