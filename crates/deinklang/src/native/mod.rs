@@ -3,7 +3,7 @@
 //! ([`deinklang_service::host`]).
 //!
 //! Each platform that does something in its own way has a file here that
-//! answers the same six questions; every other one shares `other.rs`:
+//! answers the same seven questions; every other one shares `other.rs`:
 //!
 //! * `console()`: makes what a command prints appear at the prompt it was
 //!   typed at.
@@ -13,10 +13,14 @@
 //!   `icon` draws the one for systems that ask the window for it.
 //! * `opened(context)`: what is left to do once the window is there.
 //! * `plain(path)`: a path that was looked up, the way users write it.
+//! * `folders()`: how to show a folder to the user, if this program has any
+//!   to show there.
 //! * `version()`: the system and its version, for a report.
 //!
 //! The rest of the program asks here and does not know which system it is
 //! on.
+
+use std::path::{Path, PathBuf};
 
 use deinklang_engine::{Error, InputDevice, Names};
 use deinklang_service::audio::System;
@@ -43,6 +47,27 @@ pub use platform::{console, dialog, plain, prepare, version};
 /// Shows a text to the user in a window of the system's and returns when
 /// they have put it away.
 pub type Dialog = fn(&str);
+
+/// Shows a folder to the user in the system's file manager. Does not wait
+/// for that; what keeps it from happening goes into the log.
+pub type ShowFolder = fn(&Path);
+
+/// The folder with the logs, and what shows it.
+#[derive(Clone)]
+pub struct Logs {
+    pub folder: PathBuf,
+    pub show: ShowFolder,
+}
+
+/// Where the logs of this program are, if it keeps any.
+pub fn logs() -> Option<Logs> {
+    logs_beside(logbook::file(), platform::folders())
+}
+
+fn logs_beside(file: Option<&Path>, show: Option<ShowFolder>) -> Option<Logs> {
+    let folder = file?.parent()?.to_owned();
+    show.map(|show| Logs { folder, show })
+}
 
 /// The audio side of this system, which other programs are to list under
 /// `names`.
@@ -161,6 +186,17 @@ mod tests {
             let adapter = graphics::tests::adapter(name, backend, device_type);
             assert_eq!(is_the_processor(&adapter), is_it, "{name}");
         }
+    }
+
+    #[test]
+    fn the_logs_are_offered_where_there_are_any_and_something_to_show_them_with() {
+        let file = Path::new("logs").join("window.log");
+        let show: ShowFolder = |_| {};
+        let logs = logs_beside(Some(&file), Some(show)).unwrap();
+        assert_eq!(logs.folder, Path::new("logs"));
+        assert!(logs_beside(None, Some(show)).is_none());
+        assert!(logs_beside(Some(&file), None).is_none());
+        assert_eq!(platform::folders().is_some(), cfg!(windows));
     }
 
     #[test]

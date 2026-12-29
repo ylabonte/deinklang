@@ -2,8 +2,8 @@
 //!
 //! The [`Core`] knows the state and nothing of who asks. The hub around it
 //! knows the clients: who watches the displays, who runs the calibration,
-//! how many changes each has made, and how long a service that a window
-//! started for itself goes on. Like the core it has no threads, no sockets
+//! how many changes each has made, and what becomes of the service when the
+//! last window has gone. Like the core it has no threads, no sockets
 //! and no clock of its own, so that all of this is tested without any of
 //! them. A window in the same process talks to it directly
 //! ([`crate::link::Local`]); the service puts it behind a socket
@@ -15,7 +15,7 @@ use std::time::Duration;
 use deinklang_engine::Error as AudioError;
 
 use crate::audio::{Audio, Leaving};
-use crate::config::Config;
+use crate::config::{Config, OnClose};
 use crate::core::{Core, Report};
 use crate::link::NOTHING_DUE;
 use crate::proto::{
@@ -32,10 +32,10 @@ const DISPLAY_INTERVAL: Duration = Duration::from_millis(33);
 /// ([`crate::client::Patience::silence`]).
 const SIGN_OF_LIFE: Duration = Duration::from_secs(1);
 
-/// How long a service that a window started stays after its last window
-/// has gone, in seconds: closing the window and opening it again, or one
-/// window taking the place of another, keeps the virtual microphone and
-/// with it the choice other programs made of it.
+/// How long after its last window has gone a service decides whether it goes
+/// on, in seconds: closing the window and opening it again, or one window
+/// taking the place of another, keeps the virtual microphone and with it
+/// the choice other programs made of it.
 pub const LINGER_S: f64 = 3.0;
 /// How long such a service waits for its first window, in seconds. A
 /// window that died while starting leaves nothing behind.
@@ -52,6 +52,24 @@ pub enum Ending {
     Asked,
     /// A window started it for itself, and no window is left.
     Unused,
+    /// No window is left, and the user has set that this ends the program.
+    Closed,
+}
+
+/// Whether a service goes on once its last window has gone. The one rule
+/// for it, for the service itself and for whoever tells the user.
+///
+/// What the user has set comes first, also for a service that was started
+/// to stay: whoever wants closing to end the program does not care who
+/// started it. Going on in the background takes something by which the
+/// user sees that the program is there: without an icon in the `tray`,
+/// what a window started ends with it, and only a service that somebody
+/// started for its own sake (`lifetime`) goes on.
+pub const fn goes_on_alone(on_close: OnClose, tray: bool, lifetime: Lifetime) -> bool {
+    match on_close {
+        OnClose::Quit => false,
+        OnClose::Background => tray || matches!(lifetime, Lifetime::Stays),
+    }
 }
 
 struct Client {
@@ -86,6 +104,12 @@ pub struct Hub<A: Audio> {
     /// found none.
     had_a_window: bool,
     unused_since: Option<f64>,
+    /// Whether it was decided that the service goes on without a window.
+    /// That is decided once each time the last window has gone, and then
+    /// holds until another has come and gone: an icon in the tray goes for
+    /// a moment when the desktop's panel starts anew, and that must not
+    /// end a call.
+    goes_on: bool,
     events: VecDeque<(ClientId, Event)>,
 }
 
@@ -105,6 +129,7 @@ impl<A: Audio> Hub<A> {
             now: 0.0,
             had_a_window: false,
             unused_since: None,
+            goes_on: false,
             events: VecDeque::new(),
         }
     }
@@ -125,6 +150,7 @@ impl<A: Audio> Hub<A> {
         if role == Role::Window {
             self.had_a_window = true;
             self.unused_since = None;
+            self.goes_on = false;
         }
         let welcome = Welcome {
             config: Box::new(self.core.config().clone()),
@@ -292,18 +318,47 @@ impl<A: Audio> Hub<A> {
         self.core.tick(now);
         self.pass_on();
 
-        if self.lifetime == Lifetime::WithWindows && self.windows() == 0 {
+        if let Some(patience) = self.undecided_for() {
             // Counted from the first tick that finds no window: that is
             // never earlier than the moment the last one went.
             let since = *self.unused_since.get_or_insert(now);
-            let patience = if self.had_a_window {
-                LINGER_S
-            } else {
-                ARRIVAL_PATIENCE_S
-            };
             if now - since >= patience {
-                self.ending.get_or_insert(Ending::Unused);
+                match self.without_a_window() {
+                    None => self.goes_on = true,
+                    // Asked to end at the same time, it was asked.
+                    ending => self.ending = self.ending.or(ending),
+                }
             }
+        }
+    }
+
+    /// How long the service waits for a window before it decides what
+    /// becomes of it, in seconds; nothing if there is a window, or nothing
+    /// to decide. One that never had a window is only in question if it is
+    /// there for one: what closing does is about windows that were closed.
+    fn undecided_for(&self) -> Option<f64> {
+        if self.windows() > 0 || self.goes_on {
+            None
+        } else if self.had_a_window {
+            Some(LINGER_S)
+        } else {
+            (self.lifetime == Lifetime::WithWindows).then_some(ARRIVAL_PATIENCE_S)
+        }
+    }
+
+    /// What becomes of the service without a window, as things are now:
+    /// how it ends, if it does.
+    fn without_a_window(&self) -> Option<Ending> {
+        let on_close = self.core.config().on_close;
+        let tray = self.core.status().tray;
+        if !self.had_a_window {
+            Some(Ending::Unused)
+        } else if goes_on_alone(on_close, tray, self.lifetime) {
+            None
+        } else if on_close == OnClose::Quit {
+            Some(Ending::Closed)
+        } else {
+            Some(Ending::Unused)
         }
     }
 
@@ -313,9 +368,11 @@ impl<A: Audio> Hub<A> {
     /// while something is about to happen without anybody asking; a second
     /// otherwise, also for displays that a failed microphone, or none that
     /// was set up, leaves with nothing to show. Where the system has no
-    /// sound for this program and nobody looks, nothing is due.
+    /// sound for this program and nobody looks, nothing is due, once it is
+    /// decided what becomes of the service without a window.
     pub fn due_in(&self) -> Duration {
-        let waiting_to_end = self.lifetime == Lifetime::WithWindows && self.windows() == 0;
+        let undecided = self.undecided_for().is_some();
+        let waiting_to_end = undecided && self.without_a_window().is_some();
         let watched = self.clients.values().any(|client| client.watching);
         let audio = self.audio();
         if watched && audio.has_sound() || self.core.measuring() {
@@ -323,7 +380,7 @@ impl<A: Audio> Hub<A> {
         }
         let otherwise = if waiting_to_end || self.core.retrying() {
             Duration::from_millis(100)
-        } else if !watched && audio == no_sound_here() {
+        } else if !watched && !undecided && audio == no_sound_here() {
             NOTHING_DUE
         } else {
             SIGN_OF_LIFE
@@ -360,7 +417,25 @@ impl<A: Audio> Hub<A> {
         self.ending = Some(Ending::Asked);
     }
 
-    /// How long this service goes on.
+    /// Says whether an icon in the tray stands for the program. Nothing
+    /// shows one yet, and so nobody but the tests says that there is one.
+    pub fn set_tray(&mut self, there: bool) {
+        self.core.set_tray(there);
+        self.pass_on();
+    }
+
+    /// Why the audio side is let go of when the window ends that runs this
+    /// hub in its own process. Closing it is no request for the original
+    /// microphone: where the processing can go on without the program, it
+    /// does. Unless the user has set that closing ends all of it.
+    pub fn leaving_with_the_window(&self) -> Leaving {
+        match self.core.config().on_close {
+            OnClose::Quit => Leaving::Asked,
+            OnClose::Background => Leaving::SessionEnds,
+        }
+    }
+
+    /// How long this service was started to go on.
     pub fn lifetime(&self) -> Lifetime {
         self.lifetime
     }
@@ -500,6 +575,7 @@ mod tests {
             rate: SAMPLE_RATE,
             processed: None,
             reach: Reach::Every,
+            tray: false,
         }
     }
 
@@ -740,6 +816,7 @@ mod tests {
             rate: 48_000,
             processed: None,
             reach: Reach::Every,
+            tray: false,
         });
         assert_eq!(events(&mut hub), [(window, failed.clone()), (tool, failed)]);
 
@@ -1066,6 +1143,144 @@ mod tests {
         assert_eq!(hub.ending(), Some(Ending::Asked));
     }
 
+    fn closing(on_close: OnClose) -> Config {
+        Config {
+            on_close,
+            ..Config::default()
+        }
+    }
+
+    #[test]
+    fn whether_a_service_goes_on_alone_depends_on_the_setting_the_tray_and_who_started_it() {
+        use Lifetime::{Stays, WithWindows};
+        use OnClose::{Background, Quit};
+        for (on_close, tray, lifetime, ending) in [
+            (Background, false, Stays, None),
+            (Background, false, WithWindows, Some(Ending::Unused)),
+            (Background, true, Stays, None),
+            (Background, true, WithWindows, None),
+            (Quit, false, Stays, Some(Ending::Closed)),
+            (Quit, false, WithWindows, Some(Ending::Closed)),
+            (Quit, true, Stays, Some(Ending::Closed)),
+            (Quit, true, WithWindows, Some(Ending::Closed)),
+        ] {
+            let case = format!("{on_close:?}, tray: {tray}, {lifetime:?}");
+            assert_eq!(goes_on_alone(on_close, tray, lifetime), ending.is_none());
+            let (mut hub, _audio) = hub_on(closing(on_close), lifetime);
+            hub.set_tray(tray);
+            let one = hub.connect(Role::Window);
+            let other = hub.connect(Role::Window);
+            // One window of two going decides nothing.
+            hub.disconnect(one);
+            hub.tick(100.0);
+            hub.tick(200.0);
+            assert_eq!(hub.ending(), None, "{case}");
+            hub.disconnect(other);
+            hub.tick(300.0);
+            hub.tick(300.0 + LINGER_S - 0.1);
+            assert_eq!(hub.ending(), None, "{case}");
+            // What is about to end wants its tick in time.
+            let soon = hub.due_in() == Duration::from_millis(100);
+            assert_eq!(soon, ending.is_some(), "{case}");
+            hub.tick(300.0 + LINGER_S);
+            assert_eq!(hub.ending(), ending, "{case}");
+            hub.tick(10_000.0);
+            assert_eq!(hub.ending(), ending, "{case}");
+        }
+    }
+
+    #[test]
+    fn a_tray_that_goes_after_it_was_decided_to_go_on_ends_nothing() {
+        let (mut hub, _audio) = hub_on(closing(OnClose::Background), Lifetime::WithWindows);
+        hub.set_tray(true);
+        let window = hub.connect(Role::Window);
+        hub.disconnect(window);
+        hub.tick(0.0);
+        hub.tick(LINGER_S);
+        // The desktop's panel starts anew: the icon goes, and comes back.
+        hub.set_tray(false);
+        hub.tick(100.0);
+        hub.tick(200.0);
+        assert_eq!(hub.ending(), None);
+        assert_eq!(hub.due_in(), Duration::from_secs(1));
+        hub.set_tray(true);
+        hub.tick(300.0);
+        hub.set_tray(false);
+        hub.tick(400.0);
+        assert_eq!(hub.ending(), None);
+
+        // The next window that goes is decided about anew.
+        let window = hub.connect(Role::Window);
+        hub.disconnect(window);
+        hub.tick(500.0);
+        assert_eq!(hub.ending(), None);
+        hub.tick(500.0 + LINGER_S);
+        assert_eq!(hub.ending(), Some(Ending::Unused));
+    }
+
+    #[test]
+    fn the_tray_counts_as_it_is_when_it_is_decided() {
+        let gone_with = |before: bool, meanwhile: bool| {
+            let (mut hub, _audio) = hub_on(closing(OnClose::Background), Lifetime::WithWindows);
+            hub.set_tray(before);
+            let window = hub.connect(Role::Window);
+            hub.disconnect(window);
+            hub.tick(0.0);
+            hub.set_tray(meanwhile);
+            hub.tick(LINGER_S);
+            hub.ending()
+        };
+        // An icon that came late, but in time.
+        assert_eq!(gone_with(false, true), None);
+        // One that went before: nothing invisible stays behind.
+        assert_eq!(gone_with(true, false), Some(Ending::Unused));
+    }
+
+    #[test]
+    fn what_was_set_in_the_window_that_closes_counts() {
+        let (mut hub, _audio) = hub_on(closing(OnClose::Background), Lifetime::Stays);
+        let window = hub.connect(Role::Window);
+        hub.handle(window, set(&closing(OnClose::Quit)));
+        hub.disconnect(window);
+        hub.tick(0.0);
+        hub.tick(LINGER_S);
+        assert_eq!(hub.ending(), Some(Ending::Closed));
+    }
+
+    #[test]
+    fn a_service_that_never_had_a_window_does_not_ask_what_closing_one_does() {
+        // One that was started to stay goes on, whatever is set.
+        let (mut hub, _audio) = hub_on(closing(OnClose::Quit), Lifetime::Stays);
+        hub.tick(0.0);
+        hub.tick(1_000.0);
+        assert_eq!(hub.ending(), None);
+        assert_eq!(hub.due_in(), Duration::from_secs(1));
+        // One whose window never arrived gives up, also with a tray.
+        let (mut hub, _audio) = hub_on(closing(OnClose::Background), Lifetime::WithWindows);
+        hub.set_tray(true);
+        hub.tick(0.0);
+        hub.tick(ARRIVAL_PATIENCE_S);
+        assert_eq!(hub.ending(), Some(Ending::Unused));
+    }
+
+    #[test]
+    fn everybody_learns_whether_there_is_a_tray() {
+        let (mut hub, _audio) = hub();
+        let window = arrived(&mut hub, Role::Window);
+        hub.set_tray(true);
+        let status = Status {
+            tray: true,
+            ..running(false)
+        };
+        assert_eq!(events(&mut hub), [(window, Event::Status(status.clone()))]);
+        let late = hub.connect(Role::Window);
+        let welcome = welcome_in(only(&told(&mut hub, late)));
+        assert_eq!(welcome.status, status);
+        // Said again, it is no news.
+        hub.set_tray(true);
+        assert_eq!(events(&mut hub), []);
+    }
+
     fn temporary_file(name: &str) -> PathBuf {
         let id = deinklang_engine::identity::ID;
         let path = std::env::temp_dir().join(format!("{id}-hub-{}-{name}", std::process::id()));
@@ -1140,7 +1355,7 @@ mod tests {
     }
 
     #[test]
-    fn where_there_is_no_sound_only_a_change_wants_a_tick() {
+    fn where_there_is_no_sound_only_a_change_and_the_last_window_going_want_a_tick() {
         let audio = Scripted::new(AudioState::Failed(AudioError::Unsupported.into()));
         let core = Core::new(audio, Config::default(), None);
         let mut hub = Hub::new(core, None, Lifetime::Stays);
@@ -1151,6 +1366,13 @@ mod tests {
         assert_eq!(hub.due_in(), Duration::from_millis(33));
         hub.tick(1.0);
         hub.tick(1.0 + SAVE_DELAY_S);
+        assert_eq!(hub.due_in(), NOTHING_DUE);
+        // And the end of the last window: whether the service goes on is
+        // decided in time, and not by how things are an hour later.
+        hub.disconnect(window);
+        hub.tick(10.0);
+        assert_eq!(hub.due_in(), SIGN_OF_LIFE);
+        hub.tick(10.0 + LINGER_S);
         assert_eq!(hub.due_in(), NOTHING_DUE);
     }
 

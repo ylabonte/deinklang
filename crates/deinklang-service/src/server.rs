@@ -72,12 +72,15 @@ pub enum Ended {
     Signal,
     /// Its last window has gone.
     Unused,
+    /// Its last window has gone, and the user has set that this ends the
+    /// program.
+    Closed,
 }
 
 impl From<Ended> for Leaving {
     fn from(ended: Ended) -> Self {
         match ended {
-            Ended::Asked => Self::Asked,
+            Ended::Asked | Ended::Closed => Self::Asked,
             Ended::Signal | Ended::Unused => Self::SessionEnds,
         }
     }
@@ -356,6 +359,7 @@ pub fn serve<A: Audio, L: Listener, C>(
         match hub.ending() {
             Some(Ending::Asked) => break Ended::Asked,
             Some(Ending::Unused) => break Ended::Unused,
+            Some(Ending::Closed) => break Ended::Closed,
             None => {}
         }
 
@@ -471,7 +475,9 @@ pub fn serve<A: Audio, L: Listener, C>(
     let closing = match ended {
         Ended::Asked => Closing::Asked,
         Ended::Signal => Closing::Signal,
-        Ended::Unused => Closing::Unused,
+        // The same for a client: a window that comes at this moment starts
+        // a service of its own, which it would not after a request to end.
+        Ended::Unused | Ended::Closed => Closing::Unused,
     };
     for connection in connections.values() {
         connection.mailbox.put(FromService::Closing(closing));
@@ -870,7 +876,7 @@ mod tests {
     use super::*;
     use crate::attach::Reach;
     use crate::audio::Scripted;
-    use crate::config::Config;
+    use crate::config::{Config, OnClose};
     use crate::host::memory::Memory;
     use crate::host::{Dialer, Host};
     use crate::proto::{AudioState, Delivery, Lifetime, Role, Status};
@@ -893,6 +899,7 @@ mod tests {
             rate: 48_000,
             processed: None,
             reach: Reach::Every,
+            tray: false,
         }))
     }
 
@@ -1558,6 +1565,34 @@ mod tests {
         // Closing a window is no request for the original microphone.
         assert_eq!(audio.script().leavings, [Leaving::SessionEnds]);
         assert_eq!(notes.last(), Some(&Note::Ending(Ended::Unused)));
+    }
+
+    #[test]
+    fn a_service_that_is_set_to_quit_ends_with_its_last_window_and_gives_the_microphone_back() {
+        // Also one that was started to stay.
+        for lifetime in [Lifetime::Stays, Lifetime::WithWindows] {
+            let host = Memory::new();
+            let setup = Setup {
+                lifetime,
+                ..Setup::default()
+            };
+            let service = Service::start_with(&host, setup).unwrap();
+            let (mut window, _) = Raw::welcomed(&host, Role::Window);
+            let (mut tool, _) = Raw::welcomed(&host, Role::Tool);
+            window.ask(set(&Config {
+                on_close: OnClose::Quit,
+                ..Config::default()
+            }));
+            tool.hear_some(|event| matches!(event, Event::Config { .. }));
+            drop(window);
+            // Not "asked": a window that comes just now is to get a service.
+            assert_eq!(tool.rest(), [FromService::Closing(Closing::Unused)]);
+            let audio = service.audio.clone();
+            let (ended, notes) = service.ended();
+            assert_eq!(ended, Ended::Closed, "{lifetime:?}");
+            assert_eq!(audio.script().leavings, [Leaving::Asked]);
+            assert_eq!(notes.last(), Some(&Note::Ending(Ended::Closed)));
+        }
     }
 
     #[test]

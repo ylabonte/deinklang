@@ -13,6 +13,7 @@ mod explain;
 mod icon;
 mod line;
 mod logbook;
+mod menu;
 mod names;
 mod native;
 mod panels;

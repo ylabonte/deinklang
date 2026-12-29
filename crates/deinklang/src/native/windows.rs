@@ -4,7 +4,7 @@
 
 use std::cell::RefCell;
 use std::ffi::c_void;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicIsize, Ordering};
 
@@ -21,6 +21,9 @@ use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
 };
 use windows::Win32::Storage::FileSystem::{FILE_TYPE_UNKNOWN, GetFileType};
+use windows::Win32::System::Com::{
+    COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoUninitialize,
+};
 use windows::Win32::System::Console::{
     ATTACH_PARENT_PROCESS, AttachConsole, GetStdHandle, STD_ERROR_HANDLE, STD_HANDLE,
     STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, SetStdHandle,
@@ -29,20 +32,23 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::SystemInformation::OSVERSIONINFOW;
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi};
+use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CallWindowProcW, DefWindowProcW, GCLP_HICON, GCLP_HICONSM, GUI_INMOVESIZE, GUITHREADINFO,
     GWLP_WNDPROC, GetGUIThreadInfo, GetWindowLongPtrW, GetWindowPlacement, GetWindowRect, ICON_BIG,
     ICON_SMALL, IMAGE_ICON, IsIconic, IsWindowVisible, IsZoomed, LR_DEFAULTCOLOR, LoadImageW,
     MB_ICONERROR, MB_OK, MB_SETFOREGROUND, MB_SYSTEMMODAL, MB_TOPMOST, MessageBoxW, PostMessageW,
     PostThreadMessageW, SIZE_MINIMIZED, SM_CXICON, SM_CXSMICON, SPI_SETWORKAREA, SW_HIDE,
-    SW_SHOWMAXIMIZED, SW_SHOWMINNOACTIVE, SW_SHOWNA, SWP_NOACTIVATE, SWP_NOZORDER, SendMessageW,
-    SetClassLongPtrW, SetWindowLongPtrW, SetWindowPlacement, SetWindowPos, WINDOWPLACEMENT, WM_APP,
-    WM_DPICHANGED, WM_NULL, WM_SETICON, WM_SETTINGCHANGE, WM_SIZE, WNDPROC,
+    SW_SHOWMAXIMIZED, SW_SHOWMINNOACTIVE, SW_SHOWNA, SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOZORDER,
+    SendMessageW, SetClassLongPtrW, SetWindowLongPtrW, SetWindowPlacement, SetWindowPos,
+    WINDOWPLACEMENT, WM_APP, WM_DPICHANGED, WM_NULL, WM_SETICON, WM_SETTINGCHANGE, WM_SIZE,
+    WNDPROC,
 };
-use windows::core::{HSTRING, PCWSTR};
+use windows::core::{HSTRING, PCWSTR, w};
 
 use super::placement::{Edges, Refit, Shown, within};
-use super::{Dialog, graphics, paths};
+use super::{Dialog, ShowFolder, graphics, paths};
+use crate::logbook;
 
 /// The number of the icon among the resources of the program file, as the
 /// build script puts it there.
@@ -431,6 +437,43 @@ fn icon(size: i32) -> Option<HANDLE> {
 
 pub fn plain(path: PathBuf) -> PathBuf {
     paths::plain(path)
+}
+
+pub fn folders() -> Option<ShowFolder> {
+    Some(show_folder)
+}
+
+/// On a thread of its own: Windows may take its time, load what other
+/// programs have added to its file manager and hand out messages
+/// meanwhile, and the window is in the middle of a frame.
+fn show_folder(folder: &Path) {
+    let folder = HSTRING::from(folder);
+    // Dropped, the thread goes on by itself.
+    let started = std::thread::Builder::new().spawn(move || explore(&folder));
+    if let Err(error) = started {
+        logbook::note(&format!("The log folder was not shown: {error}"));
+    }
+}
+
+/// Has the file manager show `folder`, and returns once it has been told.
+fn explore(folder: &HSTRING) {
+    // What the file manager is made of may ask for this.
+    // SAFETY: The thread is ours, and nothing on it has asked for another
+    // kind before. It is given back below if it was granted.
+    let ready = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) };
+    // "explore" is something only folders can do. With "open", Windows could
+    // take the name for that of a program next to the folder.
+    // SAFETY: Both texts end in a zero and outlive the call.
+    let answer = unsafe { ShellExecuteW(None, w!("explore"), folder, None, None, SW_SHOWNORMAL) };
+    // Not a handle but a number, and up to 32 it is an error.
+    let answer = answer.0 as isize;
+    if answer <= 32 {
+        logbook::note(&format!("The log folder was not shown: error {answer}"));
+    }
+    if ready.is_ok() {
+        // SAFETY: The counterpart of the call above, on the same thread.
+        unsafe { CoUninitialize() };
+    }
 }
 
 /// Windows and its build. The first number is 10 on Windows 11 as well:

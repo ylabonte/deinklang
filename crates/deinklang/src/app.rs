@@ -23,7 +23,7 @@ use crate::config::Config;
 use crate::spectrum::Spectrum;
 use crate::widgets::{self, ButtonKind};
 use crate::wizard::{Phase, Wizard};
-use crate::{explain, icon, logbook, names, native, panels, theme};
+use crate::{explain, icon, logbook, menu, names, native, panels, theme};
 
 /// Space around and between the cards.
 pub const GAP: f32 = 14.0;
@@ -392,6 +392,11 @@ pub struct App {
     /// every program gets it that way.
     processed: Option<InputDevice>,
     reach: Reach,
+    /// Whether an icon in the tray stands for the program, so that it can
+    /// go on without a window.
+    pub tray: bool,
+    /// Where the logs are, if this program keeps any.
+    pub logs: Option<native::Logs>,
     pub devices: Vec<InputDevice>,
     pub meters: MeterView,
     pub spectrum: Spectrum,
@@ -471,6 +476,8 @@ impl App {
             rate: SAMPLE_RATE,
             processed: None,
             reach: Reach::Every,
+            tray: false,
+            logs: None,
             devices: Vec::new(),
             meters: MeterView::default(),
             spectrum: Spectrum::new(),
@@ -498,13 +505,14 @@ impl App {
     }
 
     /// An instance on a service of its own, in the same process, whose
-    /// audio side is `scripted`.
+    /// audio side is `scripted`, with an icon in the tray or without.
     #[cfg(test)]
     fn scripted(
         scripted: deinklang_service::audio::Scripted,
         config: Config,
         path: Option<PathBuf>,
         wanted: Vec<String>,
+        tray: bool,
     ) -> Self {
         let mut named = None;
         let audio = |names: deinklang_engine::Names| {
@@ -516,6 +524,7 @@ impl App {
         };
         let file = path.as_ref().map(|path| path.display().to_string());
         let link = crate::line::local(audio, &config, path, &wanted);
+        link.set_tray(tray);
         let mut app = Self::new(Box::new(link), config, file, None, wanted);
         app.scripted = Some(scripted);
         app.named = named;
@@ -536,7 +545,7 @@ impl App {
             Status::Offline(outage) => return Self::offline(config, outage),
         };
         let scripted = deinklang_service::audio::Scripted::new(state);
-        Self::scripted(scripted, config, None, Vec::new())
+        Self::scripted(scripted, config, None, Vec::new(), false)
     }
 
     /// Like [`Self::preview`], where the system processes `microphone`
@@ -555,7 +564,17 @@ impl App {
             script.processed = microphone;
             script.reach = reach;
         }
-        Self::scripted(scripted, config, None, Vec::new())
+        Self::scripted(scripted, config, None, Vec::new(), false)
+    }
+
+    /// Like [`Self::preview`] with audio running, where an icon in the tray
+    /// stands for the program, and other programs get the voice by way of
+    /// `delivery`.
+    #[cfg(test)]
+    pub fn preview_with_tray(config: Config, delivery: Delivery) -> Self {
+        let scripted = deinklang_service::audio::Scripted::new(AudioState::Running);
+        scripted.script().delivery = delivery;
+        Self::scripted(scripted, config, None, Vec::new(), true)
     }
 
     /// An instance whose line to the service is down for good.
@@ -605,7 +624,7 @@ impl App {
     #[cfg(test)]
     pub fn preview_with_file(config: Config, path: PathBuf) -> Self {
         let scripted = deinklang_service::audio::Scripted::new(AudioState::Running);
-        Self::scripted(scripted, config, Some(path), Vec::new())
+        Self::scripted(scripted, config, Some(path), Vec::new(), false)
     }
 
     /// Like [`Self::preview`] with audio running, on a system that says
@@ -614,7 +633,7 @@ impl App {
     pub fn preview_on_system(config: Config, wanted: &[&str]) -> Self {
         let scripted = deinklang_service::audio::Scripted::new(AudioState::Running);
         let wanted = wanted.iter().map(|tag| (*tag).to_owned()).collect();
-        Self::scripted(scripted, config, None, wanted)
+        Self::scripted(scripted, config, None, wanted, false)
     }
 
     /// The script of a [`Self::preview`] instance's audio side.
@@ -816,6 +835,7 @@ impl App {
         self.rate = status.rate;
         self.processed = status.processed;
         self.reach = status.reach;
+        self.tray = status.tray;
     }
 
     /// Whether anything is set here that no service was told.
@@ -1253,13 +1273,12 @@ impl App {
                 // What sets something, apart from what only shows.
                 ui.scope(|ui| {
                     self.withhold(ui);
-                    self.language_selector(ui);
+                    menu::settings(self, ui);
                     // There may be no microphone to choose or to measure.
                     if self.without_microphone() {
                         ui.disable();
                     }
-                    // The selector has no body, so it wants a little more
-                    // air.
+                    // The gear has no body, so it wants a little more air.
                     ui.add_space(4.0);
 
                     let text = texts.say(Message::Calibrate);
@@ -1300,35 +1319,10 @@ impl App {
         }
     }
 
-    /// The language: a quiet two letters at the end of the bar, with the
-    /// choices behind them. It is set once, if ever.
-    fn language_selector(&mut self, ui: &mut Ui) {
-        let texts = self.texts;
-        let button = widgets::quiet_button(
-            ui,
-            &texts.say(Message::LanguageCode),
-            &texts.say(Message::LanguageSetting),
-        );
-        // What the system chooses, so that its entry says what it stands
-        // for while another language is set.
-        let system = texts.say(name_of(Preference::System.resolve(&self.wanted)));
-        let mut choice = self.config.language;
-        egui::Popup::menu(&button)
-            .align(egui::RectAlign::BOTTOM_END)
-            .gap(4.0)
-            // A list like that of the microphones next to it, with the
-            // theme's room around each entry, not the tight rows of a menu.
-            .style(egui::style::StyleModifier::default())
-            .show(|ui| {
-                for preference in Preference::all() {
-                    let name = match preference.language() {
-                        None => texts.say(Message::SystemLanguage { language: &system }),
-                        Some(language) => texts.say(name_of(language)),
-                    };
-                    ui.selectable_value(&mut choice, preference, name);
-                }
-            });
-        self.config.language = choice;
+    /// The language of this window while the setting leaves it to the
+    /// system.
+    pub fn language_of_the_system(&self) -> Language {
+        Preference::System.resolve(&self.wanted)
     }
 
     fn input_selector(&mut self, ui: &mut Ui) {
@@ -1583,15 +1577,6 @@ impl eframe::App for App {
     }
 }
 
-/// What a language is called in the list of languages: each in its own
-/// words, whoever reads.
-const fn name_of(language: Language) -> Message<'static> {
-    match language {
-        Language::En => Message::English,
-        Language::De => Message::German,
-    }
-}
-
 /// Cuts a strip of the given height off the top, with a gap below it.
 fn split_top(rect: Rect, height: f32) -> (Rect, Rect) {
     let top = Rect::from_min_max(rect.min, pos2(rect.right(), rect.top() + height));
@@ -1678,6 +1663,7 @@ impl Furnishing {
     ) -> App {
         App {
             pace: self.pace,
+            logs: native::logs(),
             ..App::new(self.link, config, file, input, wanted)
         }
     }
@@ -1834,6 +1820,7 @@ mod tests {
                 rate: SAMPLE_RATE,
                 processed: None,
                 reach: Reach::Every,
+                tray: false,
             },
             notice: None,
             delivery: Delivery::Virtual {
@@ -1909,6 +1896,7 @@ mod tests {
             rate: SAMPLE_RATE,
             processed: None,
             reach: Reach::Every,
+            tray: false,
         })
     }
 
@@ -2009,6 +1997,7 @@ mod tests {
                 rate: SAMPLE_RATE,
                 processed: None,
                 reach: Reach::Every,
+                tray: false,
             }));
             line.0.borrow_mut().line = Line::Up;
             line.0

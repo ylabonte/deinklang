@@ -243,15 +243,15 @@ messages! {
         en: "None set up yet",
         de: "Noch keins eingerichtet",
     }
-    /// Names the control that sets the language.
+    /// Names the gear in the top bar, behind which the settings are.
+    Settings => {
+        en: "Settings",
+        de: "Einstellungen",
+    }
+    /// Stands above the languages to choose from.
     LanguageSetting => {
         en: "Language",
         de: "Sprache",
-    }
-    /// The language in two letters, on the control that sets it.
-    LanguageCode => {
-        en: "EN",
-        de: "DE",
     }
     /// The entry of the language list that leaves the choice to the
     /// system. `language` is what the system chooses, in that language's
@@ -268,6 +268,39 @@ messages! {
     German => {
         en: "Deutsch",
         de: "Deutsch",
+    }
+    /// Stands above the two things that can happen then: the entries below,
+    /// each with a sentence about what it means.
+    OnCloseSetting => {
+        en: "When the window closes",
+        de: "Beim Schließen des Fensters",
+    }
+    OnCloseBackground => {
+        en: "Keep running",
+        de: "Weiterlaufen",
+    }
+    OnCloseBackgroundAbout => {
+        en: "Your voice stays processed. The tray icon brings the window back.",
+        de: "Deine Stimme wird weiter bearbeitet. Das Tray-Symbol holt das \
+             Fenster zurück.",
+    }
+    OnCloseQuit => {
+        en: "Quit",
+        de: "Beenden",
+    }
+    OnCloseQuitVirtual => {
+        en: "The virtual microphone disappears.",
+        de: "Das virtuelle Mikrofon verschwindet.",
+    }
+    /// The same where the real microphone is processed.
+    OnCloseQuitInPlace => {
+        en: "Others hear your microphone unprocessed.",
+        de: "Andere hören dein Mikrofon unbearbeitet.",
+    }
+    /// Shows the folder with the logs in the system's file manager.
+    OpenLogFolder => {
+        en: "Open log folder",
+        de: "Protokollordner öffnen",
     }
 
     // --- Problems --------------------------------------------------------

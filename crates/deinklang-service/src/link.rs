@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::rc::Rc;
 use std::time::Duration;
 
-use crate::audio::{Audio, Leaving};
+use crate::audio::Audio;
 use crate::host;
 use crate::hub::{ClientId, Hub};
 use crate::proto::{AudioState, Event, Lifetime, Request, Role};
@@ -146,6 +146,12 @@ impl<A: Audio> Local<A> {
         self.shared.borrow().hub.audio()
     }
 
+    /// Says whether an icon in the tray stands for the program
+    /// ([`Hub::set_tray`]).
+    pub fn set_tray(&self, there: bool) {
+        self.shared.borrow_mut().hub.set_tray(there);
+    }
+
     /// Another window on the same hub. It leaves the time to the first.
     pub fn guest(&self) -> Self {
         let client = self.shared.borrow_mut().hub.connect(Role::Window);
@@ -191,9 +197,8 @@ impl<A: Audio> Link for Local<A> {
         shared.hub.disconnect(self.client);
         shared.waiting.remove(&self.client);
         if self.drives {
-            // Closing a window is no request for the original microphone:
-            // where the processing can go on without it, it does.
-            shared.hub.close(Leaving::SessionEnds);
+            let why = shared.hub.leaving_with_the_window();
+            shared.hub.close(why);
         }
     }
 
@@ -208,8 +213,8 @@ impl<A: Audio> Link for Local<A> {
 mod tests {
     use super::*;
     use crate::attach::Reach;
-    use crate::audio::Scripted;
-    use crate::config::Config;
+    use crate::audio::{Leaving, Scripted};
+    use crate::config::{Config, OnClose};
     use crate::core::Core;
     use crate::proto::Status;
     use crate::server::testing::{only, welcome_in};
@@ -244,6 +249,7 @@ mod tests {
             rate: 48_000,
             processed: None,
             reach: Reach::Every,
+            tray: false,
         };
         assert_eq!(events(&mut link), [Event::Status(status)]);
 
@@ -269,6 +275,18 @@ mod tests {
         assert_eq!(audio.script().leavings, []);
         first.close();
         assert_eq!(audio.script().leavings, [Leaving::SessionEnds]);
+    }
+
+    #[test]
+    fn closing_a_window_that_is_set_to_quit_asks_for_the_original_microphone() {
+        let (mut link, audio) = local();
+        // Set in the window's last moment.
+        link.send(Request::SetConfig(Box::new(Config {
+            on_close: OnClose::Quit,
+            ..Config::default()
+        })));
+        link.close();
+        assert_eq!(audio.script().leavings, [Leaving::Asked]);
     }
 
     #[test]

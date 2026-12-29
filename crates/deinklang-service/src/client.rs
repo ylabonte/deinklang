@@ -1041,6 +1041,7 @@ mod tests {
             rate: 48_000,
             processed: None,
             reach: Reach::Every,
+            tray: false,
         })
     }
 

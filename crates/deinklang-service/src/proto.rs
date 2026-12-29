@@ -268,6 +268,11 @@ pub struct Status {
     /// Whether every program gets the processed voice, or some may go past
     /// it. Only in question for a microphone that is processed in place.
     pub reach: Reach,
+    /// Whether an icon in the tray stands for the program: then it can go
+    /// on without a window, and is still seen and can be ended. Nothing
+    /// shows such an icon yet, so no service says that there is one
+    /// ([`crate::hub::Hub::set_tray`]).
+    pub tray: bool,
 }
 
 /// One moment of what the displays show.

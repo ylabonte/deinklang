@@ -56,6 +56,8 @@ pub struct Core<A: Audio> {
     /// The parameters the audio side currently runs with.
     applied: Settings,
     bypass: bool,
+    /// Whether an icon in the tray stands for this program.
+    tray: bool,
     /// Whether somebody is looking at the displays.
     watched: bool,
     analyzer: Analyzer,
@@ -94,6 +96,7 @@ impl<A: Audio> Core<A> {
             changed_at: None,
             notice: None,
             bypass: false,
+            tray: false,
             watched: false,
             wizard: None,
             without_signal_since: None,
@@ -143,6 +146,7 @@ impl<A: Audio> Core<A> {
             rate: self.audio.rate(),
             processed: self.audio.processed(),
             reach: self.audio.reach(),
+            tray: self.tray,
         }
     }
 
@@ -198,6 +202,12 @@ impl<A: Audio> Core<A> {
     pub fn set_bypass(&mut self, bypass: bool) {
         self.bypass = bypass;
         self.audio.set_bypass(bypass);
+        self.report();
+    }
+
+    /// Takes note of whether an icon in the tray stands for this program.
+    pub fn set_tray(&mut self, there: bool) {
+        self.tray = there;
         self.report();
     }
 
@@ -568,6 +578,7 @@ mod tests {
             rate: SAMPLE_RATE,
             processed: None,
             reach: Reach::Every,
+            tray: false,
         };
         assert_eq!(events(&mut core), [Event::Status(status.clone())]);
         assert_eq!(*core.config(), config);
@@ -658,6 +669,7 @@ mod tests {
                 rate: SAMPLE_RATE,
                 processed: None,
                 reach: Reach::Every,
+                tray: false,
             })]
         );
         core.tick(2.0);
@@ -674,6 +686,7 @@ mod tests {
                 rate: SAMPLE_RATE,
                 processed: None,
                 reach: Reach::Every,
+                tray: false,
             })]
         );
     }
@@ -1143,6 +1156,7 @@ mod tests {
             rate: 44_100,
             processed: None,
             reach: Reach::Every,
+            tray: false,
         };
         assert_eq!(reported.first(), Some(&Event::Status(status)));
         let bands = reported.iter().find_map(|event| match event {
@@ -1194,6 +1208,7 @@ mod tests {
             rate: SAMPLE_RATE,
             processed: None,
             reach: Reach::Every,
+            tray: false,
         };
         let connecting = Status {
             audio: AudioState::Connecting,
@@ -1201,6 +1216,7 @@ mod tests {
             rate: SAMPLE_RATE,
             processed: None,
             reach: Reach::Every,
+            tray: false,
         };
         assert_ne!(connecting, failed(false));
 
@@ -1241,6 +1257,7 @@ mod tests {
             rate: SAMPLE_RATE,
             processed: None,
             reach: Reach::Every,
+            tray: false,
         };
         assert_eq!(events(&mut core), [Event::Status(running)]);
         assert_eq!(audio.script().starts.len(), 3);
