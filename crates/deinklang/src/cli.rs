@@ -548,6 +548,11 @@ pub mod testing {
             }
         }
 
+        /// Whether it has ended by itself.
+        pub fn has_ended(&self) -> bool {
+            self.thread.as_ref().is_none_or(JoinHandle::is_finished)
+        }
+
         /// Waits for the service to end by itself: how it ended, and
         /// what it had to say for itself.
         pub fn ended(mut self) -> (Result<(), String>, String) {

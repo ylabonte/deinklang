@@ -336,6 +336,9 @@ mod tests {
             .unwrap();
         let errors = String::from_utf8_lossy(&ended.stderr);
         assert!(ended.status.success(), "{errors}");
+        // A name that no test has any more is no failure over there.
+        let ran = String::from_utf8_lossy(&ended.stdout);
+        assert!(ran.contains("1 passed"), "{keeper} did not run: {ran}");
 
         let mut lines = sandbox.lines("window.log");
         let place = lines.remove(4);
