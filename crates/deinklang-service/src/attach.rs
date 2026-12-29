@@ -42,6 +42,8 @@ pub enum Stage {
         of: u32,
     },
     Testing,
+    /// Everything the job has changed, or the version there was before: that
+    /// one is attached and tested again, all of it in this stage.
     PuttingBack,
 }
 

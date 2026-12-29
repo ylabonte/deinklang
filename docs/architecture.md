@@ -339,15 +339,35 @@ keeps the window waiting. For Windows that is `Setup` in
 | `exit_code.rs` | The number for each outcome |
 | `progress.rs` | The file `progress.toml`, which a setup at work keeps up to date, at least once a second. A setup in a terminal does that too |
 | `win/helper.rs` | Starting the setup, its process, and the audio services, asked without special rights |
+| `services.rs` | Stopping and starting the audio services, and getting them going in the last moments of the setup |
+| `ending.rs` | What the setup does not begin any more once those have begun |
 | `win/session.rs` | The window nobody sees through which Windows tells the setup that the user logs off |
 
 With `--for-window` the setup shows nothing and waits for no key, takes a
 microphone by its GUID only and no library but its own, and begins no further
-slot after three minutes. If the user logs off meanwhile, it asks Windows to
-wait, and starts the sound if the user goes all the same. That has not been
-seen on Windows yet, only against messages a test sends. What it says is in
-`setup.log`, also what it said before it could open that (`log.rs`), if it gets
-as far as writing there. It does not if the directory is not its own or another
+slot after three minutes. That is looked at between two slots only, so the
+whole can take longer: five minutes were seen with a library that was slow to
+load. While the older effect is put back, the stage is `putting-back`
+throughout, its test included.
+
+If the user logs off meanwhile, the setup asks Windows to wait. On Windows 11
+that was seen to work for logging off, restarting and shutting down: Windows
+shows the reason with "Sign out anyway" and "Cancel", waits without ending
+anything, and goes on by itself when the setup is done. If the user goes all
+the same, Windows leaves the setup about one second, and about five if the end
+is forced. It uses them for the sound alone (`Work::rescue`), and the thread
+that changes the machine stops before its next change (`UntilTheEnd`), so that
+nothing is cut off half-way that need not be; the backup has the rest. A
+service that was just asked to stop still says that it runs, so it is not
+believed until it was seen to stop. The same goes for a console window that
+is closed. What cannot be helped: if an audio service takes longer to stop
+than Windows waits, it stays stopped, also after the next sign-in, until
+`start-audio`, the next `install` or `uninstall`, or a restart. That a service
+is not believed, and that nothing more is begun, came after that trial and is
+tested against services and a machine in memory only.
+
+What the setup says is in `setup.log`, also what it said before it could open
+that (`log.rs`), if it gets as far as writing there. It does not if the directory is not its own or another
 setup is at work, nor if it ends before there is a log it may write, for
 instance without administrator rights. Where the exit code leaves the reason
 open, the log of the window says how to learn it. Nothing in the window begins

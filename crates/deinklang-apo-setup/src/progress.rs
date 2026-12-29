@@ -10,6 +10,9 @@
 //! of = 4
 //! ```
 //!
+//! The stage is `putting-back` for as long as something is taken back or the
+//! older effect is put back, also while that one is tested again.
+//!
 //! The file goes when the work is done. One that is there and does not change
 //! was left by a setup that was ended, so what tells is the beat. (Not the
 //! time of the file: Windows may bring that up to date only when the file is

@@ -671,8 +671,9 @@ If something goes wrong on the way:
 
 * **The window was closed, or the machine went down, in the middle.** The
   audio services are stopped and started several times while `install`
-  runs. Closing the window starts them before the program goes; logging
-  off does not. `uninstall` puts back whatever was changed up to then;
+  runs. Closing the window starts them before the program goes, except in a
+  rare case (see [Known limits](#known-limits)); logging off does not.
+  `uninstall` puts back whatever was changed up to then;
   `install` does that too and then installs anew, on the same microphone.
   If it was an update, the older installation is kept until the new one is
   whole: `install` brings it back if the new build does not stay, and
@@ -826,6 +827,14 @@ was; `uninstall` puts that back.
   the file is damaged. Until
   `install` replaces it, the installed effect goes on as it was, also after
   a restart, in the mode and with the settings it has.
+* If the window of the setup is closed while it has the audio services
+  stopped, it starts them in the few seconds Windows leaves it. (Once it works
+  for Deinklang's window, it will do so at a sign-out too, where Windows was
+  seen to leave about one second.) An audio service that is slow to stop at
+  that very moment, and takes longer than that, stays stopped: there is no
+  sound after the next sign-in either. `deinklang-apo-setup
+  start-audio` brings it back, as does the next `install` or `uninstall`, or a
+  restart of the computer.
 * Only 64-bit Intel/AMD is built and tested.
 
 ## Working on the code

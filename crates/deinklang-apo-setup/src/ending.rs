@@ -1,0 +1,296 @@
+//! What the setup does not begin any more once its console window is closed or
+//! the session ends.
+//!
+//! Windows was seen to leave a program about one second then. Another thread
+//! uses it for the one thing that matters, the sound
+//! ([`crate::services::Work::rescue`]). The thread that installs or removes
+//! stays where it is at the next change it is about to make: a removal that is
+//! cut off after half of its files is no better than one that has not begun,
+//! and the backup, which is always written before the change it is about, lets
+//! `uninstall` and `install` go on from anywhere. Starting the sound is the one
+//! thing it may still begin.
+
+use std::io;
+
+use deinklang_service::attach::Stage;
+use deinklang_windows::{Control, Mode};
+
+use crate::endpoint::Endpoint;
+use crate::install::System;
+use crate::registry::{Registry, Value};
+use crate::selftest::{ModeResult, StreamFault};
+use crate::services::Work;
+use crate::shared_block::NotPrepared;
+use crate::text;
+
+/// The machine, for as long as the program is not about to be ended.
+pub struct UntilTheEnd<'a> {
+    machine: &'a mut dyn System,
+    work: &'a Work,
+    /// Waits for the end of the program.
+    wait: fn() -> !,
+}
+
+impl<'a> UntilTheEnd<'a> {
+    pub fn new(machine: &'a mut dyn System, work: &'a Work, wait: fn() -> !) -> Self {
+        Self {
+            machine,
+            work,
+            wait,
+        }
+    }
+
+    /// The machine to change it, or to record from it. Does not return once
+    /// the end has begun.
+    fn unless_ending(&mut self) -> &mut dyn System {
+        if self.work.closing() {
+            self.machine.say(text::NOTHING_MORE_IS_BEGUN);
+            self.machine.keep_log();
+            (self.wait)();
+        }
+        self.machine
+    }
+}
+
+impl Registry for UntilTheEnd<'_> {
+    fn key_exists(&self, key: &str) -> io::Result<bool> {
+        self.machine.key_exists(key)
+    }
+
+    fn subkeys(&self, key: &str) -> io::Result<Vec<String>> {
+        self.machine.subkeys(key)
+    }
+
+    fn values(&self, key: &str) -> io::Result<Vec<(String, Value)>> {
+        self.machine.values(key)
+    }
+
+    fn get(&self, key: &str, name: &str) -> io::Result<Option<Value>> {
+        self.machine.get(key, name)
+    }
+
+    fn set(&mut self, key: &str, name: &str, value: &Value) -> io::Result<()> {
+        self.unless_ending().set(key, name, value)
+    }
+
+    fn delete_value(&mut self, key: &str, name: &str) -> io::Result<()> {
+        self.unless_ending().delete_value(key, name)
+    }
+
+    fn create_key(&mut self, key: &str) -> io::Result<()> {
+        self.unless_ending().create_key(key)
+    }
+
+    fn delete_key(&mut self, key: &str) -> io::Result<()> {
+        self.unless_ending().delete_key(key)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.unless_ending().flush()
+    }
+}
+
+impl System for UntilTheEnd<'_> {
+    fn stop_audio(&mut self) -> io::Result<()> {
+        self.unless_ending().stop_audio()
+    }
+
+    fn start_audio(&mut self) -> io::Result<()> {
+        self.machine.start_audio()
+    }
+
+    fn endpoints(&mut self) -> io::Result<Vec<Endpoint>> {
+        self.machine.endpoints()
+    }
+
+    fn wait_for_microphone(&mut self, endpoint: &str) -> Result<(), String> {
+        self.unless_ending().wait_for_microphone(endpoint)
+    }
+
+    fn try_microphone(&mut self, endpoint: &str) -> Result<(), StreamFault> {
+        self.unless_ending().try_microphone(endpoint)
+    }
+
+    fn library(&self) -> Result<u64, String> {
+        self.machine.library()
+    }
+
+    fn install_library(&mut self) -> io::Result<String> {
+        self.unless_ending().install_library()
+    }
+
+    fn has_library(&self, path: &str) -> io::Result<bool> {
+        self.machine.has_library(path)
+    }
+
+    fn remove_libraries(&mut self, keep: Option<&str>) -> io::Result<()> {
+        self.unless_ending().remove_libraries(keep)
+    }
+
+    fn read_block(&self, file: &str) -> Option<Control> {
+        self.machine.read_block(file)
+    }
+
+    fn read_mode(&self, file: &str) -> Option<Mode> {
+        self.machine.read_mode(file)
+    }
+
+    fn prepare_block(&mut self, control: &Control) -> Result<(), NotPrepared> {
+        self.unless_ending().prepare_block(control)
+    }
+
+    fn remove_blocks(&mut self, keep: Option<&str>) -> io::Result<()> {
+        self.unless_ending().remove_blocks(keep)
+    }
+
+    fn self_test(&mut self, endpoint: &str, block: &str) -> io::Result<Vec<ModeResult>> {
+        self.unless_ending().self_test(endpoint, block)
+    }
+
+    fn stage(&mut self, stage: Stage) {
+        self.machine.stage(stage);
+    }
+
+    fn time_is_up(&self) -> bool {
+        self.machine.time_is_up()
+    }
+
+    fn is_watched(&self) -> bool {
+        self.machine.is_watched()
+    }
+
+    fn say(&mut self, line: &str) {
+        self.machine.say(line);
+    }
+
+    fn keep_log(&mut self) {
+        self.machine.keep_log();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
+    use std::path::Path;
+    use std::rc::Rc;
+
+    use super::*;
+    use crate::install::tests::{
+        EVERY_STREAM, FakeSystem, installed, microphone, removed, request, vendor_machine,
+    };
+    use crate::install::{install, uninstall};
+    use crate::journal::tests::Scratch;
+    use crate::plan::Slot;
+
+    /// What the thread that works leaves when the program ends while it
+    /// waits.
+    struct Ended;
+
+    fn end() -> ! {
+        resume_unwind(Box::new(Ended));
+    }
+
+    /// Lets the session end at the change of this number while `act` is at
+    /// work. Returns false if it never came to that many.
+    fn act_until(
+        system: &mut FakeSystem,
+        at: usize,
+        act: impl Fn(&mut dyn System, &Path),
+        backup: &Path,
+    ) -> bool {
+        system.changes = 0;
+        system.closes_at = Some(at);
+        system.work = Rc::default();
+        let work = system.work.clone();
+        let ended = catch_unwind(AssertUnwindSafe(|| {
+            act(&mut UntilTheEnd::new(system, &work, end), backup);
+        }));
+        if let Err(reason) = &ended {
+            assert!(reason.is::<Ended>(), "change {at}: a test of the machine");
+            assert!(system.said(text::NOTHING_MORE_IS_BEGUN));
+            assert_eq!(system.kept.last(), system.said.last(), "in the log");
+        }
+        work.closing()
+    }
+
+    #[test]
+    fn once_the_end_has_begun_only_the_sound_is_started() {
+        let microphone = microphone();
+        // On a machine without Deinklang, over an older one that comes back,
+        // over one that stays, and a removal.
+        for (there, broken, removes) in [
+            (false, false, false),
+            (false, true, false),
+            (true, true, false),
+            (true, false, false),
+            (true, false, true),
+        ] {
+            for at in 1.. {
+                let when = format!("there: {there}, broken: {broken}, {removes}, change {at}");
+                let scratch = Scratch::new();
+                let backup = scratch.file();
+                let working = [(Slot::PreMix, EVERY_STREAM)];
+                let mut system = FakeSystem::new(vendor_machine(), &working);
+                let original = system.registry.contents();
+                if there {
+                    assert!(installed(&mut system, &backup, &request(&microphone)));
+                    system.carries += 1;
+                }
+                if broken {
+                    system.broken.push(system.carries);
+                }
+                system.fresh();
+                let act = |system: &mut dyn System, backup: &Path| {
+                    if removes {
+                        uninstall(system, backup);
+                    } else {
+                        install(system, backup, &request(&microphone));
+                    }
+                };
+                if !act_until(&mut system, at, act, &backup) {
+                    assert!(at > 10, "{when}: too few changes to have tried much");
+                    break;
+                }
+                assert_eq!(system.after_the_end, Vec::<String>::new(), "{when}");
+                assert!(system.audio_running, "{when}");
+                system.assert_no_dangling_effect(&when);
+
+                // And the next setup puts it right.
+                system.closes_at = None;
+                system.work = Rc::default();
+                assert!(removed(&mut system, &backup), "{when}");
+                assert_eq!(system.registry.contents(), original, "{when}");
+                assert!(system.libraries.is_empty(), "{when}");
+                assert!(system.blocks.is_empty(), "{when}");
+                assert!(!backup.exists(), "{when}");
+            }
+        }
+    }
+
+    #[test]
+    fn until_the_end_begins_nothing_is_different() {
+        let microphone = microphone();
+        let mut machines = [(); 2].map(|()| {
+            let working = [(Slot::PreMix, EVERY_STREAM)];
+            FakeSystem::new(vendor_machine(), &working)
+        });
+        let backups = [Scratch::new(), Scratch::new()];
+        let [plain, guarded] = &mut machines;
+        plain.unseen = true;
+        guarded.unseen = true;
+        let work = Work::new();
+        for asked in ["install", "again", "uninstall"] {
+            let act = |system: &mut dyn System, scratch: &Scratch| match asked {
+                "uninstall" => uninstall(system, &scratch.file()),
+                _ => install(system, &scratch.file(), &request(&microphone)),
+            };
+            let expected = act(plain, &backups[0]);
+            let outcome = act(&mut UntilTheEnd::new(guarded, &work, end), &backups[1]);
+            assert_eq!(outcome, expected);
+            assert_eq!(guarded.steps, plain.steps);
+            assert_eq!(guarded.said, plain.said);
+            assert_eq!(guarded.stages, plain.stages);
+            assert_eq!(guarded.registry.contents(), plain.registry.contents());
+        }
+    }
+}

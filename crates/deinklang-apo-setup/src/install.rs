@@ -161,6 +161,10 @@ pub trait System: Registry {
     /// tried. Never where the user sees what is going on.
     fn time_is_up(&self) -> bool;
 
+    /// Whether the user sees what this says, in a window of its own. Not if
+    /// the setup works for the window of Deinklang.
+    fn is_watched(&self) -> bool;
+
     /// Tells the user, and the log file, what is going on.
     fn say(&mut self, line: &str);
 
@@ -169,9 +173,11 @@ pub trait System: Registry {
     fn keep_log(&mut self);
 }
 
-/// How long a setup that works for the window tries one slot after another. All
+/// After how long a setup that works for the window begins no further slot. All
 /// four take a minute or two on a machine in order, and the sound is away for
-/// a good part of it.
+/// a good part of it. It is looked at between two slots only, so the last one
+/// and the way back come on top: with a library that took 18 seconds to load,
+/// the whole was seen to take five minutes.
 pub const LIMIT: Duration = Duration::from_secs(180);
 
 /// What the user asked for.
@@ -766,7 +772,8 @@ pub fn install(system: &mut dyn System, backup: &Path, request: &Request) -> Out
         job.endpoint_name,
         journal::guid_of(&job.endpoint)
     ));
-    system.say(&text::keep_open(journal.backup.keeps_older()));
+    let older_kept = journal.backup.keeps_older();
+    system.say(&text::sound_pauses(system.is_watched(), older_kept));
 
     let stopped = system.stop_audio();
     if found {
@@ -1160,7 +1167,11 @@ fn attach(
     let of = slots.len() as u32;
     let mut locks_out = false;
     for (n, slot) in (1..).zip(slots) {
-        system.stage(Stage::Trying { n, of });
+        // The one that is put back is not tried: until it is there again, the
+        // work goes back.
+        if job.previous.is_none() {
+            system.stage(Stage::Trying { n, of });
+        }
         // The audio services are stopped at this point, and the key holds
         // what it held before the installation.
         let mark = journal.mark();
@@ -1201,7 +1212,9 @@ fn test(system: &mut dyn System, journal: &mut Journal, job: &Job) -> io::Result
         system.say("Not tested, as asked. Run `selftest` to see whether it works.");
         return Ok(Judgement::Loaded);
     }
-    system.stage(Stage::Testing);
+    if job.previous.is_none() {
+        system.stage(Stage::Testing);
+    }
     let block = journal.backup.block_file().to_owned();
     let results = match (system.self_test(&job.endpoint, &block), &job.previous) {
         (Ok(results), _) => results,
@@ -1481,7 +1494,7 @@ pub fn uninstall(system: &mut dyn System, backup: &Path) -> Outcome {
         // be stopped: the removal is what helps, also without that note.
         journal.backup.previous = None;
     }
-    system.say(&text::keep_open(false));
+    system.say(&text::sound_pauses(system.is_watched(), false));
     system.stage(Stage::PuttingBack);
     let stopped = system.stop_audio();
     report(system, "Stopping the audio services", stopped);
@@ -1511,6 +1524,7 @@ pub fn uninstall(system: &mut dyn System, backup: &Path) -> Outcome {
         None => system.say("There is no backup: nothing is recorded as changed."),
     }
 
+    let mut left_over = false;
     let swept = sweep(system);
     let complete = match &swept {
         Ok(notes) => {
@@ -1518,8 +1532,10 @@ pub fn uninstall(system: &mut dyn System, backup: &Path) -> Outcome {
                 system.say(note);
             }
             let library = system.remove_libraries(None);
+            left_over |= library.is_err();
             report(system, "Removing the library", library);
             let block = system.remove_blocks(None);
+            left_over |= block.is_err();
             report(system, "Removing the shared block", block);
             true
         }
@@ -1543,6 +1559,9 @@ pub fn uninstall(system: &mut dyn System, backup: &Path) -> Outcome {
             }
         }
         system.say("Deinklang's effect is removed.");
+        if left_over {
+            system.say(text::FILE_LEFT_OVER);
+        }
     }
     match (started, complete) {
         (false, _) => Outcome::SoundNotStarted,
@@ -1562,10 +1581,12 @@ pub(crate) mod tests {
     use crate::report::{Snapshot, status};
     use crate::selftest::tests::{no_library, results};
     use crate::selftest::{Verdict, not_opened, stream_fault};
+    use crate::services::{ConsoleEvent, Work};
     use crate::shared_block::Installation;
     use deinklang_windows::identity::library_name;
     use std::collections::{BTreeMap, BTreeSet};
     use std::path::PathBuf;
+    use std::rc::Rc;
 
     /// A machine that records what is done to it, and in which the audio
     /// engine runs the object only in the slots named.
@@ -1647,6 +1668,13 @@ pub(crate) mod tests {
         /// From the end of the self-test of this number (from 1) on, the
         /// work has taken too long.
         pub slow_from_test: Option<usize>,
+        /// The session ends while this change is made, counted from 1.
+        pub closes_at: Option<usize>,
+        pub work: Rc<Work>,
+        /// What was begun after that, but for starting the sound.
+        pub after_the_end: Vec<String>,
+        /// The setup works for the window.
+        pub unseen: bool,
         /// Before this change a directory comes to be at this path, where
         /// the setup wants to write a file.
         pub obstacle: Option<(usize, PathBuf)>,
@@ -1677,6 +1705,16 @@ pub(crate) mod tests {
             self.changes += 1;
             if let Some((_, path)) = self.obstacle.take_if(|(at, _)| *at == self.changes) {
                 std::fs::create_dir(path).unwrap();
+            }
+            if self.work.closing() {
+                let what = format!("change {}, after {:?}", self.changes, self.steps.last());
+                self.after_the_end.push(what);
+            }
+            if self.closes_at == Some(self.changes) {
+                // The other thread starts the sound; `services` has the tests
+                // of that.
+                self.work.answer(ConsoleEvent::Closing, || {});
+                self.audio_running = true;
             }
             if self.end_at == Some(self.changes) {
                 // Unwinds without the noise of a panic.
@@ -1827,12 +1865,18 @@ pub(crate) mod tests {
     impl System for FakeSystem {
         fn stop_audio(&mut self) -> io::Result<()> {
             self.step("stop audio")?;
+            if self.work.closing() {
+                return Err(io::Error::other("the program is being closed"));
+            }
             self.audio_running = false;
             Ok(())
         }
 
         fn start_audio(&mut self) -> io::Result<()> {
-            self.step("start audio")?;
+            let before = self.after_the_end.len();
+            let started = self.step("start audio");
+            self.after_the_end.truncate(before);
+            started?;
             self.coming_back |= !self.audio_running;
             self.audio_running = true;
             Ok(())
@@ -2010,6 +2054,10 @@ pub(crate) mod tests {
 
         fn time_is_up(&self) -> bool {
             self.slow_from_test.is_some_and(|test| self.tests >= test)
+        }
+
+        fn is_watched(&self) -> bool {
+            !self.unseen
         }
 
         fn say(&mut self, line: &str) {
@@ -2521,6 +2569,48 @@ pub(crate) mod tests {
         system.fresh();
         assert!(removed(&mut system, &scratch.file()));
         assert!(system.said("Keep this window open"));
+    }
+
+    #[test]
+    fn a_setup_nobody_sees_speaks_of_no_window_to_keep_open() {
+        let scratch = Scratch::new();
+        let mut system = FakeSystem::new(bare_machine(), &[(Slot::Endpoint, EVERY_STREAM)]);
+        system.unseen = true;
+        let microphone = microphone();
+        let request = request(&microphone);
+        assert!(installed(&mut system, &scratch.file(), &request));
+        // An update that does not stay, and then the removal.
+        system.carries += 1;
+        system.broken.push(system.carries);
+        let outcome = install(&mut system, &scratch.file(), &request);
+        assert_eq!(outcome, Outcome::WentBack);
+        assert!(removed(&mut system, &scratch.file()));
+        let pauses = |line: &&String| line.contains("sound pauses for a moment");
+        assert_eq!(system.said.iter().filter(pauses).count(), 3);
+        for line in &system.said {
+            assert!(!line.contains("window"), "{line}");
+        }
+    }
+
+    #[test]
+    fn a_removal_says_at_the_end_that_a_file_is_left() {
+        for left in ["", "remove libraries", "remove blocks"] {
+            let scratch = Scratch::new();
+            let mut system = FakeSystem::new(bare_machine(), &[(Slot::Endpoint, EVERY_STREAM)]);
+            let microphone = microphone();
+            let request = request(&microphone);
+            assert!(installed(&mut system, &scratch.file(), &request));
+            system.failing = vec![left];
+            assert!(removed(&mut system, &scratch.file()), "{left}");
+            let last = system.said.last().unwrap();
+            assert_eq!(last == text::FILE_LEFT_OVER, !left.is_empty(), "{left}");
+            // What it says about the next one is true.
+            system.failing.clear();
+            system.fresh();
+            assert!(removed(&mut system, &scratch.file()));
+            assert!(system.libraries.is_empty() && system.blocks.is_empty());
+            assert!(!system.said(text::FILE_LEFT_OVER));
+        }
     }
 
     #[test]

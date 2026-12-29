@@ -337,7 +337,10 @@ mod tests {
         // as it is while the setup has it open.
         let setup = directory.setup();
         for second in 1..=20 {
-            setup.stage(Stage::Testing);
+            // One stage may take that long, as putting an older one back does.
+            setup.stage(Stage::PuttingBack);
+            let said = progress::read(&directory.progress()).unwrap();
+            assert_eq!(said.stage, Stage::PuttingBack);
             directory.date(1000);
             let now = at(20.0 + second as f64);
             assert_eq!(records.look(now), Installation::Changing, "{second}");

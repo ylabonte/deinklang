@@ -45,6 +45,7 @@ use self::elevation::Shown;
 use self::registry::WindowsRegistry;
 use self::services::ServiceManager;
 use crate::args::{self, Command, Invocation};
+use crate::ending::UntilTheEnd;
 use crate::endpoint::Endpoint;
 use crate::install::{self, Request, System};
 use crate::journal::{self, Journal};
@@ -228,6 +229,8 @@ struct Machine<'a> {
     /// When no further slot is to be tried; none where the user sees what is
     /// going on.
     deadline: Option<Instant>,
+    /// Whether that is so.
+    watched: bool,
 }
 
 impl<'a> Machine<'a> {
@@ -269,6 +272,7 @@ impl<'a> Machine<'a> {
             library,
             progress: None,
             deadline: None,
+            watched: true,
         }
     }
 
@@ -332,13 +336,8 @@ impl Registry for Machine<'_> {
 
 impl System for Machine<'_> {
     fn stop_audio(&mut self) -> io::Result<()> {
-        let stopped = if services::closing() {
-            // The window is being closed and the audio services were
-            // started for good: see `services::guard_console`.
-            Err(io::Error::other("the program is being closed"))
-        } else {
-            ServiceManager::connect().and_then(|mut manager| self.services.stop(&mut manager))
-        };
+        let stopped = ServiceManager::connect()
+            .and_then(|mut manager| self.services.stop(&mut manager, &services::WORK));
         let what = match &stopped {
             Ok(names) if names.is_empty() => "services: nothing to stop".to_owned(),
             Ok(names) => format!("services: stopped {}", names.join(", ")),
@@ -467,6 +466,10 @@ impl System for Machine<'_> {
     fn time_is_up(&self) -> bool {
         self.deadline
             .is_some_and(|deadline| Instant::now() >= deadline)
+    }
+
+    fn is_watched(&self) -> bool {
+        self.watched
     }
 
     fn keep_log(&mut self) {
@@ -725,12 +728,14 @@ fn change(invocation: &Invocation, out: &mut dyn Write, mut log: Log) -> Outcome
     } = &invocation.command
     else {
         let mut machine = Machine::new(out, log, paths, Err(String::new()));
+        machine.watched = !invocation.for_window;
         machine.record("uninstall");
         enable_privileges(&mut machine);
-        return install::uninstall(&mut machine, &backup);
+        return install::uninstall(&mut until_the_end(&mut machine), &backup);
     };
     let mut machine = Machine::new(out, log, paths, library_at_hand(library.as_deref()));
     machine.deadline = invocation.deadline(begun);
+    machine.watched = !invocation.for_window;
     machine.record(&match endpoint {
         Some(endpoint) => format!("install on {endpoint}"),
         None => "install where it is".to_owned(),
@@ -749,7 +754,13 @@ fn change(invocation: &Invocation, out: &mut dyn Write, mut log: Log) -> Outcome
         replace: *replace,
         downgrade: *downgrade,
     };
-    install::install(&mut machine, &backup, &request)
+    install::install(&mut until_the_end(&mut machine), &backup, &request)
+}
+
+/// The machine, on which nothing is begun any more once Windows is about to
+/// end the program.
+fn until_the_end<'a>(machine: &'a mut Machine<'_>) -> UntilTheEnd<'a> {
+    UntilTheEnd::new(machine, &services::WORK, services::wait_for_the_end)
 }
 
 /// Starts the audio services. Not while another setup is at work, which has
@@ -867,10 +878,7 @@ pub fn run(invocation: &Invocation, out: &mut dyn Write) -> u8 {
             {
                 warn(
                     out,
-                    format!(
-                        "Closing this window cannot be noticed ({error}): leave it open until \
-                         the setup says what came of it, and close it with Enter."
-                    ),
+                    text::closing_not_noticed(!invocation.for_window, &error),
                 );
             }
             if invocation.for_window
@@ -879,7 +887,9 @@ pub fn run(invocation: &Invocation, out: &mut dyn Write) -> u8 {
                 warn(out, format!("Logging off cannot be noticed: {error}."));
             }
             let code = exit_code::exit_code(with_rights(invocation, out, log));
-            services::done(code);
+            if !services::WORK.done(code) {
+                services::wait_for_the_end();
+            }
             if invocation.relaunched {
                 // The window closes with the program.
                 print(out, [text::PRESS_ENTER.to_owned()]);

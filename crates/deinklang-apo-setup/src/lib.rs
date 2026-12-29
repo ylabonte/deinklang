@@ -22,6 +22,7 @@
 //! for it through [`helper`].
 
 pub mod args;
+pub mod ending;
 pub mod endpoint;
 pub mod exit_code;
 mod fnv;

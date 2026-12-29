@@ -118,18 +118,23 @@ fn way_on(older_kept: bool) -> &'static str {
     if older_kept { OLDER_KEPT } else { PUT_BACK }
 }
 
-/// Said before the audio services stop for the first time.
-pub fn keep_open(older_kept: bool) -> String {
+/// Said before the audio services stop for the first time. `watched` is
+/// whether there is a window in which somebody reads it.
+pub fn sound_pauses(watched: bool, older_kept: bool) -> String {
     let closed = if older_kept {
         "run `install` again: until this is done the installation that was there before is kept, \
          and `uninstall` would remove it too. A"
     } else {
         "`uninstall` puts everything back, and a"
     };
+    let early = if watched {
+        "Keep this window open until it says what came of it. If it is closed before that"
+    } else {
+        "If the setup is ended before it is done"
+    };
     format!(
         "The Windows audio services are stopped and started while this runs: sound pauses for a \
-         moment, more than once. Keep this window open until it says what came of it. If it is \
-         closed before that, {closed} restart of the computer brings the sound back in any case."
+         moment, more than once. {early}, {closed} restart of the computer brings the sound back in any case."
     )
 }
 
@@ -173,7 +178,7 @@ pub fn locked_out(kind: &str, reason: &str) -> String {
 /// Said where nobody looks on, when trying the slots has taken too long
 /// ([`crate::install::LIMIT`]).
 pub const TIME_IS_UP: &str = "\
-This has taken three minutes, with the sound away for much of it. So no \
+This has taken at least three minutes, with the sound away for much of it. So no \
 further slot is tried, and what follows is about those that were. `install` in \
 a terminal tries them all, however long that takes.";
 
@@ -468,6 +473,32 @@ pub fn other_file_stays(what: &str, error: &io::Error) -> String {
         "The {what} of another build stays for now: {error}. That is no harm; the next \
          `install` or `uninstall` that goes through tries again to remove it."
     )
+}
+
+/// Said at the end of a removal that could not remove every file. Which one, and
+/// why, is said before.
+pub const FILE_LEFT_OVER: &str = "\
+A file of it could not be removed and is left, as said above. That is no harm: \
+Windows does not use it any more. Once no program has it open, `uninstall` \
+removes it.";
+
+/// Said when the console window is closed or the session ends in the middle of
+/// the work ([`crate::ending`]).
+pub const NOTHING_MORE_IS_BEGUN: &str = "\
+Windows is about to end this program: nothing more is begun but starting the \
+sound. What was changed so far is in the backup; `status` says what to do.";
+
+/// Said when Windows does not let the program notice that its console window is
+/// closed.
+pub fn closing_not_noticed(watched: bool, error: &io::Error) -> String {
+    if watched {
+        format!(
+            "Closing this window cannot be noticed ({error}): leave it open until the setup says \
+             what came of it, and close it with Enter."
+        )
+    } else {
+        format!("The end of its console cannot be noticed: {error}.")
+    }
 }
 
 /// Said when Ctrl-C is pressed in the middle of the work.
@@ -771,7 +802,8 @@ mod tests {
     #[test]
     fn the_time_a_setup_for_the_window_takes_is_the_one_that_is_named() {
         assert_eq!(crate::install::LIMIT.as_secs(), 3 * 60);
-        assert!(TIME_IS_UP.contains("three minutes"));
+        // It is looked at between two slots only.
+        assert!(TIME_IS_UP.contains("at least three minutes"));
         let documentation = include_str!("../../../docs/architecture.md");
         let words: Vec<&str> = documentation.split_whitespace().collect();
         assert!(
@@ -811,7 +843,10 @@ mod tests {
         for older_kept in [false, true] {
             assert!(undo_incomplete(older_kept).contains("backup was kept"));
             for way_out in ["Keep this window open", "`uninstall`", "restart"] {
-                assert!(keep_open(older_kept).contains(way_out), "{way_out}");
+                let watched = sound_pauses(true, older_kept);
+                assert!(watched.contains(way_out), "{way_out}");
+                let unseen = sound_pauses(false, older_kept);
+                assert_eq!(unseen.contains(way_out), !way_out.contains("window"));
             }
             for text in [unfinished(older_kept), still_unfinished(older_kept)] {
                 assert!(text.contains("start-audio"), "{text}");
@@ -961,8 +996,8 @@ mod tests {
             assert!(text.contains(OLDER_KEPT), "{text}");
             assert_eq!(text.matches("`uninstall`").count(), 1, "{text}");
         }
-        assert!(keep_open(true).contains("run `install` again"));
-        assert!(!keep_open(true).contains("puts everything back"));
+        assert!(sound_pauses(true, true).contains("run `install` again"));
+        assert!(!sound_pauses(true, true).contains("puts everything back"));
         assert!(OLDER_KEPT.contains("is kept") && OLDER_KEPT.contains("Run `install`"));
     }
 

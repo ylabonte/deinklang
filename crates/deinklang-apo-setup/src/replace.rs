@@ -803,13 +803,21 @@ mod tests {
                 };
                 let outcome = install(&mut system, &scratch.file(), &asked);
                 assert_eq!(outcome, Outcome::WentBack, "{when}");
-                assert!(system.said(&text::keep_open(true)), "{when}");
+                assert!(system.said(&text::sound_pauses(true, true)), "{when}");
                 assert_eq!(system.registry.contents(), there, "{when}");
                 assert_eq!(system.blocks, blocks, "{when}");
                 assert_eq!(system.libraries, [library_of(OLDER)].into(), "{when}");
                 assert_installed(&system, &scratch.file(), OLDER, &when);
                 assert!(system.audio_running);
-                assert!(system.stages.contains(&Stage::PuttingBack));
+                // Until it is there again and tested, nothing else is told.
+                let back = system
+                    .stages
+                    .iter()
+                    .position(|stage| *stage == Stage::PuttingBack)
+                    .expect(&when);
+                assert_eq!(system.stages[back..], [Stage::PuttingBack], "{when}");
+                let tried = [Stage::Trying { n: 4, of: 4 }, Stage::Testing];
+                assert!(system.stages[..back].ends_with(&tried), "{when}");
                 // It is still an older one, and what it reaches is known.
                 let journal = Journal::load(&scratch.file()).unwrap().unwrap();
                 assert_eq!(journal.backup.program, None);

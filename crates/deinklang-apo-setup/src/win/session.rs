@@ -5,12 +5,31 @@
 //!
 //! The answer while the setup works is "not yet", with a reason, which
 //! Windows shows with the choice to go all the same. If the user does, the
-//! audio services are started in the seconds that are left. A window for
+//! audio services are started in the moments that are left. A window for
 //! messages only would not do: Windows does not ask those.
 //!
-//! None of this has been seen at a real end of a session on Windows yet: the
-//! test below sends the messages itself, so it shows neither that Windows
-//! sends them nor how many seconds it leaves.
+//! What was seen on Windows 11 (build 26100), logging off, restarting and
+//! shutting down:
+//!
+//! * Windows fills the screen with "Closing 1 app and signing out" (or
+//!   "restarting", "shutting down"), names Deinklang and shows the reason
+//!   ([`text::SESSION_WAITS`]), with the buttons "Sign out anyway" and
+//!   "Cancel". It waited 25 seconds and more without ending anything. Once the
+//!   setup is done, it goes on by itself.
+//! * After "anyway" there is about **one second** from `WM_ENDSESSION` to the end
+//!   of the program (0.95 to 1.02 in five runs).
+//! * If the end is forced (`EWX_FORCE`, one run) the answer is not waited for,
+//!   and there are about five seconds.
+//! * The program is gone within 0.1 seconds once the message is answered.
+//!
+//! Which of the two it is could be told from `ENDSESSION_CRITICAL`: with a
+//! forced end `WM_QUERYENDSESSION` has it already, otherwise only
+//! `WM_ENDSESSION`. Nothing goes by it, because nothing would be done
+//! differently: the sound is asked for at once and until it comes
+//! (`Work::rescue` in `crate::services`), and there is nothing else worth
+//! beginning, not even with five seconds (`crate::ending`). An audio service
+//! that takes longer to stop than Windows waits stays stopped, and nobody
+//! starts it when the user logs on again.
 
 use std::io;
 use std::sync::mpsc::channel;
@@ -88,7 +107,7 @@ fn hand_out_messages() {
 
 unsafe extern "system" fn on_message(window: HWND, message: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     match message {
-        WM_QUERYENDSESSION if services::may_go() => LRESULT(1),
+        WM_QUERYENDSESSION if services::WORK.may_go() => LRESULT(1),
         WM_QUERYENDSESSION => {
             // SAFETY: the window is this thread's own. Without a reason
             // Windows may not wait for a program that shows no window; then
@@ -158,12 +177,13 @@ mod tests {
         assert_eq!(ask(window, WM_QUERYENDSESSION, 0), 0);
         // The user has chosen to stay.
         ask(window, WM_ENDSESSION, 0);
-        assert!(!services::closing());
+        assert!(!services::WORK.closing());
         // And then to go. No service was stopped, so none is started.
         assert_eq!(ask(window, WM_QUERYENDSESSION, 0), 0);
         ask(window, WM_ENDSESSION, 1);
-        assert!(services::closing());
-        services::done(0);
+        assert!(services::WORK.closing());
+        // The program would wait to be ended.
+        assert!(!services::WORK.done(0));
         assert_eq!(ask(window, WM_QUERYENDSESSION, 0), 1);
     }
 }
