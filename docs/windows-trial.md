@@ -136,9 +136,9 @@ Other answers for a kind of stream:
   in which programs may be left without the microphone. Note the reason.
 * `could not be tested`, with the reason.
 
-If too little was heard to say whether the effect runs, the setup says `Not
-enough audio arrived from the microphone`. No further place is tried then,
-and everything is taken back. Check that the microphone works in another
+If the first kind, `default`, did not open or hardly delivered anything, the
+setup says `Not enough audio arrived from the microphone`, whatever the other
+kinds showed. No further place is tried then, and everything is taken back. Check that the microphone works in another
 program, for instance the Windows sound settings, and install again.
 
 The same happens after `An ordinary recording opened before the installation
@@ -305,7 +305,8 @@ trial, switch it on again.
 ```
 
 * **The window was closed in the middle, or the PC went down.** Run
-  `uninstall`: it puts back what was changed up to then.
+  `uninstall`: it puts back what was changed up to then. If an earlier
+  package was installed and you want to keep it, run `install` instead.
 * **The microphone is silent or sounds wrong.** `mode bypass` takes the
   processing out at once, `uninstall` the whole effect.
 * **`Deinklang is installed already`.** This very build is, and it runs;
@@ -344,12 +345,15 @@ trial, switch it on again.
   program still had the old file open, and the next `install` or `uninstall`
   tries again.
 * **`The setup ended before it was done`.** The second window was closed too
-  early or ended by force. Run `uninstall`, and `start-audio` if there is no
-  sound.
+  early or ended by force. Run what the next line says, and `start-audio` if
+  there is no sound.
 * **`An installation or a removal of Deinklang did not finish`.** If no other
   window of the setup is open, run `uninstall`; it puts back what was
   changed. `install` does the same and then installs anew. If there is no
   sound, run `start-audio`.
+* **`The installation that was there before is kept`.** An earlier package
+  was being replaced. Run `install`: it brings the earlier one back if the
+  new one does not stay. `uninstall` removes both.
 * **`Another setup of Deinklang is at work`.** Another window of the setup
   is still open and working. Wait for it.
 * **The microphone `cannot be recorded from`.** Windows does not let desktop

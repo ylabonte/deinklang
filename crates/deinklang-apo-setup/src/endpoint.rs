@@ -95,9 +95,23 @@ pub enum Unselected {
     NotActive(String),
 }
 
-/// The endpoint the user means by `wanted`: its number in the list (from
-/// 1), its GUID, or a part of its name that no other endpoint shares.
+/// The endpoint the user means by `wanted`, if it is active: its number in
+/// the list (from 1), its GUID, or a part of its name that no other endpoint
+/// shares.
 pub fn select<'a>(endpoints: &'a [Endpoint], wanted: &str) -> Result<&'a Endpoint, Unselected> {
+    let found = find(endpoints, wanted)?;
+    if found.presence != Presence::Active {
+        return Err(Unselected::NotActive(format!(
+            "{} is {}; the effect can only be attached to, and tested on, an active microphone.",
+            found.name,
+            found.presence.label()
+        )));
+    }
+    Ok(found)
+}
+
+/// The same, active or not.
+pub fn find<'a>(endpoints: &'a [Endpoint], wanted: &str) -> Result<&'a Endpoint, Unselected> {
     let wanted = wanted.trim();
     let by_number = wanted
         .parse::<usize>()
@@ -109,37 +123,23 @@ pub fn select<'a>(endpoints: &'a [Endpoint], wanted: &str) -> Result<&'a Endpoin
         !bare.is_empty() && guid.len() > 2 && same_name(&guid[1..guid.len() - 1], bare)
     });
 
-    let found = match by_number.or(by_guid) {
-        Some(endpoint) => endpoint,
-        None => {
-            let lower = wanted.to_lowercase();
-            let mut matches = endpoints.iter().filter(|endpoint| {
-                !lower.is_empty() && endpoint.name.to_lowercase().contains(&lower)
-            });
-            match (matches.next(), matches.next()) {
-                (Some(only), None) => only,
-                (None, _) => {
-                    return Err(Unselected::Unknown(format!(
-                        "No microphone matches \"{wanted}\"; `list` shows the ones there are."
-                    )));
-                }
-                (Some(_), Some(_)) => {
-                    return Err(Unselected::Unknown(format!(
-                        "\"{wanted}\" matches more than one microphone; use the number or the \
-                         GUID from `list`."
-                    )));
-                }
-            }
-        }
-    };
-    if found.presence != Presence::Active {
-        return Err(Unselected::NotActive(format!(
-            "{} is {}; the effect can only be attached to, and tested on, an active microphone.",
-            found.name,
-            found.presence.label()
-        )));
+    if let Some(endpoint) = by_number.or(by_guid) {
+        return Ok(endpoint);
     }
-    Ok(found)
+    let lower = wanted.to_lowercase();
+    let mut matches = endpoints
+        .iter()
+        .filter(|endpoint| !lower.is_empty() && endpoint.name.to_lowercase().contains(&lower));
+    match (matches.next(), matches.next()) {
+        (Some(only), None) => Ok(only),
+        (None, _) => Err(Unselected::Unknown(format!(
+            "No microphone matches \"{wanted}\"; `list` shows the ones there are."
+        ))),
+        (Some(_), Some(_)) => Err(Unselected::Unknown(format!(
+            "\"{wanted}\" matches more than one microphone; use the number or the GUID from \
+             `list`."
+        ))),
+    }
 }
 
 /// What an endpoint's `FxProperties` key holds.

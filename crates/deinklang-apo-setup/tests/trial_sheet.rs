@@ -169,14 +169,21 @@ fn the_sheet_names_what_the_setup_names() {
             "The effect that was there before could not be put back",
             text::NOT_PUT_BACK,
         ),
-        ("Not everything could be put back", text::UNDO_INCOMPLETE),
+        (
+            "Not everything could be put back",
+            &text::undo_incomplete(false),
+        ),
         (
             "Another setup of Deinklang is at work",
             text::ALREADY_WORKING,
         ),
         (
             "An installation or a removal of Deinklang did not finish",
-            text::UNFINISHED,
+            &text::unfinished(false),
+        ),
+        (
+            "The installation that was there before is kept",
+            text::OLDER_KEPT,
         ),
         (
             "The setup ended before it was done",

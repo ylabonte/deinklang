@@ -123,7 +123,7 @@ pub fn status(registry: &dyn Registry, snapshot: &Snapshot) -> io::Result<Vec<St
                 None => format!(
                     "NOT properly installed on {}. {}",
                     backup.endpoint_name,
-                    text::UNFINISHED
+                    text::unfinished(backup.keeps_older())
                 ),
             });
             if journal.recovered {
@@ -598,8 +598,20 @@ mod tests {
         let lines = status(&registry, &snapshot).unwrap();
         assert_eq!(
             lines[0],
-            format!("NOT properly installed on Mic. {}", text::UNFINISHED)
+            format!("NOT properly installed on Mic. {}", text::unfinished(false))
         );
+        // The same with one that was to be replaced.
+        let mut replaced = Journal::load(&scratch.file()).unwrap().unwrap();
+        replaced.backup.slot = Some("efx".to_owned());
+        replaced.supersede(None).unwrap();
+        let of_replaced = Snapshot {
+            backup: Ok(Some(&replaced)),
+            block: Err(String::new()),
+            ..snapshot
+        };
+        let first = &status(&registry, &of_replaced).unwrap()[0];
+        assert!(first.contains(text::OLDER_KEPT), "{first}");
+        assert!(!first.contains(text::PUT_BACK), "{first}");
         // A slot of some later version.
         let mut later = Journal::load(&scratch.file()).unwrap().unwrap();
         later.backup.slot = Some("xfx".to_owned());

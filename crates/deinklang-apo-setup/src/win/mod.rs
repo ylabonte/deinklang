@@ -740,8 +740,9 @@ fn elevate(command: &Command, out: &mut dyn Write) -> Outcome {
             let unfinished = Installation::of(&now) == Installation::Unfinished;
             let none_left =
                 matches!(command, Command::Install { .. }) && journal::none_left(&before, &now);
-            let lines = text::in_the_first_terminal(outcome, unfinished, none_left);
-            print(out, lines.map(str::to_owned));
+            let older_kept = matches!(&now, Ok(Some(journal)) if journal.backup.keeps_older());
+            let lines = text::in_the_first_terminal(outcome, unfinished, older_kept, none_left);
+            print(out, lines);
             outcome
         }
         Err(error) if error.raw_os_error() == Some(ERROR_CANCELLED.0 as i32) => refuse(

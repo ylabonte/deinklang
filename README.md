@@ -564,7 +564,10 @@ from, and what is installed already. If something is in the way, it says so
 and the sound does not stop. There is one exception: if the microphone does
 not open while Deinklang's effect is on it, and Windows' error says that an
 effect could not be loaded or does not tell the cause, `install` goes on,
-because installing anew is the repair. Then it
+because installing anew is the repair. After an update that did not finish
+it goes on whatever the recording fails with, because what the update left on
+the microphone may be the cause and the older installation can come back;
+only a microphone that Windows does not offer at all still ends it. Then it
 
 1. stops the Windows audio services (all sound pauses for a few seconds),
 2. takes back what an older installation changed, if there is one,
@@ -580,10 +583,11 @@ because installing anew is the repair. Then it
    Windows could not load or start an effect (even if the effect ran for
    the others: some programs would be without the microphone), and takes
    everything back if no slot works. It also does that, without trying
-   another slot, if the microphone is gone or hardly delivers any audio,
-   which says nothing about the slot, or if a plain recording does not
-   open and Windows' error does not tell whether the effect or the
-   microphone is to blame; then it says so. An older installation is put
+   another slot, if a plain recording does not open or hardly delivers any
+   audio, even if the effect ran for the others: because the microphone is
+   gone or in use, which says nothing about the slot, or because Windows'
+   error does not tell whether the effect or the microphone is to blame.
+   It says which of the two it is. An older installation is put
    back in all these cases and tested in its place. It is taken out again
    only if a plain recording does not open with it and Windows says that it
    could not load or start an effect, be it this one or one of the driver.
@@ -634,8 +638,11 @@ If something goes wrong on the way:
   runs. Closing the window starts them before the program goes; logging
   off does not. `uninstall` puts back whatever was changed up to then;
   `install` does that too and then installs anew, on the same microphone.
-  If something keeps it from that, it starts the sound, says what is in
-  the way, and leaves the rest as it is.
+  If it was an update, the older installation is kept until the new one is
+  whole: `install` brings it back if the new build does not stay, and
+  `uninstall` removes it too. `status` says which of the two cases it is.
+  If something keeps `install` from going on, it starts the sound, says what
+  is in the way, and leaves the rest as it is.
   `start-audio` starts the sound (as does `net start audiosrv` at an
   administrator's command prompt), and a restart of the computer brings
   the sound back in any case. Until then `status` says that something did
@@ -661,7 +668,8 @@ If something goes wrong on the way:
 * **A value cannot be put back.** Then nothing else is removed either:
   the effect stays registered and its library stays in place, because a
   microphone that names an effect Windows cannot find loses all its
-  effects. The backup is kept, and `uninstall` can be run again.
+  effects. The backup is kept, and `uninstall` can be run again. In an
+  update the older installation is kept as well: then run `install`.
 * **The older effect cannot be put back.** If that fails twice, because a
   file is in use or the sound does not start, the microphone is left
   without Deinklang, but the older library and the note of what was

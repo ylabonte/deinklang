@@ -9,7 +9,8 @@
 //! what is asked for. Whatever is wrong with that ends it with everything
 //! as it was, the sound included. Only what an earlier run left half done is
 //! told first, and its sound started: every answer has to fit that machine
-//! too. Then:
+//! too. Nor does a microphone that cannot be recorded from end it where
+//! Deinklang's effect is on it, may be the cause, and is replaced here. Then:
 //!
 //! 1. Stop the audio services, so that the audio engine lets go of the
 //!    library and does not see half an installation.
@@ -24,8 +25,9 @@
 //!    ([`crate::plan::order`]). The same if some kind of recording does not
 //!    open because Windows could not load or start an effect, even if the
 //!    object ran for the others. If an ordinary one does not open for any
-//!    other reason, or too little is delivered to tell by, that says nothing
-//!    certain about the slot, and no other one is tried.
+//!    other reason, or delivers too little to tell by, that says nothing
+//!    certain about the slot, whatever the others did, and no other one is
+//!    tried.
 //! 5. If the object runs, the installation is whole, and the library and
 //!    the block of the one before go.
 //! 6. If no slot works, or anything fails on the way, take everything
@@ -72,7 +74,7 @@ use deinklang_windows::identity::{
 use deinklang_windows::{Control, Mode};
 
 use crate::chain_settings;
-use crate::endpoint::{self, Endpoint, FxState, Unselected, is_ours, is_registered};
+use crate::endpoint::{self, Endpoint, FxState, Presence, Unselected, is_ours, is_registered};
 use crate::journal::{self, Backup, Change, Journal, Previous, Undo, Undone};
 use crate::names;
 use crate::plan::{self, Slot};
@@ -330,12 +332,15 @@ fn choose(
     request: &Request,
     there: Option<&Backup>,
 ) -> Result<Endpoint, Refusal> {
-    let endpoints = system.endpoints().map_err(|error| {
-        failed(format!(
-            "Cannot list the microphones: {error}. {}",
-            text::WITHOUT_SOUND
-        ))
-    })?;
+    let list = |system: &mut dyn System| {
+        system.endpoints().map_err(|error| {
+            failed(format!(
+                "Cannot list the microphones: {error}. {}",
+                text::WITHOUT_SOUND
+            ))
+        })
+    };
+    let mut endpoints = list(system)?;
     let wanted = match (request.microphone, there) {
         (Some(wanted), _) => wanted,
         (None, Some(there)) => there.endpoint_guid(),
@@ -346,6 +351,15 @@ fn choose(
             ));
         }
     };
+    // After an interruption the sound was started just now.
+    if there.is_some_and(|there| there.slot.is_none())
+        && let Ok(found) = endpoint::find(&endpoints, wanted)
+        && found.presence != Presence::Active
+    {
+        // If that is in vain, the list says what the microphone is.
+        let _ = system.wait_for_microphone(&found.id);
+        endpoints = list(system)?;
+    }
     let endpoint =
         endpoint::select(&endpoints, wanted).map_err(|refused| match (refused, there) {
             (Unselected::NotActive(reason), _) => (Outcome::MicrophoneUnavailable, reason),
@@ -382,26 +396,44 @@ fn try_recording(system: &mut dyn System, endpoint: &str) -> Result<(), StreamFa
 
 /// Refuses if the microphone cannot be recorded from: then nothing could be
 /// tested on it. Unless Deinklang's effect is on it and may be what keeps it
-/// from opening: a new installation is what repairs that. Returns whether it
-/// opened.
+/// from opening: a new installation is what repairs that. If a replacement
+/// left it there and the older installation can come back, that goes for
+/// whatever the microphone runs into, as long as Windows offers it at all.
+/// Returns whether it opened.
 fn can_be_tested(
     system: &mut dyn System,
     endpoint: &Endpoint,
-    there: bool,
+    there: Option<&Backup>,
 ) -> Result<bool, Refusal> {
     let name = &endpoint.name;
-    let Err(fault) = try_recording(system, &endpoint.id) else {
+    let offered = system.wait_for_microphone(&endpoint.id);
+    let away = offered.is_err();
+    let tried = offered
+        .map_err(StreamFault::Unavailable)
+        .and_then(|()| system.try_microphone(&endpoint.id));
+    let Err(fault) = tried else {
         return Ok(true);
     };
+    let ours = FxState::read(system, endpoint.guid())
+        .map_err(unreadable)?
+        .names_ours();
+    let keeps_older = there.is_some_and(Backup::keeps_older);
     let certain = matches!(fault, StreamFault::Refused(_));
-    let silent_since = if there { text::SILENT_SINCE } else { "" };
+    // `uninstall` would cost the older one.
+    let silent_since = if there.is_some() && !keeps_older {
+        text::SILENT_SINCE
+    } else {
+        ""
+    };
     let (outcome, what, reason, helps) = match fault {
-        StreamFault::Refused(reason) | StreamFault::Unclear(reason)
-            if FxState::read(system, endpoint.guid())
-                .map_err(unreadable)?
-                .names_ours() =>
-        {
+        StreamFault::Refused(reason) | StreamFault::Unclear(reason) if ours => {
             system.say(&text::shut_before(name, certain, &reason));
+            return Ok(false);
+        }
+        StreamFault::Denied(reason) | StreamFault::Unavailable(reason)
+            if ours && keeps_older && !away =>
+        {
+            system.say(&text::blocked_by_the_unfinished(name, &reason));
             return Ok(false);
         }
         StreamFault::Denied(reason) => (
@@ -530,7 +562,7 @@ fn prepare(
     }
     let there_already = there.as_ref().map(|journal| &journal.backup);
     let endpoint = choose(system, request, there_already)?;
-    let opened = !request.verify || can_be_tested(system, &endpoint, there_already.is_some())?;
+    let opened = !request.verify || can_be_tested(system, &endpoint, there_already)?;
 
     let before = block_before(system, there_already);
     // A block without an installation is a leftover: its settings are as
@@ -670,6 +702,9 @@ pub fn install(system: &mut dyn System, backup: &Path, request: &Request) -> Out
     let unfinished = there
         .as_ref()
         .is_some_and(|journal| journal.backup.slot.is_none());
+    let older_kept = there
+        .as_ref()
+        .is_some_and(|journal| journal.backup.keeps_older());
     let begun = if unfinished {
         after_an_interruption(system)
     } else {
@@ -686,11 +721,11 @@ pub fn install(system: &mut dyn System, backup: &Path, request: &Request) -> Out
         Ok(ready) => ready,
         Err((outcome, reason)) => {
             let machine = if unfinished {
-                text::STILL_UNFINISHED
+                text::still_unfinished(older_kept)
             } else if outcome == Outcome::AlreadyThere {
-                text::INSTALLATION_KEPT
+                text::INSTALLATION_KEPT.to_owned()
             } else {
-                "Nothing was changed."
+                "Nothing was changed.".to_owned()
             };
             system.say(&format!("{reason} {machine}"));
             return outcome;
@@ -701,7 +736,7 @@ pub fn install(system: &mut dyn System, backup: &Path, request: &Request) -> Out
         job.endpoint_name,
         journal::guid_of(&job.endpoint)
     ));
-    system.say(text::KEEP_OPEN);
+    system.say(&text::keep_open(journal.backup.keeps_older()));
 
     let stopped = system.stop_audio();
     if found {
@@ -713,7 +748,7 @@ pub fn install(system: &mut dyn System, backup: &Path, request: &Request) -> Out
             journal.backup.endpoint_name
         ));
         if !take_back(system, &mut journal, Undo::Untouched) {
-            return left_incomplete(system);
+            return left_incomplete(system, &journal);
         }
     }
 
@@ -756,8 +791,11 @@ pub fn install(system: &mut dyn System, backup: &Path, request: &Request) -> Out
     };
 
     let replaced = journal.backup.previous.is_some();
-    if replaced && let Some(outcome) = go_back(system, &mut journal, before, &mut original, ended) {
-        return outcome;
+    if replaced {
+        match go_back(system, &mut journal, before, &mut original, ended) {
+            Ok(outcome) => return outcome,
+            Err(older_ran) => ran |= older_ran,
+        }
     }
     let back = roll_back(system, journal, original.as_ref(), replaced);
     if let Outcome::NothingLoaded { consent } = ended
@@ -776,12 +814,13 @@ fn leave_as_it_is(
     whole: Option<String>,
     error: &io::Error,
 ) -> Outcome {
+    let older_kept = journal.backup.keeps_older();
     system.say(&format!("Stopping the audio services failed: {error}"));
     let started = start_audio(system);
     match whole.map(|slot| journal.finish(system, &slot)) {
         Some(Ok(())) => system.say("Nothing was changed."),
         Some(Err(error)) => system.say(&text::not_updated(&error)),
-        None => system.say(text::UNFINISHED),
+        None => system.say(&text::unfinished(older_kept)),
     }
     if started {
         Outcome::Failed
@@ -794,8 +833,11 @@ fn leave_as_it_is(
 enum Back {
     InPlace,
     /// Windows cannot load or start an effect for an ordinary recording with
-    /// it. It is off the microphone again.
-    Shut,
+    /// it. It is off the microphone again. `ran` is whether it ran for other
+    /// kinds all the same.
+    Shut {
+        ran: bool,
+    },
     /// Its library or its microphone is gone, or this program does not know
     /// its slot.
     Nowhere,
@@ -804,16 +846,16 @@ enum Back {
 }
 
 /// Puts back the installation that was to be replaced, whose library and
-/// block are still there. `ended` is what came of the new one. None if the
-/// one before is not to be had either; then there is only taking everything
-/// back.
+/// block are still there. `ended` is what came of the new one. An error if
+/// the one before is not to be had either; then there is only taking
+/// everything back, and it says whether that one was seen to run.
 fn go_back(
     system: &mut dyn System,
     journal: &mut Journal,
     before: Option<Control>,
     original: &mut Option<FxState>,
     ended: Outcome,
-) -> Option<Outcome> {
+) -> Result<Outcome, bool> {
     let mut back = put_back(system, journal, before, original);
     if let Err(error) = &back {
         // A file that is in use for a moment must not cost an installation.
@@ -827,24 +869,24 @@ fn go_back(
             tidy(system, &journal.backup);
             // Why is said already, and is not always that it did not run.
             system.say(text::came_to(Outcome::WentBack));
-            Some(match ended {
+            Ok(match ended {
                 // Nothing certain speaks against the new one.
                 Outcome::MicrophoneUnavailable => ended,
                 _ => Outcome::WentBack,
             })
         }
-        Ok(Back::Shut) => {
+        Ok(Back::Shut { ran }) => {
             system.say(text::BACK_SHUT);
-            None
+            Err(ran)
         }
         Ok(Back::Nowhere) => {
             system.say(text::NO_WAY_BACK);
-            None
+            Err(false)
         }
-        Ok(Back::Incomplete) => Some(left_incomplete(system)),
+        Ok(Back::Incomplete) => Ok(left_incomplete(system, journal)),
         Err(error) => {
             system.say(&format!("Putting it back failed again: {error}."));
-            Some(leave_unfinished(system, journal))
+            Ok(leave_unfinished(system, journal))
         }
     }
 }
@@ -871,7 +913,9 @@ fn put_back(
     }
     Ok(match attach(system, journal, &job, original)? {
         Attempt::Installed(_) => Back::InPlace,
-        _ => Back::Shut,
+        other => Back::Shut {
+            ran: matches!(other, Attempt::NotLoaded { locks_out: true }),
+        },
     })
 }
 
@@ -880,7 +924,7 @@ fn put_back(
 /// backup stay, from which the next `install` can put it back.
 fn leave_unfinished(system: &mut dyn System, journal: &mut Journal) -> Outcome {
     if !detach(system, journal) {
-        return left_incomplete(system);
+        return left_incomplete(system, journal);
     }
     let started = start_audio(system);
     system.say(text::NOT_PUT_BACK);
@@ -1139,7 +1183,7 @@ fn test(system: &mut dyn System, journal: &mut Journal, job: &Job) -> io::Result
     // The one that is put back may have been like that all along, or need a
     // reboot: only that ordinary recordings do not open speaks against it.
     if shut {
-        return Ok(Judgement::NotLoaded);
+        return Ok(judged);
     }
     let unknown = if selftest::unclear(&results) {
         text::BACK_UNCLEAR
@@ -1235,7 +1279,7 @@ fn roll_back(
     replaced: bool,
 ) -> Option<Outcome> {
     if !detach(system, &mut journal) {
-        return Some(left_incomplete(system));
+        return Some(left_incomplete(system, &journal));
     }
     let library = system.remove_libraries(None);
     report(system, "Removing the library", library);
@@ -1278,9 +1322,9 @@ fn roll_back(
 
 /// What is left if a value could not be put back: the effect stays whole,
 /// and the sound comes back.
-fn left_incomplete(system: &mut dyn System) -> Outcome {
+fn left_incomplete(system: &mut dyn System, journal: &Journal) -> Outcome {
     let started = start_audio(system);
-    system.say(text::UNDO_INCOMPLETE);
+    system.say(&text::undo_incomplete(journal.backup.keeps_older()));
     if started {
         Outcome::UndoIncomplete
     } else {
@@ -1366,7 +1410,7 @@ pub fn uninstall(system: &mut dyn System, backup: &Path) -> Outcome {
         ));
         return Outcome::Failed;
     }
-    system.say(text::KEEP_OPEN);
+    system.say(&text::keep_open(false));
     system.stage(Stage::PuttingBack);
     let stopped = system.stop_audio();
     report(system, "Stopping the audio services", stopped);
@@ -1387,7 +1431,7 @@ pub fn uninstall(system: &mut dyn System, backup: &Path) -> Outcome {
                 .any(|change| change.name == names::SWITCH);
             if !take_back(system, journal, Undo::Untouched) {
                 // The effect stays whole: no sweeping, no removing.
-                return left_incomplete(system);
+                return left_incomplete(system, journal);
             }
             if switch_restored {
                 system.say(text::SWITCH_RESTORED);
@@ -1467,7 +1511,8 @@ pub(crate) mod tests {
         /// The microphones there are.
         pub endpoints: Vec<Endpoint>,
         /// Whether the audio services were just started, and nobody has
-        /// waited for the microphone to come back since.
+        /// waited for the microphone to come back since. Until then the list
+        /// does not show it as active.
         pub coming_back: bool,
         /// After so many ordinary recordings, waiting for it is in vain.
         pub away_after: Option<usize>,
@@ -1711,8 +1756,8 @@ pub(crate) mod tests {
 
         fn start_audio(&mut self) -> io::Result<()> {
             self.step("start audio")?;
+            self.coming_back |= !self.audio_running;
             self.audio_running = true;
-            self.coming_back = true;
             Ok(())
         }
 
@@ -1720,15 +1765,20 @@ pub(crate) mod tests {
             if self.failing.contains(&"list microphones") {
                 return Err(io::Error::other("the audio service does not run"));
             }
-            Ok(self.endpoints.clone())
+            let mut endpoints = self.endpoints.clone();
+            if self.coming_back {
+                for endpoint in &mut endpoints {
+                    endpoint.presence = Presence::NotPresent;
+                }
+            }
+            Ok(endpoints)
         }
 
         fn wait_for_microphone(&mut self, endpoint: &str) -> Result<(), String> {
-            assert!(self.endpoints.iter().any(|known| known.id == endpoint));
-            if self
-                .away_after
-                .is_some_and(|after| self.recordings >= after)
-            {
+            let known = self.endpoints.iter().find(|known| known.id == endpoint);
+            let gone = known.unwrap().presence != Presence::Active;
+            let away = |after| self.recordings >= after;
+            if gone || self.away_after.is_some_and(away) {
                 return Err("the microphone is not active".to_owned());
             }
             self.coming_back = false;
@@ -1870,6 +1920,8 @@ pub(crate) mod tests {
         }
 
         fn stage(&mut self, stage: Stage) {
+            // Between two runs of the setup there is time enough.
+            self.coming_back &= stage != Stage::Preparing;
             self.stages.push(stage);
         }
 
@@ -3520,7 +3572,11 @@ pub(crate) mod tests {
                     block: Err(String::new()),
                 };
                 let shown = status(&system, &snapshot).unwrap();
-                assert!(shown[0].contains(text::UNFINISHED), "{when}: {}", shown[0]);
+                assert!(
+                    shown[0].contains(&text::unfinished(false)),
+                    "{when}: {}",
+                    shown[0]
+                );
 
                 system.fresh();
                 assert_put_right(&mut system, backup, when);

@@ -206,8 +206,9 @@ pub fn not_opened(code: u32, reason: String) -> Verdict {
 /// What the results say about the audio engine and the object.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Judgement {
-    /// The engine loaded it, and no kind of stream was kept from opening. A
-    /// busy object counts: something is calling it.
+    /// The engine loaded it, the stream that every slot serves delivered, and
+    /// none was kept from opening by an effect. A busy object counts:
+    /// something is calling it.
     Loaded,
     /// The engine loaded it, but some kind of stream does not open because
     /// of an effect. The programs that ask for that kind would have no
@@ -216,8 +217,11 @@ pub enum Judgement {
     /// A stream that every slot serves went past it or did not open because
     /// of an effect, or all streams there are did, and none went through it.
     NotLoaded,
-    /// Too little was heard to tell. The object may well run in this slot,
-    /// so trying another could end in one that serves fewer programs.
+    /// Too little was heard to tell: the stream that every slot serves did
+    /// not open, because the microphone is gone or somebody else's, or hardly
+    /// delivered. The object may well run in this slot, so trying another
+    /// could end in one that serves fewer programs. As for
+    /// [`Judgement::Unclear`], other streams make no difference.
     Untestable,
     /// The stream that every slot serves did not open, and the error does not
     /// tell whether that is the microphone's fault or an effect's. Whether
@@ -236,10 +240,15 @@ pub fn judge(results: &[ModeResult]) -> Judgement {
         )
     };
     if loaded(results) {
+        let plain_unheard = results
+            .iter()
+            .any(|result| result.mode == StreamMode::Default && unheard(result));
         return if refusal(results).is_some() {
             Judgement::LocksOut
         } else if unclear(results) {
             Judgement::Unclear
+        } else if plain_unheard {
+            Judgement::Untestable
         } else {
             Judgement::Loaded
         };
@@ -475,7 +484,11 @@ pub(crate) mod tests {
         assert_eq!(judge(&all), Judgement::Untestable);
         all[3].verdict = Verdict::NotOffered;
         assert_eq!(judge(&all), Judgement::Untestable);
+        // Another program keeps the object busy, but an ordinary recording
+        // is what the installation is for.
         all[2].verdict = Verdict::Busy;
+        assert_eq!(judge(&all), Judgement::Untestable);
+        all[0].verdict = Verdict::Busy;
         assert_eq!(judge(&all), Judgement::Loaded);
     }
 
@@ -512,7 +525,10 @@ pub(crate) mod tests {
             judged([NotOffered, DidNotRun, NotOffered, NotOffered]),
             Judgement::NotLoaded
         );
-        assert_eq!(judged([NoAudio, NoAudio, Ran, NoAudio]), Judgement::Loaded);
+        assert_eq!(judged([Ran, NoAudio, NoAudio, NoAudio]), Judgement::Loaded);
+        for unheard in [NoAudio, gone()] {
+            assert_eq!(judged([unheard, Ran, Ran, Ran]), Judgement::Untestable);
+        }
     }
 
     /// What Windows says of a file that is no library.
@@ -607,7 +623,8 @@ pub(crate) mod tests {
             ([Ran, no_library(), Ran, Ran], Judgement::LocksOut),
             ([Ran, Ran, Ran, no_library()], Judgement::LocksOut),
             ([Ran, gone(), NoAudio, unclear()], Judgement::Loaded),
-            ([gone(), Ran, Ran, Ran], Judgement::Loaded),
+            ([gone(), Ran, Ran, Ran], Judgement::Untestable),
+            ([gone(), gone(), Ran, Ran], Judgement::Untestable),
             (
                 [unclear(), unclear(), unclear(), unclear()],
                 Judgement::Unclear,

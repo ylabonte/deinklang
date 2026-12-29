@@ -250,6 +250,12 @@ impl Backup {
         }
     }
 
+    /// Whether something is unfinished and an installation that was to be
+    /// replaced is noted: the next `install` can bring that one back.
+    pub fn keeps_older(&self) -> bool {
+        self.slot.is_none() && self.previous.is_some()
+    }
+
     /// The GUID that names the microphone's registry key (see
     /// `Endpoint::guid`).
     pub fn endpoint_guid(&self) -> &str {

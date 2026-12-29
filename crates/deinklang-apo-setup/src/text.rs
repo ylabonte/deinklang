@@ -81,32 +81,59 @@ pub const SWITCH_RESTORED: &str = "\
 DisableProtectedAudioDG was put back to what it was before the installation. \
 Another unsigned audio effect that was installed since may need it.";
 
-pub const UNDO_INCOMPLETE: &str = "\
-Not everything could be put back, so nothing else was removed: the effect \
-stays registered and its library stays where it is, because a microphone \
-that still names an effect Windows cannot find loses all its effects. The \
-backup was kept: it lists what is left. Run `uninstall` to try again.";
+pub fn undo_incomplete(older_kept: bool) -> String {
+    format!(
+        "Not everything could be put back, so nothing else was removed: the effect stays \
+         registered and its library stays where it is, because a microphone that still names an \
+         effect Windows cannot find loses all its effects. The backup was kept: it lists what is \
+         left. {}",
+        way_on(older_kept)
+    )
+}
+
+/// What to do about a backup of something that did not finish.
+pub const PUT_BACK: &str = "Run `uninstall`: it puts back what was changed.";
+
+/// The same if the backup names an installation that was to be replaced
+/// ([`crate::journal::Backup::keeps_older`]): `uninstall` would cost it.
+pub const OLDER_KEPT: &str = "\
+The installation that was there before is kept. Run `install`: it tries the \
+new build once more and, if that does not stay, brings the one before back if \
+it still can. `uninstall` removes that one too.";
+
+fn way_on(older_kept: bool) -> &'static str {
+    if older_kept { OLDER_KEPT } else { PUT_BACK }
+}
 
 /// Said before the audio services stop for the first time.
-pub const KEEP_OPEN: &str = "\
-The Windows audio services are stopped and started while this runs: sound \
-pauses for a moment, more than once. Keep this window open until it says \
-what came of it. If it is closed before that, `uninstall` puts everything \
-back, and a restart of the computer brings the sound back in any case.";
+pub fn keep_open(older_kept: bool) -> String {
+    let closed = if older_kept {
+        "run `install` again: until this is done the installation that was there before is kept, \
+         and `uninstall` would remove it too. A"
+    } else {
+        "`uninstall` puts everything back, and a"
+    };
+    format!(
+        "The Windows audio services are stopped and started while this runs: sound pauses for a \
+         moment, more than once. Keep this window open until it says what came of it. If it is \
+         closed before that, {closed} restart of the computer brings the sound back in any case."
+    )
+}
 
 /// Said where the setup ends without having touched the audio services,
 /// which an earlier run may have left stopped.
 pub const WITHOUT_SOUND: &str = "\
 If this computer has no sound, `start-audio` starts the audio services.";
 
-/// Said when the microphone delivered before the installation and now does
-/// not open or not deliver enough to tell by.
+/// Said when an ordinary recording does not open or not deliver enough to
+/// tell by, whatever came of the other kinds.
 pub const UNTESTABLE: &str = "\
-Not enough audio arrived from the microphone, so nothing can be said about \
-the effect: the microphone may have been unplugged, may start slowly or \
-stall, or another program keeps it to itself. No other slot is tried, and \
-the installation does not stay without a test. Check that the microphone \
-works in another program, and run `install` again.";
+Not enough audio arrived from the microphone in an ordinary recording, so \
+the effect cannot be judged: the microphone may have been unplugged, may start \
+slowly or stall, or another program keeps it to itself. No other slot is \
+tried, and the installation does not stay without this test. Check that the \
+microphone works in another program, and run `install` again. If it works \
+there and this ends the same way again, the effect may be the cause.";
 
 /// Said when Windows could not load or start an effect for an ordinary
 /// recording, which the microphone delivered without this one. It need not
@@ -183,6 +210,17 @@ pub fn shut_before(name: &str, certain: bool, reason: &str) -> String {
     )
 }
 
+/// Said when the microphone cannot be recorded from for any other reason,
+/// and what is on it is left of a replacement that did not finish.
+pub fn blocked_by_the_unfinished(name: &str, reason: &str) -> String {
+    format!(
+        "{name} cannot be recorded from: {reason}. Deinklang's effect is still on it from the \
+         installation that did not finish, and may be the cause. So this goes on: it takes that \
+         one off and, if the new build does not stay, brings the installation that was there \
+         before back if it can."
+    )
+}
+
 /// Added when the same happens without Deinklang's effect on it.
 pub const SHUT_BY_ANOTHER: &str = " \
 Windows could not load or start an effect that is on it, and Deinklang's is \
@@ -204,7 +242,7 @@ pub fn unclear(switch_set: bool, opened_before: bool) -> String {
          in this slot."
     } else {
         "An ordinary recording does not open with the effect in this slot, and did not before \
-         with the one that was there. (`uninstall` takes the effect away altogether.)"
+         with the one that was there."
     };
     format!(
         "{before} The reason Windows gives, in the lines above, does not tell whether that \
@@ -223,12 +261,19 @@ are written before every change.";
 /// Said by `install` and `status` where a backup does not name an
 /// installation that is whole. `status` cannot tell whether another setup
 /// is at work: that takes administrator rights.
-pub const UNFINISHED: &str = "\
-An installation or a removal of Deinklang did not finish: it was interrupted, \
-or something could not be put back, or another window of the setup is still \
-at work. Run `uninstall`: it puts back what was changed. Or run `install`: it \
-does the same and then installs anew. If this computer has no sound, \
-`start-audio` starts the audio services.";
+pub fn unfinished(older_kept: bool) -> String {
+    let or_install = if older_kept {
+        ""
+    } else {
+        " Or run `install`: it does the same and then installs anew."
+    };
+    format!(
+        "An installation or a removal of Deinklang did not finish: it was interrupted, or \
+         something could not be put back, or another window of the setup is still at work. \
+         {}{or_install} {WITHOUT_SOUND}",
+        way_on(older_kept)
+    )
+}
 
 /// Said by `install` in that case, before it goes on.
 pub const GOING_ON: &str = "\
@@ -238,11 +283,19 @@ then puts back what was changed and installs anew.";
 
 /// Said by `install` in that case when it does not go ahead, after the
 /// reason.
-pub const STILL_UNFINISHED: &str = "\
-Nothing was installed and nothing put back, so what did not finish is still \
-unfinished. `uninstall` puts back what was changed. `install` does the same \
-and then installs, once nothing is in its way. If this computer has no \
-sound, `start-audio` starts the audio services.";
+pub fn still_unfinished(older_kept: bool) -> String {
+    let or_install = if older_kept {
+        ""
+    } else {
+        " `install` does the same and then installs, once nothing is in its way."
+    };
+    format!(
+        "So nothing was installed and nothing put back, and what did not finish is still \
+         unfinished. \
+         {}{or_install} {WITHOUT_SOUND}",
+        way_on(older_kept)
+    )
+}
 
 /// Said when there is nothing to do.
 pub const ALREADY_THERE: &str = "\
@@ -387,9 +440,10 @@ half-changed. This ends by itself within a minute or two.";
 
 /// Said by the program the user started when the one with administrator
 /// rights is gone without a word.
+/// What to do about it follows ([`in_the_first_terminal`]).
 pub const STOPPED: &str = "\
-The setup ended before it was done. `uninstall` puts back what was changed. \
-If there is no sound: `start-audio`, or a restart of the computer.";
+The setup ended before it was done. If there is no sound: `start-audio`, or a \
+restart of the computer.";
 
 /// Said in a window that closes with the program.
 pub const PRESS_ENTER: &str = "Press Enter to close this window.";
@@ -470,8 +524,8 @@ pub fn came_to(outcome: Outcome) -> &'static str {
              %ProgramData%\\Deinklang\\setup.log says what its test showed."
         }
         Outcome::UndoIncomplete => {
-            "Not everything could be put back. The effect stays registered. Run `uninstall` to \
-             try again."
+            // What to do follows, see `in_the_first_terminal`.
+            "Not everything could be put back. The effect stays registered."
         }
         Outcome::SoundNotStarted => AUDIO_NOT_STARTED,
         Outcome::NoSuchMicrophone => {
@@ -505,22 +559,25 @@ pub fn came_to(outcome: Outcome) -> &'static str {
 }
 
 /// The same with what else there is to know: `unfinished` is whether the
-/// backup tells of something that did not finish. An outcome that says so by
-/// itself, or that another setup is at work, is enough. `none_left` is whether
+/// backup tells of something that did not finish, and `older_kept` whether it
+/// names an installation that was to be replaced. An outcome that says so by
+/// itself only needs what to do about it, and nothing is to be done while
+/// another setup is at work. `none_left` is whether
 /// an installation that was to be replaced is gone too, which no exit code
 /// says ([`crate::journal::none_left`]).
 pub fn in_the_first_terminal(
     outcome: Outcome,
     unfinished: bool,
+    older_kept: bool,
     none_left: bool,
-) -> impl Iterator<Item = &'static str> {
-    let told = matches!(
-        outcome,
-        Outcome::UndoIncomplete | Outcome::Stopped | Outcome::AlreadyWorking
-    );
-    let more = (unfinished && !told).then_some(UNFINISHED);
-    std::iter::once(came_to(outcome))
-        .chain(none_left.then_some(NONE_LEFT))
+) -> impl Iterator<Item = String> {
+    let more = match outcome {
+        Outcome::AlreadyWorking => None,
+        Outcome::UndoIncomplete | Outcome::Stopped => Some(way_on(older_kept).to_owned()),
+        _ => unfinished.then(|| self::unfinished(older_kept)),
+    };
+    std::iter::once(came_to(outcome).to_owned())
+        .chain(none_left.then(|| NONE_LEFT.to_owned()))
         .chain(more)
 }
 
@@ -660,24 +717,19 @@ mod tests {
 
     #[test]
     fn what_goes_wrong_comes_with_a_way_out() {
-        assert!(UNDO_INCOMPLETE.contains("backup was kept"));
-        assert!(UNDO_INCOMPLETE.contains("`uninstall`"));
-        for way_out in ["Keep this window open", "`uninstall`", "restart"] {
-            assert!(KEEP_OPEN.contains(way_out), "{way_out}");
+        for older_kept in [false, true] {
+            assert!(undo_incomplete(older_kept).contains("backup was kept"));
+            for way_out in ["Keep this window open", "`uninstall`", "restart"] {
+                assert!(keep_open(older_kept).contains(way_out), "{way_out}");
+            }
+            for text in [unfinished(older_kept), still_unfinished(older_kept)] {
+                assert!(text.contains("start-audio"), "{text}");
+                assert!(text.contains("`uninstall`") && text.contains("`install`"));
+            }
         }
         assert!(AUDIO_NOT_STARTED.contains("net start audiosrv"));
-        for without_sound in [
-            AUDIO_NOT_STARTED,
-            WITHOUT_SOUND,
-            STOPPED,
-            UNFINISHED,
-            STILL_UNFINISHED,
-        ] {
+        for without_sound in [AUDIO_NOT_STARTED, WITHOUT_SOUND, STOPPED] {
             assert!(without_sound.contains("start-audio"), "{without_sound}");
-        }
-        assert!(STOPPED.contains("`uninstall`"));
-        for unfinished in [UNFINISHED, STILL_UNFINISHED] {
-            assert!(unfinished.contains("`uninstall`") && unfinished.contains("`install`"));
         }
         assert!(backup_stays(&io::Error::other("in use")).contains("removed: in use."));
         assert!(BACKUP_RECOVERED.contains("backup.toml.old"));
@@ -691,7 +743,6 @@ mod tests {
                 assert!(unclear.contains("does not tell whether"), "{unclear}");
                 assert_eq!(unclear.contains("--allow-unsigned"), !switch_set);
                 assert_eq!(unclear.contains("recording opened before"), opened_before);
-                assert_eq!(unclear.contains("`uninstall`"), !opened_before);
             }
         }
         // All that is left to read when the window with the reason is closed.
@@ -764,18 +815,16 @@ mod tests {
     #[test]
     fn the_first_terminal_hears_of_what_is_unfinished_once() {
         let told = |outcome, unfinished| -> Vec<_> {
-            in_the_first_terminal(outcome, unfinished, false).collect()
+            in_the_first_terminal(outcome, unfinished, false, false).collect()
         };
         let newer = Outcome::NewerInstalled;
         assert_eq!(told(newer, false), [came_to(newer)]);
-        assert_eq!(told(newer, true), [came_to(newer), UNFINISHED]);
-        for enough in [
-            Outcome::UndoIncomplete,
-            Outcome::Stopped,
-            Outcome::AlreadyWorking,
-        ] {
-            assert_eq!(told(enough, true), [came_to(enough)]);
+        assert_eq!(told(newer, true), [came_to(newer), &unfinished(false)]);
+        for enough in [Outcome::UndoIncomplete, Outcome::Stopped] {
+            assert_eq!(told(enough, true), [came_to(enough), PUT_BACK]);
         }
+        let working = Outcome::AlreadyWorking;
+        assert_eq!(told(working, true), [came_to(working)]);
         // Whatever the exit code, it is said if the older one is gone too.
         for outcome in [
             Outcome::NothingLoaded { consent: true },
@@ -783,9 +832,38 @@ mod tests {
             Outcome::Failed,
             Outcome::SoundNotStarted,
         ] {
-            let lines: Vec<_> = in_the_first_terminal(outcome, false, true).collect();
+            let lines: Vec<_> = in_the_first_terminal(outcome, false, false, true).collect();
             assert_eq!(lines, [came_to(outcome), NONE_LEFT]);
         }
+    }
+
+    #[test]
+    fn nobody_is_sent_to_remove_an_installation_that_is_kept() {
+        for outcome in [
+            Outcome::Failed,
+            Outcome::SoundNotStarted,
+            Outcome::UndoIncomplete,
+            Outcome::Stopped,
+            Outcome::MicrophoneUnavailable,
+        ] {
+            let lines: Vec<_> = in_the_first_terminal(outcome, true, true, false).collect();
+            let said = lines.join("\n");
+            assert!(said.contains(OLDER_KEPT), "{said}");
+            assert!(!said.contains(PUT_BACK), "{said}");
+            // Only as what it costs.
+            assert_eq!(said.matches("`uninstall`").count(), 1, "{said}");
+        }
+        for text in [
+            unfinished(true),
+            still_unfinished(true),
+            undo_incomplete(true),
+        ] {
+            assert!(text.contains(OLDER_KEPT), "{text}");
+            assert_eq!(text.matches("`uninstall`").count(), 1, "{text}");
+        }
+        assert!(keep_open(true).contains("run `install` again"));
+        assert!(!keep_open(true).contains("puts everything back"));
+        assert!(OLDER_KEPT.contains("is kept") && OLDER_KEPT.contains("Run `install`"));
     }
 
     #[test]
