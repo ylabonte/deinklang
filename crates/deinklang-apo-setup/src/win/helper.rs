@@ -82,7 +82,9 @@ struct Windows {
 
 /// What `read` finds, if all the `files` it may go by are the setup's. Before
 /// the setup has run for the first time, any user can have put something
-/// there, and it need not even be a file.
+/// there, and it need not even be a file. In a directory of theirs they can
+/// also exchange it between the look and the reading: what is read is
+/// therefore only ever shown.
 fn trusted<T>(files: &[PathBuf], read: impl FnOnce() -> Option<T>) -> Option<T> {
     files
         .iter()

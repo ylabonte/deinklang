@@ -73,11 +73,14 @@ mod tests {
         // A place that cannot be written loses nothing either.
         assert!(log.open(&scratch.0).is_err());
         log.open(&path).unwrap();
+        // At once: a setup that gives up may have nothing more to say.
+        let waited = "of an earlier setup\n12:00  logging off cannot be noticed\n";
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), waited);
         log.record("install");
         log.keep();
         assert_eq!(
             std::fs::read_to_string(&path).unwrap(),
-            "of an earlier setup\n12:00  logging off cannot be noticed\n12:00  install\n"
+            format!("{waited}12:00  install\n")
         );
     }
 }

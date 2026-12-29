@@ -7,6 +7,10 @@
 //! Windows shows with the choice to go all the same. If the user does, the
 //! audio services are started in the seconds that are left. A window for
 //! messages only would not do: Windows does not ask those.
+//!
+//! None of this has been seen at a real end of a session on Windows yet: the
+//! test below sends the messages itself, so it shows neither that Windows
+//! sends them nor how many seconds it leaves.
 
 use std::io;
 use std::sync::mpsc::channel;
