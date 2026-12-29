@@ -2499,10 +2499,12 @@ pub(crate) mod tests {
             &scratch.file(),
             &request(&microphone)
         ));
-        assert!(system.said("Keep this window open"));
+        // Each with the advice that `status` and the window give if it is
+        // closed all the same; only who removes is sent back to that.
+        assert!(system.said(&text::keep_open(text::FINISH)));
         system.fresh();
         assert!(removed(&mut system, &scratch.file()));
-        assert!(system.said("Keep this window open"));
+        assert!(system.said(&text::keep_open(text::PUT_BACK)));
     }
 
     #[test]
@@ -2724,7 +2726,7 @@ pub(crate) mod tests {
         system.fresh();
         assert!(!removed(&mut system, &scratch.file()));
         assert!(system.said("Could not put back"));
-        assert!(system.said("backup was kept"));
+        assert!(system.said(&text::undo_incomplete(text::PUT_BACK)));
         assert!(!system.said("is removed"));
         assert!(!system.said("leftover"));
         assert!(scratch.file().exists());
@@ -2795,7 +2797,7 @@ pub(crate) mod tests {
         assert!(!installed(&mut system, &scratch.file(), &request));
         assert!(system.said("The installation failed"));
         assert!(system.said("Could not put back"));
-        assert!(system.said("backup was kept"));
+        assert!(system.said(&text::undo_incomplete(text::FINISH)));
         assert!(!system.said("as it was before"));
         assert_eq!(slot_value(&system, pid::ENDPOINT).as_deref(), Some(OURS));
         assert!(
@@ -2806,6 +2808,13 @@ pub(crate) mod tests {
         assert!(system.key_exists(&names::apo_key()).unwrap());
         assert!(scratch.file().exists());
         assert!(system.audio_running);
+
+        // Who follows that advice while it still cannot be put back is told
+        // the same again, before the sound stops and at the end.
+        system.fresh();
+        assert!(!installed(&mut system, &scratch.file(), &request));
+        assert!(system.said(&text::keep_open(text::FINISH)));
+        assert!(system.said(&text::undo_incomplete(text::FINISH)));
 
         system.registry.refuse.clear();
         system.fresh();
