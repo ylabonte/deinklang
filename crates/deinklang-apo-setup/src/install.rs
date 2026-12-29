@@ -316,6 +316,8 @@ struct Ready {
     opened: bool,
     /// Whether the other kinds were tried then.
     measured: bool,
+    /// Whether the microphone's effects were switched off then.
+    off: bool,
 }
 
 /// One installation to bring about.
@@ -818,6 +820,7 @@ fn prepare(
         before,
         opened,
         measured,
+        off,
     })
 }
 
@@ -887,6 +890,7 @@ pub fn install(system: &mut dyn System, backup: &Path, request: &Request) -> Out
         before,
         opened,
         measured,
+        off,
     } = match begun.and_then(|()| prepare(system, backup, there, request)) {
         Ok(ready) => ready,
         Err((outcome, reason)) => {
@@ -949,6 +953,8 @@ pub fn install(system: &mut dyn System, backup: &Path, request: &Request) -> Out
             system.say(text::no_slot(ran, job.only.is_some()));
             if ran && !measured {
                 system.say(text::NOT_MEASURED);
+            } else if ran && off {
+                system.say(text::MEASURED_WHILE_OFF);
             }
             Outcome::NothingLoaded {
                 consent: switch_is_set(system),
@@ -1423,11 +1429,8 @@ fn test(system: &mut dyn System, journal: &mut Journal, job: &Job) -> io::Result
         return Ok(judged);
     };
     // Its own note is about the time before it, so it stays true whatever
-    // opened just now while something else was on the microphone.
-    let mut noted = job.baseline;
-    for mode in previous.reaches.unwrap_or_default().still_shut() {
-        noted.note(mode, Earlier::Shut);
-    }
+    // was seen just now while something else was on the microphone.
+    let noted = Baseline::kept_with(previous.reaches);
     journal.backup.reaches = Some(Reaches::of(&results, &noted));
     // The one that is put back may have been like that all along, or need a
     // reboot: only that ordinary recordings do not open speaks against it.
@@ -3584,6 +3587,8 @@ pub(crate) mod tests {
             );
             assert_eq!(system.tests, 1);
             assert!(system.said(text::no_slot(locks_out, true)));
+            // The effects were off, which matters only if it ran at all.
+            assert_eq!(system.said(text::MEASURED_WHILE_OFF), locks_out);
             assert!(!system.said(text::NO_SLOT_RUNS) && !system.said(text::ONLY_LOCKS_OUT));
             // And what is suggested works.
             asked.slot = None;
@@ -3783,6 +3788,7 @@ pub(crate) mod tests {
                 continue;
             }
             assert_eq!(outcome, Outcome::WentBack, "{when}");
+            assert!(system.said(text::MEASURED_WHILE_OFF), "{when}");
             assert_eq!(system.tests, 5, "every slot, and the one before");
             assert_eq!(system.registered(), Some(library_of(BUILD)), "{when}");
             assert_eq!(system.attached(&microphone.id), [Slot::Endpoint]);
@@ -3795,6 +3801,38 @@ pub(crate) mod tests {
             let reached = kept_reaches(&scratch.file()).communications;
             assert_eq!(reached, Reached::StillShut);
         }
+    }
+
+    #[test]
+    fn who_has_the_effects_switched_off_hears_what_lets_deinklang_stay() {
+        let scratch = Scratch::new();
+        let mut system = with_a_broken_driver(no_library());
+        for slot in [Slot::Mode, Slot::PreMix] {
+            system.shut.push((slot, CHATS, no_library()));
+        }
+        let microphone = microphone();
+        let asked = request(&microphone);
+        // The driver's effect does no harm before.
+        switch_effects(&mut system, 1);
+        for _ in 0..2 {
+            system.fresh();
+            let outcome = install(&mut system, &scratch.file(), &asked);
+            assert_eq!(outcome, Outcome::NothingLoaded { consent: false });
+            assert!(system.said(text::MEASURED_WHILE_OFF));
+        }
+        // As that says.
+        switch_effects(&mut system, 0);
+        system.fresh();
+        let outcome = install(&mut system, &scratch.file(), &asked);
+        assert!(matches!(outcome, Outcome::Done { tested: true, .. }));
+        assert!(removed(&mut system, &scratch.file()));
+        // With the effects on, that is not what is in the way.
+        system.broken_driver = None;
+        system.shut = Slot::ALL.map(|slot| (slot, CHATS, no_library())).into();
+        system.fresh();
+        let outcome = install(&mut system, &scratch.file(), &asked);
+        assert_eq!(outcome, Outcome::NothingLoaded { consent: false });
+        assert!(!system.said(text::MEASURED_WHILE_OFF));
     }
 
     #[test]
@@ -3857,10 +3895,11 @@ pub(crate) mod tests {
             // Ordinary recordings now and then: where they are refused, the
             // others hardly matter.
             let kinds = kinds[self.below(kinds.len())].clone();
-            let verdict = if self.one_in(5) {
-                not_opened(0x8000_4005, "Unspecified error".to_owned())
-            } else {
-                no_library()
+            let verdict = match self.below(10) {
+                0 | 1 => not_opened(0x8000_4005, "Unspecified error".to_owned()),
+                2 => not_opened(0x8889_000F, "No endpoint".to_owned()),
+                3 => Verdict::NoAudio,
+                _ => no_library(),
             };
             (Slot::ALL[self.below(4)], &EVERY_STREAM[kinds], verdict)
         }
@@ -3903,8 +3942,9 @@ pub(crate) mod tests {
     /// What the driver, the builds, the user and the power do to one machine
     /// after another. Whatever a file remembers and however the switch for
     /// audio enhancements stands: no slot is kept that refuses a kind this run
-    /// saw open before its first change, and the search is the one of a machine
-    /// without any note.
+    /// saw open before its first change, none that takes it away otherwise is
+    /// kept without a word, and the search is the one of a machine without any
+    /// note.
     #[test]
     fn no_slot_is_kept_that_shuts_what_the_same_run_saw_open() {
         // How often it came to that, with the effects on and off, for a kind
@@ -3971,6 +4011,8 @@ pub(crate) mod tests {
                     tempted[off] += noted.contains(kind) as usize;
                     let now = system.shut_by_an_effect(&microphone.id, *kind);
                     assert!(!matches!(now, Some(Verdict::Refused(_))), "{when}");
+                    let named = system.said("opened before the first change and, with");
+                    assert!(now.is_none_or(|now| now == Verdict::Ran) || named, "{when}");
                     assert!(!kept.contains(kind), "{when}: {kind:?}");
                 }
             }

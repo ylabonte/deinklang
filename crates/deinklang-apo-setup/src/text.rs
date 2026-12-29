@@ -224,7 +224,7 @@ pub fn known_to_be_shut(kinds: &[StreamMode]) -> String {
 }
 
 /// Said in a slot that is good enough, of kinds that opened before and do
-/// not now, if the error does not tell why. `searches` is whether the other
+/// not now, or deliver nothing, if that does not tell why. `searches` is whether the other
 /// slots are tried for a better one anyway.
 pub fn maybe_locked_out(kinds: &[StreamMode], searches: bool) -> String {
     let another = if searches {
@@ -233,8 +233,8 @@ pub fn maybe_locked_out(kinds: &[StreamMode], searches: bool) -> String {
         ", and `install --replace` without --slot looks for a slot in which every kind opens"
     };
     format!(
-        "Recordings of the kind {} opened before the first change and do not open with the \
-         effect in this slot. Windows' reason, in the lines above, does not tell whether the \
+        "Recordings of the kind {} opened before the first change and, with the effect in this \
+         slot, do not open or deliver hardly any audio. The lines above do not tell whether the \
          effect is to blame, so that does not speak against the slot. If programs are without \
          the microphone from now on, `uninstall` takes the effect away{another}.",
         named(kinds)
@@ -329,6 +329,19 @@ because an earlier installation or removal had not finished and had left \
 Deinklang's effect on the microphone, or because an ordinary recording did not \
 open either. If only other kinds were refused in some slot, run `install` once \
 more: once it can try them first, those that do not open anyway do not count.";
+
+/// The same where everything was tried first, but with audio enhancements
+/// switched off: a broken effect of the driver does no harm then, and comes
+/// back with every slot.
+pub const MEASURED_WHILE_OFF: &str = "\
+Audio enhancements were switched off for this microphone before, and the \
+effect cannot be tried without switching them on. An effect of the driver, \
+which did no harm while they were off, may be what refuses recordings then. \
+If only other kinds than the ordinary one were refused in some slot, switch \
+\"Audio enhancements\" on in the microphone's Windows sound settings and run \
+`install` again: what does not open even then, before its first change, does \
+not count. Programs that record in such a way are without the microphone from \
+then on, with or without Deinklang, until the driver's effect is put right.";
 
 /// Why the effect stays in no slot. `ran` is whether it ran in one that
 /// keeps some recordings from opening, `one` whether --slot named the only
@@ -685,7 +698,10 @@ pub fn came_to(outcome: Outcome) -> &'static str {
              %ProgramData%\\Deinklang\\setup.log says more."
         }
         Outcome::WentBack => {
-            "The new effect is not installed. The one before it is back in place. The end of \
+            "The new effect is not installed. The one before it is back in place, with audio \
+             enhancements switched on. If they were off before and a program has no microphone \
+             since, it gets it back once they are switched off again in the microphone's Windows \
+             sound settings, but in most slots Deinklang's effect does not run then. The end of \
              %ProgramData%\\Deinklang\\setup.log says what its test showed, and if its mode and \
              settings could not be put back."
         }
@@ -977,6 +993,8 @@ mod tests {
             assert!(no_slot(ran, true).contains("`install --replace` without --slot"));
         }
         assert!(ENHANCEMENTS_RESTORED.contains("on again"));
+        let back = came_to(Outcome::WentBack);
+        assert!(back.contains("enhancements switched on. If they were off before"));
     }
 
     #[test]

@@ -654,9 +654,9 @@ does not tell whether the slot works (step 6), and tries no more then. The next
 alone. If another kind is refused since, it looks for a better slot by itself,
 once. It forgets that a kind did not open once its test sees it open with audio
 enhancements switched on. If a kind that opened before fails with the effect for
-a reason that does not tell whether the effect is to blame, the effect stays and
-the setup says so in its window; `--replace` looks for a better slot then as
-well.
+a reason that does not tell whether the effect is to blame, or delivers hardly
+any audio, the effect stays and the setup says so in its window; `--replace`
+looks for a better slot then as well.
 
 If something goes wrong on the way:
 
@@ -797,12 +797,16 @@ was; `uninstall` puts that back.
   effect of the driver does no harm because audio enhancements are switched
   off, everything opens before, and the installation has to switch them on:
   what is refused then counts against it, and if that is so in every slot,
-  Deinklang does not stay. An update then goes back to the older build and
-  leaves enhancements switched on, so the next `install` sees for itself what
-  does not open. Where an interruption left Deinklang's effect on the
-  microphone, and where not even a plain recording opens with it there, nothing
-  is compared either, except with what the installation before had noted; if
-  that `install` ends without the effect, the next one compares again. Such a
+  Deinklang does not stay, however often it is tried. Switch "Audio
+  enhancements" on in the microphone's Windows sound settings and run `install`
+  again: it then sees that the kind does not open anyway. An update goes back to
+  the older build and leaves enhancements switched on, so the next `install`
+  sees that by itself; until then a program may be without the microphone that
+  had it before the update, and has it again once they are switched off. Where
+  an interruption left Deinklang's effect on the microphone, and where not even
+  a plain recording opens with it there, nothing is compared either, except with
+  what the installation before had noted; if that `install` ends without the
+  effect, the next one compares again. Such a
   note can be out of date, because a newer driver has cured the kind since, and
   then excuses a new effect that shuts it. The setup tries the noted kinds first
   and excuses none that opens, but it cannot tell if the effect that is on the

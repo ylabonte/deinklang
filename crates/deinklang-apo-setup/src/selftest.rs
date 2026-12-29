@@ -20,10 +20,11 @@
 //! | not known | refused | the same: nobody knows that it is no worse |
 //! | refused, or no telling why | either of these | [`Judgement::GoodEnough`] |
 //! | opened, or not known | no telling why | the same |
+//! | opened | no audio, or the microphone is away | the same |
 //! | anything | opened | [`Judgement::Loaded`], if that is so of every kind |
 //!
-//! What opened and now does not, with no telling why, is named all the same
-//! ([`maybe_worse`]).
+//! What opened and now does not, or delivers nothing, with no telling why, is
+//! named all the same ([`maybe_worse`]).
 //!
 //! The ordinary recording is not measured by that. Without it an
 //! installation is of no use, whoever is to blame.
@@ -327,8 +328,10 @@ pub enum Judgement {
     Loaded,
     /// The same, but some other kind of stream does not open, and nothing
     /// proves that this is worse than before: it did not open then either, or
-    /// the error does not tell whether an effect is to blame. A slot to keep,
-    /// unless one is looked for in which every kind opens.
+    /// the error does not tell whether an effect is to blame. Or it opened
+    /// then and delivers nothing now, or its error is one of the microphone,
+    /// from which an ordinary recording was heard all the same. A slot to
+    /// keep, unless one is looked for in which every kind opens.
     GoodEnough,
     /// The engine loaded it, but because of an effect some kind of stream
     /// does not open that was not seen shut before: the one that every slot
@@ -355,12 +358,6 @@ pub enum Judgement {
 pub fn judge(results: &[ModeResult], before: &Baseline) -> Judgement {
     let missed =
         |result: &&ModeResult| matches!(result.verdict, Verdict::DidNotRun | Verdict::Refused(_));
-    let unheard = |result: &ModeResult| {
-        matches!(
-            result.verdict,
-            Verdict::NoAudio | Verdict::Unavailable(_) | Verdict::Unclear(_)
-        )
-    };
     if loaded(results) {
         let plain_unheard = results
             .iter()
@@ -373,7 +370,9 @@ pub fn judge(results: &[ModeResult], before: &Baseline) -> Judgement {
             Judgement::Untestable
         } else if worse(results, before).is_some() {
             Judgement::LocksOut
-        } else if !Baseline::of(results).shut().is_empty() {
+        } else if !Baseline::of(results).shut().is_empty()
+            || !maybe_worse(results, before).is_empty()
+        {
             Judgement::GoodEnough
         } else {
             Judgement::Loaded
@@ -394,6 +393,15 @@ pub fn judge(results: &[ModeResult], before: &Baseline) -> Judgement {
     } else {
         Judgement::Untestable
     }
+}
+
+/// Whether nothing certain came of a stream: it delivered nothing, or did not
+/// open for a reason other than an effect.
+fn unheard(result: &ModeResult) -> bool {
+    matches!(
+        result.verdict,
+        Verdict::NoAudio | Verdict::Unavailable(_) | Verdict::Unclear(_)
+    )
 }
 
 /// Whether an ordinary recording did not open and the error does not tell why.
@@ -420,12 +428,12 @@ pub fn worse<'a>(results: &'a [ModeResult], before: &Baseline) -> Option<(Stream
     })
 }
 
-/// The kinds of stream that opened before and do not now, for a reason that
-/// does not tell whether an effect is to blame.
+/// The kinds of stream that opened before and do not now, or deliver nothing,
+/// for a reason that does not tell whether an effect is to blame.
 pub fn maybe_worse(results: &[ModeResult], before: &Baseline) -> Vec<StreamMode> {
     results
         .iter()
-        .filter(|result| matches!(result.verdict, Verdict::Unclear(_)))
+        .filter(|result| unheard(result))
         .map(|result| result.mode)
         .filter(|mode| before.earlier(*mode) == Earlier::Opened)
         .collect()
@@ -861,6 +869,10 @@ pub(crate) mod tests {
             let baseline = Baseline::of(&results([Ran, Ran, before, Ran]));
             assert_eq!(baseline.earlier(StreamMode::Raw), earlier);
             let shut = baseline.shut() == [StreamMode::Raw];
+            let opened = earlier == Earlier::Opened;
+            // It is taken away without a word on why, though the ordinary
+            // recording shows that the microphone is there.
+            let silent_now = if opened { GoodEnough } else { Loaded };
             assert_eq!(shut, earlier == Earlier::Shut);
             for (now, wanted) in [
                 ([Ran, Ran, no_library(), Ran], refused_now),
@@ -868,6 +880,8 @@ pub(crate) mod tests {
                 ([Ran, Ran, Ran, Ran], Loaded),
                 ([Ran, Ran, DidNotRun, Ran], Loaded),
                 ([Ran, Ran, unclear(), Ran], GoodEnough),
+                ([Ran, Ran, NoAudio, Ran], silent_now),
+                ([Ran, Ran, gone(), Ran], silent_now),
                 // Another kind is worse, or the ordinary one is.
                 ([Ran, no_library(), no_library(), Ran], LocksOut),
                 ([no_library(), Ran, no_library(), Ran], LocksOut),
@@ -883,7 +897,7 @@ pub(crate) mod tests {
                 let still = (unclear || matches!(now[2].verdict, Verdict::Refused(_))) && shut;
                 assert_eq!(kept.raw == Reached::StillShut, still);
                 let maybe = maybe_worse(&now, &baseline).contains(&StreamMode::Raw);
-                assert_eq!(maybe, unclear && earlier == Earlier::Opened);
+                assert_eq!(maybe, unheard(&now[2]) && opened);
                 assert_eq!(Baseline::kept_with(Some(kept)).shut().len(), still as usize);
             }
         }

@@ -171,7 +171,8 @@ kind of recording working` instead, everything was taken back as well, but the
 rest of this section does not help: the effect did load. The driver's own
 effects may be the cause. Send `setup.log` (section 9). If it adds `It was not
 tried first which kinds of recording open without the new effect`, run the same
-command once more.
+command once more. If it adds `Audio enhancements were switched off for this
+microphone before`, do what it says there.
 
 Unless Windows named another reason in the lines above, the likely one is
 that it refuses effects that are not signed by Microsoft. There is a switch
