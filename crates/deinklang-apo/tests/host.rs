@@ -988,6 +988,42 @@ fn new_settings_reach_a_running_stream() {
     assert_eq!(unlock(&object), S_OK);
 }
 
+/// The microphone falls silent while the stream fades from the chain to the
+/// untouched audio. What the chain still lets out must not be handed on as
+/// silence, which the engine would not play.
+#[test]
+fn the_end_of_the_chain_is_handed_on_when_the_microphone_falls_silent() {
+    let (block, _turn) = in_mode(Mode::Chain);
+    let object = object();
+    assert_eq!(lock(&object, &float(2, 48_000.0), 480), S_OK);
+    for chunk in stereo_tone(4_800).chunks_mut(960) {
+        process(&object, chunk, None, 480, false);
+    }
+    assert!(block.write_control(&Control {
+        mode: Mode::Bypass,
+        original: false,
+        settings: chain_settings(),
+    }));
+    // The fade takes two of these blocks. The limiter holds back 119 samples.
+    let mut buffer = vec![7.0_f32; 960];
+    assert_eq!(
+        process(&object, &mut buffer, None, 480, true),
+        (480, BUFFER_VALID.0 as u32)
+    );
+    assert!(buffer.iter().any(|&sample| sample.abs() > 0.1));
+    assert_eq!(block.status().state, State::Chain);
+    for _ in 0..3 {
+        process(&object, &mut buffer, None, 480, true);
+    }
+    assert_eq!(
+        process(&object, &mut buffer, None, 480, true),
+        (480, BUFFER_SILENT.0 as u32)
+    );
+    assert!(buffer.iter().all(|&sample| sample == 0.0));
+    assert_eq!(block.status().state, State::Bypassed);
+    assert_eq!(unlock(&object), S_OK);
+}
+
 #[test]
 fn every_object_has_an_entry_and_one_of_them_hands_out_what_it_measures() {
     let (block, _turn) = in_mode(Mode::Bypass);

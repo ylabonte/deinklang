@@ -227,6 +227,12 @@ pub const PROBE_GAIN_DB: f32 = -12.0;
 /// The same as the factor every sample is multiplied with.
 pub const PROBE_GAIN: f32 = 0.251_188_64;
 
+/// For how many seconds the service's beat ([`Block::beat_as_service`]) may
+/// stand still before nobody is there any more who would switch the original
+/// off again. The service beats at least once a second; this leaves room for a
+/// computer that is busy.
+pub const SERVICE_PATIENCE_S: u32 = 5;
+
 impl Mode {
     pub const ALL: [Self; 3] = [Self::Bypass, Self::Probe, Self::Chain];
 
@@ -267,9 +273,10 @@ impl Mode {
 pub struct Control {
     pub mode: Mode,
     /// Whether the user wants to hear the microphone as it is for a moment,
-    /// with the chain running on unheard. It is meant to count only while
-    /// the service's beat moves ([`Block::service_beat`]). The object does
-    /// not act on it yet, and nothing sets it.
+    /// with the chain running on unheard: the first channel, on all of them.
+    /// It matters only in [`Mode::Chain`], and counts only while the
+    /// service's beat moves ([`Block::beat_as_service`]). No program of this
+    /// workspace sets it yet.
     pub original: bool,
     pub settings: Settings,
 }
@@ -691,7 +698,9 @@ impl<'m> Block<'m> {
         self.read_control().is_some()
     }
 
-    /// Says that the service is there. To be called at least once a second.
+    /// Says that the service is there. To be called at least once a second: if
+    /// it stops for [`SERVICE_PATIENCE_S`], streams go back from the original
+    /// ([`Control::original`]) to the chain.
     pub fn beat_as_service(&self) {
         self.words[AT_SERVICE_BEAT].fetch_add(1, Ordering::Relaxed);
     }
