@@ -467,7 +467,8 @@ service speaks the language that was set when it started.
 
 `on_close` in the configuration says what becomes of the program when its
 last window is closed. A service looks at it three seconds after that, so
-that a window that is opened again at once finds everything as it was:
+that a window that is opened again at once finds it still there, with
+everything that was set. Only *Hear original* is off by then, see below.
 
 | `on_close` | What happens |
 | --- | --- |
@@ -548,9 +549,9 @@ Linux. Its settings are kept in `%APPDATA%\deinklang\config\config.toml`.
   the microphone by itself while it is open, also behind other windows, and
   Windows shows that the microphone is in use. It stops while the window is
   minimised or the screen is locked, unless it calibrates. That recording is
-  for the spectrum and is not kept. If Windows refuses it, or it is not in the format of the audio
-  engine (32-bit float), there is no spectrum. If another program has
-  the microphone in exclusive mode, the window says so.
+  for the spectrum and is not kept. If Windows refuses it, or it is not in
+  the format of the audio engine (32-bit float), there is no spectrum. If
+  another program has the microphone in exclusive mode, the window says so.
 * The voice stays processed when the window is closed, with the settings it
   had, and after a restart of the computer. `on_close = "quit"` changes that
   (see [above](#what-closing-the-window-does)). A window that is closed before
@@ -583,6 +584,8 @@ Linux. Its settings are kept in `%APPDATA%\deinklang\config\config.toml`.
   picture is expensive: in the virtual machine about one second of processor
   time, spread over several cores. The window therefore draws two pictures a
   second there while the levels move, and one while they do not.
+  It can miss a click if the pointer leaves the button again before the next
+  picture.
 * It opens inside what the taskbar leaves of the screen, and stays inside
   when the scale of the screen changes. If it is minimised or maximised at
   that moment, it is fitted in as soon as it has its own size again. All
@@ -765,8 +768,8 @@ If something goes wrong on the way:
 * **A value cannot be put back.** Then nothing else is removed either:
   the effect stays registered and its library stays in place, because a
   microphone that names an effect Windows cannot find loses all its
-  effects. The backup is kept, and `uninstall` can be run again. In an
-  update the older installation is kept as well: then run `install`.
+  effects. The backup is kept. After `install`, also as an update, run
+  `install` again; after `uninstall`, run `uninstall` again.
 * **The older effect cannot be put back.** If that fails twice, because a
   file is in use or the sound does not start, the microphone is left
   without Deinklang, but the older library and the note of what was

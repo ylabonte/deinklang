@@ -377,12 +377,13 @@ is refused the audio API.
   log says so. It says so at once if the installation is damaged, unfinished,
   of another version of the block or being changed by a setup, because it can
   tell that one nothing. It writes nothing where there is nothing of its user's
-  to give back. If only the session ends, or the window is closed with
-  `on_close = "background"`, the voice stays processed, and it writes only if
-  the original was to be heard: then that this has ended. The hub does the same
-  on every system when its last window goes (`Hub::disconnect`). If the block
-  was not open yet, the effect goes on as it was told before, which the log
-  says.
+  to give back. If the window is closed with `on_close = "background"`, the
+  voice stays processed, and it writes only if the original was to be heard:
+  then that this has ended. The hub does the same on every system when its last
+  window goes (`Hub::disconnect`). If the block was not open yet, the effect
+  goes on as it was told before, which the log says. Logging off ends the
+  process without any of this: nothing is written, and an original that was to
+  be heard ends when the effect has missed the beat for some five seconds.
 * **At rest.** While one measurement looks like the last (`still.rs` in
   `crates/deinklang-service`), whoever watches is told once a second. The window
   on Windows is the clock of its own hub, and eframe draws a frame for each time

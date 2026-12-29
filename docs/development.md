@@ -166,7 +166,8 @@ closing, quitting and logging off leave behind, and removing. No job runs it.
 Run it with the files of the package before a change to any of that is merged.
 Its head says how, why never on a computer somebody uses, and what it leaves to
 be tried by hand: calibrating while another program records or with the window
-minimised, and whether the levels and the spectrum move. The words it looks for
+minimised, whether the levels and the spectrum move, and whether the window
+rests in silence and behind a locked screen. The words it looks for
 are held against the window's (`explain.rs`) and those of the setup's `status`
 (`report.rs`) by a test in each.
 
@@ -175,8 +176,10 @@ setup's own words by `crates/deinklang-apo-setup/tests/trial_sheet.rs`: the
 commands, the self-test's output, the names of slots, registry values and
 directories, and how most of the messages it quotes begin. A test in
 `install.rs` holds what the sheet says follows when an ordinary recording
-fails the self-test. No test holds what it quotes of `status`, nor the
-advice it gives with a message.
+fails the self-test. Of what it quotes of `status` the tests hold only a part,
+and nothing of the advice it gives with a message. That the window and the setup
+give the same advice about an installation that is not whole is held by
+`advice.rs` next to it.
 
 **The language.** Windows has no variables for the language as Linux has.
 So that a test, or you, can run the program in another one than the

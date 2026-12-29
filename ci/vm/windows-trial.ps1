@@ -22,7 +22,9 @@
 #
 # The exit code is the number of checks that failed. None failing is not all:
 # to be tried by hand are a calibration while another program records, one with
-# the window minimised, and whether the levels and the spectrum move.
+# the window minimised, whether the levels and the spectrum move, and that the
+# program needs next to nothing in silence and behind a locked screen, where it
+# also stops recording until the user is back.
 param(
     [string]$Package = (Get-Location).Path,
     [int]$Endpoint = 1,
