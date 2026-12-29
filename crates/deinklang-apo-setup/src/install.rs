@@ -85,7 +85,7 @@ use deinklang_windows::{Control, Mode};
 use crate::chain_settings;
 use crate::endpoint::{self, Endpoint, FxState, Presence, Unselected, is_ours, is_registered};
 use crate::formats::{self, Revived};
-use crate::journal::{self, Backup, Change, Journal, Previous, Undo, Undone};
+use crate::journal::{self, Backup, Change, Format, Journal, Previous, Undo, Undone};
 use crate::names;
 use crate::plan::{self, Slot};
 use crate::registry::{Registry, Value, same_name};
@@ -293,6 +293,9 @@ struct Job {
     /// back. Only the proof that it keeps the microphone shut speaks against
     /// it. None to install the one at hand.
     previous: Option<Previous>,
+    /// What Windows keeps of the microphone's formats. None while Deinklang's
+    /// effect is on it: then it is what Windows made of that.
+    formats: Vec<Format>,
 }
 
 /// Why the installation did not begin: the outcome, and the reason in
@@ -556,7 +559,7 @@ fn replacing(
 /// are gone that Windows keeps of the microphone's formats, they come back
 /// before the checks, or a microphone that does not open for want of them
 /// would end the installation that is to put things right.
-fn after_an_interruption(system: &mut dyn System, journal: &Journal) -> Result<(), Refusal> {
+fn after_an_interruption(system: &mut dyn System, journal: &mut Journal) -> Result<(), Refusal> {
     system.say(text::GOING_ON);
     if start_audio_and_revive(system, journal) {
         Ok(())
@@ -617,8 +620,13 @@ fn prepare(
         verify: request.verify,
         control: Some(control),
         previous: None,
+        formats: Vec::new(),
     };
 
+    let original = FxState::read(system, endpoint.guid()).map_err(unreadable)?;
+    if !original.names_ours() {
+        job.formats = formats::read(system, &endpoint.id).map_err(unreadable)?;
+    }
     let whole = there_already.and_then(|there| there.slot.clone());
     if let Some(journal) = &mut there {
         let reason = replacing(
@@ -631,13 +639,8 @@ fn prepare(
             opened,
         )?;
         job.unsigned |= journal.backup.sets_switch();
-        // Only an installation that is whole shows what is normal here.
-        let there = journal.backup.endpoint.clone();
-        let formats = formats::read(system, &there).map_err(unreadable)?;
-        let in_use = journal.backup.slot.is_some();
         journal
-            .keep_formats(formats, in_use)
-            .and_then(|()| journal.supersede(known.map(Mode::name)))
+            .supersede(known.map(Mode::name))
             .map_err(|error| failed(text::not_updated(&error)))?;
         if let Some(previous) = &journal.backup.previous {
             system.say(&format!(
@@ -662,7 +665,6 @@ fn prepare(
     let journal = match there {
         Some(journal) => journal,
         None => {
-            let original = FxState::read(system, endpoint.guid()).map_err(unreadable)?;
             let enhancements = original.get(names::DISABLE_EFFECTS);
             Journal::create(backup, &endpoint.id, &endpoint.name, enhancements).map_err(
                 |error| {
@@ -724,7 +726,7 @@ fn mode_before(system: &dyn System, there: &Backup) -> Option<Mode> {
 /// that.
 pub fn install(system: &mut dyn System, backup: &Path, request: &Request) -> Outcome {
     system.stage(Stage::Preparing);
-    let there = match found(Journal::load(backup)) {
+    let mut there = match found(Journal::load(backup)) {
         Ok(there) => there,
         Err((outcome, reason)) => {
             system.say(&format!("{reason} Nothing was changed."));
@@ -737,7 +739,7 @@ pub fn install(system: &mut dyn System, backup: &Path, request: &Request) -> Out
     let older_kept = there
         .as_ref()
         .is_some_and(|journal| journal.backup.keeps_older());
-    let begun = match &there {
+    let begun = match &mut there {
         Some(journal) if unfinished => after_an_interruption(system, journal),
         _ => Ok(()),
     };
@@ -779,7 +781,7 @@ pub fn install(system: &mut dyn System, backup: &Path, request: &Request) -> Out
             journal.backup.endpoint_name
         ));
         if !take_back(system, &mut journal, Undo::Untouched) {
-            return left_incomplete(system, &journal);
+            return left_incomplete(system, &mut journal);
         }
     }
 
@@ -961,7 +963,7 @@ fn put_back(
 /// either: the microphone gets its own effects back, and the files and the
 /// backup stay, from which the next `install` can put it back.
 fn leave_unfinished(system: &mut dyn System, journal: &mut Journal) -> Outcome {
-    if !detach(system, journal) {
+    if detach(system, journal).is_none() {
         return left_incomplete(system, journal);
     }
     let started = start_audio_and_revive(system, journal);
@@ -1009,6 +1011,8 @@ fn way_back(
         verify: true,
         control,
         previous: Some(previous),
+        // On record, if they ever could be.
+        formats: Vec::new(),
     }))
 }
 
@@ -1122,7 +1126,7 @@ fn attach(
         settings => settings,
     };
     journal.renew(&job.endpoint, &job.endpoint_name, enhancements)?;
-    journal.keep_formats(formats::read(system, &job.endpoint)?, false)?;
+    journal.keep_formats(&job.formats)?;
 
     let library = match &job.previous {
         Some(previous) => {
@@ -1177,7 +1181,7 @@ fn attach(
         system.start_audio()?;
         if job.previous.is_some() {
             // Its test is about to say whether it stays.
-            formats::revive(system, journal, &job.endpoint);
+            formats::revive(system, journal, &job.endpoint, true);
         }
 
         match test(system, journal, job)? {
@@ -1311,35 +1315,36 @@ fn take_back(system: &mut dyn System, journal: &mut Journal, how: Undo) -> bool 
 }
 
 /// The second step of giving back the formats ([`formats::revive`]), for all
-/// microphones on record; returns what it came to for the one of the
-/// installation. `there` is whether that one is worth waiting for.
-fn revive_all(system: &mut dyn System, journal: &Journal, there: bool) -> Revived {
-    let current = &journal.backup.endpoint;
-    let mut came_to = if there {
-        formats::revive(system, journal, current)
-    } else {
-        Revived::NotTried
-    };
-    for other in journal.microphones_with_formats() {
-        if same_name(&other, current) || !formats::is_there(system, &other) {
-            continue;
-        }
-        match formats::revive(system, journal, &other) {
-            // The backup has to stay for this one as well.
-            failed @ Revived::NotWritten(_) => came_to = failed,
-            Revived::Shut(reason) => system.say(&text::other_microphone_shut(&reason)),
-            Revived::Opens { .. } | Revived::NotTried => {}
+/// microphones on record but those that are `away`, which nobody waits for.
+/// Returns what it came to for the one of the installation, or what keeps the
+/// backup from going for any of them.
+fn revive_all(system: &mut dyn System, journal: &mut Journal, away: &[String]) -> Revived {
+    let current = journal.backup.endpoint.clone();
+    let mut came_to = Revived::NotTried;
+    for microphone in journal.microphones_with_formats() {
+        let there = !away.contains(&microphone);
+        let revived = formats::revive(system, journal, &microphone, there);
+        match (&revived, &came_to) {
+            (Revived::Rewritten, _) => came_to = revived,
+            (_, Revived::Rewritten) => {}
+            (Revived::Unsure(_), _) => came_to = revived,
+            (_, Revived::Unsure(_)) => {}
+            _ if same_name(&microphone, &current) => came_to = revived,
+            (Revived::Shut(reason), _) => system.say(&text::other_microphone_shut(reason)),
+            _ => {}
         }
     }
     came_to
 }
 
 /// The registry's part of step 6, with the audio services stopped if they
-/// let themselves be stopped. Returns whether nothing is left to put back.
-fn detach(system: &mut dyn System, journal: &mut Journal) -> bool {
+/// let themselves be stopped. Returns whether they did, or nothing if
+/// something is left to put back.
+fn detach(system: &mut dyn System, journal: &mut Journal) -> Option<bool> {
     system.stage(Stage::PuttingBack);
     system.say("Taking everything back.");
     let stopped = system.stop_audio();
+    let did_stop = stopped.is_ok();
     report(system, "Stopping the audio services", stopped);
     // A microphone that goes on naming the effect needs its registration and
     // its library, so this is found out before either goes.
@@ -1347,10 +1352,10 @@ fn detach(system: &mut dyn System, journal: &mut Journal) -> bool {
         Ok(notes) => notes.iter().for_each(|note| system.say(note)),
         Err(error) => {
             system.say(&format!("Looking for leftovers failed: {error}."));
-            return false;
+            return None;
         }
     }
-    take_back(system, journal, Undo::Everything)
+    take_back(system, journal, Undo::Everything).then_some(did_stop)
 }
 
 /// Step 6: puts everything back, whatever state the installation is in.
@@ -1364,14 +1369,14 @@ fn roll_back(
     original: Option<&FxState>,
     replaced: bool,
 ) -> Option<Outcome> {
-    if !detach(system, &mut journal) {
-        return Some(left_incomplete(system, &journal));
-    }
+    let Some(stopped) = detach(system, &mut journal) else {
+        return Some(left_incomplete(system, &mut journal));
+    };
     // Its files go next, and nothing may say then that it is kept. If that
     // cannot be noted down, they stay.
     if let Err(error) = journal.abandon() {
         system.say(&text::not_updated(&error));
-        let started = start_audio_and_revive(system, &journal);
+        let started = start_audio_and_revive(system, &mut journal);
         system.say(&text::unfinished(journal.backup.keeps_older()));
         return Some(if started {
             Outcome::Failed
@@ -1383,20 +1388,14 @@ fn roll_back(
     report(system, "Removing the library", library);
     let block = system.remove_blocks(None);
     report(system, "Removing the shared block", block);
-    let started = start_audio(system);
-    let revived = if started {
-        revive_all(system, &journal, true)
-    } else {
-        Revived::NotTried
-    };
+    let (started, revived) = start_audio_and_look(system, &mut journal, stopped, &[]);
 
     let guid = journal.backup.endpoint_guid().to_owned();
     if replaced {
         system.say(text::NONE_LEFT);
     }
-    if matches!(revived, Revived::NotWritten(_)) {
-        system.say(text::FORMATS_STILL_MISSING);
-        return Some(Outcome::Failed);
+    if let Revived::Unsure(reason) = &revived {
+        return Some(keep_backup(system, reason, started));
     }
     // On a microphone that could not be tried, only the registry was seen.
     let seen =
@@ -1409,8 +1408,9 @@ fn roll_back(
         (Some(_), Err(error)) => vec![format!("it cannot be read: {error}")],
     };
     let shut = match revived {
-        Revived::Opens { differences: found } => {
-            differences.extend(found);
+        Revived::Opens { changed } => {
+            let changed = changed.iter();
+            differences.extend(changed.map(|name| format!("{name} holds another value")));
             None
         }
         Revived::Shut(reason) => Some(reason),
@@ -1443,7 +1443,7 @@ fn roll_back(
 
 /// What is left if a value could not be put back: the effect stays whole,
 /// and the sound comes back.
-fn left_incomplete(system: &mut dyn System, journal: &Journal) -> Outcome {
+fn left_incomplete(system: &mut dyn System, journal: &mut Journal) -> Outcome {
     let started = start_audio_and_revive(system, journal);
     system.say(&text::undo_incomplete(journal.backup.keeps_older()));
     if started {
@@ -1482,12 +1482,63 @@ fn start_audio(system: &mut dyn System) -> bool {
 
 /// The same where the backup stays, with the formats in it: whatever they
 /// come to, the next run has them.
-fn start_audio_and_revive(system: &mut dyn System, journal: &Journal) -> bool {
+fn start_audio_and_revive(system: &mut dyn System, journal: &mut Journal) -> bool {
     let started = start_audio(system);
     if started {
-        revive_all(system, journal, true);
+        revive_all(system, journal, &[]);
     }
     started
+}
+
+/// The same where the backup is to go afterwards: it may not after
+/// [`Revived::Unsure`], and [`Revived::Rewritten`] is never returned.
+/// `stopped` is whether the services did stop before the effects were put
+/// back; `away` is for [`revive_all`]. What had to be written with them
+/// running is looked at once more after another start.
+fn start_audio_and_look(
+    system: &mut dyn System,
+    journal: &mut Journal,
+    mut stopped: bool,
+    away: &[String],
+) -> (bool, Revived) {
+    let look = |system: &mut dyn System, journal: &mut Journal| {
+        if start_audio(system) {
+            (true, revive_all(system, journal, away))
+        } else {
+            (false, Revived::NotTried)
+        }
+    };
+    let (mut started, mut revived) = look(system, journal);
+    if revived == Revived::Rewritten {
+        let again = system.stop_audio();
+        stopped = again.is_ok();
+        report(system, "Stopping the audio services", again);
+        if stopped {
+            (started, revived) = look(system, journal);
+        }
+    }
+    let unsure = if journal.microphones_with_formats().is_empty() {
+        return (started, revived);
+    } else if !stopped {
+        text::DID_NOT_STOP
+    } else if !started {
+        text::DID_NOT_START
+    } else if revived == Revived::Rewritten {
+        text::DROPPED_AGAIN
+    } else {
+        return (started, revived);
+    };
+    (started, Revived::Unsure(unsure.to_owned()))
+}
+
+/// Ends a removal that leaves the backup where it is.
+fn keep_backup(system: &mut dyn System, reason: &str, started: bool) -> Outcome {
+    system.say(&text::formats_kept(reason));
+    if started {
+        Outcome::Failed
+    } else {
+        Outcome::SoundNotStarted
+    }
 }
 
 /// Passes on what undoing came to; returns whether nothing is left to undo.
@@ -1534,11 +1585,13 @@ pub fn uninstall(system: &mut dyn System, backup: &Path) -> Outcome {
     };
     // Asked while the list can tell: nobody is to wait for a microphone that
     // was pulled out long ago. After an interruption the sound may be down.
-    let there = match &journal {
+    let away: Vec<String> = match &journal {
         Some(journal) if journal.backup.slot.is_some() => {
-            formats::is_there(system, &journal.backup.endpoint)
+            let mut away = journal.microphones_with_formats();
+            away.retain(|microphone| !formats::is_there(system, microphone));
+            away
         }
-        _ => true,
+        _ => Vec::new(),
     };
     // Whoever removes everything does not want an older one back either.
     if let Some(journal) = &mut journal
@@ -1558,6 +1611,7 @@ pub fn uninstall(system: &mut dyn System, backup: &Path) -> Outcome {
     system.say(&text::keep_open(false));
     system.stage(Stage::PuttingBack);
     let stopped = system.stop_audio();
+    let did_stop = stopped.is_ok();
     report(system, "Stopping the audio services", stopped);
 
     match &mut journal {
@@ -1607,19 +1661,15 @@ pub fn uninstall(system: &mut dyn System, backup: &Path) -> Outcome {
             false
         }
     };
-    let started = start_audio(system);
+    let (started, revived) = match &mut journal {
+        Some(journal) if complete => start_audio_and_look(system, journal, did_stop, &away),
+        _ => (start_audio(system), Revived::NotTried),
+    };
     if complete {
-        let revived = match &journal {
-            Some(journal) if started => revive_all(system, journal, there),
-            _ => Revived::NotTried,
-        };
         match revived {
-            Revived::NotWritten(_) => {
-                system.say(text::FORMATS_STILL_MISSING);
-                return Outcome::Failed;
-            }
+            Revived::Unsure(reason) => return keep_backup(system, &reason, started),
             Revived::Shut(reason) => system.say(&text::shut_without_us(&reason)),
-            Revived::Opens { .. } | Revived::NotTried => {}
+            _ => {}
         }
         match journal {
             Some(journal) => discard(system, journal),

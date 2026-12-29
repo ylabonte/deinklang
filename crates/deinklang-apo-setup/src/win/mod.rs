@@ -323,7 +323,8 @@ impl System for Machine<'_> {
     }
 
     fn try_microphone(&mut self, endpoint: &str, mode: StreamMode) -> Result<(), StreamFault> {
-        // Before, too: a broken effect can keep the recording from returning.
+        // Before, too: a broken effect can keep the recording from returning
+        // until it is given up.
         self.record(&format!("trying the microphone ({})", mode.label()));
         let tried = streams::deliver(endpoint, mode);
         let came_to = match &tried {

@@ -477,27 +477,11 @@ pub fn formats_not_put_back(error: &io::Error) -> String {
     format!("Could not put back what Windows keeps of the microphone's formats: {error}.")
 }
 
-/// Said when some are missing and are not written, because others changed.
-pub fn formats_left(changed: &[String]) -> String {
-    format!(
-        "Left what Windows keeps of the microphone's formats as it is: {} changed since it was \
-         noted down, and recordings open.",
-        changed.join(", ")
-    )
-}
-
-/// Said when Windows does not keep what was written back.
-pub const FORMATS_DROPPED_AGAIN: &str = "\
-Windows dropped values it keeps of the microphone's formats again after they \
-were written back. An effect of the driver may be the cause. If programs are \
-without the microphone, switch \"Audio enhancements\" off in its Windows sound \
-settings; a newer driver may help for good.";
-
 /// Said of the microphone the effect is not on any more.
 pub fn other_microphone_shut(reason: &str) -> String {
     format!(
         "The microphone the effect was on or tried on before does not open for an ordinary \
-         recording now: {reason}. {AFTER_SHUT}"
+         recording now: {reason}"
     )
 }
 
@@ -506,22 +490,50 @@ pub fn shut_without_us(reason: &str) -> String {
     format!(
         "What the installation changed is taken back, and so is what Windows keeps of the \
          microphone's formats, but an ordinary recording from the microphone does not open: \
-         {reason}. {AFTER_SHUT}"
+         {reason}"
     )
 }
 
-const AFTER_SHUT: &str = "\
+/// Added to the reason, unless Windows denies the access.
+pub const AFTER_SHUT: &str = "\
 Another program may be using it alone, or an effect of the driver may be the \
 cause: a newer driver may help, or \"Audio enhancements\" switched off in the \
 microphone's Windows sound settings.";
 
-/// Said when the effect is gone, but not every format could be written back.
-/// The backup stays for them.
-pub const FORMATS_STILL_MISSING: &str = "\
-Deinklang's effect is off the microphone, but what Windows keeps of the \
-microphone's formats could not be put back, and without it programs may be \
-without the microphone. The backup was kept: it has the values. Run \
-`uninstall` to try again.";
+/// Said when the effect is gone and the backup stays, because it may hold the
+/// only copy of the formats.
+pub fn formats_kept(reason: &str) -> String {
+    format!(
+        "Deinklang's effect is off the microphone, but the backup was kept. It holds what \
+         Windows keeps of the microphone's formats, without which programs may be without the \
+         microphone, and it is not certain that all of that is in place to stay: {reason}. Run \
+         `uninstall` to try again. If it comes to the same again, an effect of the driver may \
+         be the cause: \"Audio enhancements\" switched off in the microphone's Windows sound \
+         settings may help, or a newer driver."
+    )
+}
+
+/// Why a microphone does not open if nothing comes back at all.
+pub fn no_answer() -> String {
+    format!(
+        "the recording did not come back within {} seconds",
+        crate::selftest::NO_ANSWER.as_secs()
+    )
+}
+
+/// Reasons for keeping the backup.
+pub const NOT_OFFERED: &str = "values had to be written back, and Windows does not offer the \
+    microphone, so it was not tried";
+pub const DID_NOT_STOP: &str = "the audio services did not stop, so Windows has not read the \
+    effects anew";
+pub const DID_NOT_START: &str = "the audio services did not start";
+pub const DROPPED_AGAIN: &str = "Windows dropped values again after they were written back";
+
+/// Said after an installation of another microphone's formats.
+pub const OTHER_FORMATS_KEPT: &str = "\
+What Windows keeps of the formats of the microphone the effect was on or tried \
+on before stays in the backup, because that microphone was not seen to work \
+with it. `uninstall` looks at it again.";
 
 /// Said when Ctrl-C is pressed in the middle of the work.
 pub const NOT_STOPPING: &str = "\
@@ -797,6 +809,11 @@ mod tests {
     use super::*;
     use crate::exit_code;
     use deinklang_service::attach::Reach;
+
+    #[test]
+    fn a_recording_given_up_says_after_how_long() {
+        assert!(no_answer().ends_with("within 10 seconds"));
+    }
 
     #[test]
     fn the_switch_is_explained_with_its_price() {

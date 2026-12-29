@@ -119,6 +119,11 @@ pub const ENOUGH_PACKETS: u32 = 20;
 const OPEN: Duration = Duration::from_millis(700);
 const LONGEST: Duration = Duration::from_secs(5);
 
+/// How long a recording that only shows whether the microphone opens may
+/// take with everything: as long again for opening it, which an effect of the
+/// driver takes part in and could keep from ever coming to an end.
+pub const NO_ANSWER: Duration = LONGEST.saturating_mul(2);
+
 /// Whether so many packets show that the microphone delivers. One or two do
 /// not: a stream can stall right after them.
 pub fn delivers(packets: u32) -> bool {

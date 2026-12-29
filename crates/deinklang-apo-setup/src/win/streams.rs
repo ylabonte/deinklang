@@ -14,10 +14,12 @@ use windows::Win32::System::Com::{CLSCTX_ALL, CoTaskMemFree};
 use windows::core::HSTRING;
 
 use super::endpoints::enumerator;
+use crate::retry::within;
 use crate::selftest::{
-    ModeResult, StreamFault, StreamMode, Verdict, delivers, not_opened, ran_enough, stream_fault,
-    verdict, waited_enough,
+    ModeResult, NO_ANSWER, StreamFault, StreamMode, Verdict, delivers, not_opened, ran_enough,
+    stream_fault, verdict, waited_enough,
 };
+use crate::text;
 
 /// How long the object is watched before a stream is opened, to see
 /// whether some other program keeps it busy.
@@ -117,15 +119,23 @@ fn record(
 /// Whether the endpoint can be recorded from in this way: opens it as a
 /// program does and waits until it delivers. Silence counts, as long as
 /// it arrives. Right after the audio services started, [`wait_until_active`]
-/// has to come first.
+/// has to come first. One that does not come back is given up after
+/// [`NO_ANSWER`]. That counts as unavailable, with which no installation
+/// begins: its self-test would wait for the same effect.
 pub fn deliver(endpoint: &str, mode: StreamMode) -> Result<(), StreamFault> {
     let endpoint = HSTRING::from(endpoint);
-    match record(&endpoint, mode, || {}, waited_enough) {
-        Ok(packets) if delivers(packets) => Ok(()),
-        Ok(_) => Err(StreamFault::Unavailable(
+    // The thread can use COM because the program's main one set it up for all
+    // that do not ask for anything else.
+    let recorded = within(NO_ANSWER, move || {
+        record(&endpoint, mode, || {}, waited_enough)
+    });
+    match recorded {
+        None => Err(StreamFault::Unavailable(text::no_answer())),
+        Some(Ok(packets)) if delivers(packets) => Ok(()),
+        Some(Ok(_)) => Err(StreamFault::Unavailable(
             "it opens, but hardly any audio arrives from it, or none".to_owned(),
         )),
-        Err(error) => Err(stream_fault(error.code().0 as u32, reason(&error))),
+        Some(Err(error)) => Err(stream_fault(error.code().0 as u32, reason(&error))),
     }
 }
 

@@ -158,7 +158,10 @@ Installed? Go on with section 6.
 Then it says `The audio engine did not run the effect in any slot.` and
 `Everything is as it was before.` You can stop here; that is a result. If it
 says `What the installation changed is taken back` in place of the second line,
-the microphone does not open; send `setup.log` (section 9).
+the microphone does not open, and with
+`Deinklang's effect is off the microphone, but the backup was kept` it is not
+certain that it will. Send `setup.log` (section 9); after the second one, run
+`uninstall` too.
 
 If it says `The audio engine ran the effect, but in no slot that leaves every
 kind of recording working` instead, everything was taken back as well, but the
@@ -275,11 +278,13 @@ Close what uses the microphone. All sound stops once more for a few seconds.
 Windows asks for administrator rights again, and the work goes on in a
 second window. There the line `Deinklang's effect is removed.` should
 appear. Then run `list` and `status` again and compare them with section 3.
-If it says `Not everything could be put back`, or that what Windows keeps of
-the microphone's formats could not be put back, run `uninstall` again; the
-record of what is left is kept. While it works, it records from the microphone
-for a moment, to see whether it opens. If it says `What the installation
-changed is taken back`, it did not: that line has the reason. Send `setup.log`
+If it says `Not everything could be put back` or
+`Deinklang's effect is off the microphone, but the backup was kept`, run
+`uninstall` again; the record of what is left is kept. If it says so a second
+time, send `setup.log` (section 9). While it works, it records from the
+microphone for a moment, to see whether it opens, and the sound may stop a
+second time. If it says `What the installation changed is taken back`, the
+microphone did not open: that line has the reason. Send `setup.log`
 (section 9).
 
 What the installation changes, and what `uninstall` does with it:

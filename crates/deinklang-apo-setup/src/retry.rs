@@ -1,7 +1,9 @@
 //! Trying again. On Windows a file that somebody has open can often not be
-//! replaced or removed, and a moment later it can.
+//! replaced or removed, and a moment later it can. And giving up on what does
+//! not come back.
 
 use std::io;
+use std::sync::mpsc;
 use std::time::Duration;
 
 /// Whether a file operation failed because another program has the file
@@ -37,9 +39,28 @@ pub fn patiently<T>(
     }
 }
 
+/// What `work` comes to, or none if that takes longer than `limit`. Then it
+/// is left behind on a thread of its own, which ends with the program.
+pub fn within<T: Send + 'static>(
+    limit: Duration,
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Option<T> {
+    let (done, result) = mpsc::channel();
+    std::thread::spawn(move || done.send(work()));
+    result.recv_timeout(limit).ok()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_does_not_come_back_is_not_waited_for() {
+        assert_eq!(within(Duration::from_secs(60), || 1), Some(1));
+        let (_never, answer) = mpsc::channel::<()>();
+        let hangs = move || answer.recv();
+        assert_eq!(within(Duration::from_millis(1), hangs), None);
+    }
 
     /// Fails with `kind` the first `failures` times; returns what came of
     /// it, how often it was tried, and how often it was waited.

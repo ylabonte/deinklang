@@ -739,16 +739,24 @@ If something goes wrong on the way:
   that when effects change, and works the formats out anew at the next
   recording. With an effect of the driver that fails, it cannot, and then
   no program gets the microphone any more, whatever is put back otherwise.
-  So the setup notes these values down before its first change. When it takes
-  a slot or the installation back, puts an older effect back, or goes on after
-  an interruption, it writes back those that are missing, opens the microphone
-  in the four ways of step 5, and looks once more. For that `uninstall`, too,
-  records for a moment; nothing of it is kept. A value that is there is never
-  written over: if you chose another format in the meantime, that one stays,
-  and what is missing is only added if the microphone does not open. If a value
-  cannot be written back, the backup is kept, and `uninstall` tries again. That
-  the microphone is as it was before is only said if it opens; otherwise the
-  setup names the reason.
+  So the setup notes these values down before the first installation on a
+  microphone, as Windows held them without Deinklang's effect. It never
+  replaces them by values from the time the effect is there. When it takes a
+  slot or the installation back, puts an older effect back, or goes on after
+  an interruption, it leaves each value that is there as it is and writes the
+  missing ones from that record. So a format chosen since stays where Windows
+  kept its values, and where Windows dropped them, those from before the first
+  installation come. Then it opens the microphone in the four ways of step 5
+  and looks once more; if it has to write again, `uninstall` starts the audio
+  services a second time to see whether the values last. So `uninstall`, too,
+  records for a moment; nothing of it is kept.
+
+  Once values were missing, the backup only goes after an ordinary recording
+  opened with the audio services started since the values were written. If one
+  cannot be written, the services do not stop or start, or the microphone is
+  not there or does not open, the setup says that the backup was kept, and
+  `uninstall` or `install` tries again. That the microphone is as it was before
+  is only said if it opens; otherwise the setup names the reason.
 * **`%ProgramData%\Deinklang` is refused.** `install` and `uninstall` work
   with administrator rights and follow the backup they find there. So the
   directory and the files in it have to belong to the administrators or
@@ -815,6 +823,14 @@ was; `uninstall` puts that back.
   them down. With "Audio enhancements" switched off in the microphone's Windows
   sound settings it was seen to open, and for good once the driver's effect
   worked again, for instance with another driver.
+* An installation made by such an earlier version has no record of these
+  formats either, and an update does not add one, because Windows may hold
+  others while the effect is there. `uninstall` and then `install` does, if the
+  microphone works in between.
+* An effect of the driver could keep a recording from ever coming back; this
+  was not seen in the trials. When the setup only looks whether the microphone
+  opens, as during `uninstall`, it gives each recording up after 10 seconds.
+  The self-test has no such limit for the opening itself.
 * The repair of these formats was worked out from trials in which the values
   were written back by hand. The setup's own way of doing it is tested against
   a machine in memory and not on Windows yet.

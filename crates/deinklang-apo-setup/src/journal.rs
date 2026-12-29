@@ -151,7 +151,7 @@ pub struct Change {
 }
 
 /// A value Windows keeps of a microphone's formats ([`crate::formats`]), as
-/// it was when the microphone was last seen untouched or in use.
+/// it was without Deinklang's effect.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Format {
     /// The microphone, as the audio API names it: while an effect moves from
@@ -172,11 +172,6 @@ impl Format {
 
     pub fn value(&self) -> io::Result<Value> {
         self.value.value()
-    }
-
-    /// Whether both are the same value of the same microphone.
-    fn same_place(&self, other: &Self) -> bool {
-        same_name(&self.endpoint, &other.endpoint) && same_name(&self.name, &other.name)
     }
 }
 
@@ -466,6 +461,9 @@ pub struct Journal {
     pub backup: Backup,
     /// Whether the file is damaged and this is its copy.
     pub recovered: bool,
+    /// Whether values Windows keeps of the formats were missing in this run
+    /// ([`crate::formats`]).
+    pub gave_back: bool,
 }
 
 /// Where the copy is.
@@ -629,6 +627,7 @@ impl Journal {
         let mut journal = Self {
             path: path.to_owned(),
             recovered: false,
+            gave_back: false,
             backup: Backup::begin(endpoint, endpoint_name, enhancements),
         };
         if let Err(error) = journal.save_with(settle) {
@@ -698,6 +697,7 @@ impl Journal {
             path: path.to_owned(),
             backup,
             recovered: false,
+            gave_back: false,
         }))
     }
 
@@ -801,25 +801,16 @@ impl Journal {
         Ok(())
     }
 
-    /// Notes what Windows keeps of a microphone's formats now, before
-    /// anything is done that could cost them. What is on record and missing
-    /// now stays there. What differs is noted anew only if the microphone is
-    /// as its user has it (`in_use`): while the setup is at work, it is what
-    /// Windows made of an effect that is being tried. If this fails, nothing
-    /// may be changed.
-    pub fn keep_formats(&mut self, now: Vec<Format>, in_use: bool) -> io::Result<()> {
-        let mut formats = self.backup.formats.clone();
-        for format in now {
-            match formats.iter_mut().find(|known| known.same_place(&format)) {
-                Some(known) if in_use => *known = format,
-                Some(_) => {}
-                None => formats.push(format),
-            }
-        }
-        self.rewrite(Backup {
-            formats,
-            ..self.backup.clone()
-        })
+    /// Notes what Windows keeps of a microphone's formats, which has to be
+    /// read while Deinklang's effect is not on it. A microphone that is on
+    /// record keeps that record as it is: with anything added since, it would
+    /// be a mixture. If this fails, nothing may be changed.
+    pub fn keep_formats(&mut self, now: &[Format]) -> io::Result<()> {
+        let known = self.microphones_with_formats();
+        let new = |format: &&Format| !known.iter().any(|known| same_name(known, &format.endpoint));
+        let mut next = self.backup.clone();
+        next.formats.extend(now.iter().filter(new).cloned());
+        self.rewrite(next)
     }
 
     /// The microphones there are such values of.
@@ -1901,37 +1892,29 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn formats_are_noted_anew_only_while_the_microphone_is_in_use() {
+    fn a_microphone_that_is_on_record_keeps_that_record() {
         let scratch = Scratch::new();
         let name = "{3d6e1656-2e50-4c4c-8d85-d0acae3c6c68},";
-        let format = |id: u32, byte: u8| {
+        let format = |endpoint: &str, id: u32, byte: u8| {
             let value = Value {
                 kind: crate::registry::REG_BINARY,
                 data: vec![byte],
             };
-            Format::new(ENDPOINT, &format!("{name}{id}"), &value)
+            Format::new(endpoint, &format!("{name}{id}"), &value)
         };
+        let first = [format(ENDPOINT, 1, 1), format(ENDPOINT, 2, 1)];
+        let other = format("{other}", 1, 2);
         let mut journal = Journal::create(&scratch.file(), ENDPOINT, "Mic", None).unwrap();
-        journal
-            .keep_formats(vec![format(1, 1), format(2, 1)], false)
-            .unwrap();
-        // A slot is being tried: what Windows made of that is no original.
-        journal
-            .keep_formats(vec![format(1, 2), format(3, 2)], false)
-            .unwrap();
-        let on_disk = || Journal::load(&scratch.file()).unwrap().unwrap();
-        assert_eq!(
-            on_disk().formats_of(ENDPOINT),
-            [format(1, 1), format(2, 1), format(3, 2)]
-        );
-        // In use since; the one that is missing now stays on record, also
-        // over the beginning of another installation.
-        journal.keep_formats(vec![format(1, 3)], true).unwrap();
+        journal.keep_formats(&first).unwrap();
+        let later = [format(ENDPOINT, 1, 2), format(ENDPOINT, 3, 2)];
+        journal.keep_formats(&later).unwrap();
+        journal.keep_formats(std::slice::from_ref(&other)).unwrap();
+        // Also over the beginning of another installation.
         journal.renew(ENDPOINT, "Mic", None).unwrap();
-        assert_eq!(
-            on_disk().formats_of(ENDPOINT),
-            [format(1, 3), format(2, 1), format(3, 2)]
-        );
+        journal.save().unwrap();
+        let text = std::fs::read_to_string(scratch.file()).unwrap();
+        let on_disk = parse(&text).unwrap();
+        assert_eq!(on_disk.formats, [&first[..], &[other]].concat());
     }
 
     /// The table a replacement keeps, with these three filled in.

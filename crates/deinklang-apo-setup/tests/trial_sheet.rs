@@ -157,6 +157,10 @@ fn the_sheet_names_what_the_setup_names() {
             text::NONE_LEFT,
         ),
         (
+            "Deinklang's effect is off the microphone, but the backup was kept",
+            &text::formats_kept(""),
+        ),
+        (
             "What the installation changed is taken back",
             &text::shut_without_us(""),
         ),

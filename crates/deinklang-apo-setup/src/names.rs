@@ -31,11 +31,9 @@ pub fn properties_key(endpoint: &str) -> String {
 /// Source: registry dumps of a virtual machine with Windows 11, in which
 /// values of these four came and went together: 2, 3, 4, 5, 9 and 10 of the
 /// first, 2, 4, 5, 9 and 10 of the second, 0 and 1 of the third and 3 of the
-/// last. Which of them there are depends on the effects. Only the third set
-/// is documented, for its property 3, the format a driver asks for in its
-/// installation file (`PKEY_AudioEngine_OEMFormat`, `mmdeviceapi.h`); nothing
-/// Microsoft publishes was found on the others. So the sets are taken whole
-/// and the values never looked into.
+/// last. Which of them there are depends on the effects. Nothing Microsoft
+/// publishes was found on these values. So the sets are taken whole, all but
+/// the third ([`DERIVED`]), and the values never looked into.
 ///
 /// Not here: `PKEY_AudioEngine_DeviceFormat`
 /// (`{f19f064d-082c-4e27-bc73-6882a1bb8e4c},0`), the format the user chose.
@@ -44,17 +42,24 @@ pub fn properties_key(endpoint: &str) -> String {
 /// Learn ("Device Properties") asks programs not to set the properties of an
 /// endpoint. The setup only gives back what it found there, where it is
 /// missing.
-const FORMATS: [&str; 4] = [
+const FORMATS: [&str; 3] = [
     "{3d6e1656-2e50-4c4c-8d85-d0acae3c6c68}",
     "{33b83365-ab41-4b3b-8f32-ab8d96168070}",
-    "{e4870e26-3cc5-4cd2-ba46-ca0a9a70ed04}",
     "{624f56de-fd24-473e-814a-de40aacaed16}",
 ];
 
-/// The one value of those sets that is no format: a number of eight bytes,
-/// 101587 on the machine of the dumps, which fits the length of a block of
-/// audio in units of 100 ns. It was there also when all others were gone, and
-/// changed when the audio services were merely restarted.
+/// The one value of the third set that is a format Windows worked out. Of
+/// the others, Microsoft documents 3 (`PKEY_AudioEngine_OEMFormat`) and 6
+/// (`PKEY_AudioEngine_OEMPeriod`): a driver brings them in its installation
+/// file, and a newer one that does without must not get them back. And 1 is
+/// `PERIOD`.
+const DERIVED: &str = "{e4870e26-3cc5-4cd2-ba46-ca0a9a70ed04},0";
+
+/// Not one of the formats: a number of eight bytes, 101587 on the machine of
+/// the dumps, which fits the length of a block of audio in units of 100 ns.
+/// It was there also when all others were gone, and changed when the audio
+/// services were merely restarted.
+#[cfg(test)]
 pub const PERIOD: &str = "{e4870e26-3cc5-4cd2-ba46-ca0a9a70ed04},1";
 
 /// Whether a value of [`properties_key`] is one of those Windows keeps the
@@ -63,6 +68,9 @@ pub fn is_format(name: &str) -> bool {
     let Some((set, id)) = name.split_once(',') else {
         return false;
     };
+    if name.eq_ignore_ascii_case(DERIVED) {
+        return true;
+    }
     let number = (1..=10).contains(&id.len()) && id.bytes().all(|byte| byte.is_ascii_digit());
     number && FORMATS.iter().any(|known| known.eq_ignore_ascii_case(set))
 }
@@ -224,7 +232,7 @@ mod tests {
             "{3d6e1656-2e50-4c4c-8d85-d0acae3c6c68},10",
             "{33B83365-AB41-4B3B-8F32-AB8D96168070},2",
             "{624f56de-fd24-473e-814a-de40aacaed16},3",
-            PERIOD,
+            "{E4870E26-3cc5-4cd2-ba46-ca0a9a70ed04},0",
         ] {
             assert!(is_format(format), "{format}");
         }
@@ -233,6 +241,10 @@ mod tests {
             "{a45c254e-df1c-4efd-8020-67d146a850e0},2",
             // The format the user chose.
             "{f19f064d-082c-4e27-bc73-6882a1bb8e4c},0",
+            PERIOD,
+            // What a driver's installation file asks for.
+            "{e4870e26-3cc5-4cd2-ba46-ca0a9a70ed04},3",
+            "{e4870e26-3cc5-4cd2-ba46-ca0a9a70ed04},6",
             DISABLE_EFFECTS,
             "{3d6e1656-2e50-4c4c-8d85-d0acae3c6c68}",
             "{3d6e1656-2e50-4c4c-8d85-d0acae3c6c68},",
