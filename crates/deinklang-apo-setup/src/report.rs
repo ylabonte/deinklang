@@ -82,13 +82,12 @@ pub fn in_the_first_terminal(
     before: &io::Result<Option<Journal>>,
     now: &io::Result<Option<Journal>>,
 ) -> Vec<String> {
-    let unfinished = Installation::of(now) == Installation::Unfinished;
     let none_left = matches!(command, Command::Install { .. }) && journal::none_left(before, now);
     // Who wants everything gone is not sent to `install`, even if the
     // removal ended before it could note that down.
     let older_kept = *command != Command::Uninstall
         && matches!(now, Ok(Some(journal)) if journal.backup.keeps_older());
-    text::in_the_first_terminal(outcome, unfinished, older_kept, none_left).collect()
+    text::in_the_first_terminal(outcome, Installation::of(now), older_kept, none_left).collect()
 }
 
 /// The shared block, read twice a moment apart.
@@ -675,6 +674,8 @@ mod tests {
         };
         let lines = status(&registry, &snapshot).unwrap();
         assert_eq!(lines[0], "The backup cannot be read: backup.toml: broken");
+        let sheet = include_str!("../../../docs/windows-trial.md");
+        assert!(sheet.contains("`The backup cannot be read`"));
         assert!(lines.contains(
             &"DisableProtectedAudioDG: set to something that is not a number".to_owned()
         ));

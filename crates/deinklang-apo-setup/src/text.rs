@@ -6,6 +6,7 @@ use deinklang_service::attach::Outcome;
 use deinklang_windows::Mode;
 
 use crate::retry::in_use;
+use crate::shared_block::Installation;
 
 pub const USAGE: &str = "\
 Attaches Deinklang's voice processing to a microphone as an effect of Windows.
@@ -107,6 +108,11 @@ it still can. `uninstall` removes that one too.";
 pub const NOTHING_OPEN: &str = "\
 Nothing is known that would have to be put back. `status` says what is \
 installed now; if that is not what you asked for, run the same command again.";
+
+/// The same if the backup cannot be read, so that it tells nothing.
+pub const OPEN_UNKNOWN: &str = "\
+Whether anything has to be put back cannot be told, because the backup cannot \
+be read. `status` says more.";
 
 fn way_on(older_kept: bool) -> &'static str {
     if older_kept { OLDER_KEPT } else { PUT_BACK }
@@ -565,8 +571,8 @@ pub fn came_to(outcome: Outcome) -> &'static str {
     }
 }
 
-/// The same with what else there is to know: `unfinished` is whether the
-/// backup tells of something that did not finish, and `older_kept` whether it
+/// The same with what else there is to know: `installation` is what the
+/// backup says, and `older_kept` whether it
 /// names an installation that was to be replaced. An outcome that says so by
 /// itself only needs what to do about it, and nothing is to be done while
 /// another setup is at work. `none_left` is whether
@@ -574,13 +580,20 @@ pub fn came_to(outcome: Outcome) -> &'static str {
 /// says ([`crate::journal::none_left`]).
 pub fn in_the_first_terminal(
     outcome: Outcome,
-    unfinished: bool,
+    installation: Installation,
     older_kept: bool,
     none_left: bool,
 ) -> impl Iterator<Item = String> {
+    let unfinished = installation == Installation::Unfinished;
     let more = match outcome {
         Outcome::AlreadyWorking => None,
-        Outcome::Stopped if !unfinished => Some(NOTHING_OPEN.to_owned()),
+        Outcome::Stopped if !unfinished => Some(
+            match installation {
+                Installation::InUse | Installation::Unreadable => OPEN_UNKNOWN,
+                _ => NOTHING_OPEN,
+            }
+            .to_owned(),
+        ),
         Outcome::UndoIncomplete | Outcome::Stopped => Some(way_on(older_kept).to_owned()),
         _ => unfinished.then(|| self::unfinished(older_kept)),
     };
@@ -831,19 +844,25 @@ mod tests {
 
     #[test]
     fn the_first_terminal_hears_of_what_is_unfinished_once() {
-        let told = |outcome, unfinished| -> Vec<_> {
-            in_the_first_terminal(outcome, unfinished, false, false).collect()
+        let told = |outcome, installation| -> Vec<_> {
+            in_the_first_terminal(outcome, installation, false, false).collect()
         };
+        let (whole, open) = (Installation::Whole, Installation::Unfinished);
         let newer = Outcome::NewerInstalled;
-        assert_eq!(told(newer, false), [came_to(newer)]);
-        assert_eq!(told(newer, true), [came_to(newer), &unfinished(false)]);
+        assert_eq!(told(newer, whole), [came_to(newer)]);
+        assert_eq!(told(newer, open), [came_to(newer), &unfinished(false)]);
         for enough in [Outcome::UndoIncomplete, Outcome::Stopped] {
-            assert_eq!(told(enough, true), [came_to(enough), PUT_BACK]);
+            assert_eq!(told(enough, open), [came_to(enough), PUT_BACK]);
         }
         let stopped = Outcome::Stopped;
-        assert_eq!(told(stopped, false), [came_to(stopped), NOTHING_OPEN]);
+        for certain in [whole, Installation::Nothing] {
+            assert_eq!(told(stopped, certain), [came_to(stopped), NOTHING_OPEN]);
+        }
+        for unknown in [Installation::InUse, Installation::Unreadable] {
+            assert_eq!(told(stopped, unknown), [came_to(stopped), OPEN_UNKNOWN]);
+        }
         let working = Outcome::AlreadyWorking;
-        assert_eq!(told(working, true), [came_to(working)]);
+        assert_eq!(told(working, open), [came_to(working)]);
         // Whatever the exit code, it is said if the older one is gone too.
         for outcome in [
             Outcome::NothingLoaded { consent: true },
@@ -851,7 +870,7 @@ mod tests {
             Outcome::Failed,
             Outcome::SoundNotStarted,
         ] {
-            let lines: Vec<_> = in_the_first_terminal(outcome, false, false, true).collect();
+            let lines: Vec<_> = in_the_first_terminal(outcome, whole, false, true).collect();
             assert_eq!(lines, [came_to(outcome), NONE_LEFT]);
         }
     }
@@ -865,7 +884,8 @@ mod tests {
             Outcome::Stopped,
             Outcome::MicrophoneUnavailable,
         ] {
-            let lines: Vec<_> = in_the_first_terminal(outcome, true, true, false).collect();
+            let lines: Vec<_> =
+                in_the_first_terminal(outcome, Installation::Unfinished, true, false).collect();
             let said = lines.join("\n");
             assert!(said.contains(OLDER_KEPT), "{said}");
             assert!(!said.contains(PUT_BACK), "{said}");

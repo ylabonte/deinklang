@@ -313,8 +313,9 @@ trial, switch it on again.
 * **The window was closed in the middle, or the PC went down.** Run `status`.
   If its first line says `did not finish`, it also says what to run:
   `uninstall` puts back what was changed up to then, and `install` if an
-  earlier package was being replaced. If it does not say so, nothing has to be
-  put back.
+  earlier package was being replaced. If it says `The backup cannot be read`,
+  it cannot be told whether anything has to be put back; it names the reason.
+  If it says neither, nothing has to be put back.
 * **The microphone is silent or sounds wrong.** `mode bypass` takes the
   processing out at once, `uninstall` the whole effect.
 * **`Deinklang is installed already`.** This very build is, and it runs;
@@ -356,6 +357,8 @@ trial, switch it on again.
   early or ended by force. Do what the next lines say, and run `start-audio`
   if there is no sound. After `Nothing is known that would have to be put
   back`, do not run `uninstall` unless you want to remove what is installed.
+  After `Whether anything has to be put back cannot be told`, run `status`: it
+  says why the backup cannot be read.
 * **`An installation or a removal of Deinklang did not finish`.** If no other
   window of the setup is open, run `uninstall`; it puts back what was
   changed. `install` does the same and then installs anew. If there is no

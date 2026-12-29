@@ -742,8 +742,8 @@ impl Journal {
 
     /// Notes that all of Deinklang is about to go: the installation is not
     /// whole from here on, and one that was to be replaced does not come
-    /// back. If this fails, no file may be removed, and nothing changed that
-    /// was not under way already.
+    /// back. If this fails, nothing may be changed that was not under way
+    /// already, and only `uninstall` may remove files then.
     pub fn abandon(&mut self) -> io::Result<()> {
         self.rewrite(Backup {
             slot: None,

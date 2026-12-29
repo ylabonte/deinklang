@@ -1673,32 +1673,41 @@ mod tests {
     }
 
     #[test]
-    fn the_same_build_in_another_slot_is_not_taken_for_the_one_before() {
+    fn the_same_build_in_another_place_is_not_taken_for_the_one_before() {
         let silent = StreamFault::Unavailable("it is silent".to_owned());
         let (mut system, scratch) = up_to_date();
         let moved = Request {
             slot: Some(Slot::Mode),
             ..plain()
         };
-        // Up to the self-test in the new slot, which is not judged any more.
-        for at in 1.. {
-            let (mut system, scratch) = (system.clone(), copied(&scratch));
-            let was_ended = ended(&mut system, at, |system| {
-                install(system, &scratch.file(), &moved);
-            });
-            assert!(was_ended, "never seen in the new slot");
-            let there = Journal::load(&scratch.file()).unwrap().unwrap().backup;
-            if system.attached(&microphone().id) != [Slot::Mode] || !there.keeps_older() {
-                continue;
+        let other = second_microphone();
+        let to_another = Request {
+            microphone: Some(other.guid()),
+            ..plain()
+        };
+        // Up to the self-test in the new place, which is not judged any more.
+        for (asked, on, slot) in [
+            (&moved, microphone(), Slot::Mode),
+            (&to_another, other.clone(), Slot::Stream),
+        ] {
+            for at in 1.. {
+                let (mut system, scratch) = (system.clone(), copied(&scratch));
+                let was_ended = ended(&mut system, at, |system| {
+                    install(system, &scratch.file(), asked);
+                });
+                assert!(was_ended, "never seen in the new place");
+                let there = Journal::load(&scratch.file()).unwrap().unwrap().backup;
+                if system.attached(&on.id) != [slot] || !there.keeps_older() {
+                    continue;
+                }
+                system.end_at = None;
+                system.fresh();
+                system.microphone_fault = Some(silent.clone());
+                install(&mut system, &scratch.file(), &plain());
+                let why = text::blocked_by_the_unfinished(&on.name, "it is silent");
+                assert!(system.said(&why), "{:?}", system.said);
+                break;
             }
-            system.end_at = None;
-            system.fresh();
-            system.microphone_fault = Some(silent.clone());
-            install(&mut system, &scratch.file(), &plain());
-            let name = microphone().name;
-            let why = text::blocked_by_the_unfinished(&name, "it is silent");
-            assert!(system.said(&why), "{:?}", system.said);
-            break;
         }
         // In its own slot it is the one before, and nothing is touched.
         let mut journal = Journal::load(&scratch.file()).unwrap().unwrap();
@@ -1748,10 +1757,13 @@ mod tests {
 
     #[test]
     fn who_removes_everything_is_never_sent_to_install_the_one_before() {
-        let later = |system: &FakeSystem, backup: &std::path::Path, outcome, when: &str| {
-            let before = Ok(None);
+        let later = |system: &FakeSystem,
+                     backup: &std::path::Path,
+                     outcome,
+                     before: &std::io::Result<Option<Journal>>,
+                     when: &str| {
             let (terminal, status) =
-                read_later(system, backup, &Command::Uninstall, outcome, &before);
+                read_later(system, backup, &Command::Uninstall, outcome, before);
             let window = system.said.join("\n");
             for said in [&terminal, &status, &window] {
                 assert!(!said.contains(text::OLDER_KEPT), "{when}: {said}");
@@ -1768,6 +1780,7 @@ mod tests {
                 for at in 1.. {
                     let (mut system, scratch) = (system.clone(), copied(&scratch));
                     let next = system.changes + at;
+                    let before = Journal::load(&scratch.file());
                     let outcome = if ends {
                         ended(&mut system, at, |system| {
                             uninstall(system, &scratch.file());
@@ -1783,29 +1796,81 @@ mod tests {
                     }
                     (system.end_at, system.fail_at) = (None, None);
                     let when = format!("ends: {ends}, change {at}: {outcome:?}");
-                    later(&system, &scratch.file(), outcome, &when);
+                    later(&system, &scratch.file(), outcome, &before, &when);
                     assert!(removed(&mut system, &scratch.file()), "{when}");
                     assert_original(&system, &when);
                 }
             }
 
-            // Ended, or refused, before it could note anything down: the
-            // older one is still kept, but `uninstall` is what was asked for.
-            let in_the_way = journal::files(&scratch.file())[2].clone();
-            std::fs::create_dir(&in_the_way).unwrap();
-            let mut system = system;
-            let outcome = uninstall(&mut system, &scratch.file());
-            assert_eq!(outcome, Outcome::Failed);
+            // Ended before it could note anything down: the older one is
+            // still kept, but `uninstall` is what was asked for.
             let load = || Journal::load(&scratch.file());
             assert!(load().unwrap().unwrap().backup.keeps_older());
-            for outcome in [outcome, Outcome::Stopped] {
+            for outcome in [Outcome::Failed, Outcome::Stopped] {
                 let command = &Command::Uninstall;
                 let (terminal, _) = read_later(&system, &scratch.file(), command, outcome, &load());
                 assert!(terminal.contains(text::PUT_BACK), "{terminal}");
                 assert!(!terminal.contains(text::OLDER_KEPT), "{terminal}");
             }
-            std::fs::remove_dir(in_the_way).unwrap();
         }
+    }
+
+    #[test]
+    fn a_backup_that_cannot_be_written_does_not_stop_the_removal_of_what_is_unfinished() {
+        let older = Older::new(BlockOf::This);
+        let (mut silent_before, mut silent_after) = (0, 0);
+        for at in 1.. {
+            let (mut system, scratch) = older.another();
+            let was_ended = ended(&mut system, at, |system| {
+                install(system, &scratch.file(), &plain());
+            });
+            if !was_ended {
+                break;
+            }
+            system.end_at = None;
+            system.fresh();
+            let there = Journal::load(&scratch.file()).unwrap().unwrap().backup;
+            if !there.keeps_older() {
+                continue;
+            }
+            silent_before += usize::from(!system.audio_running);
+            // Nothing else goes wrong, or one step after the other does.
+            for fails in 0.. {
+                let (mut system, scratch) = (system.clone(), copied(&scratch));
+                let in_the_way = journal::files(&scratch.file())[2].clone();
+                std::fs::create_dir(&in_the_way).unwrap();
+                let next = system.changes + fails;
+                system.fail_at = (fails > 0).then_some(next);
+                let before = Journal::load(&scratch.file());
+                let outcome = uninstall(&mut system, &scratch.file());
+                if system.changes < next {
+                    assert!(fails > 5, "{fails}");
+                    break;
+                }
+                let when = format!("ended before {at}, failed at {fails}: {outcome:?}");
+                if fails == 0 {
+                    assert_eq!(outcome, Outcome::FINISHED, "{when}");
+                    assert_original(&system, &when);
+                    assert!(system.libraries.is_empty(), "{when}");
+                    assert!(!scratch.file().exists(), "{when}");
+                }
+                let silent = outcome == Outcome::SoundNotStarted;
+                assert_eq!(system.audio_running, !silent, "{when}");
+                let command = &Command::Uninstall;
+                let (terminal, _) = read_later(&system, &scratch.file(), command, outcome, &before);
+                for said in [&terminal, &system.said.join("\n")] {
+                    assert_eq!(said.contains(text::AUDIO_NOT_STARTED), silent, "{when}");
+                    assert!(!said.contains(text::OLDER_KEPT), "{when}: {said}");
+                }
+                silent_after += usize::from(silent);
+                system.fail_at = None;
+                std::fs::remove_dir(in_the_way).unwrap();
+                assert!(removed(&mut system, &scratch.file()), "{when}");
+                assert_original(&system, &when);
+            }
+        }
+        assert!(silent_before > 20, "{silent_before}");
+        assert!(silent_after > 20, "{silent_after}");
     }
 
     #[test]

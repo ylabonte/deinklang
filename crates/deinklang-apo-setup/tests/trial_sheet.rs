@@ -190,6 +190,10 @@ fn the_sheet_names_what_the_setup_names() {
             text::NOTHING_OPEN,
         ),
         (
+            "Whether anything has to be put back cannot be told",
+            text::OPEN_UNKNOWN,
+        ),
+        (
             "The setup ended before it was done",
             text::came_to(Outcome::Stopped),
         ),

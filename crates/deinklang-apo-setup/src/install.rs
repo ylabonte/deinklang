@@ -1429,11 +1429,16 @@ pub fn uninstall(system: &mut dyn System, backup: &Path) -> Outcome {
     if let Some(journal) = &mut journal
         && let Err(error) = journal.abandon()
     {
-        system.say(&format!(
-            "{} Nothing was changed. Run `uninstall` to try again.",
-            text::not_updated(&error)
-        ));
-        return Outcome::Failed;
+        if journal.backup.slot.is_some() {
+            system.say(&format!(
+                "{} Nothing was changed. Run `uninstall` to try again.",
+                text::not_updated(&error)
+            ));
+            return Outcome::Failed;
+        }
+        // Something is under way already, as the file says, and the sound may
+        // be stopped: the removal is what helps, also without that note.
+        journal.backup.previous = None;
     }
     system.say(&text::keep_open(false));
     system.stage(Stage::PuttingBack);
