@@ -18,8 +18,8 @@
 //! | --- | --- | --- |
 //! | opened | refused | [`Judgement::LocksOut`] |
 //! | not known | refused | the same: nobody knows that it is no worse |
-//! | refused, or no telling why | either of these | [`Judgement::GoodEnough`] |
-//! | opened, or not known | no telling why | the same |
+//! | refused, or no telling why | refused, and nothing else is wrong | [`Judgement::NoWorse`] |
+//! | anything | no telling why | [`Judgement::GoodEnough`] |
 //! | opened | no audio, not offered, or the microphone is away | the same |
 //! | anything | opened | [`Judgement::Loaded`], if that is so of every kind |
 //!
@@ -100,8 +100,9 @@ pub enum Verdict {
     Ran,
     /// The stream delivered audio past the object.
     DidNotRun,
-    /// The stream was opened, but hardly any audio arrived: there was
-    /// nothing the object could have been seen to process.
+    /// The stream was opened, but hardly any audio arrived. Whether the
+    /// object processed some makes no difference: a program that records in
+    /// this way has no microphone.
     NoAudio,
     /// The object was processing before the stream was opened: it runs, but
     /// for some other program's stream, so this kind of stream is not
@@ -163,15 +164,19 @@ pub fn ran_enough(elapsed: Duration, packets: u32) -> bool {
 /// Judges one stream from the object's call counter (how far it moved in
 /// the moment before the stream was opened, and how far while it was open)
 /// and from how many packets of audio arrived.
+///
+/// The packets come first: behind an effect of the driver that is too slow
+/// the object was called all the time, and one packet arrived in five seconds
+/// (seen on Windows 11 26H2).
 pub fn verdict(calls_before: u32, calls_during: u32, packets: u32) -> Verdict {
-    if calls_before > 0 {
+    if !delivers(packets) {
+        Verdict::NoAudio
+    } else if calls_before > 0 {
         Verdict::Busy
     } else if calls_during >= ENOUGH_CALLS {
         Verdict::Ran
-    } else if delivers(packets) {
-        Verdict::DidNotRun
     } else {
-        Verdict::NoAudio
+        Verdict::DidNotRun
     }
 }
 
@@ -326,13 +331,17 @@ pub enum Judgement {
     /// none was kept from opening by an effect. A busy object counts:
     /// something is calling it.
     Loaded,
-    /// The same, but some other kind of stream does not open, and nothing
-    /// proves that this is worse than before: it did not open then either, or
-    /// the error does not tell whether an effect is to blame. Or it opened
-    /// then and delivers nothing now or is not offered any more, or its error
-    /// is one of the microphone, from which an ordinary recording was heard
-    /// all the same. A slot to keep, unless one is looked for in which every
-    /// kind opens.
+    /// The same, but some other kind of stream does not open because of an
+    /// effect, and did not before either. That is all that is wrong. A slot to
+    /// keep, unless one is looked for in which every kind opens.
+    NoWorse,
+    /// The same, but some other kind of stream does not open, and the error
+    /// does not tell whether an effect is to blame. Or it opened before and
+    /// delivers nothing now or is not offered any more, or its error is one of
+    /// the microphone, from which an ordinary recording was heard all the
+    /// same. A slot to keep in any case: nobody knows that another one is a
+    /// cure, and one was seen in which nothing opened any more, not even after
+    /// the effect was taken out of it.
     GoodEnough,
     /// The engine loaded it, but because of an effect some kind of stream
     /// does not open that was not seen shut before: the one that every slot
@@ -371,12 +380,14 @@ pub fn judge(results: &[ModeResult], before: &Baseline) -> Judgement {
             Judgement::Untestable
         } else if worse(results, before).is_some() {
             Judgement::LocksOut
-        } else if !Baseline::of(results).shut().is_empty()
-            || !maybe_worse(results, before).is_empty()
-        {
+        } else if !maybe_worse(results, before).is_empty() {
+            Judgement::GoodEnough
+        } else if Baseline::of(results).shut().is_empty() {
+            Judgement::Loaded
+        } else if results.iter().any(unheard) {
             Judgement::GoodEnough
         } else {
-            Judgement::Loaded
+            Judgement::NoWorse
         };
     }
     // Some slots leave out raw streams, or those of voice chats, and work
@@ -394,6 +405,18 @@ pub fn judge(results: &[ModeResult], before: &Baseline) -> Judgement {
     } else {
         Judgement::Untestable
     }
+}
+
+/// The same where nothing is known from before, as for `selftest`: a kind that
+/// the microphone offers counts as one that should open and deliver.
+pub fn judge_alone(results: &[ModeResult]) -> Judgement {
+    let mut every = Baseline::default();
+    for result in results {
+        if result.verdict != Verdict::NotOffered {
+            every.note(result.mode, Earlier::Opened);
+        }
+    }
+    judge(results, &every)
 }
 
 /// Whether nothing certain came of a stream: it delivered nothing, or did not
@@ -462,8 +485,11 @@ pub enum Reached {
     /// `install` does not take it for something to repair. A setup from
     /// before there was this reads it as unknown.
     StillShut,
+    /// Another program kept the object busy. A setup from before there was
+    /// this reads it as unknown.
+    Busy,
     /// The kind of stream could not be tested, delivered nothing to tell
-    /// by, is not offered any more, or another program kept the object busy.
+    /// by, or is not offered any more.
     /// Also what anything a later version writes is read as.
     #[default]
     #[serde(other)]
@@ -493,9 +519,9 @@ impl Reaches {
                 Some(Verdict::NotOffered) if before.earlier(mode) != Earlier::Opened => {
                     Reached::NotOffered
                 }
+                Some(Verdict::Busy) => Reached::Busy,
                 Some(
-                    Verdict::Busy
-                    | Verdict::NotOffered
+                    Verdict::NotOffered
                     | Verdict::NoAudio
                     | Verdict::Unavailable(_)
                     | Verdict::Unclear(_),
@@ -519,6 +545,16 @@ impl Reaches {
     /// with it.
     pub fn still_shut(&self) -> Vec<StreamMode> {
         self.noted_as(Reached::StillShut)
+    }
+
+    /// The kinds that opened and went past the object.
+    pub fn missed(&self) -> Vec<StreamMode> {
+        self.noted_as(Reached::DidNotRun)
+    }
+
+    /// The kinds that could not be told from what another program recorded.
+    pub fn busy(&self) -> Vec<StreamMode> {
+        self.noted_as(Reached::Busy)
     }
 
     /// The kinds of which the test told nothing certain.
@@ -620,8 +656,6 @@ pub(crate) mod tests {
     fn a_counter_that_moves_with_the_stream_is_proof() {
         assert_eq!(verdict(0, 300, 300), Verdict::Ran);
         assert_eq!(verdict(0, ENOUGH_CALLS, ENOUGH_PACKETS), Verdict::Ran);
-        // It processed them, whatever became of them after that.
-        assert_eq!(verdict(0, ENOUGH_CALLS, 0), Verdict::Ran);
         let few = ENOUGH_CALLS - 1;
         assert_eq!(verdict(0, few, ENOUGH_PACKETS), Verdict::DidNotRun);
         assert_eq!(verdict(0, 0, 300), Verdict::DidNotRun);
@@ -634,6 +668,29 @@ pub(crate) mod tests {
         // As seen in a machine whose sound system stalled: one packet, and
         // that went through the object.
         assert_eq!(verdict(0, 1, 1), Verdict::NoAudio);
+        // As seen behind a slow effect of the driver. That the object was
+        // called gives nobody a microphone.
+        assert_eq!(verdict(0, 300, 1), Verdict::NoAudio);
+        assert_eq!(verdict(0, 300, ENOUGH_PACKETS - 1), Verdict::NoAudio);
+        assert_eq!(verdict(40, 300, 1), Verdict::NoAudio);
+    }
+
+    #[test]
+    fn a_self_test_by_itself_misses_every_kind_that_does_not_deliver_but_none_that_is_not_there() {
+        let gone = || Verdict::Unavailable("in use".to_owned());
+        for (verdict, wanted) in [
+            (Verdict::Ran, Judgement::Loaded),
+            (Verdict::DidNotRun, Judgement::Loaded),
+            (Verdict::Busy, Judgement::Loaded),
+            (Verdict::NotOffered, Judgement::Loaded),
+            (Verdict::NoAudio, Judgement::GoodEnough),
+            (gone(), Judgement::GoodEnough),
+            (no_library(), Judgement::LocksOut),
+        ] {
+            let mut all = results(&StreamMode::ALL);
+            all[2].verdict = verdict;
+            assert_eq!(judge_alone(&all), wanted, "{all:?}");
+        }
     }
 
     #[test]
@@ -656,7 +713,6 @@ pub(crate) mod tests {
     #[test]
     fn a_counter_that_moved_before_proves_nothing_about_this_stream() {
         assert_eq!(verdict(1, 300, 300), Verdict::Busy);
-        assert_eq!(verdict(40, 0, 0), Verdict::Busy);
     }
 
     #[test]
@@ -866,7 +922,7 @@ pub(crate) mod tests {
                 .map(|(mode, verdict)| ModeResult { mode, verdict })
                 .collect()
         };
-        use Judgement::{GoodEnough, Loaded, LocksOut, NotLoaded, Unclear, Untestable};
+        use Judgement::{GoodEnough, Loaded, LocksOut, NoWorse, NotLoaded, Unclear, Untestable};
         use Verdict::{Busy, DidNotRun, NoAudio, NotOffered, Ran};
         let gone = || Verdict::Unavailable("gone".to_owned());
         let unclear = || Verdict::Unclear("access denied".to_owned());
@@ -874,8 +930,8 @@ pub(crate) mod tests {
             (Ran, Earlier::Opened, LocksOut),
             (DidNotRun, Earlier::Opened, LocksOut),
             (Busy, Earlier::Opened, LocksOut),
-            (no_library(), Earlier::Shut, GoodEnough),
-            (unclear(), Earlier::Shut, GoodEnough),
+            (no_library(), Earlier::Shut, NoWorse),
+            (unclear(), Earlier::Shut, NoWorse),
             (NoAudio, Earlier::Unknown, LocksOut),
             (gone(), Earlier::Unknown, LocksOut),
             (NotOffered, Earlier::Unknown, LocksOut),
@@ -897,6 +953,15 @@ pub(crate) mod tests {
                 ([Ran, Ran, NoAudio, Ran], silent_now),
                 ([Ran, Ran, gone(), Ran], silent_now),
                 ([Ran, Ran, NotOffered, Ran], silent_now),
+                // Something else is not clear.
+                (
+                    [Ran, Ran, no_library(), NoAudio],
+                    if refused_now == NoWorse {
+                        GoodEnough
+                    } else {
+                        LocksOut
+                    },
+                ),
                 // Another kind is worse, or the ordinary one is.
                 ([Ran, no_library(), no_library(), Ran], LocksOut),
                 ([no_library(), Ran, no_library(), Ran], LocksOut),
@@ -971,7 +1036,7 @@ pub(crate) mod tests {
             let mut results = results(&StreamMode::ALL);
             for (verdict, reached) in [
                 (Verdict::DidNotRun, Reached::DidNotRun),
-                (Verdict::Busy, Reached::Unknown),
+                (Verdict::Busy, Reached::Busy),
                 (Verdict::NoAudio, Reached::Unknown),
                 (Verdict::Unavailable(String::new()), Reached::Unknown),
                 (Verdict::Unclear(String::new()), Reached::Unknown),

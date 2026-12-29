@@ -14,7 +14,7 @@ use crate::journal::{self, Journal};
 use crate::names;
 use crate::plan::Slot;
 use crate::registry::Registry;
-use crate::selftest::{self, Baseline, Judgement, ModeResult};
+use crate::selftest::{self, Judgement, ModeResult, StreamMode};
 use crate::shared_block::Installation;
 use crate::text;
 
@@ -67,11 +67,11 @@ pub fn after_self_test(
 ) -> io::Result<Vec<&'static str>> {
     let note = enhancements_note(registry, guid, selftest::loaded(results))?;
     let refused = selftest::refusal(results).map(|_| text::KEEPS_SHUT);
-    let not_known = match selftest::judge(results, &Baseline::default()) {
+    let not_known = match selftest::judge_alone(results) {
         Judgement::Unclear => Some(text::MAY_KEEP_SHUT),
         Judgement::Untestable => Some(text::TOO_LITTLE_HEARD),
         Judgement::GoodEnough => Some(text::MAY_KEEP_ANOTHER_SHUT),
-        Judgement::Loaded | Judgement::LocksOut | Judgement::NotLoaded => None,
+        Judgement::Loaded | Judgement::NoWorse | Judgement::LocksOut | Judgement::NotLoaded => None,
     };
     Ok([note, refused, not_known].into_iter().flatten().collect())
 }
@@ -97,14 +97,24 @@ pub fn in_the_first_terminal(
         Ok(Some(journal)) if installs => journal.backup.reaches,
         _ => None,
     };
-    let (shut, unknown) = match (outcome, reaches) {
-        (Outcome::Done { .. }, Some(reaches)) => (reaches.still_shut(), reaches.unknown()),
-        (Outcome::AlreadyThere, Some(reaches)) => (reaches.still_shut(), Vec::new()),
-        _ => Default::default(),
+    let done = matches!(outcome, Outcome::Done { .. });
+    let mut kinds = Vec::new();
+    let mut tell = |of: Vec<StreamMode>, say: fn(&[StreamMode]) -> String| {
+        kinds.extend((!of.is_empty()).then(|| say(&of)));
     };
+    if let Some(reaches) = reaches
+        && (done || outcome == Outcome::AlreadyThere)
+    {
+        tell(reaches.still_shut(), text::was_shut_before);
+        // The rest is from the day of the installation.
+        if done {
+            tell(reaches.missed(), text::goes_past);
+            tell(reaches.busy(), text::was_busy);
+            tell(reaches.unknown(), text::not_told);
+        }
+    }
     text::in_the_first_terminal(outcome, Installation::of(now), older_kept, none_left)
-        .chain((!shut.is_empty()).then(|| text::was_shut_before(&shut)))
-        .chain((!unknown.is_empty()).then(|| text::not_told(&unknown)))
+        .chain(kinds)
         .collect()
 }
 
@@ -407,7 +417,7 @@ mod tests {
     use crate::registry::Value;
     use crate::registry::memory::MemoryRegistry;
     use crate::selftest::tests::{no_library, results};
-    use crate::selftest::{StreamMode, Verdict, not_opened};
+    use crate::selftest::{Verdict, not_opened};
     use deinklang_dsp::{Meters, Settings};
     use deinklang_windows::Instance;
     use deinklang_windows::instance::Stream;
@@ -438,7 +448,13 @@ mod tests {
                 Some(text::TOO_LITTLE_HEARD),
             ),
             (with(0, gone()), true, Some(text::TOO_LITTLE_HEARD)),
-            (with(1, Verdict::NoAudio), true, None),
+            (
+                with(1, Verdict::NoAudio),
+                true,
+                Some(text::MAY_KEEP_ANOTHER_SHUT),
+            ),
+            (with(1, gone()), true, Some(text::MAY_KEEP_ANOTHER_SHUT)),
+            (with(1, Verdict::NotOffered), true, None),
         ] {
             let says = |registry| after_self_test(registry, GUID, &results).unwrap();
             assert_eq!(says(&on), Vec::from_iter(advice), "{results:?}");

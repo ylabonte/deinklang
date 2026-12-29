@@ -111,7 +111,7 @@ mod tests {
         BUILD, EVERY_STREAM, FakeSystem, OURS, bare_machine, ended, library_of, microphone,
         removed, request, vendor_machine,
     };
-    use crate::install::{install, uninstall};
+    use crate::install::{OtherSlots, install, uninstall};
     use crate::journal::{self, Journal, tests::Scratch};
     use crate::names;
     use crate::registry::{Registry, Value};
@@ -1197,7 +1197,7 @@ mod tests {
             let before = text::shut_from_the_start(CHATS, true);
             assert_eq!(system.said(&before), builds.contains(&OLDER), "{when}");
             assert_eq!(kept_reached(&scratch.file()), reached, "{when}");
-            let kept = text::kept_though_shut(CHATS, false);
+            let kept = text::kept_though_shut(CHATS, OtherSlots::Untried);
             assert_eq!(system.said(&kept), reached == Reached::StillShut, "{when}");
         }
     }
@@ -1245,6 +1245,48 @@ mod tests {
     }
 
     #[test]
+    fn the_first_terminal_hears_which_kinds_go_past_the_effect_and_why_nothing_is_known() {
+        let raw = &EVERY_STREAM[2..];
+        let past = text::goes_past(raw);
+        let busy = text::was_busy(&EVERY_STREAM[..1]);
+        for (misses, is_busy) in [(false, false), (true, false), (true, true)] {
+            let (mut system, scratch) = Older::new(BlockOf::This).another();
+            if misses {
+                system.shut.push((Slot::Stream, raw, Verdict::DidNotRun));
+            }
+            system.busy = is_busy;
+            for outcome in [None, Some(Outcome::AlreadyThere)] {
+                let before = Journal::load(&scratch.file());
+                let came_to = install(&mut system, &scratch.file(), &plain());
+                let terminal = read_later(&system, &scratch.file(), &command(), came_to, &before).0;
+                // What is there already is nothing new.
+                let new = outcome.is_none_or(|outcome| outcome != came_to);
+                assert_eq!(terminal.contains(&past), misses && new, "{terminal}");
+                assert_eq!(terminal.contains(&busy), is_busy && new, "{terminal}");
+                assert!(!terminal.contains("told nothing certain"), "{terminal}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_one_before_comes_back_with_a_word_on_enhancements_only_if_they_were_off() {
+        for off in [false, true] {
+            let (mut system, scratch) = Older::new(BlockOf::This).another();
+            refuse_with(&mut system, &[BUILD], &Slot::ALL, CHATS);
+            let (key, value) = (names::fx_key(GUID), Value::dword(off.into()));
+            let name = names::DISABLE_EFFECTS;
+            system.registry.set(&key, name, &value).unwrap();
+            system.registry.flush().unwrap();
+            let before = Journal::load(&scratch.file());
+            let outcome = install(&mut system, &scratch.file(), &plain());
+            assert_eq!(outcome, Outcome::WentBack);
+            assert_eq!(system.said(text::BACK_WITH_ENHANCEMENTS), off);
+            let terminal = read_later(&system, &scratch.file(), &command(), outcome, &before).0;
+            assert!(!terminal.contains("enhancements"), "{terminal}");
+        }
+    }
+
+    #[test]
     fn what_is_suggested_for_a_kind_that_stays_shut_finds_the_slot_in_which_it_opens() {
         let (mut system, scratch) = Older::new(BlockOf::This).another();
         system.shut.push((Slot::Stream, CHATS, no_library()));
@@ -1275,7 +1317,7 @@ mod tests {
         // Before, all four slots, and the first that will do.
         assert_eq!(system.tests, 6);
         assert_installed(&system, &scratch.file(), BUILD, "repaired");
-        assert!(system.said(&text::kept_though_shut(CHATS, true)));
+        assert!(system.said(&text::kept_though_shut(CHATS, OtherSlots::AllTried)));
         system.fresh();
         let outcome = install(&mut system, &scratch.file(), &plain());
         assert_eq!(outcome, Outcome::AlreadyThere);
@@ -1289,7 +1331,7 @@ mod tests {
         let outcome = install(&mut system, &scratch.file(), &plain());
         assert!(matches!(outcome, Outcome::Done { tested: true, .. }));
         let both = &EVERY_STREAM[1..3];
-        assert!(system.said(&text::kept_though_shut(both, true)));
+        assert!(system.said(&text::kept_though_shut(both, OtherSlots::AllTried)));
     }
 
     #[test]
@@ -1381,9 +1423,8 @@ mod tests {
             for (builds, replace, only, slot) in [
                 (&[BUILD] as &[u64], false, None, Slot::Stream),
                 (&[OLDER, BUILD], false, None, Slot::Stream),
-                // Who asks for a slot in which every kind opens gets it.
-                (&[BUILD], true, None, Slot::Mode),
-                // With --slot none is looked for.
+                // Nor is this slot, which works, left with --replace.
+                (&[BUILD], true, None, Slot::Stream),
                 (&[BUILD], true, Some(Slot::Stream), Slot::Stream),
             ] {
                 let (mut system, scratch) = Older::new(BlockOf::This).another();
@@ -1403,17 +1444,15 @@ mod tests {
                 assert!(matches!(outcome, Outcome::Done { tested: true, .. }));
                 assert_eq!(system.attached(&microphone().id), [slot], "{verdict:?}");
                 let terminal = read_later(&system, &scratch.file(), &command(), outcome, &before).0;
-                let searches = replace && only.is_none();
-                assert_eq!(system.said(text::LOOKING_ON), searches);
+                assert!(!system.said(text::LOOKING_ON));
                 let worse = builds == [BUILD];
                 let maybe = text::maybe_locked_out(CHATS);
                 assert_eq!(system.said(&maybe), worse, "{verdict:?}");
                 let by_hand = system.said(text::ANOTHER_SLOT_BY_HAND);
-                assert_eq!(by_hand, worse && !searches, "{verdict:?}");
-                let reached = match (worse, searches) {
-                    (_, true) => Reached::Ran,
-                    (false, false) if matches!(verdict, Verdict::Unclear(_)) => Reached::StillShut,
-                    (false, false) if verdict == Verdict::NotOffered => Reached::NotOffered,
+                assert_eq!(by_hand, worse, "{verdict:?}");
+                let reached = match &verdict {
+                    Verdict::Unclear(_) if !worse => Reached::StillShut,
+                    Verdict::NotOffered if !worse => Reached::NotOffered,
                     _ => Reached::Unknown,
                 };
                 assert_eq!(kept_reached(&scratch.file()), reached);
@@ -1440,8 +1479,8 @@ mod tests {
         }
     }
 
-    /// What is said where such a kind is lost. The driver keeps another one
-    /// shut wherever the effect is, so a search comes back to the same slot.
+    /// What is said where such a kind is lost, also if the driver keeps another
+    /// one shut wherever the effect is.
     #[test]
     fn another_slot_can_be_tried_by_hand_and_its_test_names_what_opens_there() {
         let fails = |code| not_opened(code, "words".to_owned());

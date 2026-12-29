@@ -5,6 +5,7 @@ use std::io;
 use deinklang_service::attach::Outcome;
 use deinklang_windows::Mode;
 
+use crate::install::OtherSlots;
 use crate::retry::in_use;
 use crate::selftest::{Earlier, StreamMode};
 use crate::shared_block::Installation;
@@ -34,7 +35,7 @@ Attaches Deinklang's voice processing to a microphone as an effect of Windows.
       --no-verify       keep the registration without testing it
       --replace         install anew even if everything is in place, and
                         look for a slot in which every kind of recording
-                        opens
+                        opens, if Windows says that an effect keeps one shut
       --downgrade       allow an older version in place of a newer one
       --library FILE    install this library instead of the one inside this
                         program, for trying one out
@@ -188,8 +189,8 @@ fn named(kinds: &[StreamMode]) -> String {
 
 /// What there is to look at where the driver's effects may be to blame.
 const LOOK_AT_THE_DRIVER: &str = "\
-An effect of the driver may be the cause: a newer driver may help, or its own \
-settings. Switching \"Audio enhancements\" off in the Windows sound settings \
+For an effect of the driver a newer driver may help, or its own settings. \
+Switching \"Audio enhancements\" off in the Windows sound settings \
 shows whether it is an effect, but in most slots Deinklang's does not run then, \
 and every installation switches them on.";
 
@@ -198,15 +199,29 @@ and every installation switches them on.";
 /// effect is on the microphone.
 pub fn shut_from_the_start(kinds: &[StreamMode], ours: bool) -> String {
     let whose = if ours {
-        "Deinklang's effect is on the microphone already and may be the cause."
+        "The cause may be Deinklang's effect, which is on the microphone already, or one of the \
+         driver."
     } else {
         "Deinklang's effect is not on the microphone, so as far as can be told this is not its \
-         doing."
+         doing, but may be that of an effect of the driver."
     };
     format!(
         "Nothing was changed yet, and recordings of the kind {} do not open. {whose} \
          {LOOK_AT_THE_DRIVER} This goes on: what does not open now is not held against the new \
          effect.",
+        named(kinds)
+    )
+}
+
+/// The same of kinds that hardly deliver, or fail with an error of the
+/// microphone, although an ordinary recording was heard.
+pub fn unheard_from_the_start(kinds: &[StreamMode]) -> String {
+    format!(
+        "Nothing was changed yet, and recordings of the kind {} do not open or deliver hardly any \
+         audio. By the reason above the microphone may be in use or away for a moment, but an \
+         effect that is on it can be the cause as well. This goes on. If Windows refuses them \
+         because of an effect once the new one is there, that counts against it, because nothing \
+         is known from before.",
         named(kinds)
     )
 }
@@ -241,7 +256,10 @@ pub const ANOTHER_SLOT_BY_HAND: &str = "\
 If programs are without the microphone from now on, another slot can be tried \
 by hand: `install --replace --slot SLOT` (efx, lfx, sfx or mfx) tries that one \
 and no other, with the mode and the settings there are, and its test shows \
-what opens there. The effect stays in that slot if it runs there. \
+what opens there. The effect stays in that slot if it runs there. Try mfx \
+before sfx: with a broken effect of the driver in the mode slot (MFX, `list` \
+shows it), the stream slot was seen to leave the microphone without any \
+recording, also after Deinklang was taken out of it. \
 %ProgramData%\\Deinklang\\setup.log has the result for each \
 kind of recording.";
 
@@ -262,24 +280,38 @@ The other slots are tried first, for one in which every kind of recording opens.
 /// Said instead of the outcome when that search comes to a slot of which the
 /// test does not tell enough.
 pub const SEARCH_ENDED: &str = "\
-An ordinary recording does not tell whether the effect works in this slot, and \
-the microphone may be to blame. So no further slot is tried, and the first that \
+The test does not tell clearly what is wrong in this slot, and the microphone \
+may be to blame. So no further slot is tried, and the first that \
 was good enough is taken if it still is.";
 
 /// Said when an installation stays, or is in place, although some kinds of
-/// recording do not open. `searched` is whether the other slots were tried
-/// for one in which they do.
-pub fn kept_though_shut(kinds: &[StreamMode], searched: bool) -> String {
-    let other_slots = if searched {
-        "No slot was found in which the effect runs and all four kinds open."
-    } else {
-        "`install --replace` without --slot tries the slots in turn for one in which all four \
-         kinds open, with a pause of the sound for each."
+/// recording do not open.
+pub fn kept_though_shut(kinds: &[StreamMode], others: OtherSlots) -> String {
+    let other_slots = match others {
+        OtherSlots::AllTried => {
+            "No slot was found in which the effect runs and all four kinds open."
+        }
+        OtherSlots::CutShort => {
+            "The search for a slot in which all four kinds open ended before every slot was tried, \
+             because a test did not tell enough. `install --replace` without --slot begins it \
+             anew."
+        }
+        OtherSlots::Untried => {
+            "`install --replace` without --slot tries the slots in turn for one in which all four \
+             kinds open, with a pause of the sound for each."
+        }
+        OtherSlots::LeftAlone => {
+            "The other slots are not tried for one in which all four kinds open, not even with \
+             --replace: the test does not tell clearly that an effect is to blame, and with a \
+             broken effect of the driver another slot can leave the microphone without any \
+             recording at all."
+        }
     };
     format!(
         "Recordings of the kind {} do not open on this microphone, and did not before this \
          installation either. Programs that ask for them are without it as before, and whether \
-         they would get the effect cannot be tested. {other_slots} {LOOK_AT_THE_DRIVER} If \
+         they would get the effect cannot be tested. {other_slots} An effect of the driver may \
+         be the cause. {LOOK_AT_THE_DRIVER} If \
          Deinklang was on the microphone before this installation, it may be the cause as well: \
          run `uninstall`, and the next `install` says before its first change which kinds do not \
          open without it.",
@@ -293,6 +325,27 @@ pub fn was_shut_before(kinds: &[StreamMode]) -> String {
         "Recordings of the kind {} did not open when this installation was tested, and not before \
          it either, so it stayed all the same. %ProgramData%\\Deinklang\\setup.log says what to \
          look at.",
+        named(kinds)
+    )
+}
+
+/// Said in that terminal of the kinds that open in the slot the effect got, but
+/// go past it.
+pub fn goes_past(kinds: &[StreamMode]) -> String {
+    format!(
+        "Recordings of the kind {} go past the effect in the slot it is in now: programs that \
+         ask for them get the microphone unprocessed.",
+        named(kinds)
+    )
+}
+
+/// Said in that terminal of the kinds that the test could not tell from what
+/// another program recorded.
+pub fn was_busy(kinds: &[StreamMode]) -> String {
+    format!(
+        "Another program was recording from the microphone during the test, through the effect. \
+         So whether recordings of the kind {} go through it as well could not be told: close that \
+         program and run `selftest`.",
         named(kinds)
     )
 }
@@ -625,6 +678,14 @@ pub fn other_file_stays(what: &str, error: &io::Error) -> String {
     )
 }
 
+/// Said when the installation before is put back, and audio enhancements were
+/// switched off before the first change.
+pub const BACK_WITH_ENHANCEMENTS: &str = "\
+Audio enhancements were switched off for this microphone before and are on \
+now. If a program has no microphone since, it gets it back once they are \
+switched off again in the microphone's Windows sound settings, but in most \
+slots Deinklang's effect does not run then.";
+
 /// Said when Ctrl-C is pressed in the middle of the work.
 pub const NOT_STOPPING: &str = "\
 Not stopping half-way: the audio services may be down and the registry \
@@ -712,10 +773,7 @@ pub fn came_to(outcome: Outcome) -> &'static str {
              %ProgramData%\\Deinklang\\setup.log says more."
         }
         Outcome::WentBack => {
-            "The new effect is not installed. The one before it is back in place, with audio \
-             enhancements switched on. If they were off before and a program has no microphone \
-             since, it gets it back once they are switched off again in the microphone's Windows \
-             sound settings, but in most slots Deinklang's effect does not run then. The end of \
+            "The new effect is not installed. The one before it is back in place. The end of \
              %ProgramData%\\Deinklang\\setup.log says what its test showed, and if its mode and \
              settings could not be put back."
         }
@@ -839,15 +897,15 @@ Programs whose recordings do not open are without the microphone. `install \
 --replace` looks for a slot in which all of them open; `uninstall` takes \
 Deinklang's effect away.";
 
-/// Said by `selftest` when an ordinary recording opens and another kind does
-/// not, and the error does not tell why.
+/// Said by `selftest` when an ordinary recording was heard and another kind
+/// does not open or hardly delivers, and that does not tell why.
 pub const MAY_KEEP_ANOTHER_SHUT: &str = "\
-An ordinary recording opens, but not every other kind does, and Windows' \
-reason does not tell whether an effect is to blame. Programs that record that \
-way may be without the microphone. Run `selftest` again, in case it was only \
-for a moment. If it stays like that, `install --replace` looks for a slot in \
-which every kind opens; `uninstall` takes Deinklang's effect away, which shows \
-whether it is the cause.";
+An ordinary recording works, but not every other kind opens and delivers, and \
+the lines above do not tell whether an effect is to blame. Programs that record \
+that way may be without the microphone. Run `selftest` again, in case it was \
+only for a moment. If it stays like that, `uninstall` takes Deinklang's effect \
+away, which shows whether it is the cause; if it is not, an effect of the \
+driver may be, for which a newer driver may help.";
 
 /// Said by `selftest` when an ordinary recording did not open and the error
 /// does not tell why.
@@ -1008,7 +1066,11 @@ mod tests {
         }
         assert!(ENHANCEMENTS_RESTORED.contains("on again"));
         let back = came_to(Outcome::WentBack);
-        assert!(back.contains("enhancements switched on. If they were off before"));
+        assert!(
+            !back.contains("enhancements"),
+            "nobody knows that they were off"
+        );
+        assert!(BACK_WITH_ENHANCEMENTS.contains("were switched off for this microphone before"));
     }
 
     #[test]
@@ -1018,21 +1080,33 @@ mod tests {
             let said = shut_from_the_start(kinds, ours);
             assert!(said.contains("\"communications\" and \"raw\""), "{said}");
             assert_eq!(said.contains("this is not its doing"), !ours);
-            assert_eq!(said.contains("may be the cause. An effect"), ours);
+            assert_eq!(said.contains("is on the microphone already"), ours);
+            // One sentence on the cause, not two.
+            assert_eq!(said.matches("cause").count(), usize::from(ours), "{said}");
             assert!(said.contains("Audio enhancements"), "{said}");
         }
-        for searched in [false, true] {
-            let said = kept_though_shut(kinds, searched);
-            assert_eq!(said.contains("`install --replace`"), !searched);
+        for others in [
+            OtherSlots::Untried,
+            OtherSlots::LeftAlone,
+            OtherSlots::CutShort,
+            OtherSlots::AllTried,
+        ] {
+            let said = kept_though_shut(kinds, others);
+            let helps = matches!(others, OtherSlots::Untried | OtherSlots::CutShort);
+            assert_eq!(said.contains("`install --replace`"), helps);
+            // Not where one may be left.
+            let none = said.contains("No slot was found");
+            assert_eq!(none, others == OtherSlots::AllTried, "{said}");
             assert!(said.contains("newer driver") && said.contains("cannot be tested"));
             assert!(said.contains("Deinklang") && said.contains("`uninstall`"));
         }
         assert!(known_to_be_shut(kinds).contains("is not known"));
         assert!(not_told(kinds).contains("setup.log"));
         assert!(was_shut_before(kinds).contains("setup.log"));
-        for advice in [KEEPS_SHUT, MAY_KEEP_ANOTHER_SHUT] {
-            assert!(advice.contains("`install --replace` looks"));
-        }
+        assert!(KEEPS_SHUT.contains("`install --replace` looks"));
+        // It would not: nobody knows that an effect is to blame.
+        assert!(!MAY_KEEP_ANOTHER_SHUT.contains("--replace"));
+        assert!(unheard_from_the_start(kinds).contains("is known from before"));
     }
 
     #[test]

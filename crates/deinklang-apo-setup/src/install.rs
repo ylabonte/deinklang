@@ -30,10 +30,20 @@
 //! * With --replace, and where the installed build is replaced because
 //!   recordings do not open with it or it was not seen to run, the other
 //!   slots are tried first for one in which every kind opens. If there is
-//!   none, or an ordinary recording in one of them leaves open what is wrong,
-//!   the slot is taken after all that would have been without the search. No
-//!   search if it did not run because audio enhancements are switched off:
-//!   the slot is not to blame for that.
+//!   none, or the test in one of them leaves open what is wrong, the slot is
+//!   taken after all that would have been without the search. No search if it
+//!   did not run because audio enhancements are switched off: the slot is not
+//!   to blame for that.
+//! * Nor is there a search if what is wrong in the first slot that will do is
+//!   anything but that Windows blames an effect ([`Judgement::NoWorse`]). The
+//!   first slot works, and leaving it can cost it: over a broken effect of the
+//!   driver in the mode slot, the stream slot was seen to shut every kind, and
+//!   the way back to the endpoint slot did not open one again, because Windows
+//!   had dropped the formats it keeps for the microphone and could not find
+//!   them anew. With a clear refusal the same happens on the way, but the
+//!   search goes on to the slot of the broken effect, takes its place, and so
+//!   puts it right. That is also why a refusal of the ordinary recording does
+//!   not end the search: turning back there would be too late.
 //! * Where an interruption left Deinklang's effect on the microphone, and
 //!   where not even an ordinary recording opens with it there, nothing is
 //!   measured: what is there is half-done or broken work, and a kind that it
@@ -457,18 +467,18 @@ fn try_recording(system: &mut dyn System, endpoint: &str) -> Result<(), StreamFa
 }
 
 /// Tries the other kinds of recording, once an ordinary one was tried, and
-/// says which do not open. The sound runs all the while.
+/// says which do not open or hardly deliver. The sound runs all the while.
 fn measure(system: &mut dyn System, endpoint: &Endpoint) -> Result<Baseline, Refusal> {
     let mut baseline = Baseline::default();
-    let mut shut = Vec::new();
+    let mut failed = Vec::new();
     for mode in &StreamMode::ALL[1..] {
         let earlier = match system.try_microphone(&endpoint.id, *mode) {
             Ok(()) => Earlier::Opened,
             Err(fault) => {
                 let verdict = Verdict::from(fault);
                 let earlier = Earlier::of(&verdict);
-                if earlier == Earlier::Shut {
-                    shut.push(ModeResult {
+                if verdict != Verdict::NotOffered {
+                    failed.push(ModeResult {
                         mode: *mode,
                         verdict,
                     });
@@ -478,15 +488,18 @@ fn measure(system: &mut dyn System, endpoint: &Endpoint) -> Result<Baseline, Ref
         };
         baseline.note(*mode, earlier);
     }
+    for line in selftest::table(&failed) {
+        system.say(&line);
+    }
+    let shut = baseline.shut();
     if !shut.is_empty() {
-        for line in selftest::table(&shut) {
-            system.say(&line);
-        }
         let state = FxState::read(system, endpoint.guid()).map_err(unreadable)?;
-        system.say(&text::shut_from_the_start(
-            &baseline.shut(),
-            state.names_ours(),
-        ));
+        system.say(&text::shut_from_the_start(&shut, state.names_ours()));
+    }
+    let mut unheard: Vec<_> = failed.iter().map(|result| result.mode).collect();
+    unheard.retain(|mode| !shut.contains(mode));
+    if !unheard.is_empty() {
+        system.say(&text::unheard_from_the_start(&unheard));
     }
     Ok(baseline)
 }
@@ -617,12 +630,14 @@ fn replacing(
         }
         let noted = there.reaches;
         let known = Baseline::kept_with(noted);
-        let reason = match selftest::judge(&results, &known) {
+        let judged = selftest::judge(&results, &known);
+        let reason = match judged {
             Judgement::Loaded => None,
-            Judgement::GoodEnough => {
+            Judgement::NoWorse | Judgement::GoodEnough => {
                 let shut = Reaches::of(&results, &known).still_shut();
                 if !shut.is_empty() {
-                    system.say(&text::kept_though_shut(&shut, false));
+                    let others = OtherSlots::not_tried(judged);
+                    system.say(&text::kept_though_shut(&shut, others));
                 }
                 None
             }
@@ -930,7 +945,7 @@ pub fn install(system: &mut dyn System, backup: &Path, request: &Request) -> Out
     let mut ran = false;
     let attempt = stopped.and_then(|()| attach(system, &mut journal, &job, &mut original));
     let ended = match attempt {
-        Ok(Attempt::Installed { slot, .. }) => {
+        Ok(Attempt::Installed { slot, others, .. }) => {
             tidy(system, &journal.backup);
             system.say(&format!("Installed as {}.", slot.title()));
             system.say(slot.limits());
@@ -940,8 +955,7 @@ pub fn install(system: &mut dyn System, backup: &Path, request: &Request) -> Out
             let reaches = journal.backup.reaches;
             let shut = reaches.unwrap_or_default().still_shut();
             if !shut.is_empty() {
-                let searched = job.thorough && job.only.is_none();
-                system.say(&text::kept_though_shut(&shut, searched));
+                system.say(&text::kept_though_shut(&shut, others));
             }
             return Outcome::Done {
                 reach: reaches.map_or(Reach::NotEvery, |reaches| reaches.reach()),
@@ -976,7 +990,15 @@ pub fn install(system: &mut dyn System, backup: &Path, request: &Request) -> Out
 
     let replaced = journal.backup.previous.is_some();
     if replaced {
-        match go_back(system, &mut journal, before, &job, &mut original, ended) {
+        match go_back(
+            system,
+            &mut journal,
+            before,
+            &job,
+            &mut original,
+            ended,
+            off,
+        ) {
             Ok(outcome) => return outcome,
             Err(older_ran) => ran |= older_ran,
         }
@@ -1030,7 +1052,8 @@ enum Back {
 
 /// Puts back the installation that was to be replaced, whose library and
 /// block are still there. `tried` is the job of the new one, and `ended` what
-/// came of it. An error if the one before is not to be had either; then there
+/// came of it; `off` is whether audio enhancements were switched off before. An
+/// error if the one before is not to be had either; then there
 /// is only taking everything back, and it says whether that one was seen to
 /// run.
 fn go_back(
@@ -1040,6 +1063,7 @@ fn go_back(
     tried: &Job,
     original: &mut Option<FxState>,
     ended: Outcome,
+    off: bool,
 ) -> Result<Outcome, bool> {
     let mut back = put_back(system, journal, before, tried, original);
     if let Err(error) = &back {
@@ -1059,6 +1083,9 @@ fn go_back(
                     NotPrepared::NotWritten(error) => text::settings_not_put_back(&error),
                     NotPrepared::NotOnTheDisk(error) => text::settings_not_on_the_disk(&error),
                 });
+            }
+            if off {
+                system.say(text::BACK_WITH_ENHANCEMENTS);
             }
             // Why is said already, and is not always that it did not run.
             system.say(text::came_to(Outcome::WentBack));
@@ -1231,6 +1258,7 @@ enum Attempt {
     /// is there although they are not, or not safely, in its shared block.
     Installed {
         slot: Slot,
+        others: OtherSlots,
         settings: Result<(), NotPrepared>,
     },
     /// No slot works. The audio services are stopped. `locks_out` is whether
@@ -1240,6 +1268,29 @@ enum Attempt {
     Untestable,
     /// It did not open, and that may be the effect's fault or its own.
     Unclear,
+}
+
+/// What there is to say of the other slots where one is kept in which some kind
+/// of recording does not open.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OtherSlots {
+    /// They were not tried, and `--replace` does that.
+    Untried,
+    /// They were not tried, and `--replace` does not do it either: what is wrong
+    /// is not clear ([`Judgement::GoodEnough`]).
+    LeftAlone,
+    /// The search for a better one ended before it had tried them all.
+    CutShort,
+    AllTried,
+}
+
+impl OtherSlots {
+    fn not_tried(judged: Judgement) -> Self {
+        match judged {
+            Judgement::GoodEnough => Self::LeftAlone,
+            _ => Self::Untried,
+        }
+    }
 }
 
 /// The slots to try for a job on a microphone in this state, in order.
@@ -1327,8 +1378,10 @@ fn attach(
     let mut of = slots.len() as u32;
     let mut n = 0;
     let mut locks_out = false;
-    // Whether a slot that is good enough waits at the end of the line.
+    // Whether a slot that will do waits at the end of the line, and whether
+    // the others in it were not all tried.
     let mut fallback = false;
+    let mut cut_short = false;
     while let Some(slot) = slots.pop_front() {
         n += 1;
         system.stage(Stage::Trying { n, of });
@@ -1346,8 +1399,17 @@ fn attach(
         system.start_audio()?;
 
         match test(system, journal, job)? {
-            judged @ (Judgement::Loaded | Judgement::GoodEnough) => {
-                let keep = judged == Judgement::Loaded || !job.thorough || slots.is_empty();
+            // Nothing certain, and the one that waits has shown no less.
+            Judgement::GoodEnough | Judgement::Untestable | Judgement::Unclear
+                if fallback && !slots.is_empty() =>
+            {
+                system.say(text::SEARCH_ENDED);
+                slots.drain(..slots.len() - 1);
+                of = n + 1;
+                cut_short = true;
+            }
+            judged @ (Judgement::Loaded | Judgement::NoWorse | Judgement::GoodEnough) => {
+                let keep = judged != Judgement::NoWorse || !job.thorough || slots.is_empty();
                 if keep {
                     journal.finish(system, slot.name())?;
                     // Never of one that is put back: that is judged as loaded.
@@ -1355,7 +1417,16 @@ fn attach(
                     if judged == Judgement::GoodEnough && !reaches.unknown().is_empty() {
                         system.say(text::ANOTHER_SLOT_BY_HAND);
                     }
-                    return Ok(Attempt::Installed { slot, settings });
+                    let others = match (cut_short, fallback) {
+                        (true, _) => OtherSlots::CutShort,
+                        (false, true) => OtherSlots::AllTried,
+                        (false, false) => OtherSlots::not_tried(judged),
+                    };
+                    return Ok(Attempt::Installed {
+                        slot,
+                        others,
+                        settings,
+                    });
                 }
                 system.say(text::LOOKING_ON);
                 if !fallback {
@@ -1363,12 +1434,6 @@ fn attach(
                     slots.push_back(slot);
                     of += 1;
                 }
-            }
-            // The one that waits has shown more than this.
-            Judgement::Untestable | Judgement::Unclear if fallback && !slots.is_empty() => {
-                system.say(text::SEARCH_ENDED);
-                slots.drain(..slots.len() - 1);
-                of = n + 1;
             }
             Judgement::Untestable => return Ok(Attempt::Untestable),
             Judgement::Unclear => return Ok(Attempt::Unclear),
@@ -1416,7 +1481,7 @@ fn test(system: &mut dyn System, journal: &mut Journal, job: &Job) -> io::Result
         _ => {}
     }
     let reaches = Reaches::of(&results, &job.baseline);
-    if judged == Judgement::GoodEnough {
+    if matches!(judged, Judgement::NoWorse | Judgement::GoodEnough) {
         let still = reaches.still_shut();
         if !still.is_empty() {
             system.say(&text::still_shut(&still));
@@ -1449,7 +1514,10 @@ fn test(system: &mut dyn System, journal: &mut Journal, job: &Job) -> io::Result
                 system.say(&text::back_not_run(switch_is_set(system)));
                 return Ok(Judgement::Loaded);
             }
-            Judgement::Loaded | Judgement::GoodEnough | Judgement::LocksOut => {
+            Judgement::Loaded
+            | Judgement::NoWorse
+            | Judgement::GoodEnough
+            | Judgement::LocksOut => {
                 return Ok(Judgement::Loaded);
             }
             Judgement::Untestable | Judgement::Unclear => text::BACK_UNTESTED,
@@ -1836,6 +1904,13 @@ pub(crate) mod tests {
         /// harm while Deinklang's takes its place, or while the microphone's
         /// effects are switched off.
         pub broken_driver: Option<(Slot, &'static [StreamMode], Verdict)>,
+        /// With Deinklang's effect in this slot over the broken one of the
+        /// driver nothing opens at all.
+        pub drops_formats: Option<Slot>,
+        /// Nor does anything after that, in whatever slot it is or without it:
+        /// Windows has dropped the formats it keeps for the microphone. Until
+        /// the broken effect is out of the way once.
+        pub formats_dropped: bool,
         /// The recordings of the other kinds that were tried.
         pub others_tried: Vec<StreamMode>,
         /// The kinds that were seen to open before the sound was stopped for
@@ -1967,6 +2042,19 @@ pub(crate) mod tests {
             self.said.iter().any(|line| line.contains(part))
         }
 
+        /// The broken effect of the driver, unless Deinklang's takes its place
+        /// or the microphone's effects are switched off.
+        fn driver_at_work(
+            &self,
+            state: &FxState,
+        ) -> Option<&(Slot, &'static [StreamMode], Verdict)> {
+            self.broken_driver.as_ref().filter(|(slot, ..)| {
+                state.get(&names::fx(pid_of(*slot))).is_some()
+                    && !slot.holds_ours(state)
+                    && !state.effects_disabled()
+            })
+        }
+
         /// What comes of a recording of this kind because of an effect that is
         /// on the microphone; none if it opens.
         fn shut_by_an_effect(&self, endpoint: &str, mode: StreamMode) -> Option<Verdict> {
@@ -1978,15 +2066,18 @@ pub(crate) mod tests {
                 .iter()
                 .filter(|_| self.broken.iter().any(broken));
             let state = FxState::read(&self.registry, journal::guid_of(endpoint)).unwrap();
-            let driver = self.broken_driver.iter().filter(|(slot, ..)| {
-                state.get(&names::fx(pid_of(*slot))).is_some()
-                    && !slot.holds_ours(&state)
-                    && !state.effects_disabled()
-            });
+            let driver = self.driver_at_work(&state);
+            if let Some((.., verdict)) = driver
+                && (self.formats_dropped
+                    || self.drops_formats.is_some_and(|slot| attached == [slot]))
+            {
+                return Some(verdict.clone());
+            }
             let with_ours = ours
                 .chain(&self.shut)
                 .filter(|(slot, ..)| attached == [*slot]);
             driver
+                .into_iter()
                 .chain(with_ours)
                 .rfind(|(_, modes, _)| modes.contains(&mode))
                 .map(|(.., verdict)| verdict.clone())
@@ -2223,6 +2314,10 @@ pub(crate) mod tests {
                     result.verdict = verdict;
                 }
             }
+            let state = FxState::read(&self.registry, guid).unwrap();
+            let at_work = self.driver_at_work(&state).is_some();
+            let drops = self.drops_formats.is_some_and(|slot| attached == [slot]);
+            self.formats_dropped = at_work && (self.formats_dropped || drops);
             if self.busy {
                 results[0].verdict = Verdict::Busy;
             }
@@ -3654,7 +3749,7 @@ pub(crate) mod tests {
             assert!(at(&before) < at(&text::keep_open(false)));
             assert!(at(&before).is_some());
             assert!(system.said(&text::still_shut(CHATS)));
-            assert!(system.said(&text::kept_though_shut(CHATS, false)));
+            assert!(system.said(&text::kept_though_shut(CHATS, OtherSlots::Untried)));
             assert!(!system.said(text::LOOKING_ON));
             let reaches = kept_reaches(&scratch.file());
             assert_eq!(reaches.communications, Reached::StillShut);
@@ -3671,7 +3766,7 @@ pub(crate) mod tests {
             );
             assert!(!system.steps.contains(&"stop audio".to_owned()));
             assert!(system.others_tried.is_empty(), "nothing is tried twice");
-            assert!(system.said(&text::kept_though_shut(CHATS, false)));
+            assert!(system.said(&text::kept_though_shut(CHATS, OtherSlots::Untried)));
             assert!(removed(&mut system, &scratch.file()));
             assert_eq!(system.registry.contents(), original);
         }
@@ -3694,7 +3789,7 @@ pub(crate) mod tests {
         let mut asked = request(&microphone);
         let outcome = install(&mut system, &scratch.file(), &asked);
         assert!(matches!(outcome, Outcome::Done { tested: true, .. }));
-        assert!(system.said(&text::kept_though_shut(CHATS, false)));
+        assert!(system.said(&text::kept_though_shut(CHATS, OtherSlots::LeftAlone)));
         assert!(!system.said(&text::maybe_locked_out(CHATS)));
         let reaches = kept_reaches(&scratch.file());
         assert_eq!(reaches.communications, Reached::StillShut);
@@ -3704,15 +3799,90 @@ pub(crate) mod tests {
             install(&mut system, &scratch.file(), &asked),
             Outcome::AlreadyThere
         );
-        // Who wants every kind to open gets the slot in which they do.
+        // Who wants every kind to open is not given a slot by trial and error,
+        // and hears why.
         let unclear = not_opened(0x8000_4005, "Unspecified error".to_owned());
         system.broken_driver = Some((Slot::Mode, CHATS, unclear));
         asked.replace = true;
+        system.fresh();
+        let outcome = install(&mut system, &scratch.file(), &asked);
+        assert!(matches!(outcome, Outcome::Done { tested: true, .. }));
+        assert_eq!(system.attached(&microphone.id), [Slot::Endpoint]);
+        assert_eq!(system.tests, 1);
+        let kept = text::kept_though_shut(CHATS, OtherSlots::LeftAlone);
+        assert!(system.said(&kept), "{:?}", system.said);
+    }
+
+    /// As seen on Windows 11 26H2, with every slot but that of the broken effect.
+    #[test]
+    fn a_search_does_not_cost_the_microphone_that_works() {
+        let unclear = || not_opened(0x8000_4005, "Unspecified error".to_owned());
+        let gone = || not_opened(0x8889_000F, "words".to_owned());
+        for (verdict, slot, tests) in [
+            (unclear(), Slot::Endpoint, 1),
+            (gone(), Slot::Endpoint, 1),
+            // Every kind is refused on the way, but behind that is the slot in
+            // which the broken effect makes room.
+            (no_library(), Slot::Mode, 3),
+        ] {
+            let scratch = Scratch::new();
+            let mut system = with_a_broken_driver(verdict.clone());
+            system.drops_formats = Some(Slot::Stream);
+            let microphone = microphone();
+            let mut asked = request(&microphone);
+            assert!(installed(&mut system, &scratch.file(), &asked));
+            asked.replace = true;
+            system.fresh();
+            assert!(installed(&mut system, &scratch.file(), &asked));
+            assert_eq!(system.attached(&microphone.id), [slot], "{verdict:?}");
+            assert_eq!(system.tests, tests, "{verdict:?}");
+            assert!(!system.formats_dropped, "{verdict:?}");
+            let ordinary = system.try_microphone(&microphone.id, StreamMode::Default);
+            assert_eq!(ordinary, Ok(()), "{verdict:?}");
+        }
+    }
+
+    /// The fault that is played above has to be the one that was seen.
+    #[test]
+    fn once_the_formats_are_dropped_the_way_back_opens_nothing() {
+        let unclear = not_opened(0x8000_4005, "Unspecified error".to_owned());
+        let scratch = Scratch::new();
+        let mut system = with_a_broken_driver(unclear);
+        system.drops_formats = Some(Slot::Stream);
+        let microphone = microphone();
+        let mut asked = request(&microphone);
+        assert!(installed(&mut system, &scratch.file(), &asked));
+        (asked.replace, asked.slot) = (true, Some(Slot::Stream));
+        let outcome = install(&mut system, &scratch.file(), &asked);
+        assert_eq!(outcome, Outcome::MicrophoneUnavailable);
+        assert_eq!(system.attached(&microphone.id), [Slot::Endpoint]);
+        let opens = |system: &mut FakeSystem| {
+            system
+                .try_microphone(&microphone.id, StreamMode::Default)
+                .is_ok()
+        };
+        assert!(system.said(text::BACK_UNCLEAR) && !opens(&mut system));
+        assert!(removed(&mut system, &scratch.file()));
+        system.wait_for_microphone(&microphone.id).unwrap();
+        assert!(!opens(&mut system), "not even without Deinklang");
+    }
+
+    #[test]
+    fn a_search_turns_back_at_a_slot_in_which_a_kind_fails_for_no_telling_reason() {
+        let scratch = Scratch::new();
+        let mut system = with_a_broken_driver(no_library());
+        let unclear = not_opened(0x8000_4005, "Unspecified error".to_owned());
+        system.shut.push((Slot::Stream, CHATS, unclear));
+        let microphone = microphone();
+        let mut asked = request(&microphone);
+        asked.replace = true;
+        assert!(installed(&mut system, &scratch.file(), &asked));
+        assert!(system.said(text::SEARCH_ENDED));
         assert_eq!(
-            install(&mut system, &scratch.file(), &asked),
-            Outcome::FINISHED
+            system.tests, 3,
+            "the first, the second, and the first again"
         );
-        assert_eq!(system.attached(&microphone.id), [Slot::Mode]);
+        assert_eq!(system.attached(&microphone.id), [Slot::Endpoint]);
     }
 
     #[test]
@@ -4067,10 +4237,10 @@ pub(crate) mod tests {
 
     #[test]
     fn a_kind_of_which_nothing_was_known_before_counts() {
-        for before in [
-            Verdict::NoAudio,
-            Verdict::NotOffered,
-            not_opened(0x8889_0004, "gone".to_owned()),
+        for (before, named) in [
+            (Verdict::NoAudio, true),
+            (Verdict::NotOffered, false),
+            (not_opened(0x8889_0004, "gone".to_owned()), true),
         ] {
             let scratch = Scratch::new();
             let mut system = with_a_broken_driver(before);
@@ -4084,9 +4254,12 @@ pub(crate) mod tests {
                 Outcome::NothingLoaded { consent: false }
             );
             assert!(system.said("Whether it opened before is not known"));
-            assert!(!system.said("Nothing was changed yet, and"));
+            // Before the first change, unless there is no such kind.
             let first = &system.said[0];
-            assert!(first.starts_with("Installing on"), "{first}");
+            assert_eq!(first.starts_with("Installing on"), !named, "{first}");
+            assert_eq!(first.starts_with("  communications "), named, "{first}");
+            let unheard = text::unheard_from_the_start(CHATS);
+            assert_eq!(system.said[1] == unheard, named, "{:?}", system.said);
             assert!(system.said(text::ONLY_LOCKS_OUT));
             assert!(!system.said(text::NOT_MEASURED));
             assert_eq!(system.registry.contents(), original);
@@ -4108,7 +4281,7 @@ pub(crate) mod tests {
             let outcome = install(&mut system, &scratch.file(), &asked);
             assert!(matches!(outcome, Outcome::Done { tested: true, .. }));
             assert!(system.said(text::LOOKING_ON));
-            let kept = text::kept_though_shut(CHATS, true);
+            let kept = text::kept_though_shut(CHATS, OtherSlots::AllTried);
             assert_eq!(system.said(&kept), !there_is_one);
             let (slot, tests) = if there_is_one {
                 (Slot::Mode, 3)
@@ -4134,7 +4307,7 @@ pub(crate) mod tests {
         let outcome = install(&mut system, &scratch.file(), &asked);
         assert!(matches!(outcome, Outcome::Done { tested: true, .. }));
         assert_eq!(system.tests, 1);
-        assert!(system.said(&text::kept_though_shut(CHATS, false)));
+        assert!(system.said(&text::kept_though_shut(CHATS, OtherSlots::Untried)));
     }
 
     #[test]
@@ -4169,6 +4342,9 @@ pub(crate) mod tests {
                 } else {
                     assert!(matches!(outcome, Outcome::Done { tested: true, .. }));
                     assert_eq!(system.attached(&microphone.id), [Slot::Endpoint]);
+                    // The mode slot, which was not tried, would have done.
+                    let kept = text::kept_though_shut(CHATS, OtherSlots::CutShort);
+                    assert!(system.said(&kept), "{:?}", system.said);
                 }
             }
         }

@@ -68,10 +68,11 @@ impl Slot {
                  included."
             }
             Self::PreMix => {
-                "This is a legacy slot. Nobody has shown that it runs for raw streams, which \
-                 Chromium-based programs (Chrome, Edge, Electron programs) ask for when the \
-                 microphone offers them; the self-test above says what happened here. The \
-                 driver's own newer effects are switched off while Deinklang is installed."
+                "This is a legacy slot. On Windows 11 26H2 a microphone with an effect in it did \
+                 not offer raw streams any more, which Chromium-based programs (Chrome, Edge, \
+                 Electron programs) ask for where they are offered; the self-test above says what \
+                 happened here. The driver's own newer effects are switched off while Deinklang \
+                 is installed."
             }
             Self::Stream => {
                 "Windows leaves stream effects out of raw streams, which Chromium-based \

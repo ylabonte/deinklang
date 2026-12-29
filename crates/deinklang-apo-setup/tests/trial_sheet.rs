@@ -4,6 +4,7 @@
 //! what the setup prints.
 
 use deinklang_apo_setup::args::{self, Command};
+use deinklang_apo_setup::install::OtherSlots;
 use deinklang_apo_setup::plan::Slot;
 use deinklang_apo_setup::selftest::{Earlier, ModeResult, StreamMode, Verdict, table};
 use deinklang_apo_setup::{names, text};
@@ -146,7 +147,7 @@ fn the_sheet_names_what_the_setup_names() {
         (
             "Recordings of the kind \"raw\" do not open on this microphone, and did not before \
              this installation either",
-            &text::kept_though_shut(&[StreamMode::Raw], false),
+            &text::kept_though_shut(&[StreamMode::Raw], OtherSlots::Untried),
         ),
         (
             "Recordings of the kind \"raw\" did not open when this installation was tested",
@@ -159,6 +160,14 @@ fn the_sheet_names_what_the_setup_names() {
         (
             "The test told nothing certain of recordings of the kind \"raw\"",
             &text::not_told(&[StreamMode::Raw]),
+        ),
+        (
+            "Recordings of the kind \"raw\" and \"communications+raw\" go past the effect",
+            &text::goes_past(&[StreamMode::Raw, StreamMode::CommunicationsRaw]),
+        ),
+        (
+            "Another program was recording from the microphone during the test",
+            &text::was_busy(&[StreamMode::Raw]),
         ),
         (
             "It was not tried first which kinds of recording open without the new effect",

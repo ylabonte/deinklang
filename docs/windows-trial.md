@@ -99,7 +99,7 @@ What happens:
   program cannot record from it, the setup says why and ends with
   `Nothing was changed.` If only one of the other kinds does not open, it says
   `Nothing was changed yet, and recordings of the kind` with its name, and goes
-  on. Note that: it was so without the effect, and is not held against it.
+  on. Note that, and the reason in the line above: it was so without the effect.
 * **All sound stops** for a few seconds, at least once and again for every
   place in which the effect is tried (four at most). Programs that were
   playing or recording may have to be started again.
@@ -123,13 +123,15 @@ Other answers for a kind of stream:
 
 * `the effect did NOT run`: the microphone delivered, and its audio did not
   pass through the effect.
-* `not conclusive: hardly any audio arrived from the microphone`: there was
-  nothing the effect could have worked on. This says nothing about the
-  effect.
+* `not conclusive: hardly any audio arrived from the microphone`: whether the
+  effect ran or not, a program that records in this way has no microphone. An
+  effect of the driver that is too slow was seen to do that.
 * `not conclusive: the effect was already running for another program`.
 * `nothing to test: the microphone does not offer it`. Many microphones
   offer no raw mode; that is no fault, and no program misses the effect
-  because of it.
+  because of it. In the place `legacy pre-mix effect (LFX)` that is no surprise:
+  there raw mode was gone in every trial so far, also where the microphone
+  offered it before.
 * `did NOT open, Windows could not load or start an effect`, with Windows'
   reason. The microphone is not to blame. If the first kind, `default`,
   says so, the setup adds `With the effect in this slot an ordinary
@@ -148,7 +150,9 @@ If a kind other than `default` opened before the installation and now could not
 be tested, delivers hardly any audio or is not offered any more, the place is kept
 all the same. The setup then says, for the kind `raw` for instance, `Recordings of
 the kind "raw" opened before the first change`, and that another place can be
-tried by hand: `install --replace --slot` with `efx`, `lfx`, `sfx` or `mfx`. The
+tried by hand: `install --replace --slot` with `efx`, `lfx`, `sfx` or `mfx`. Take
+`mfx` before `sfx`: if a broken effect of the driver sits in the mode slot, `sfx`
+can leave the microphone without any recording ("If something goes wrong"). The
 first window says `The test told nothing certain of recordings of the kind "raw"`.
 Note which kind it was, and what the line in the table said; it is in `setup.log`
 too.
@@ -167,6 +171,12 @@ says one of these:
   This comes after `could not be tested` with any other reason, for instance
   that access is denied. Such a reason fits the effect as well as the
   microphone, and the setup says how to find out which it is.
+
+The first window also names the kinds that go past the effect in the place it got:
+`Recordings of the kind "raw" and "communications+raw" go past the effect`. That is
+normal for `stream effect (SFX)` and `mode effect (MFX)`. If it says `Another
+program was recording from the microphone during the test`, close that program and
+run `selftest`.
 
 Installed? Go on with section 6.
 
@@ -350,7 +360,13 @@ trial, switch it on again.
   that in any case.
 * **The microphone does not open any more in any program.** If Windows cannot
   load the installed effect, for instance after an update of Windows,
-  `install` notices that and installs it anew. `uninstall` removes it.
+  `install` notices that and installs it anew. `uninstall` removes it. If it does
+  not open after that either, and `list` shows a mode effect (MFX) of the driver,
+  that one may be broken: Windows then finds no format for the microphone any
+  more. Switch "Audio enhancements" off in the microphone's Windows sound
+  settings: it should open again. Then `install --endpoint 1 --slot mfx` puts
+  Deinklang in the place of the broken effect, which brought the microphone back
+  for good in a trial. Please send `setup.log` in any case.
 * **An earlier package is still installed.** `install` replaces it, and
   keeps the microphone, the mode and the settings. If the new effect does
   not run, the setup puts the earlier one back and says so. It then stays,
