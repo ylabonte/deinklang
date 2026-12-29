@@ -383,9 +383,12 @@ impl Complaint {
     }
 
     /// For a dialog, whose title says who is speaking: what is wrong, and
-    /// where there is more to read about it, if there is.
+    /// where there is more to read about it, if there is. About a program that
+    /// is open already the log knows no more.
     fn shown(&self, log: Option<&Path>) -> String {
         let problem = self.problem();
+        let open = self.texts.say(Message::AlreadyOpen { name: NAME });
+        let log = log.filter(|_| problem != open);
         match log.map(|log| log.display().to_string()) {
             Some(log) => {
                 let details = self.texts.say(Message::Details { log: &log });

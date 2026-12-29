@@ -297,11 +297,12 @@ pub fn outages() -> Vec<Outage> {
 
 #[cfg(test)]
 mod tests {
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
 
     use deinklang_text::{Language, proof};
 
     use super::*;
+    use crate::{Complaint, Failure};
 
     /// Every reason the engine can give, with words of a system where
     /// there are any.
@@ -361,17 +362,24 @@ mod tests {
     fn the_trial_in_the_virtual_machine_looks_for_words_the_window_has() {
         let script = include_str!("../../../ci/vm/windows-trial.ps1");
         let texts = Texts::new(Language::En);
-        for message in [
-            Message::Calibrate,
-            Message::StartMeasuring,
-            Message::SpeechTitle,
-            Message::Apply,
-            Message::HearOriginal,
-            Message::OriginalOn,
-            Message::AlreadyOpen { name: NAME },
-        ] {
-            let words = format!("\"{}\"", texts.say(message));
-            assert!(script.contains(&words), "{words}");
+        // An element is found by the whole of its text, and the message box of
+        // a second start is one.
+        let taken = claimed::<()>(texts, Err(HostFault::Taken)).unwrap_err();
+        let second = Complaint::new(texts, Failure::Failed(taken));
+        let mut wanted = vec![second.shown(Some(Path::new("window.log")))];
+        wanted.extend(
+            [
+                Message::Calibrate,
+                Message::StartMeasuring,
+                Message::SpeechTitle,
+                Message::Apply,
+                Message::HearOriginal,
+                Message::OriginalOn,
+            ]
+            .map(|message| texts.say(message)),
+        );
+        for words in wanted {
+            assert!(script.contains(&format!("\"{words}\"")), "{words}");
         }
     }
 

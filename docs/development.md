@@ -164,7 +164,9 @@ opened there.
 controls and a calibration, replacing the effect under it, a second start, what
 closing, quitting and logging off leave behind, and removing. No job runs it.
 Run it with the files of the package before a change to any of that is merged.
-Its head says how, and why never on a computer somebody uses.
+Its head says how, why never on a computer somebody uses, and what it leaves to
+be tried by hand: calibrating while another program records or with the window
+minimised, and whether the levels and the spectrum move.
 
 **The sheet for a trial**, `docs/windows-trial.md`, is held against the
 setup's own words by `crates/deinklang-apo-setup/tests/trial_sheet.rs`: the

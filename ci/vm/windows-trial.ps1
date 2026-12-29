@@ -20,7 +20,9 @@
 # reach the microphone when it is played: through a cable, or in the host's
 # sound system. Without it the calibration is left out.
 #
-# The exit code is the number of checks that failed.
+# The exit code is the number of checks that failed. None failing is not all:
+# to be tried by hand are a calibration while another program records, one with
+# the window minimised, and whether the levels and the spectrum move.
 param(
     [string]$Package = (Get-Location).Path,
     [int]$Endpoint = 1,
