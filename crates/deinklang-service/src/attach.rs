@@ -69,7 +69,9 @@ pub enum Outcome {
     Declined,
     /// The system did not run the processing, or only in ways that keep some
     /// programs from recording; everything was put back.
-    /// `consent` is whether it was allowed to go without a signature.
+    /// `consent` is whether it was allowed to go without a signature. Not
+    /// every way need have been tried: a helper that takes too long begins no
+    /// further one, which only its log says.
     NothingLoaded {
         consent: bool,
     },
@@ -133,7 +135,8 @@ pub trait Attaching {
 
 /// Runs `work` on a thread of its own. It is handed what it tells the stages
 /// to, and returns what came of the job. If it ends without that, because it
-/// crashed or no thread was to be had, the job has stopped.
+/// crashed or no thread was to be had, the job has stopped. Until it says
+/// something else, it is [`Stage::Asking`], with which every job begins.
 pub fn on_a_thread(
     work: impl FnOnce(&dyn Fn(Stage)) -> Outcome + Send + 'static,
 ) -> Box<dyn Attaching> {
@@ -147,7 +150,7 @@ pub fn on_a_thread(
     let _ = std::thread::Builder::new().spawn(work);
     Box::new(OnAThread {
         news,
-        last: State::Working(Stage::Preparing),
+        last: State::Working(Stage::Asking),
     })
 }
 
@@ -191,17 +194,38 @@ mod tests {
     fn whoever_looks_in_sees_the_latest_stage_and_then_what_came_of_it() {
         let (go_on, wait) = channel::<()>();
         let mut job = on_a_thread(move |tell| {
-            tell(Stage::Asking);
+            wait.recv().unwrap();
             tell(Stage::Testing);
             wait.recv().unwrap();
             Outcome::WentBack
         });
+        assert_eq!(job.state(), State::Working(Stage::Asking));
+        go_on.send(()).unwrap();
         wait_for(&mut *job, State::Working(Stage::Testing));
         // Nothing new: it stays where it is, and nobody has waited.
         assert_eq!(job.state(), State::Working(Stage::Testing));
         go_on.send(()).unwrap();
         wait_for(&mut *job, State::Over(Outcome::WentBack));
         // The thread is gone, and what came of the job still holds.
+        assert_eq!(job.state(), State::Over(Outcome::WentBack));
+    }
+
+    #[test]
+    fn one_look_passes_over_all_that_is_out_of_date() {
+        let (tell, news) = channel();
+        let last = State::Working(Stage::Asking);
+        let mut job = OnAThread { news, last };
+        for stage in [Stage::Preparing, Stage::Testing] {
+            tell.send(State::Working(stage)).unwrap();
+        }
+        assert_eq!(job.state(), State::Working(Stage::Testing));
+        for state in [
+            State::Working(Stage::PuttingBack),
+            State::Over(Outcome::WentBack),
+        ] {
+            tell.send(state).unwrap();
+        }
+        drop(tell);
         assert_eq!(job.state(), State::Over(Outcome::WentBack));
     }
 
