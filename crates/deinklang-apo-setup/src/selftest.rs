@@ -20,11 +20,13 @@
 //! | not known | refused | the same: nobody knows that it is no worse |
 //! | refused, or no telling why | refused, and nothing else is wrong | [`Judgement::NoWorse`] |
 //! | anything | no telling why | [`Judgement::GoodEnough`] |
-//! | opened | no audio, not offered, or the microphone is away | the same |
+//! | opened | no audio, or the microphone is away | the same |
+//! | opened | not offered, and nothing else is unclear | [`Judgement::KindLost`] |
 //! | anything | opened | [`Judgement::Loaded`], if that is so of every kind |
 //!
 //! What opened and now does not, or delivers nothing, with no telling why, is
-//! named all the same ([`maybe_worse`]).
+//! named all the same ([`maybe_worse`]), and so is what is not offered any more
+//! ([`not_offered_now`]).
 //!
 //! The ordinary recording is not measured by that. Without it an
 //! installation is of no use, whoever is to blame.
@@ -335,9 +337,14 @@ pub enum Judgement {
     /// effect, and did not before either. That is all that is wrong. A slot to
     /// keep, unless one is looked for in which every kind opens.
     NoWorse,
+    /// The same, but raw mode, which opened before, is not offered any more.
+    /// That is certain, and a loss of the slot: the legacy one was seen to cost
+    /// it every time. A slot to keep only if no other is looked for, or none is
+    /// better.
+    KindLost,
     /// The same, but some other kind of stream does not open, and the error
     /// does not tell whether an effect is to blame. Or it opened before and
-    /// delivers nothing now or is not offered any more, or its error is one of
+    /// delivers nothing now, or its error is one of
     /// the microphone, from which an ordinary recording was heard all the
     /// same. A slot to keep in any case: nobody knows that another one is a
     /// cure, and one was seen in which nothing opened any more, not even after
@@ -380,12 +387,15 @@ pub fn judge(results: &[ModeResult], before: &Baseline) -> Judgement {
             Judgement::Untestable
         } else if worse(results, before).is_some() {
             Judgement::LocksOut
-        } else if !maybe_worse(results, before).is_empty() {
-            Judgement::GoodEnough
-        } else if Baseline::of(results).shut().is_empty() {
+        } else if maybe_worse(results, before).is_empty()
+            && not_offered_now(results, before).is_empty()
+            && Baseline::of(results).shut().is_empty()
+        {
             Judgement::Loaded
         } else if results.iter().any(unheard) {
             Judgement::GoodEnough
+        } else if !not_offered_now(results, before).is_empty() {
+            Judgement::KindLost
         } else {
             Judgement::NoWorse
         };
@@ -453,12 +463,26 @@ pub fn worse<'a>(results: &'a [ModeResult], before: &Baseline) -> Option<(Stream
 }
 
 /// The kinds of stream that opened before and do not now, or deliver nothing,
-/// for a reason that does not tell whether an effect is to blame. Raw mode that
-/// is not offered any more is one: it may be the effect that has cost it.
+/// for a reason that does not tell whether an effect is to blame.
 pub fn maybe_worse(results: &[ModeResult], before: &Baseline) -> Vec<StreamMode> {
+    lost(results, before, unheard)
+}
+
+/// The kinds of stream that opened before and are not offered any more.
+pub fn not_offered_now(results: &[ModeResult], before: &Baseline) -> Vec<StreamMode> {
+    lost(results, before, |result| {
+        result.verdict == Verdict::NotOffered
+    })
+}
+
+fn lost(
+    results: &[ModeResult],
+    before: &Baseline,
+    how: fn(&ModeResult) -> bool,
+) -> Vec<StreamMode> {
     results
         .iter()
-        .filter(|result| unheard(result) || result.verdict == Verdict::NotOffered)
+        .filter(|result| how(result))
         .map(|result| result.mode)
         .filter(|mode| before.earlier(*mode) == Earlier::Opened)
         .collect()
@@ -922,7 +946,9 @@ pub(crate) mod tests {
                 .map(|(mode, verdict)| ModeResult { mode, verdict })
                 .collect()
         };
-        use Judgement::{GoodEnough, Loaded, LocksOut, NoWorse, NotLoaded, Unclear, Untestable};
+        use Judgement::{
+            GoodEnough, KindLost, Loaded, LocksOut, NoWorse, NotLoaded, Unclear, Untestable,
+        };
         use Verdict::{Busy, DidNotRun, NoAudio, NotOffered, Ran};
         let gone = || Verdict::Unavailable("gone".to_owned());
         let unclear = || Verdict::Unclear("access denied".to_owned());
@@ -952,7 +978,12 @@ pub(crate) mod tests {
                 ([Ran, Ran, unclear(), Ran], GoodEnough),
                 ([Ran, Ran, NoAudio, Ran], silent_now),
                 ([Ran, Ran, gone(), Ran], silent_now),
-                ([Ran, Ran, NotOffered, Ran], silent_now),
+                // That is certain, unless something else is not.
+                (
+                    [Ran, Ran, NotOffered, Ran],
+                    if opened { KindLost } else { Loaded },
+                ),
+                ([Ran, NoAudio, NotOffered, Ran], GoodEnough),
                 // Something else is not clear.
                 (
                     [Ran, Ran, no_library(), NoAudio],
@@ -978,7 +1009,9 @@ pub(crate) mod tests {
                 assert_eq!(kept.raw == Reached::StillShut, still);
                 let maybe = maybe_worse(&now, &baseline).contains(&StreamMode::Raw);
                 let not_offered = now[2].verdict == NotOffered;
-                assert_eq!(maybe, (unheard(&now[2]) || not_offered) && opened);
+                assert_eq!(maybe, unheard(&now[2]) && opened);
+                let lost = not_offered_now(&now, &baseline) == [StreamMode::Raw];
+                assert_eq!(lost, not_offered && opened);
                 // What was there before is not called missing.
                 assert_eq!(kept.raw == Reached::NotOffered, not_offered && !opened);
                 assert_eq!(Baseline::kept_with(Some(kept)).shut().len(), still as usize);

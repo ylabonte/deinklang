@@ -153,9 +153,9 @@ the kind "raw" opened before the first change`, and that another place can be
 tried by hand: `install --replace --slot` with `efx`, `lfx`, `sfx` or `mfx`. Take
 `mfx` before `sfx`: if a broken effect of the driver sits in the mode slot, `sfx`
 can leave the microphone without any recording ("If something goes wrong"). The
-first window says `The test told nothing certain of recordings of the kind "raw"`.
-Note which kind it was, and what the line in the table said; it is in `setup.log`
-too.
+first window says `The test told nothing certain of recordings of the kind "raw"`, or
+that the microphone does not offer them any more. Note which kind it was, and what
+the line in the table said; it is in `setup.log` too.
 
 The first kind, `default`, is how an ordinary program records. If hardly any
 audio arrived there, or it could not be tested, no further place is tried,

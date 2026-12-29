@@ -1287,6 +1287,35 @@ mod tests {
     }
 
     #[test]
+    fn enhancements_that_an_interrupted_update_switched_on_are_spoken_of_after_the_way_back() {
+        let mut switched_on = 0;
+        for at in 1.. {
+            let (mut system, scratch) = Older::new(BlockOf::This).another();
+            refuse_with(&mut system, &[BUILD], &Slot::ALL, CHATS);
+            let (key, name) = (names::fx_key(GUID), names::DISABLE_EFFECTS);
+            let off = Value::dword(1);
+            system.registry.set(&key, name, &off).unwrap();
+            system.registry.flush().unwrap();
+            let update = |system: &mut FakeSystem| install(system, &scratch.file(), &plain());
+            if !ended(&mut system, at, |system| {
+                update(system);
+            }) {
+                break;
+            }
+            system.end_at = None;
+            let there = Journal::load(&scratch.file()).unwrap().unwrap();
+            let on = there.backup.slot.is_none()
+                && system.registry.get(&key, name).unwrap() != Some(off);
+            system.fresh();
+            if update(&mut system) == Outcome::WentBack && on {
+                switched_on += 1;
+                assert!(system.said(text::BACK_WITH_ENHANCEMENTS), "{at}");
+            }
+        }
+        assert!(switched_on > 0);
+    }
+
+    #[test]
     fn what_is_suggested_for_a_kind_that_stays_shut_finds_the_slot_in_which_it_opens() {
         let (mut system, scratch) = Older::new(BlockOf::This).another();
         system.shut.push((Slot::Stream, CHATS, no_library()));
@@ -1427,6 +1456,10 @@ mod tests {
                 (&[BUILD], true, None, Slot::Stream),
                 (&[BUILD], true, Some(Slot::Stream), Slot::Stream),
             ] {
+                // That is certain, and a search goes on after it.
+                if verdict == Verdict::NotOffered && replace && only.is_none() {
+                    continue;
+                }
                 let (mut system, scratch) = Older::new(BlockOf::This).another();
                 system.broken = builds.to_vec();
                 system.refused = vec![
@@ -1446,7 +1479,11 @@ mod tests {
                 let terminal = read_later(&system, &scratch.file(), &command(), outcome, &before).0;
                 assert!(!system.said(text::LOOKING_ON));
                 let worse = builds == [BUILD];
-                let maybe = text::maybe_locked_out(CHATS);
+                let maybe = if verdict == Verdict::NotOffered {
+                    text::not_offered_now(CHATS)
+                } else {
+                    text::maybe_locked_out(CHATS)
+                };
                 assert_eq!(system.said(&maybe), worse, "{verdict:?}");
                 let by_hand = system.said(text::ANOTHER_SLOT_BY_HAND);
                 assert_eq!(by_hand, worse, "{verdict:?}");
@@ -1485,7 +1522,7 @@ mod tests {
     fn another_slot_can_be_tried_by_hand_and_its_test_names_what_opens_there() {
         let fails = |code| not_opened(code, "words".to_owned());
         let (unclear, gone) = (fails(0x8000_4005), fails(0x8889_000F));
-        for verdict in [unclear, gone, Verdict::NoAudio, Verdict::NotOffered] {
+        for verdict in [unclear, gone, Verdict::NoAudio] {
             for replace in [false, true] {
                 let (mut system, scratch) = Older::new(BlockOf::This).another();
                 system.broken = vec![BUILD];

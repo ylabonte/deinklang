@@ -147,7 +147,7 @@ If this computer has no sound, `start-audio` starts the audio services.";
 pub const UNTESTABLE: &str = "\
 Not enough audio arrived from the microphone in an ordinary recording, so \
 the effect cannot be judged: the microphone may have been unplugged, may start \
-slowly or stall, or another program keeps it to itself. No other slot is \
+slowly or stall, or another program keeps it to itself. No further slot is \
 tried, and the installation does not stay without this test. Check that the \
 microphone works in another program, and run `install` again. If it works \
 there and this ends the same way again, the effect may be the cause.";
@@ -249,6 +249,17 @@ pub fn maybe_locked_out(kinds: &[StreamMode]) -> String {
     )
 }
 
+/// The same of kinds that are not offered any more. That is no riddle, and
+/// speaks against the slot where there is a choice.
+pub fn not_offered_now(kinds: &[StreamMode]) -> String {
+    format!(
+        "Recordings of the kind {} opened before the first change and, with the effect in this \
+         slot, are not offered any more. The legacy slot (LFX) was seen to cost them every time. \
+         Programs that would ask for them have to record in another way.",
+        named(kinds)
+    )
+}
+
 /// Said when the effect stays in such a slot. No search is recommended: it
 /// goes by what opens with this effect on the microphone, and ends here again
 /// if some kind stays shut in every slot.
@@ -281,15 +292,22 @@ The other slots are tried first, for one in which every kind of recording opens.
 /// test does not tell enough.
 pub const SEARCH_ENDED: &str = "\
 The test does not tell clearly what is wrong in this slot, and the microphone \
-may be to blame. So no further slot is tried, and the first that \
-was good enough is taken if it still is.";
+may be to blame. So no further slot is tried, and the one that was \
+found good enough is taken if it still is.";
+
+/// Said when that search has tried every slot in vain.
+pub const SEARCH_COMPLETE: &str = "\
+All slots were tried, and in none did the test show that the effect runs and \
+every kind of recording opens. The one that was found good enough is taken if \
+it still is.";
 
 /// Said when an installation stays, or is in place, although some kinds of
 /// recording do not open.
 pub fn kept_though_shut(kinds: &[StreamMode], others: OtherSlots) -> String {
     let other_slots = match others {
         OtherSlots::AllTried => {
-            "No slot was found in which the effect runs and all four kinds open."
+            "All slots were tried, and none was found in which the effect runs and all four kinds \
+             open."
         }
         OtherSlots::CutShort => {
             "The search for a slot in which all four kinds open ended before every slot was tried, \
@@ -301,7 +319,7 @@ pub fn kept_though_shut(kinds: &[StreamMode], others: OtherSlots) -> String {
              kinds open, with a pause of the sound for each."
         }
         OtherSlots::LeftAlone => {
-            "The other slots are not tried for one in which all four kinds open, not even with \
+            "No further slot is tried for one in which all four kinds open, not even with \
              --replace: the test does not tell clearly that an effect is to blame, and with a \
              broken effect of the driver another slot can leave the microphone without any \
              recording at all."
@@ -351,11 +369,11 @@ pub fn was_busy(kinds: &[StreamMode]) -> String {
 }
 
 /// Said in that terminal of the kinds of which the test of an installation that
-/// stays told nothing certain. Why is not in the backup, only in the log.
+/// stays told nothing certain, or that they are not offered any more. Which is not in the backup, only in the log.
 pub fn not_told(kinds: &[StreamMode]) -> String {
     format!(
-        "The test told nothing certain of recordings of the kind {}. \
-         %ProgramData%\\Deinklang\\setup.log says what it showed.",
+        "The test told nothing certain of recordings of the kind {}, or that the microphone does \
+         not offer them any more. %ProgramData%\\Deinklang\\setup.log says what it showed.",
         named(kinds)
     )
 }
@@ -1095,7 +1113,7 @@ mod tests {
             let helps = matches!(others, OtherSlots::Untried | OtherSlots::CutShort);
             assert_eq!(said.contains("`install --replace`"), helps);
             // Not where one may be left.
-            let none = said.contains("No slot was found");
+            let none = said.contains("All slots were tried");
             assert_eq!(none, others == OtherSlots::AllTried, "{said}");
             assert!(said.contains("newer driver") && said.contains("cannot be tested"));
             assert!(said.contains("Deinklang") && said.contains("`uninstall`"));

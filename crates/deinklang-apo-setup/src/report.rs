@@ -71,7 +71,11 @@ pub fn after_self_test(
         Judgement::Unclear => Some(text::MAY_KEEP_SHUT),
         Judgement::Untestable => Some(text::TOO_LITTLE_HEARD),
         Judgement::GoodEnough => Some(text::MAY_KEEP_ANOTHER_SHUT),
-        Judgement::Loaded | Judgement::NoWorse | Judgement::LocksOut | Judgement::NotLoaded => None,
+        Judgement::Loaded
+        | Judgement::NoWorse
+        | Judgement::KindLost
+        | Judgement::LocksOut
+        | Judgement::NotLoaded => None,
     };
     Ok([note, refused, not_known].into_iter().flatten().collect())
 }
