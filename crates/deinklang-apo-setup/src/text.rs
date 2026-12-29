@@ -478,9 +478,9 @@ pub fn formats_not_put_back(error: &io::Error) -> String {
 }
 
 /// Said of the microphone the effect is not on any more.
-pub fn other_microphone_shut(reason: &str) -> String {
+pub fn other_microphone_shut(name: &str, reason: &str) -> String {
     format!(
-        "The microphone the effect was on or tried on before does not open for an ordinary \
+        "{name}, which the effect was on or tried on before, does not open for an ordinary \
          recording now: {reason}"
     )
 }
@@ -488,11 +488,16 @@ pub fn other_microphone_shut(reason: &str) -> String {
 /// Said when the effect is off the microphone and it does not open.
 pub fn shut_without_us(reason: &str) -> String {
     format!(
-        "What the installation changed is taken back, and so is what Windows keeps of the \
-         microphone's formats, but an ordinary recording from the microphone does not open: \
-         {reason}"
+        "What the installation changed is taken back, but an ordinary recording from the \
+         microphone does not open: {reason}"
     )
 }
+
+/// Added to the reason if the backup has nothing of the formats.
+pub const NO_RECORD: &str = "\
+There is no record of what Windows keeps of the microphone's formats, as after \
+an installation by an earlier version of this setup. If Windows dropped that, \
+this setup cannot put it back.";
 
 /// Added to the reason, unless Windows denies the access.
 pub const AFTER_SHUT: &str = "\
@@ -501,17 +506,23 @@ cause: a newer driver may help, or \"Audio enhancements\" switched off in the \
 microphone's Windows sound settings.";
 
 /// Said when the effect is gone and the backup stays, because it may hold the
-/// only copy of the formats.
+/// only copy of the formats. The reason names the microphone ([`about`]): it
+/// may be another one than the effect was on last.
 pub fn formats_kept(reason: &str) -> String {
     format!(
         "Deinklang's effect is off the microphone, but the backup was kept. It holds what \
          Windows keeps of the microphone's formats, without which programs may be without the \
-         microphone, and it is not certain that all of that is in place to stay: {reason}. Run \
+         microphone, and it is not certain that all of that is in place to stay. {reason}. Run \
          `uninstall` to try again. If it comes to the same again, an effect of the driver may \
          be the cause: \"Audio enhancements\" switched off in the microphone's Windows sound \
-         settings may help, or a newer driver. If the microphone is gone for good, delete \
-         %ProgramData%\\Deinklang\\backup.toml instead: nothing else is in it any more."
+         settings may help, or a newer driver. If that microphone is gone for good, delete \
+         %ProgramData%\\Deinklang\\backup.toml instead: nothing else in it is needed any more."
     )
+}
+
+/// A reason, and the microphones it is about.
+pub fn about(names: &str, reason: &str) -> String {
+    format!("{names}: {reason}")
 }
 
 /// Why a microphone does not open if nothing comes back at all.
@@ -531,10 +542,13 @@ pub const DID_NOT_START: &str = "the audio services did not start";
 pub const DROPPED_AGAIN: &str = "Windows dropped values again after they were written back";
 
 /// Said after an installation of another microphone's formats.
-pub const OTHER_FORMATS_KEPT: &str = "\
-What Windows keeps of the formats of the microphone the effect was on or tried \
-on before stays in the backup, because that microphone was not seen to work \
-with it. `uninstall` looks at it again.";
+pub fn other_formats_kept(name: &str) -> String {
+    format!(
+        "What Windows keeps of the formats of {name}, which the effect was on or tried on \
+         before, stays in the backup, because that microphone was not seen to work with it. \
+         `uninstall` looks at it again."
+    )
+}
 
 /// Said when Ctrl-C is pressed in the middle of the work.
 pub const NOT_STOPPING: &str = "\

@@ -16,7 +16,6 @@
 //! build = "85944171f73967e8"
 //! program = "0.1.0"   # the version of the setup
 //! block = "shared-3.bin"
-//! unseen = ["{0.0.1.00000000}.{6b4e9d1c-...}"]  # got formats back, not seen to work
 //!
 //! [reaches]           # what the self-test saw
 //! default = "ran"
@@ -32,6 +31,10 @@
 //! [changes.after]     # no "before": the value did not exist
 //! kind = 1
 //! data = "7b0030003000..."
+//!
+//! [[unseen]]          # got formats back and was not seen to work since
+//! endpoint = "{0.0.1.00000000}.{6b4e9d1c-...}"
+//! name = "Microphone (Scarlett 2i2 USB)"
 //!
 //! [[formats]]         # what Windows keeps of the microphone's formats
 //! endpoint = "{0.0.1.00000000}.{6b4e9d1c-...}"
@@ -189,6 +192,16 @@ impl Format {
     }
 }
 
+/// A microphone that got formats back ([`Journal::doubt`]). The name is for
+/// the user: the effect may be on another one by now.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct Unseen {
+    endpoint: String,
+    /// Missing if it could not be told.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    name: Option<String>,
+}
+
 /// A key that was created.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CreatedKey {
@@ -254,7 +267,7 @@ pub struct Backup {
     /// The microphones that got some of `formats` written back and were not
     /// seen to work since ([`Journal::doubt`]).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    unseen: Vec<String>,
+    unseen: Vec<Unseen>,
     /// For which kinds of stream the self-test saw the object run. Missing
     /// if it was not run.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -901,16 +914,19 @@ impl Journal {
             .retain(|format| !same_name(&format.endpoint, endpoint));
         self.backup
             .unseen
-            .retain(|known| !same_name(known, endpoint));
+            .retain(|known| !same_name(&known.endpoint, endpoint));
     }
 
     /// Notes that a microphone is about to get values back. Until it was seen
     /// to work with them they may be nowhere else, also for a later run, which
     /// finds nothing missing. If this fails, they may not be written.
-    pub fn doubt(&mut self, endpoint: &str) -> io::Result<()> {
+    pub fn doubt(&mut self, endpoint: &str, name: Option<String>) -> io::Result<()> {
         let mut next = self.backup.clone();
         if !self.is_in_doubt(endpoint) {
-            next.unseen.push(endpoint.to_owned());
+            next.unseen.push(Unseen {
+                endpoint: endpoint.to_owned(),
+                name,
+            });
         }
         self.rewrite(next)
     }
@@ -918,7 +934,19 @@ impl Journal {
     /// Whether that is noted of a microphone.
     pub fn is_in_doubt(&self, endpoint: &str) -> bool {
         let mut unseen = self.backup.unseen.iter();
-        unseen.any(|known| same_name(known, endpoint))
+        unseen.any(|known| same_name(&known.endpoint, endpoint))
+    }
+
+    /// What a microphone is called, if the backup says so.
+    pub fn name_of(&self, endpoint: &str) -> Option<&str> {
+        let backup = &self.backup;
+        let previous = backup.previous.iter();
+        let unseen = backup.unseen.iter();
+        std::iter::once((&backup.endpoint, &backup.endpoint_name))
+            .chain(previous.map(|it| (&it.endpoint, &it.endpoint_name)))
+            .chain(unseen.filter_map(|it| Some((&it.endpoint, it.name.as_ref()?))))
+            .find(|(known, _)| same_name(known, endpoint))
+            .map(|(_, name)| name.as_str())
     }
 
     /// Notes that all of Deinklang is about to go: the installation is not
@@ -1615,7 +1643,7 @@ pub(crate) mod tests {
         journal
             .keep_formats(&[Format::new(ENDPOINT, name, &value)])
             .unwrap();
-        journal.doubt(ENDPOINT).unwrap();
+        journal.doubt(ENDPOINT, None).unwrap();
         let before = journal.backup.clone();
         // It fails for good, and goes well after that.
         let mut left = TRIES;

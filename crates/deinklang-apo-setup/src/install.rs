@@ -106,7 +106,11 @@ pub trait System: Registry {
     /// does not come back is said and passed.
     fn start_audio(&mut self) -> io::Result<()>;
 
-    /// The microphones Windows knows.
+    /// Whether the audio services run. False if that cannot be told.
+    fn audio_runs(&mut self) -> bool;
+
+    /// The microphones Windows knows. While the audio services are down, that
+    /// one is not listed as active says nothing.
     fn endpoints(&mut self) -> io::Result<Vec<Endpoint>>;
 
     /// Waits until Windows offers the microphone, which takes a while after
@@ -1316,41 +1320,69 @@ fn take_back(system: &mut dyn System, journal: &mut Journal, how: Undo) -> bool 
     complete
 }
 
-/// The microphones on record that Windows does not offer, for
-/// [`revive_all`]: nobody is to wait for one that was pulled out long ago.
-/// None while something is half done, when the sound may be down and the list
-/// not tell. A backup that was only kept for the formats lists no change.
+/// The microphones to look at when the sound is back: those on record, and
+/// the one of the installation. An earlier setup recorded no formats, and
+/// then this is the only way to know that one opens.
+fn to_look_at(journal: &Journal) -> Vec<String> {
+    let mut found = journal.microphones_with_formats();
+    let current = &journal.backup.endpoint;
+    if !found.iter().any(|known| same_name(known, current)) {
+        found.push(current.clone());
+    }
+    found
+}
+
+/// Those of them that Windows does not offer, for [`revive_all`]: nobody is
+/// to wait for one that was pulled out long ago. None while the sound is down
+/// or something half done, when the list may not tell. A backup that was only
+/// kept for the formats lists no change, but neither does one whose changes
+/// were taken back before the sound came back.
 fn away(system: &mut dyn System, journal: &Journal) -> Vec<String> {
     let backup = &journal.backup;
-    if backup.slot.is_none() && !(backup.changes.is_empty() && backup.keys.is_empty()) {
+    let half_done = backup.slot.is_none() && !(backup.changes.is_empty() && backup.keys.is_empty());
+    if half_done || !system.audio_runs() {
         return Vec::new();
     }
-    let mut away = journal.microphones_with_formats();
+    let mut away = to_look_at(journal);
     away.retain(|microphone| !formats::is_there(system, microphone));
     away
 }
 
 /// The second step of giving back the formats ([`formats::revive`]), for all
-/// microphones on record but those that are `away`, which nobody waits for.
-/// Returns what it came to for the one of the installation, or what keeps the
-/// backup from going for any of them.
+/// microphones [`to_look_at`] but those that are `away`, which nobody waits
+/// for. Returns what keeps the backup from going for any of them, or else what
+/// it came to for the one of the installation; that one alone does not count
+/// as open while another was not seen to be.
 fn revive_all(system: &mut dyn System, journal: &mut Journal, away: &[String]) -> Revived {
     let current = journal.backup.endpoint.clone();
+    let (mut rewritten, mut unsure) = (Vec::new(), Vec::new());
     let mut came_to = Revived::NotTried;
-    for microphone in journal.microphones_with_formats() {
+    let mut all_open = true;
+    for microphone in to_look_at(journal) {
         let there = !away.contains(&microphone);
         let revived = formats::revive(system, journal, &microphone, there);
-        match (&revived, &came_to) {
-            (Revived::Rewritten, _) => came_to = revived,
-            (_, Revived::Rewritten) => {}
-            (Revived::Unsure(_), _) => came_to = revived,
-            (_, Revived::Unsure(_)) => {}
-            _ if same_name(&microphone, &current) => came_to = revived,
-            (Revived::Shut(reason), _) => system.say(&text::other_microphone_shut(reason)),
+        all_open &= matches!(revived, Revived::Opens { .. });
+        match revived {
+            Revived::Rewritten(name) => rewritten.push(name),
+            Revived::Unsure(reason) => unsure.push(reason),
+            revived if same_name(&microphone, &current) => came_to = revived,
+            Revived::Shut(reason) => {
+                let name = formats::name_of(system, journal, &microphone);
+                system.say(&text::other_microphone_shut(&name, &reason));
+            }
             _ => {}
         }
     }
-    came_to
+    if !rewritten.is_empty() {
+        return Revived::Rewritten(rewritten.join(", "));
+    }
+    if !unsure.is_empty() {
+        return Revived::Unsure(unsure.join("; "));
+    }
+    match came_to {
+        Revived::Opens { changed } if changed.is_empty() && !all_open => Revived::NotTried,
+        came_to => came_to,
+    }
 }
 
 /// The registry's part of step 6, with the audio services stopped if they
@@ -1388,6 +1420,13 @@ fn roll_back(
     let Some(stopped) = detach(system, &mut journal) else {
         return Some(left_incomplete(system, &mut journal));
     };
+    // An effect that came from a microphone without a record: nothing is known
+    // of how that one is now, and nobody looks.
+    let previous = journal.backup.previous.as_ref();
+    let unknown = previous.is_some_and(|previous| {
+        let looked_at = to_look_at(&journal);
+        !looked_at.iter().any(|it| same_name(it, &previous.endpoint))
+    });
     // Its files go next, and nothing may say then that it is kept. If that
     // cannot be noted down, they stay.
     if let Err(error) = journal.abandon() {
@@ -1414,8 +1453,7 @@ fn roll_back(
         return Some(keep_backup(system, reason, started));
     }
     // On a microphone that could not be tried, only the registry was seen.
-    let seen =
-        matches!(revived, Revived::Opens { .. }) || journal.microphones_with_formats().is_empty();
+    let seen = matches!(revived, Revived::Opens { .. }) && !unknown;
     discard(system, journal);
     // Windows may have written to the key while the effect was tried.
     let mut differences = match (original, FxState::read(system, &guid)) {
@@ -1525,7 +1563,7 @@ fn start_audio_and_look(
         }
     };
     let (mut started, mut revived) = look(system, journal);
-    if revived == Revived::Rewritten {
+    if matches!(revived, Revived::Rewritten(_)) {
         let again = system.stop_audio();
         stopped = again.is_ok();
         report(system, "Stopping the audio services", again);
@@ -1536,18 +1574,23 @@ fn start_audio_and_look(
             started = start_audio(system);
         }
     }
-    let unsure = if journal.microphones_with_formats().is_empty() {
-        return (started, revived);
-    } else if !stopped {
-        text::DID_NOT_STOP
-    } else if !started {
-        text::DID_NOT_START
-    } else if revived == Revived::Rewritten {
-        text::DROPPED_AGAIN
-    } else {
-        return (started, revived);
+    let on_record = journal.microphones_with_formats();
+    let reason = match &revived {
+        _ if on_record.is_empty() => return (started, revived),
+        _ if !stopped => text::DID_NOT_STOP,
+        _ if !started => text::DID_NOT_START,
+        Revived::Rewritten(name) => {
+            let unsure = text::about(name, text::DROPPED_AGAIN);
+            return (started, Revived::Unsure(unsure));
+        }
+        _ => return (started, revived),
     };
-    (started, Revived::Unsure(unsure.to_owned()))
+    let names = on_record
+        .iter()
+        .map(|microphone| formats::name_of(system, journal, microphone))
+        .collect::<Vec<_>>();
+    let unsure = text::about(&names.join(", "), reason);
+    (started, Revived::Unsure(unsure))
 }
 
 /// Ends a removal that leaves the backup where it is.
@@ -2140,12 +2183,16 @@ pub(crate) mod tests {
             Ok(())
         }
 
+        fn audio_runs(&mut self) -> bool {
+            self.audio_running
+        }
+
         fn endpoints(&mut self) -> io::Result<Vec<Endpoint>> {
             if self.failing.contains(&"list microphones") {
                 return Err(io::Error::other("the audio service does not run"));
             }
             let mut endpoints = self.endpoints.clone();
-            if self.coming_back {
+            if self.coming_back || !self.audio_running {
                 for endpoint in &mut endpoints {
                     endpoint.presence = Presence::NotPresent;
                 }
@@ -2156,9 +2203,9 @@ pub(crate) mod tests {
         fn wait_for_microphone(&mut self, endpoint: &str) -> Result<(), String> {
             self.waits += 1;
             let known = self.endpoints.iter().find(|known| known.id == endpoint);
-            let gone = known.unwrap().presence != Presence::Active;
+            let there = known.is_some_and(|known| known.presence == Presence::Active);
             let away = |after| self.recordings >= after;
-            if gone || self.away_after.is_some_and(away) {
+            if !there || !self.audio_running || self.away_after.is_some_and(away) {
                 return Err("the microphone is not active".to_owned());
             }
             self.coming_back = false;

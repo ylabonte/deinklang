@@ -51,6 +51,11 @@ fn stop(manager: &mut dyn Manager, name: &str, stopped: &mut Vec<String>) -> io:
     Ok(())
 }
 
+/// Whether both audio services run, or are about to.
+pub fn run(manager: &mut dyn Manager) -> io::Result<bool> {
+    Ok(!manager.is_stopped(BUILDER)? && !manager.is_stopped(AUDIO)?)
+}
+
 /// The audio services, and what was stopped along with them.
 #[derive(Debug, Default)]
 pub struct AudioServices {
@@ -311,6 +316,17 @@ mod tests {
         manager.log.clear();
         services.start(&mut manager).unwrap();
         assert_eq!(manager.log.len(), 2);
+    }
+
+    #[test]
+    fn the_sound_runs_only_with_both_services() {
+        let mut manager = Fake::typical();
+        assert!(run(&mut manager).unwrap());
+        for down in [BUILDER, AUDIO] {
+            let mut manager = Fake::typical();
+            manager.running.retain(|running| *running != down);
+            assert!(!run(&mut manager).unwrap(), "{down}");
+        }
     }
 
     #[test]

@@ -314,6 +314,12 @@ impl System for Machine<'_> {
         Ok(())
     }
 
+    fn audio_runs(&mut self) -> bool {
+        ServiceManager::connect()
+            .and_then(|mut manager| crate::services::run(&mut manager))
+            .unwrap_or(false)
+    }
+
     fn endpoints(&mut self) -> io::Result<Vec<Endpoint>> {
         endpoints::capture()
     }

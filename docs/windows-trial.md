@@ -160,8 +160,9 @@ Then it says `The audio engine did not run the effect in any slot.` and
 says `What the installation changed is taken back` in place of the second line,
 the microphone does not open, and with
 `Deinklang's effect is off the microphone, but the backup was kept` it is not
-certain that it will. Send `setup.log` (section 9); after the second one, run
-`uninstall` too.
+certain that it will. `The registry is as it was before.` means that the
+microphone could not be tried. Send `setup.log` (section 9); if the backup was
+kept, run `uninstall` too.
 
 If it says `The audio engine ran the effect, but in no slot that leaves every
 kind of recording working` instead, everything was taken back as well, but the
@@ -281,7 +282,9 @@ appear. Then run `list` and `status` again and compare them with section 3.
 If it says `Not everything could be put back` or
 `Deinklang's effect is off the microphone, but the backup was kept`, run
 `uninstall` again, with the microphone plugged in and no other program using
-it; the record of what is left is kept. If it says so a second time, send `setup.log` (section 9). While it works, it records from the
+it; the record of what is left is kept. The second line names the microphone it
+is about, which may be one the effect was on before. If it says so a second
+time, send `setup.log` (section 9). While it works, it records from the
 microphone for a moment, to see whether it opens, and the sound may stop a
 second time. If it says `What the installation changed is taken back`, the
 microphone did not open: that line has the reason. Send `setup.log`

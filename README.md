@@ -754,16 +754,18 @@ If something goes wrong on the way:
   Once values were missing, the backup only goes after an ordinary recording
   opened with the audio services started since the values were written. If one
   cannot be written, the services do not stop or start, or the microphone is
-  not there or does not open, the setup says that the backup was kept, and
-  `uninstall` or `install` tries again. The backup itself says which microphone
-  that is about, so the next run does not give it up either because nothing is
+  not there or does not open, the setup says that the backup was kept and for
+  which microphone, and `uninstall` or `install` tries again. The backup itself
+  notes that microphone, so the next run does not give it up either because nothing is
   missing any more. Such a microphone has to be plugged in for `uninstall` to
   finish. If it is gone for good, delete
   `%ProgramData%\Deinklang\backup.toml` once `uninstall` has said that the
-  effect is off and the backup was kept: it holds nothing else then. If nothing
-  was missing, nobody has to see the microphone work, and the backup goes also
-  while it is unplugged. That the microphone is as it was before is only said if
-  it opens; otherwise the setup names the reason.
+  effect is off and the backup was kept: nothing else in it is needed then. If
+  nothing was missing, nobody has to see the microphone work, and the backup
+  goes also while it is unplugged; it only stays if the services did not stop or
+  start. That everything is as it was before is only said if the microphone
+  opens. Otherwise the setup names the reason, or, if the microphone could not
+  be tried, says it of the registry alone.
 * **`%ProgramData%\Deinklang` is refused.** `install` and `uninstall` work
   with administrator rights and follow the backup they find there. So the
   directory and the files in it have to belong to the administrators or
@@ -832,8 +834,10 @@ was; `uninstall` puts that back.
   worked again, for instance with another driver.
 * An installation made by such an earlier version has no record of these
   formats either, and an update does not add one, because Windows may hold
-  others while the effect is there. `uninstall` and then `install` does, if the
-  microphone works in between.
+  others while the effect is there. The setup still looks whether the
+  microphone opens once the effect is off, and says so if it does not.
+  `uninstall` and then `install` makes a record, if the microphone works in
+  between.
 * An effect of the driver could keep a recording from ever coming back; this
   was not seen in the trials. When the setup only looks whether the microphone
   opens, as during `uninstall`, it gives each recording up after 10 seconds.
