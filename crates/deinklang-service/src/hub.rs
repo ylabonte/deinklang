@@ -296,9 +296,9 @@ impl<A: Audio> Hub<A> {
 
     /// Lets go of a client that has gone, and of what was kept for it.
     pub fn disconnect(&mut self, client: ClientId) {
-        if self.clients.remove(&client).is_none() {
+        let Some(gone) = self.clients.remove(&client) else {
             return;
-        }
+        };
         if self
             .measurement
             .as_ref()
@@ -306,6 +306,12 @@ impl<A: Audio> Hub<A> {
         {
             self.measurement = None;
             self.core.end_calibration();
+        }
+        // The original is for comparing, by somebody who looks at the
+        // window. Without one nobody would see that the voice goes out
+        // as it came in, and nothing would be there to switch it back.
+        if gone.role == Role::Window && self.windows() == 0 && self.core.status().bypass {
+            self.core.set_bypass(false);
         }
         self.watch_if_anybody_does();
         self.events.retain(|(to, _)| *to != client);

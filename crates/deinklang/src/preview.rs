@@ -4363,7 +4363,8 @@ mod with_a_service {
         assert_eq!(first.state().config, second.state().config);
 
         // The windows are closed. The service goes on, with the
-        // microphone and with what was set.
+        // microphone and with what was set. Only the original ends with
+        // the last window: other programs get the processed voice.
         for mut window in [first, second] {
             window.state_mut().config.macros.presence = 0.7;
             eframe::App::on_exit(window.state_mut());
@@ -4371,7 +4372,7 @@ mod with_a_service {
         eventually("the service to see them go", || {
             (windows_of(&host) == "Windows: 0").then_some(())
         });
-        assert!(serving.audio.script().bypass);
+        assert!(!serving.audio.script().bypass);
         // Also what the last frame of a window changed. A window that
         // is started with a microphone to use has the service switch to
         // it, and leaves the rest as it finds it.
@@ -4383,7 +4384,7 @@ mod with_a_service {
         let found = &later.state().config;
         assert_eq!((found.macros.air, found.macros.presence), (0.9, 0.7));
         assert_eq!(found.input, asked_for);
-        assert!(later.state().bypass);
+        assert!(!later.state().bypass);
     }
 
     #[test]
@@ -4990,7 +4991,7 @@ mod with_a_service {
         let welcome = looked_in(&host);
         assert!(!welcome.service.untouched);
         assert_eq!(*welcome.config, wanted);
-        assert!(welcome.status.bypass);
+        assert!(!welcome.status.bypass, "that ended with the window");
     }
 
     #[test]

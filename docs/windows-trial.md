@@ -277,7 +277,8 @@ change that while the window is open. Look at these:
 * `Calibrate` measures your room and your voice. Then listen to a recording of
   yourself once more.
 * `Hear original` lets every program hear the untreated microphone until you
-  switch it off or close the window.
+  switch it off or close the window. Closing it ends that at once: whoever
+  listens hears the processed voice again.
 * Start the program a second time: it should say that it is already open.
 
 Closing the window leaves the voice processed, with the settings it has then.

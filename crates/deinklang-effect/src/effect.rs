@@ -537,9 +537,11 @@ impl<S: Senses> Audio for Effect<S> {
     }
 
     /// Asked to end, it gives other programs the microphone as it is. If only
-    /// the session ends nothing is written, and the voice stays processed
-    /// after the next start of the computer, before this program runs. A block
-    /// that was not open by then holds what it held before, and the log says so.
+    /// the session ends the voice stays processed, also after the next start of
+    /// the computer, before this program runs. So nothing is written then, unless
+    /// the original was to be heard: the effect would pass that on until it has
+    /// missed the beat of this program for seconds. A block that was not open by
+    /// then holds what it held before, and the log says so.
     ///
     /// Only a block that is open can be told. While it is still being opened,
     /// or if that failed or it is found spoilt, this waits and tries again, for
@@ -569,6 +571,13 @@ impl<S: Senses> Audio for Effect<S> {
                 "The program ended before it had opened the block shared with the effect: an \
                  effect that is there goes on as it was told before."
             );
+        }
+        if why == Leaving::SessionEnds && self.original {
+            self.original = false;
+            let chain = self.control(Mode::Chain);
+            if let Some(held) = &self.held {
+                held.write_last(|block| block.write_control(&chain));
+            }
         }
         self.left = true;
         self.held = None;

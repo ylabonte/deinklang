@@ -21,7 +21,8 @@ pub enum Leaving {
     /// microphone as it is again.
     Asked,
     /// Nobody has: the session ends, or the last window was closed. Where
-    /// the system runs the processing, it goes on without this program.
+    /// the system runs the processing, it goes on without this program: the
+    /// chain does, never the original that somebody was listening to.
     SessionEnds,
 }
 

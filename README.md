@@ -476,7 +476,9 @@ that was closed. A window that does the processing itself, for want of a
 service, takes the program with it in either case. On Windows, where that is
 every window, the voice is processed without the program, and the choice is
 about that: with `"background"` it stays processed, with `"quit"` the microphone
-is given back. The latter can take up to 15 seconds, in which the window stands
+is given back. *Hear original* ends with the last window in every case: with
+`"background"` what goes on is the processing, never the original. Giving the
+microphone back can take up to 15 seconds, in which the window stands
 still, if something keeps the program from its file; if that is in the way for
 longer, the voice stays processed and the log says so. It does that at once if
 the installation is damaged, unfinished, of another version or being changed by
@@ -542,7 +544,9 @@ Linux. Its settings are kept in `%APPDATA%\deinklang\config\config.toml`.
   had, and after a restart of the computer. `on_close = "quit"` changes that
   (see [above](#what-closing-the-window-does)). A window that is closed before
   it has reached the effect, normally within a second of its start, leaves that
-  as it was before, and the log says so. *Hear original* ends with the window.
+  as it was before, and the log says so. *Hear original* ends at once when the
+  window is closed. If the program ends without closing it, by a crash or by
+  logging off, that takes the effect some five seconds to notice.
 * There can be one for each user. A second start says that Deinklang is
   already open, and `headless` says the same while a window is.
 * While somebody else is in front of the computer (fast user switching), the

@@ -731,21 +731,24 @@ fn an_effect_that_ran_until_it_was_switched_off_does_not_run_in_spite_of_that() 
 
 #[test]
 fn quitting_gives_the_microphone_back_and_the_end_of_the_session_does_not() {
-    for (why, mode) in [
-        (Leaving::Asked, Mode::Bypass),
-        (Leaving::SessionEnds, Mode::Chain),
+    for (why, original, mode) in [
+        (Leaving::Asked, false, Mode::Bypass),
+        (Leaving::Asked, true, Mode::Bypass),
+        (Leaving::SessionEnds, false, Mode::Chain),
+        (Leaving::SessionEnds, true, Mode::Chain),
     ] {
         let mut bench = Bench::started();
-        bench.effect.set_bypass(true);
+        bench.effect.set_bypass(original);
+        assert_eq!(bench.told().original, original);
         bench.effect.listen(true);
         let sequence = bench.block().sequence();
         bench.effect.leave(why);
         let told = bench.told();
         assert_eq!(told.mode, mode);
         assert_eq!(told.settings, settings(3.0));
-        if why == Leaving::Asked {
-            assert!(!told.original);
-        } else {
+        // Whoever was comparing does not any more.
+        assert!(!told.original, "{why:?}");
+        if why == Leaving::SessionEnds && !original {
             assert_eq!(bench.block().sequence(), sequence, "nothing is written");
         }
         assert!(!bench.world().is_open());

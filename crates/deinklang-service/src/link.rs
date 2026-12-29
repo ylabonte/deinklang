@@ -278,6 +278,23 @@ mod tests {
     }
 
     #[test]
+    fn closing_the_last_window_ends_the_original_whatever_closing_does() {
+        for on_close in [OnClose::Background, OnClose::Quit] {
+            let (mut first, audio) = local();
+            first.send(Request::SetConfig(Box::new(Config {
+                on_close,
+                ..Config::default()
+            })));
+            first.send(Request::SetBypass(true));
+            // Somebody still sees that it is on, and can switch it off.
+            first.guest().close();
+            assert!(audio.script().bypass, "{on_close:?}");
+            first.close();
+            assert!(!audio.script().bypass, "{on_close:?}");
+        }
+    }
+
+    #[test]
     fn closing_a_window_that_is_set_to_quit_asks_for_the_original_microphone() {
         let (mut link, audio) = local();
         // Set in the window's last moment.
