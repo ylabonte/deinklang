@@ -134,7 +134,8 @@ pub fn sound_pauses(watched: bool, older_kept: bool) -> String {
     };
     format!(
         "The Windows audio services are stopped and started while this runs: sound pauses for a \
-         moment, more than once. {early}, {closed} restart of the computer brings the sound back in any case."
+         moment, more than once. {early}, {closed} restart of the computer brings the sound back \
+         in any case."
     )
 }
 

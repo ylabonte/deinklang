@@ -845,6 +845,13 @@ pub fn install(system: &mut dyn System, backup: &Path, request: &Request) -> Out
 
 /// The audio services did not stop, so nothing of the installation that is
 /// there was touched: it is whole, if it was before.
+///
+/// It is not noted as whole if they did not stop because the program is being
+/// ended ([`crate::ending`]). `status` then says that something did not finish,
+/// although nothing was changed. That is accepted: the note is made before the
+/// first stop because the sound may be away from there on, and taking it back
+/// would mean to write the backup while Windows ends the program. The next
+/// `install` or `uninstall` goes on from there like from anywhere else.
 fn leave_as_it_is(
     system: &mut dyn System,
     mut journal: Journal,
@@ -1699,6 +1706,14 @@ pub(crate) mod tests {
             }
         }
 
+        /// Notes what is begun although the end has.
+        fn begin(&mut self, what: &str) {
+            if self.work.closing() {
+                let what = format!("{what}, after {:?}", self.steps.last());
+                self.after_the_end.push(what);
+            }
+        }
+
         /// Counts a change to the machine, and lets it fail or ends the
         /// program if it is its turn.
         fn change(&mut self) -> io::Result<()> {
@@ -1706,10 +1721,7 @@ pub(crate) mod tests {
             if let Some((_, path)) = self.obstacle.take_if(|(at, _)| *at == self.changes) {
                 std::fs::create_dir(path).unwrap();
             }
-            if self.work.closing() {
-                let what = format!("change {}, after {:?}", self.changes, self.steps.last());
-                self.after_the_end.push(what);
-            }
+            self.begin(&format!("change {}", self.changes));
             if self.closes_at == Some(self.changes) {
                 // The other thread starts the sound; `services` has the tests
                 // of that.
@@ -1896,6 +1908,7 @@ pub(crate) mod tests {
         }
 
         fn wait_for_microphone(&mut self, endpoint: &str) -> Result<(), String> {
+            self.begin("waiting for the microphone");
             let known = self.endpoints.iter().find(|known| known.id == endpoint);
             let gone = known.unwrap().presence != Presence::Active;
             let away = |after| self.recordings >= after;
@@ -1907,6 +1920,7 @@ pub(crate) mod tests {
         }
 
         fn try_microphone(&mut self, endpoint: &str) -> Result<(), StreamFault> {
+            self.begin("a recording");
             assert!(self.audio_running, "nothing to record without audio");
             assert!(self.endpoints.iter().any(|known| known.id == endpoint));
             // The answer would be that the audio service does not run.
@@ -1975,6 +1989,7 @@ pub(crate) mod tests {
         }
 
         fn self_test(&mut self, endpoint: &str, block: &str) -> io::Result<Vec<ModeResult>> {
+            self.begin("a self-test");
             assert!(self.audio_running, "nothing to test without audio");
             if self.read_block(block).is_none() {
                 return Err(io::Error::other(format!("{block} is of another version")));

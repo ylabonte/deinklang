@@ -684,11 +684,12 @@ If something goes wrong on the way:
   is in the way, and leaves the rest as it is.
   `start-audio` starts the sound (as does `net start audiosrv` at an
   administrator's command prompt), and a restart of the computer brings
-  the sound back in any case. Until then `status` says that something did
-  not finish, and not that Deinklang is installed. Ctrl-C is
-  ignored while the machine is being changed. Once the setup asks for
-  Enter it is done, and its window can be closed in any way: the terminal
-  it was started from still says what came of it, and the exit code does.
+  the sound back in any case. Until `install` or `uninstall` has run again,
+  `status` says that something did not finish, and not that Deinklang is
+  installed, even if an update had not changed anything yet. Ctrl-C is
+  ignored while the machine is being changed. Once the setup asks for Enter
+  it is done, and its window can be closed in any way: the terminal it was
+  started from still says what came of it, and the exit code does.
 * **The backup is damaged.** The file and a copy of it, `backup.toml.old`,
   are on the disk before the registry is changed, and they are only
   shortened or removed once the registry with the original values is on

@@ -92,7 +92,12 @@ impl Registry for UntilTheEnd<'_> {
 
 impl System for UntilTheEnd<'_> {
     fn stop_audio(&mut self) -> io::Result<()> {
-        self.unless_ending().stop_audio()
+        let stopped = self.unless_ending().stop_audio();
+        // If the end began meanwhile, the stop was given up, or the services
+        // are down. The other thread starts them. This one would only wait for
+        // that, and Windows would end the program before the log says so.
+        self.unless_ending();
+        stopped
     }
 
     fn start_audio(&mut self) -> io::Result<()> {
@@ -175,12 +180,14 @@ mod tests {
     use std::rc::Rc;
 
     use super::*;
+    use crate::chain_settings;
     use crate::install::tests::{
         EVERY_STREAM, FakeSystem, installed, microphone, removed, request, vendor_machine,
     };
     use crate::install::{install, uninstall};
     use crate::journal::tests::Scratch;
     use crate::plan::Slot;
+    use crate::services::ConsoleEvent;
 
     /// What the thread that works leaves when the program ends while it
     /// waits.
@@ -265,6 +272,103 @@ mod tests {
                 assert!(!backup.exists(), "{when}");
             }
         }
+    }
+
+    /// A machine on which the session is ending, without sound.
+    fn ending() -> FakeSystem {
+        let mut system = FakeSystem::new(vendor_machine(), &[]);
+        system.work.answer(ConsoleEvent::Closing, || {});
+        system.audio_running = false;
+        system
+    }
+
+    /// Whether `act` came back, and did not wait for the end of the program.
+    fn comes_back(system: &mut FakeSystem, act: impl FnOnce(&mut dyn System)) -> bool {
+        let work = system.work.clone();
+        let ended = catch_unwind(AssertUnwindSafe(|| {
+            act(&mut UntilTheEnd::new(system, &work, end));
+        }));
+        ended
+            .map_err(|reason| assert!(reason.is::<Ended>()))
+            .is_ok()
+    }
+
+    #[test]
+    fn once_the_end_has_begun_no_change_and_no_recording_reaches_the_machine() {
+        type Act = fn(&mut dyn System);
+        let acts: [(&str, Act); 13] = [
+            ("set", |system| {
+                let _ = system.set("key", "name", &Value::dword(1));
+            }),
+            ("delete value", |system| {
+                let _ = system.delete_value("key", "name");
+            }),
+            ("create key", |system| {
+                let _ = system.create_key("key");
+            }),
+            ("delete key", |system| {
+                let _ = system.delete_key("key");
+            }),
+            ("flush", |system| {
+                let _ = system.flush();
+            }),
+            ("stop audio", |system| {
+                let _ = system.stop_audio();
+            }),
+            ("install library", |system| {
+                let _ = system.install_library();
+            }),
+            ("remove libraries", |system| {
+                let _ = system.remove_libraries(None);
+            }),
+            ("prepare block", |system| {
+                let control = Control {
+                    mode: Mode::Probe,
+                    original: false,
+                    settings: chain_settings(None).unwrap(),
+                };
+                let _ = system.prepare_block(&control);
+            }),
+            ("remove blocks", |system| {
+                let _ = system.remove_blocks(None);
+            }),
+            ("wait for the microphone", |system| {
+                let _ = system.wait_for_microphone(&microphone().id);
+            }),
+            ("record", |system| {
+                let _ = system.try_microphone(&microphone().id);
+            }),
+            ("self-test", |system| {
+                let _ = system.self_test(&microphone().id, "block");
+            }),
+        ];
+        for (what, act) in acts {
+            let mut system = ending();
+            assert!(!comes_back(&mut system, act), "{what} came back");
+            assert_eq!(system.after_the_end, Vec::<String>::new(), "{what}");
+            assert_eq!(system.said, [text::NOTHING_MORE_IS_BEGUN], "{what}");
+        }
+    }
+
+    #[test]
+    fn once_the_end_has_begun_the_sound_may_still_be_started() {
+        let mut system = ending();
+        assert!(comes_back(&mut system, |system| {
+            system.start_audio().unwrap();
+        }));
+        assert!(system.audio_running);
+        assert!(system.said.is_empty());
+    }
+
+    #[test]
+    fn a_stop_during_which_the_end_begins_is_the_last_step() {
+        let mut system = FakeSystem::new(vendor_machine(), &[]);
+        system.closes_at = Some(1);
+        assert!(!comes_back(&mut system, |system| {
+            let _ = system.stop_audio();
+        }));
+        assert_eq!(system.steps, ["stop audio"]);
+        assert_eq!(system.kept, [text::NOTHING_MORE_IS_BEGUN]);
     }
 
     #[test]

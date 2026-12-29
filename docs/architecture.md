@@ -357,22 +357,25 @@ anything, and goes on by itself when the setup is done. If the user goes all
 the same, Windows leaves the setup about one second, and about five if the end
 is forced. It uses them for the sound alone (`Work::rescue`), and the thread
 that changes the machine stops before its next change (`UntilTheEnd`), so that
-nothing is cut off half-way that need not be; the backup has the rest. A
-service that was just asked to stop still says that it runs, so it is not
-believed until it was seen to stop. The same goes for a console window that
-is closed. What cannot be helped: if an audio service takes longer to stop
-than Windows waits, it stays stopped, also after the next sign-in, until
-`start-audio`, the next `install` or `uninstall`, or a restart. That a service
-is not believed, and that nothing more is begun, came after that trial and is
-tested against services and a machine in memory only.
+nothing is cut off half-way that need not be; the backup has the rest. Nor
+does that thread wait any more for a service it has just asked to stop: the
+other one starts it as soon as it is down. A service that was just asked to
+stop still says that it runs, so it is not believed until it was seen to stop.
+The same goes for a console window that is closed. What cannot be helped: if
+an audio service takes longer to stop than Windows waits, it stays stopped,
+also after the next sign-in, until `start-audio`, the next `install` or
+`uninstall`, or a restart. That a service is not believed, that nothing more is
+begun and that a stop is not waited for came after that trial and is tested
+against services and a machine in memory only.
 
 What the setup says is in `setup.log`, also what it said before it could open
-that (`log.rs`), if it gets as far as writing there. It does not if the directory is not its own or another
-setup is at work, nor if it ends before there is a log it may write, for
-instance without administrator rights. Where the exit code leaves the reason
-open, the log of the window says how to learn it. Nothing in the window begins
-a job yet. `crates/deinklang-apo-setup/examples/for_window.rs` does what the
-window will, from a terminal.
+that (`log.rs`), if it gets as far as writing there. It does not if the
+directory is not its own or another setup is at work, nor if it ends before
+there is a log it may write, for instance without administrator rights. Where
+the exit code leaves the reason open, the log of the window says how to learn
+it. Nothing in the window begins a job yet.
+`crates/deinklang-apo-setup/examples/for_window.rs` does what the window will,
+from a terminal.
 
 For whoever has the window begin jobs, this was seen in a trial on Windows 11
 with that program and is still open:

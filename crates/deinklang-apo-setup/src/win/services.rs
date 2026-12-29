@@ -22,19 +22,23 @@ use windows::core::{BOOL, HSTRING, PCWSTR};
 
 use crate::exit_code;
 use crate::services::{
-    AUDIO, Answer, BUILDER, ConsoleEvent, Manager, Sound, State, Work, console_event,
+    AUDIO, Answer, BUILDER, ConsoleEvent, Manager, NEXT_LOOK, PATIENCE, Sound, State, Work,
+    console_event,
 };
 use crate::text;
 use crate::wrap::Wrapped;
 
-/// How long a service gets to stop or start.
-const PATIENCE: Duration = Duration::from_secs(30);
-
-/// After how long a program whose last moments have begun ends by itself. A
-/// closed console window ends it within five seconds (Learn, "HandlerRoutine
-/// callback function"), the end of the session as `super::session` says. But a
-/// message that says that the session ends can come from a program that does
-/// not go through with it, and then nobody would release the setup's lock.
+/// After how long a program whose last moments have begun ends by itself,
+/// counted from where its main thread has come to its next change
+/// ([`crate::ending`]). What that thread is in the middle of comes first: it
+/// does not wait for a stop any more, but a service that is starting has up to
+/// [`PATIENCE`], and a recording goes on to its end.
+///
+/// A closed console window ends the program within five seconds (Learn,
+/// "HandlerRoutine callback function"), the end of the session as
+/// `super::session` says. But a message that says that the session ends can
+/// come from a program that does not go through with it, and then nobody would
+/// release the setup's lock.
 const LONGER_THAN_THE_LAST_MOMENTS: Duration = Duration::from_secs(10);
 
 /// A handle of the service manager, closed when dropped.
@@ -67,21 +71,16 @@ fn state(service: &Handle) -> io::Result<SERVICE_STATUS_CURRENT_STATE> {
     Ok(status.dwCurrentState)
 }
 
-fn wait_for(
-    service: &Handle,
-    name: &str,
-    wanted: SERVICE_STATUS_CURRENT_STATE,
-    what: &str,
-) -> io::Result<()> {
+fn wait_until_running(service: &Handle, name: &str) -> io::Result<()> {
     let start = Instant::now();
-    while state(service)? != wanted {
+    while state(service)? != SERVICE_RUNNING {
         if start.elapsed() > PATIENCE {
             return Err(io::Error::new(
                 io::ErrorKind::TimedOut,
-                format!("service {name} did not {what} within {PATIENCE:?}"),
+                format!("service {name} did not start within {PATIENCE:?}"),
             ));
         }
-        std::thread::sleep(Duration::from_millis(100));
+        std::thread::sleep(NEXT_LOOK);
     }
     Ok(())
 }
@@ -169,26 +168,26 @@ impl Manager for ServiceManager {
         }
     }
 
-    fn stop(&mut self, name: &str) -> io::Result<()> {
+    fn request_stop(&mut self, name: &str) -> io::Result<()> {
         let service = open(&self.0, name)?;
         // One that is stopping already (stopping what it depends on can
         // do that) takes no second request.
-        if state(&service)? != SERVICE_STOP_PENDING {
-            let mut status = SERVICE_STATUS::default();
-            // SAFETY: a place for the status.
-            match unsafe { ControlService(service.0, SERVICE_CONTROL_STOP, &mut status) } {
-                Ok(()) => {}
-                Err(error) if error.code() == ERROR_SERVICE_NOT_ACTIVE.to_hresult() => {}
-                Err(error) => return Err(io::Error::other(format!("stopping {name}: {error}"))),
-            }
+        if state(&service)? == SERVICE_STOP_PENDING {
+            return Ok(());
         }
-        wait_for(&service, name, SERVICE_STOPPED, "stop")
+        let mut status = SERVICE_STATUS::default();
+        // SAFETY: a place for the status.
+        match unsafe { ControlService(service.0, SERVICE_CONTROL_STOP, &mut status) } {
+            Ok(()) => Ok(()),
+            Err(error) if error.code() == ERROR_SERVICE_NOT_ACTIVE.to_hresult() => Ok(()),
+            Err(error) => Err(io::Error::other(format!("stopping {name}: {error}"))),
+        }
     }
 
     fn start(&mut self, name: &str) -> io::Result<()> {
         let service = open(&self.0, name)?;
         request_start(&service, name)?;
-        wait_for(&service, name, SERVICE_RUNNING, "start")
+        wait_until_running(&service, name)
     }
 
     fn request_start(&mut self, name: &str) -> io::Result<bool> {
@@ -207,7 +206,8 @@ pub static WORK: Work = Work::new();
 /// the console window. What to do about it is [`Work::answer`]'s to say.
 ///
 /// The main thread begins nothing more meanwhile ([`crate::ending`]). A stop
-/// that it asked for a moment before is waited out by [`Work::rescue`].
+/// that it asked for a moment before is waited out by [`Work::rescue`], and by
+/// nobody else.
 ///
 /// Logging off and shutting down do not get here in a program that loads
 /// `user32.dll`, as this one does through the shell (Learn,
