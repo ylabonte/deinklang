@@ -240,7 +240,9 @@ pub fn service<H: Host, A: Audio>(
     let file = start.path.as_ref().map(|path| path.display().to_string());
     // The service before this one may have gone a moment ago, and the
     // sound system not have noticed yet.
-    let core = Core::new(audio(), start.config, start.path).expecting_a_predecessor();
+    let core = Core::new(audio(), start.config, start.path)
+        .saving_with(host.saving(&claim))
+        .expecting_a_predecessor();
     let hub = Hub::new(core, file, start.lifetime);
     let mut note = |note: Note| {
         let line = match note {
@@ -1008,7 +1010,8 @@ mod tests {
                 let claim = host.claim().unwrap();
                 let listener = host.listen(&claim).unwrap();
                 let audio = Scripted::new(AudioState::Running);
-                let core = Core::new(audio, Config::default(), None);
+                let core =
+                    Core::new(audio, Config::default(), None).saving_with(host.saving(&claim));
                 let mut hub = Hub::new(core, None, Lifetime::WithWindows);
                 hub.set_tray(true);
                 let (stop, limits) = (Stop::new(), Limits::default());

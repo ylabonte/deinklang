@@ -645,11 +645,12 @@ pub(crate) mod testing {
             let ask = stop.clone();
             host.on_stop(Box::new(move || ask.ask())).ok()?;
             let audio = setup.audio.clone();
+            let saving = host.saving(&claim);
             let thread = {
                 let stop = stop.clone();
                 std::thread::spawn(move || {
                     let file = setup.path.as_ref().map(|path| path.display().to_string());
-                    let core = Core::new(setup.audio, setup.config, setup.path);
+                    let core = Core::new(setup.audio, setup.config, setup.path).saving_with(saving);
                     let hub = Hub::new(core, file, setup.lifetime);
                     let mut notes = Vec::new();
                     let mut note = |said| notes.push(said);

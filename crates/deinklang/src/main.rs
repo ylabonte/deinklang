@@ -641,7 +641,7 @@ mod tests {
 
         thread_local!(static SHOWN: Cell<usize> = const { Cell::new(0) });
         fn show(text: &str) {
-            assert!(text.starts_with("this will not do"), "{text}");
+            assert_eq!(text, "this will not do");
             SHOWN.set(SHOWN.get() + 1);
         }
         errors.clear();
@@ -705,13 +705,9 @@ mod tests {
             tell_of_a_crash(texts, None);
             assert_eq!(SHOWN.take(), <[String; 0]>::default());
             tell_of_a_crash(texts, Some(show));
-            let shown = SHOWN.take();
-            assert_eq!(shown.len(), 1);
-            assert!(shown[0].starts_with(&texts.say(Message::Crashed)));
-            // Another test may have begun a logbook meanwhile: its name
-            // comes from outside, and stands in a line of its own.
-            let first = shown[0].lines().next().unwrap();
-            assert_eq!(proof::stray(first), None, "{first}");
+            let crashed = texts.say(Message::Crashed);
+            assert_eq!(proof::stray(&crashed), None, "{crashed}");
+            assert_eq!(SHOWN.take(), [crashed]);
         }
         // With a logbook it names that, like every other failure.
         let crash = Failure::Failed(Texts::new(Language::En).say(Message::Crashed));
