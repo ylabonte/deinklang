@@ -15,7 +15,7 @@ this document names the file instead of repeating it.
 | `deinklang-service` | What needs no window: the stored settings, the spectrum analysis, the calibration sequence, and the service that windows connect to, with both ends of the line between them |
 | `deinklang-text` | Everything the program says, in every language it speaks, and the choice of that language; knows nothing of a window |
 | `deinklang` | The window and the command line |
-| `deinklang-windows` | What the Windows effect and its setup share: names, and the block of memory through which settings go in and meters and measured frames come out |
+| `deinklang-windows` | What the Windows effect and its setup share: names, and the block of memory through which settings go in and meters and measured frames come out; and, for the service as well, who may use a file or a pipe |
 | `deinklang-apo` | The Windows effect: the chain as a library for the Windows audio engine |
 | `deinklang-apo-setup` | Attaches the effect to a microphone and removes it again |
 
@@ -321,7 +321,7 @@ directories of their own.
 | What | Where | Linux | Windows | Others |
 | --- | --- | --- | --- | --- |
 | Microphone in, virtual microphone out | `crates/deinklang-engine/src/backend` | PipeWire | none | none |
-| One service per user, the way to it, starting and ending it | `crates/deinklang-service/src/host` | lock file, Unix socket, signals | none yet | none |
+| One service per user, the way to it, starting and ending it | `crates/deinklang-service/src/host` | lock file, Unix socket, signals | lock file, named pipe; not told to end yet, and not in use | none |
 | Console, dialog, window options, graphics adapter, showing the folder with the logs | `crates/deinklang/src/native` | shared `other.rs` | `windows.rs` | shared `other.rs` |
 | Language the user wants | `crates/deinklang-text/src/locale.rs` | variables | Windows' list | variables on Unix, not macOS |
 | Place of the files | `crates/deinklang-service/src/paths.rs` | XDG directories | `%APPDATA%`, `%LOCALAPPDATA%` | macOS its own, else XDG |
@@ -331,6 +331,20 @@ system it is on. What a new platform has to provide is in the texts at the
 head of `backend/mod.rs` and `host/mod.rs`, under "Porting", and of
 `native/mod.rs`. A platform without a layer still builds: `unsupported.rs`
 takes its place, and the window says that there is no sound.
+
+The service has a layer for Linux (`host/linux.rs`), one for Windows
+(`host/windows.rs`), and a stand-in in memory for the tests (`host/memory.rs`).
+What they have in common is there once: starting the program again as a service
+(`host/program.rs`), and the tests of what each has to do (`host/contract.rs`).
+On Windows a locked file makes a service the only one of its user, and a named
+pipe with the user's identifier in its name leads to it. Who may open the pipe
+is described in the same terms as for the files of the shared block
+(`security.rs` in `deinklang-windows`), and both ends check it before a word
+is said.
+
+The Windows layer is tested, but the program still takes `unsupported.rs`
+there: a service that nobody tells of the end of the session would lose what
+was changed last.
 
 ## Where a change belongs
 

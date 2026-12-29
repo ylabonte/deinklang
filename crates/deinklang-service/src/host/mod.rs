@@ -16,19 +16,19 @@
 //!
 //! * **One service per user.** [`Host::claim`] hands out a claim that only
 //!   one process of a user can hold at a time, and that the system takes
-//!   back when the process dies, however it dies. (Linux: a lock on a
-//!   file. Windows could use a lock on a file as well, or a named mutex.)
+//!   back when the process dies, however it dies. (Linux and Windows: a
+//!   lock on a file.)
 //! * **A place only the user can reach.** [`Host::listen`] opens it for
 //!   whoever holds the claim, [`Host::dialer`] finds it. Both ends make
 //!   sure that the other belongs to the same user: a [`Listener`] hands
 //!   out no stream of anybody else, and a [`Dialer`] answers
 //!   [`Dial::Stranger`] if somebody else listens. (Linux: a Unix socket
 //!   in a directory of the user's own. Windows: a named pipe with an
-//!   access list for the user.) Waiting for a client can be ended from
-//!   another thread without a way to that place, which may be gone by
-//!   then. (Linux: `poll` on the socket and on a line of the listener's
-//!   own, which works on every Unix. Windows: an event next to the
-//!   overlapped wait for a client.)
+//!   access list for the user, at which both ends look.) Waiting
+//!   for a client can be ended from another thread without a way to that
+//!   place, which may be gone by then. (Linux: `poll` on the socket and on
+//!   a line of the listener's own, which works on every Unix. Windows: an
+//!   event next to the overlapped wait for a client.)
 //! * **Streams of bytes** in both directions ([`Stream`]) whose two halves
 //!   can be used from two threads, where a write to a peer that does not
 //!   read fails after a while instead of waiting for ever, and where
@@ -39,30 +39,50 @@
 //!   pipe that is not waited for.)
 //! * **Being told to end.** [`Host::on_stop`] calls back when the system
 //!   or the user asks the process to end. (Linux: SIGTERM, SIGINT and
-//!   SIGHUP. Windows: the console's control events and the end of the
-//!   session.)
+//!   SIGHUP. Windows: nothing yet; it will be the end of the session.)
 //!
 //! A [`Launcher`] starts the program once more as a service, cut loose
 //! from the window that asks for it.
+//!
+//! What of this can be tested without knowing the system is in
+//! `contract.rs`, which the tests of every layer run on their own.
 
 use std::io::{Read, Write};
 use std::path::PathBuf;
+use std::time::Duration;
 
 use crate::config::Config;
 use crate::core::Save;
 use crate::proto::Lifetime;
 
+#[cfg(test)]
+mod contract;
 pub mod memory;
 
 #[cfg(target_os = "linux")]
 pub mod linux;
 #[cfg(target_os = "linux")]
-pub use linux::{Linux as Native, ProgramLauncher as NativeLauncher, this_program};
+pub use linux::{Linux as Native, this_program};
+#[cfg(target_os = "linux")]
+pub use program::ProgramLauncher as NativeLauncher;
+
+#[cfg(any(target_os = "linux", windows))]
+pub mod program;
+
+/// Complete but for being told to end, and so not yet what the program uses
+/// on Windows.
+#[cfg(windows)]
+pub mod windows;
 
 #[cfg(not(target_os = "linux"))]
 pub mod unsupported;
 #[cfg(not(target_os = "linux"))]
 pub use unsupported::{Native, NativeLauncher, this_program};
+
+/// How long a claim waits for a service that is just ending.
+const CLAIM_PATIENCE: Duration = Duration::from_secs(1);
+/// How long a write may make no progress before the peer is given up on.
+const STALL: Duration = Duration::from_secs(10);
 
 /// What a platform has to provide for the service and its clients.
 pub trait Host {
@@ -227,4 +247,7 @@ pub enum NoPlace {
     NotSet(&'static str),
     /// The place is not the user's alone.
     NotPrivate(PathBuf),
+    /// The name of the place is common to all users, and something holds it
+    /// that is not a service of this user's alone.
+    NameTaken(PathBuf),
 }

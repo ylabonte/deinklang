@@ -68,7 +68,7 @@ impl Platform {
     /// this computer.
     fn state_variable(self) -> Option<&'static str> {
         match self {
-            Self::Windows => Some("LOCALAPPDATA"),
+            Self::Windows => Some(STATE_VARIABLE),
             Self::MacOs | Self::Xdg => None,
         }
     }
@@ -88,13 +88,18 @@ impl Platform {
 /// The environment variable that names the user's runtime directory.
 pub const RUNTIME_VARIABLE: &str = "XDG_RUNTIME_DIR";
 
+/// The environment variable that names the place for what belongs to this
+/// computer, on Windows.
+pub const STATE_VARIABLE: &str = "LOCALAPPDATA";
+
 /// The directory of the background service, if the platform and the
 /// environment have a place for it.
 pub fn runtime_dir() -> Option<PathBuf> {
     Platform::CURRENT.runtime_dir(std::env::var_os(RUNTIME_VARIABLE))
 }
 
-/// The directory for the logs, if the platform keeps any.
+/// The directory for the logs, and on Windows for the lock of the background
+/// service, if the platform keeps any.
 pub fn state_dir() -> Option<PathBuf> {
     let platform = Platform::CURRENT;
     platform.state_dir(platform.state_variable().and_then(std::env::var_os))

@@ -102,6 +102,9 @@ pub fn place(texts: Texts, fault: &HostFault) -> String {
         HostFault::NoPlace(NoPlace::NotPrivate(directory)) => texts.say(Message::PlaceNotPrivate {
             directory: &directory.display().to_string(),
         }),
+        HostFault::NoPlace(NoPlace::NameTaken(name)) => texts.say(Message::NameOfServiceTaken {
+            name: &name.display().to_string(),
+        }),
         // What the system refused that is about no file: its words are
         // all there is to say.
         HostFault::System { path, words } if path.as_os_str().is_empty() => words.clone(),
@@ -215,6 +218,9 @@ pub fn names_in_outage(outage: &Outage) -> Vec<String> {
         Outage::Fault(HostFault::NoPlace(NoPlace::NotPrivate(directory))) => {
             vec![directory.display().to_string()]
         }
+        Outage::Fault(HostFault::NoPlace(NoPlace::NameTaken(name))) => {
+            vec![name.display().to_string()]
+        }
         Outage::Fault(HostFault::System { path, words }) => {
             vec![path.display().to_string(), words.clone()]
         }
@@ -265,6 +271,9 @@ pub fn outages() -> Vec<Outage> {
         fault(HostFault::NoPlace(NoPlace::NotSet("XDG_RUNTIME_DIR"))),
         fault(HostFault::NoPlace(NoPlace::NotPrivate(
             "/run/shared".into(),
+        ))),
+        fault(HostFault::NoPlace(NoPlace::NameTaken(
+            r"\\.\pipe\deinklang-S-1-5-21-1".into(),
         ))),
         fault(HostFault::System {
             path: "/run/user/1000/deinklang/service.sock".into(),
@@ -400,6 +409,8 @@ mod tests {
                 "XDG_RUNTIME_DIR is not set, so there is no place for the service",
                 "/run/shared is not yours alone, so the service could not be kept to \
                  yourself there",
+                "another program holds the name \\\\.\\pipe\\deinklang-S-1-5-21-1, which the \
+                 service needs, so the service cannot start",
                 "/run/user/1000/deinklang/service.sock: Permission denied",
                 "Resource temporarily unavailable",
             ]
@@ -429,6 +440,8 @@ mod tests {
                 "XDG_RUNTIME_DIR ist nicht gesetzt, also gibt es keinen Ort für den Dienst",
                 "/run/shared gehört nicht dir allein, also ließe sich der Dienst dort nicht \
                  vor anderen schützen",
+                "ein anderes Programm hat den Namen \\\\.\\pipe\\deinklang-S-1-5-21-1 belegt, den \
+                 der Dienst braucht, also kann der Dienst nicht starten",
                 "/run/user/1000/deinklang/service.sock: Permission denied",
                 "Resource temporarily unavailable",
             ]
