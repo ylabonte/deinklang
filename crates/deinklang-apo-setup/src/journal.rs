@@ -58,7 +58,7 @@
 use std::fs::File;
 #[cfg(not(windows))]
 use std::fs::rename;
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -76,8 +76,21 @@ use crate::text;
 #[cfg(windows)]
 use crate::win::rename_through as rename;
 
+/// What the file is called, in the directory below `%ProgramData%`.
+pub const BACKUP_FILE: &str = "backup.toml";
+
+/// A file next to it that a setup at work renews once a second, so that
+/// whoever finds an installation that is not whole can tell one that is being
+/// changed from one that was left behind. Nothing writes it yet: it comes with
+/// the setup as a helper of the window.
+pub const PROGRESS_FILE: &str = "progress.toml";
+
 /// Version of the file format.
 const VERSION: u32 = 1;
+
+/// No backup is longer than this. The service of any user reads the file too,
+/// and before the first installation every account can put one there.
+const LIMIT: u64 = 16 << 20;
 
 /// The last line. A file that was cut off can still be good TOML, only with
 /// a change missing or, worse, without the value a change replaced.
@@ -626,11 +639,20 @@ impl Journal {
 
     /// Reads a backup file as far as its format goes.
     fn read(path: &Path) -> io::Result<Option<Self>> {
-        let text = match std::fs::read_to_string(path) {
-            Ok(text) => text,
+        let mut text = String::new();
+        let read = File::open(path)
+            .and_then(|file| file.take(LIMIT + 1).read_to_string(&mut text))
+            .and_then(|length| {
+                if length as u64 > LIMIT {
+                    let reason = format!("{}: it is too long for a backup", path.display());
+                    return Err(io::Error::new(io::ErrorKind::InvalidData, reason));
+                }
+                Ok(())
+            });
+        match read {
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(error),
-        };
+            read => read?,
+        }
         let backup = parse(&text).map_err(|error| {
             io::Error::new(error.kind(), format!("{}: {error}", path.display()))
         })?;
@@ -959,7 +981,7 @@ pub(crate) mod tests {
         }
 
         pub fn file(&self) -> PathBuf {
-            self.0.join("backup.toml")
+            self.0.join(BACKUP_FILE)
         }
     }
 
@@ -1188,6 +1210,16 @@ pub(crate) mod tests {
         }
         std::fs::remove_file(copy(&scratch.file())).unwrap();
         assert!(Journal::load(&scratch.file()).is_err());
+    }
+
+    #[test]
+    fn a_backup_that_is_far_too_long_is_not_read_to_its_end() {
+        let scratch = Scratch::new();
+        let file = File::create(scratch.file()).unwrap();
+        file.set_len(LIMIT + 1).unwrap();
+        let error = Journal::load(&scratch.file()).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert!(error.to_string().contains("too long"), "{error}");
     }
 
     #[test]

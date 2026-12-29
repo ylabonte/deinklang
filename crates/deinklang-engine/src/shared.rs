@@ -62,6 +62,26 @@ pub struct MeterSnapshot {
     pub active: bool,
 }
 
+impl MeterSnapshot {
+    /// The extremes of the chain's meters over some time, and whether any
+    /// audio went through it in that time.
+    pub fn of(extremes: &Meters, active: bool) -> Self {
+        Self {
+            input_peak_db: lin_to_db(extremes.input_peak),
+            input_rms_db: power_to_db(extremes.input_power),
+            output_peak_db: lin_to_db(extremes.output_peak),
+            output_rms_db: power_to_db(extremes.output_power),
+            gate_db: extremes.gate_db,
+            compressor_db: extremes.compressor_db,
+            deesser_db: extremes.deesser_db,
+            limiter_db: extremes.limiter_db,
+            leveller_db: extremes.leveller_db,
+            voice: extremes.voice,
+            active,
+        }
+    }
+}
+
 impl Shared {
     /// Called on the realtime thread after every block.
     pub(crate) fn publish(&self, meters: &Meters) {
@@ -79,19 +99,19 @@ impl Shared {
     }
 
     pub(crate) fn snapshot(&self) -> MeterSnapshot {
-        MeterSnapshot {
-            input_peak_db: lin_to_db(self.input_peak.take()),
-            input_rms_db: power_to_db(self.input_power.take()),
-            output_peak_db: lin_to_db(self.output_peak.take()),
-            output_rms_db: power_to_db(self.output_power.take()),
+        let extremes = Meters {
+            input_peak: self.input_peak.take(),
+            input_power: self.input_power.take(),
+            output_peak: self.output_peak.take(),
+            output_power: self.output_power.take(),
             gate_db: self.gate_db.take(),
             compressor_db: self.compressor_db.take(),
             deesser_db: self.deesser_db.take(),
             limiter_db: self.limiter_db.take(),
-            leveller_db: self.leveller_db.take(),
             voice: f32::from_bits(self.voice.load(Ordering::Relaxed)),
-            active: self.blocks.swap(0, Ordering::Relaxed) > 0,
-        }
+            leveller_db: self.leveller_db.take(),
+        };
+        MeterSnapshot::of(&extremes, self.blocks.swap(0, Ordering::Relaxed) > 0)
     }
 }
 
