@@ -115,8 +115,11 @@ seen by neither.
 
 **The service and its protocol** are tested without a sound system: on
 connections in memory, with an audio side that plays a script. So is the
-window on a line to such a service. What Linux adds is tested on sockets in
-a temporary directory, their permissions included, and
+window on a line to such a service. What every system has to do alike is
+written down once as tests, in `crates/deinklang-service/src/host/contract.rs`.
+They run on the stand-in in memory, on sockets on Linux and on pipes on
+Windows, and a new platform layer runs them too. What only Linux has is tested
+on sockets in a temporary directory, their permissions included, and
 `crates/deinklang/tests/command_line.rs` runs `service`, `status` and `quit`
 as the programs they are, with a runtime directory of their own and no
 sound.

@@ -13,7 +13,6 @@ use std::net::Shutdown;
 use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -23,17 +22,13 @@ use rustix::fs::OFlags;
 use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
 
 use super::{
-    Closed, Dial, Dialer, Fault, Halves, Host, Launched, Launcher, Listener, NoPlace, Order, Stream,
+    CLAIM_PATIENCE, Closed, Dial, Dialer, Fault, Halves, Host, Listener, NoPlace, STALL, Stream,
 };
 use crate::paths;
 
 const LOCK: &str = "service.lock";
 const SOCKET: &str = "service.sock";
 
-/// How long a claim waits for a service that is just ending.
-const CLAIM_PATIENCE: Duration = Duration::from_secs(1);
-/// How long a write may make no progress before the peer is given up on.
-const STALL: Duration = Duration::from_secs(10);
 /// How long after the first request to end another one is taken for
 /// impatience with an end that hangs.
 const FORCE_AFTER: Duration = Duration::from_secs(5);
@@ -452,68 +447,27 @@ fn startable(program: Option<PathBuf>) -> PathBuf {
     program.unwrap_or_else(|| PathBuf::from("/proc/self/exe"))
 }
 
-/// Starts services as programs.
-pub struct ProgramLauncher {
-    command: Box<dyn Fn(&Order) -> Command + Send>,
-}
-
-impl ProgramLauncher {
-    /// A launcher that runs what `command` makes of an order.
-    pub fn new(command: impl Fn(&Order) -> Command + Send + 'static) -> Self {
-        Self {
-            command: Box::new(command),
-        }
-    }
-}
-
-struct Program {
-    ended: Arc<AtomicBool>,
-}
-
-impl Launched for Program {
-    fn ended(&mut self) -> bool {
-        self.ended.load(Ordering::SeqCst)
-    }
-}
-
-impl Launcher for ProgramLauncher {
-    fn launch(&self, order: &Order) -> Result<Box<dyn Launched>, String> {
-        let mut command = (self.command)(order);
-        // What it has to say goes where the window's own words go.
-        command.stdin(Stdio::null()).stdout(Stdio::null());
-        let words = |error: std::io::Error| error.to_string();
-        let mut child = command.spawn().map_err(words)?;
-        let ended = Arc::new(AtomicBool::new(false));
-        let wait = {
-            let ended = ended.clone();
-            move || {
-                // Waited for, so that nothing of it is left when it ends.
-                let _ = child.wait();
-                ended.store(true, Ordering::SeqCst);
-            }
-        };
-        let builder = std::thread::Builder::new().name("deinklang-child".into());
-        builder.spawn(wait).map_err(words)?;
-        Ok(Box::new(Program { ended }))
-    }
-}
-
 #[cfg(test)]
 mod tests {
+    use std::ffi::{OsStr, OsString};
     use std::io::{Read, Write};
     use std::os::unix::fs::symlink;
+    use std::process::{Command, Stdio};
     use std::sync::atomic::AtomicUsize;
 
     use super::*;
+    use crate::host::contract::{self, Place as _, connected, ended};
     use crate::proto::Lifetime;
 
     /// A runtime directory of a test's own, removed at the end. Under the
     /// system's temporary directory and with a short name: the path of a
     /// socket has little more than a hundred bytes.
-    struct Place(PathBuf);
+    struct Place(PathBuf, Duration);
 
-    impl Place {
-        fn new() -> Self {
+    impl contract::Place for Place {
+        type Host = Linux;
+
+        fn stalling(stall: Duration) -> Self {
             static COUNT: AtomicUsize = AtomicUsize::new(0);
             let name = format!(
                 "dk-host-{}-{}",
@@ -523,15 +477,56 @@ mod tests {
             let path = std::env::temp_dir().join(name);
             let _ = std::fs::remove_dir_all(&path);
             DirBuilder::new().mode(0o700).create(&path).unwrap();
-            Self(path)
-        }
-
-        fn ours(&self) -> PathBuf {
-            self.0.join("deinklang")
+            Self(path, stall)
         }
 
         fn host(&self) -> Linux {
-            Linux::at(self.ours())
+            Linux {
+                stall: self.1,
+                ..Linux::at(self.ours())
+            }
+        }
+    }
+
+    impl contract::SystemPlace for Place {
+        fn name(&self) -> OsString {
+            self.ours().into()
+        }
+
+        fn named(name: &OsStr) -> Linux {
+            Linux::at(name.into())
+        }
+
+        fn patient(&self, patience: Duration) -> Linux {
+            Linux {
+                patience,
+                ..self.host()
+            }
+        }
+
+        fn for_others(&self) -> Linux {
+            let host = self.host();
+            Linux {
+                peers: host.peers + 1,
+                ..host
+            }
+        }
+
+        fn of_others(&self) -> Linux {
+            self.for_others()
+        }
+    }
+
+    mod held_to_the_contract {
+        use super::*;
+
+        contract::every_host!(Place);
+        contract::every_system!(Place);
+    }
+
+    impl Place {
+        fn ours(&self) -> PathBuf {
+            self.0.join("deinklang")
         }
     }
 
@@ -547,22 +542,6 @@ mod tests {
 
     fn not_private(path: PathBuf) -> Fault {
         Fault::NoPlace(NoPlace::NotPrivate(path))
-    }
-
-    /// What a thread came to. If it does not end, that fails the test
-    /// instead of holding it up for ever.
-    #[track_caller]
-    fn ended<T>(thread: std::thread::JoinHandle<T>) -> T {
-        let done = || thread.is_finished().then_some(());
-        crate::server::testing::eventually("the thread to end", done);
-        thread.join().unwrap()
-    }
-
-    /// Both ends of a connection to `listener`.
-    fn connected(host: &Linux, listener: &SocketListener) -> (Halves, Halves) {
-        let client = host.dialer().unwrap().dial().unwrap();
-        let service = listener.accept().unwrap();
-        (client.split().unwrap(), service.split().unwrap())
     }
 
     #[test]
@@ -690,36 +669,6 @@ mod tests {
     }
 
     #[test]
-    fn only_one_service_holds_the_claim_at_a_time() {
-        let place = Place::new();
-        let host = place.host();
-        let claim = host.claim().unwrap();
-        let started = Instant::now();
-        assert_eq!(place.host().claim().err(), Some(Fault::Taken));
-        // Not without waiting a moment for a service that is just ending.
-        assert!(started.elapsed() >= CLAIM_PATIENCE);
-
-        // One that ends meanwhile makes room. The one that waits for it
-        // here waits for as long as it takes: how soon "meanwhile" comes
-        // is up to the machine, and so is whether it is waiting already
-        // or about to.
-        let (trying, tried) = std::sync::mpsc::channel();
-        let waiting = std::thread::spawn({
-            let mut host = place.host();
-            host.patience = Duration::from_secs(600);
-            move || {
-                trying.send(()).unwrap();
-                host.claim().is_ok()
-            }
-        });
-        tried.recv().unwrap();
-        drop(claim);
-        assert!(waiting.join().unwrap());
-        // And then the claim is there for the taking.
-        let _again = host.claim().unwrap();
-    }
-
-    #[test]
     fn a_lock_on_a_file_that_is_no_longer_in_its_place_is_not_taken() {
         let place = Place::new();
         let host = place.host();
@@ -836,109 +785,6 @@ mod tests {
     }
 
     #[test]
-    fn hanging_up_wakes_a_reader_and_the_other_end_notices() {
-        let place = Place::new();
-        let host = place.host();
-        let claim = host.claim().unwrap();
-        let listener = host.listen(&claim).unwrap();
-        let (client, mut service) = connected(&host, &listener);
-        let mut client_reader = client.reader;
-        let waiting = std::thread::spawn(move || client_reader.read(&mut [0; 8]).unwrap_or(0));
-        // What was written before is still delivered.
-        let mut writer = client.writer;
-        writer.write_all(b"bye\n").unwrap();
-        (client.hang_up)();
-        assert_eq!(waiting.join().unwrap(), 0);
-        let mut heard = Vec::new();
-        service.reader.read_to_end(&mut heard).unwrap();
-        assert_eq!(heard, b"bye\n");
-    }
-
-    #[test]
-    fn a_write_to_a_peer_that_does_not_read_fails_after_the_stall_time() {
-        let place = Place::new();
-        let mut host = place.host();
-        host.stall = Duration::from_millis(100);
-        let claim = host.claim().unwrap();
-        let listener = host.listen(&claim).unwrap();
-        let (_client, mut service) = connected(&host, &listener);
-        let block = [0_u8; 65_536];
-        let started = Instant::now();
-        let stalled = loop {
-            if let Err(error) = service.writer.write_all(&block) {
-                break error;
-            }
-            assert!(
-                started.elapsed() < Duration::from_secs(30),
-                "it takes it all"
-            );
-        };
-        assert_eq!(stalled.kind(), ErrorKind::WouldBlock);
-    }
-
-    #[test]
-    fn a_connection_that_is_turned_away_is_told_why_and_never_waited_for() {
-        let place = Place::new();
-        let host = place.host();
-        let claim = host.claim().unwrap();
-        let listener = host.listen(&claim).unwrap();
-        // It has said something that nobody reads, and goes on saying
-        // so after it was let go of.
-        let mut client = host.dialer().unwrap().dial().unwrap().split().unwrap();
-        client.writer.write_all(b"hello\n").unwrap();
-        listener.accept().unwrap().turn_away(b"no room\n");
-        let _ = client.writer.write_all(b"quit\n");
-        let mut heard = [0; 16];
-        let count = client.reader.read(&mut heard).unwrap();
-        assert_eq!(&heard[..count], b"no room\n");
-        // After that there is nothing, or the news that nobody is there.
-        assert_eq!(client.reader.read(&mut heard).unwrap_or(0), 0);
-
-        // One that takes no more is not waited for: of something far
-        // longer than its socket has room for, the rest is left unsaid.
-        // Were it waited for, this would never come back.
-        let client = host.dialer().unwrap().dial().unwrap();
-        let service = listener.accept().unwrap();
-        let endless = vec![b'x'; 16 * 1024 * 1024];
-        let turning_away = std::thread::spawn(move || service.turn_away(&endless));
-        ended(turning_away);
-        drop(client);
-    }
-
-    #[test]
-    fn closing_the_listener_never_waits_however_often_it_is_asked_for() {
-        let place = Place::new();
-        let host = place.host();
-        let claim = host.claim().unwrap();
-        let listener = host.listen(&claim).unwrap();
-        let close = listener.closer();
-        // Nobody accepts, so nobody takes what the closer writes: more
-        // of it than any line holds. A closer that waited for room would
-        // never come back.
-        let closing = std::thread::spawn(move || {
-            for _ in 0..100_000 {
-                close();
-            }
-        });
-        ended(closing);
-        assert_eq!(listener.accept().err(), Some(Closed));
-    }
-
-    #[test]
-    fn closing_the_listener_wakes_whoever_accepts() {
-        let place = Place::new();
-        let host = place.host();
-        let claim = host.claim().unwrap();
-        let listener = host.listen(&claim).unwrap();
-        let close = listener.closer();
-        let accepting = std::thread::spawn(move || listener.accept().err());
-        close();
-        assert_eq!(ended(accepting), Some(Closed));
-        // The listener went with the thread, and the socket with it.
-        assert!(!host.socket_file().exists());
-    }
-
-    #[test]
     fn closing_the_listener_needs_no_way_to_the_socket() {
         // The socket file is gone: somebody has tidied the directory.
         let place = Place::new();
@@ -1027,30 +873,6 @@ mod tests {
     }
 
     #[test]
-    fn a_process_of_another_user_is_turned_away_at_both_ends() {
-        let place = Place::new();
-        let host = place.host();
-        let claim = host.claim().unwrap();
-
-        // A service that takes this user for a stranger: the connection
-        // is closed without a word, and the next one is waited for.
-        let mut wary = place.host();
-        wary.peers += 1;
-        let listener = wary.listen(&claim).unwrap();
-        let close = listener.closer();
-        let accepting = std::thread::spawn(move || listener.accept().err());
-        let mut refused = host.dialer().unwrap().dial().unwrap().split().unwrap();
-        assert_eq!(refused.reader.read(&mut [0; 8]).unwrap_or(0), 0);
-        close();
-        assert_eq!(ended(accepting), Some(Closed));
-
-        // A client that finds somebody else listening does not talk.
-        let listener = host.listen(&claim).unwrap();
-        assert_eq!(wary.dialer().unwrap().dial().err(), Some(Dial::Stranger));
-        drop(listener);
-    }
-
-    #[test]
     fn a_path_that_is_too_long_for_a_socket_is_said_to_be() {
         let place = Place::new();
         let deep = place.0.join("x".repeat(120));
@@ -1092,36 +914,6 @@ mod tests {
             true,
             Some(FORCE_AFTER - Duration::from_millis(1))
         ));
-    }
-
-    #[test]
-    fn a_program_that_is_started_is_waited_for() {
-        let launcher = ProgramLauncher::new(|order| {
-            let mut command = Command::new("sh");
-            let code = match order.lifetime {
-                Lifetime::Stays => "exit 0",
-                Lifetime::WithWindows => "read -r _ && test \"$1\" = podcast.toml",
-            };
-            command.args(["-c", code, "sh"]).args(&order.config_file);
-            command
-        });
-        // Its input is nothing, so both end at once.
-        for lifetime in [Lifetime::Stays, Lifetime::WithWindows] {
-            let order = Order {
-                lifetime,
-                config_file: Some("podcast.toml".into()),
-            };
-            let mut launched = launcher.launch(&order).unwrap();
-            let started = Instant::now();
-            while !launched.ended() {
-                assert!(started.elapsed() < Duration::from_secs(30));
-                std::thread::sleep(Duration::from_millis(2));
-            }
-        }
-        let nothing = ProgramLauncher::new(|_| Command::new("/nonexistent/program"));
-        let order = Order::lasting(Lifetime::Stays);
-        let said = nothing.launch(&order).err().unwrap();
-        assert!(!said.is_empty());
     }
 
     #[test]

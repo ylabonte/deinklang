@@ -45,9 +45,23 @@ on Windows part of it runs inside the audio engine. So these matter most:
   or stalling the service or the sound, settings beyond their limits, a
   file written somewhere else than the configuration file, or audio.
   Keeping others out of it does not count, see below. On
-  Windows it is the shared memory block between the effect and
-  the tools: every user logged on to the machine can write it and so change
-  the settings, or keep others from changing them by writing without a pause,
+  Windows the service will listen at a named pipe,
+  `\\.\pipe\deinklang-` and the user's identifier (SID). No program opens
+  it yet, but the code is there and tested
+  (`crates/deinklang-service/src/host/windows.rs`), and it is to promise the
+  same: Windows lets only that user open it, nobody through the network and
+  no program below the ordinary integrity level, and a client says nothing
+  before it has seen that the pipe belongs to its own user. Three things
+  differ from Linux. The service leaves it to Windows' access list to keep
+  others out and does not ask once more who a client is. The names of pipes
+  are common to all users of the machine, so another user can take this one
+  first; then the service does not start, and a client treats what it finds as
+  a stranger. And a program of the same user below the ordinary level, which
+  cannot open the service's pipe, could make one of that name while no service
+  runs. What is in use on Windows is the shared memory block between the
+  effect and the tools: every user logged on to the machine can write it and
+  so change the settings, or keep others from changing them by writing without
+  a pause,
   and can read numbers about the sound: with every block of audio (usually
   100 times a second, and more often where Windows works with shorter blocks)
   how loud the microphone is before and after the processing, how likely it

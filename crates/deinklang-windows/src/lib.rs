@@ -8,7 +8,7 @@
 //! small file that both sides map into memory: [`block`], and [`instance`]
 //! for what the effect does with it.
 //!
-//! Everything here but `mapping` is plain logic and builds on every
+//! Everything here but `mapping` and `security` is plain logic and builds on every
 //! platform.
 
 pub mod block;
@@ -17,6 +17,8 @@ pub mod instance;
 #[cfg(windows)]
 pub mod mapping;
 pub mod older;
+#[cfg(windows)]
+pub mod security;
 pub mod trust;
 pub mod wire;
 

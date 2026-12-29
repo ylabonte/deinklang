@@ -882,12 +882,14 @@ dependencies = [
  "deinklang-dsp",
  "deinklang-engine",
  "deinklang-text",
+ "deinklang-windows",
  "rustfft",
  "rustix 1.1.7",
  "serde",
  "serde_json",
  "signal-hook",
  "toml",
+ "windows 0.101.0",
 ]
 
 [[package]]
