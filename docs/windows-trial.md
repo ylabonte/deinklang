@@ -258,7 +258,7 @@ What the installation changes, and what `uninstall` does with it:
 | What | Afterwards |
 | --- | --- |
 | `%ProgramFiles%\Deinklang\deinklang_apo-….dll` (the effect; the name says which build) | removed |
-| `%ProgramData%\Deinklang\shared.bin` (mode, settings, levels) | removed |
+| `%ProgramData%\Deinklang\shared-2.bin` (mode, settings, levels) | removed |
 | `%ProgramData%\Deinklang\backup.toml`, `backup.toml.old` (the values before, and a copy of them) | removed |
 | `%ProgramData%\Deinklang\setup.log` | **stays**, see below |
 | `%ProgramData%\Deinklang\setup.lock` (empty) | **stays** |
@@ -291,13 +291,18 @@ trial, switch it on again.
   `uninstall`: it puts back what was changed up to then.
 * **The microphone is silent or sounds wrong.** `mode bypass` takes the
   processing out at once, `uninstall` the whole effect.
-* **`Deinklang is installed already`.** Run `uninstall` first.
+* **`Deinklang is installed already`.** This very build is, and it runs;
+  there is nothing to do. `install --replace` installs it anew.
+* **An earlier package is still installed.** `install` replaces it, and
+  keeps the microphone, the mode and the settings. If the new effect does
+  not run, the setup puts the earlier one back and says so.
 * **`The setup ended before it was done`.** The second window was closed too
   early or ended by force. Run `uninstall`, and `start-audio` if there is no
   sound.
 * **`An installation or a removal of Deinklang did not finish`.** If no other
   window of the setup is open, run `uninstall`; it puts back what was
-  changed. If there is no sound, run `start-audio`.
+  changed. `install` does the same and then installs anew. If there is no
+  sound, run `start-audio`.
 * **`Another setup of Deinklang is at work`.** Another window of the setup
   is still open and working. Wait for it.
 * **The microphone `cannot be recorded from`.** Windows does not let desktop

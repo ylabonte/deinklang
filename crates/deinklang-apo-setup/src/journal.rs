@@ -14,6 +14,8 @@
 //! endpoint_name = "Microphone (Scarlett 2i2 USB)"
 //! slot = "efx"        # only while the installation is whole
 //! build = "85944171f73967e8"
+//! program = "0.1.0"   # the version of the setup
+//! block = "shared-2.bin"
 //!
 //! [reaches]           # what the self-test saw
 //! default = "ran"
@@ -31,6 +33,9 @@
 //! data = "7b0030003000..."
 //! # end of the backup
 //! ```
+//!
+//! While one installation takes the place of another, the table
+//! `[previous]` tells of the one that was there ([`Previous`]).
 //!
 //! Three rules make the file tell the truth wherever the program is ended
 //! or the power fails:
@@ -57,6 +62,9 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use deinklang_windows::identity::{
+    BLOCK_FILE, UNNUMBERED_BLOCK_FILE, is_block_name, is_library_name,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::endpoint::is_guid;
@@ -138,6 +146,32 @@ pub struct CreatedKey {
     pub ours: bool,
 }
 
+/// What there is to know about an installation that is being replaced: for
+/// putting it back if the new one does not run, and for carrying over what
+/// the user had chosen, also when the replacing was interrupted and is
+/// begun again. Its library and its block stay until the new one runs.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Previous {
+    pub endpoint: String,
+    pub endpoint_name: String,
+    pub slot: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub library: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub program: Option<String>,
+    pub block: String,
+    /// The mode it ran in, by name, if its block could be read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
+    /// Whether it had set the switch for unsigned effects.
+    #[serde(default)]
+    pub unsigned: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reaches: Option<Reaches>,
+}
+
 /// The contents of the backup file.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Backup {
@@ -158,6 +192,13 @@ pub struct Backup {
     /// Which build of the library that is, as in the file's name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub build: Option<String>,
+    /// The version of the setup that made the installation. The first ones
+    /// did not say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub program: Option<String>,
+    /// The file of the shared block ([`Backup::block_file`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub block: Option<String>,
     /// For which kinds of stream the self-test saw the object run. Missing
     /// if it was not run.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -168,17 +209,82 @@ pub struct Backup {
     /// to start; with this the setup can tell, and put back what was.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub enhancements: Option<Stored>,
+    /// The installation this one takes the place of, until this one is
+    /// whole.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous: Option<Previous>,
     #[serde(default)]
     pub keys: Vec<CreatedKey>,
     #[serde(default)]
     pub changes: Vec<Change>,
 }
 
+/// The GUID in the identifier of a microphone (see `Endpoint::guid`).
+pub fn guid_of(endpoint: &str) -> &str {
+    endpoint.rsplit('.').next().unwrap_or_default()
+}
+
 impl Backup {
+    /// What the backup of an installation says before anything is changed.
+    fn begin(endpoint: &str, endpoint_name: &str, enhancements: Option<&Value>) -> Self {
+        Self {
+            version: VERSION,
+            closed: true,
+            endpoint: endpoint.to_owned(),
+            endpoint_name: endpoint_name.to_owned(),
+            program: Some(env!("CARGO_PKG_VERSION").to_owned()),
+            block: Some(BLOCK_FILE.to_owned()),
+            enhancements: enhancements.map(Stored::from),
+            ..Self::default()
+        }
+    }
+
     /// The GUID that names the microphone's registry key (see
     /// `Endpoint::guid`).
     pub fn endpoint_guid(&self) -> &str {
-        self.endpoint.rsplit('.').next().unwrap_or_default()
+        guid_of(&self.endpoint)
+    }
+
+    /// The name of the file with the installation's shared block.
+    pub fn block_file(&self) -> &str {
+        self.block.as_deref().unwrap_or(UNNUMBERED_BLOCK_FILE)
+    }
+
+    /// Whether the installation set the switch for unsigned effects.
+    pub fn sets_switch(&self) -> bool {
+        let set = Some(Stored::from(&Value::dword(1)));
+        self.changes
+            .iter()
+            .any(|change| same_name(&change.name, names::SWITCH) && change.after == set)
+    }
+
+    /// Whether every value holds what the installation wrote; otherwise
+    /// the first that does not.
+    pub fn changed_since(&self, registry: &dyn Registry) -> io::Result<Option<String>> {
+        for change in &self.changes {
+            let now = registry.get(&change.key, &change.name)?;
+            if now.as_ref().map(Stored::from) != change.after {
+                return Ok(Some(format!(r"{}\{}", change.key, change.name)));
+            }
+        }
+        Ok(None)
+    }
+
+    /// This installation, as one that is to be replaced. `mode` is the one
+    /// it runs in, if that is known. None if it is not whole.
+    pub fn as_previous(&self, mode: Option<&str>) -> Option<Previous> {
+        Some(Previous {
+            endpoint: self.endpoint.clone(),
+            endpoint_name: self.endpoint_name.clone(),
+            slot: self.slot.clone()?,
+            library: self.library.clone(),
+            build: self.build.clone(),
+            program: self.program.clone(),
+            block: self.block_file().to_owned(),
+            mode: mode.map(str::to_owned),
+            unsigned: self.sets_switch(),
+            reaches: self.reaches,
+        })
     }
 
     /// Checks that the backup names nothing but what an installation
@@ -191,6 +297,32 @@ impl Backup {
             return Err(format!("\"{}\" does not name a microphone", self.endpoint));
         }
         let effects = names::fx_key(guid);
+        let blocks = [
+            self.block.as_ref(),
+            self.previous.as_ref().map(|it| &it.block),
+        ];
+        if let Some(file) = blocks
+            .into_iter()
+            .flatten()
+            .find(|file| !is_block_name(file))
+        {
+            return Err(format!("\"{file}\" is not a shared block"));
+        }
+        if let Some(previous) = &self.previous {
+            if !is_guid(guid_of(&previous.endpoint)) {
+                return Err(format!(
+                    "\"{}\" does not name a microphone",
+                    previous.endpoint
+                ));
+            }
+            // It would be registered again, and loaded by the audio engine.
+            // Where it lies is checked where that is known (`crate::win`).
+            let library = previous.library.as_deref().unwrap_or_default();
+            let file = library.rsplit('\\').next().unwrap_or_default();
+            if !library.is_empty() && !is_library_name(file) {
+                return Err(format!("\"{library}\" is not a library of Deinklang"));
+            }
+        }
         for change in &self.changes {
             let ours = same_name(&change.key, &effects)
                 || (same_name(&change.key, names::AUDIO) && same_name(&change.name, names::SWITCH));
@@ -411,14 +543,7 @@ impl Journal {
         let mut journal = Self {
             path: path.to_owned(),
             recovered: false,
-            backup: Backup {
-                version: VERSION,
-                closed: true,
-                endpoint: endpoint.to_owned(),
-                endpoint_name: endpoint_name.to_owned(),
-                enhancements: enhancements.map(Stored::from),
-                ..Backup::default()
-            },
+            backup: Backup::begin(endpoint, endpoint_name, enhancements),
         };
         if let Err(error) = journal.save_with(settle) {
             // Nothing has begun that it could tell of. The file itself can
@@ -518,15 +643,64 @@ impl Journal {
     ) -> io::Result<()> {
         registry.flush()?;
         self.backup.slot = Some(slot.to_owned());
+        let previous = self.backup.previous.take();
         let saved = self.save_with(settle);
         if saved.is_err() {
             // What follows is taking back, and must not be saved as whole.
             // The files may say so already, for the reason in `replace`. If
             // they cannot be written now either, taking back tries again.
             self.backup.slot = None;
+            self.backup.previous = previous;
             let _ = self.save_with(settle);
         }
         saved
+    }
+
+    /// Notes that another installation is about to take the place of this
+    /// one, and what this one is ([`Previous`]; `mode` is the one it runs
+    /// in). It is not whole from here on. If this fails, nothing may be
+    /// changed. One that is not whole already is left as it is: what it
+    /// was to replace is still the last that worked.
+    pub fn supersede(&mut self, mode: Option<&str>) -> io::Result<()> {
+        let Some(previous) = self.backup.as_previous(mode) else {
+            return Ok(());
+        };
+        let whole = self.backup.clone();
+        self.backup.previous = Some(previous);
+        self.backup.slot = None;
+        let saved = self.save();
+        if saved.is_err() {
+            // One of the two files may say it already.
+            self.backup = whole;
+            let _ = self.save();
+        }
+        saved
+    }
+
+    /// Begins the record of another installation in the same file, once
+    /// everything the one before had changed is put back. The file is there
+    /// all the while, so whatever ends the program, the next one knows that
+    /// something was under way.
+    pub fn renew(
+        &mut self,
+        endpoint: &str,
+        endpoint_name: &str,
+        enhancements: Option<&Value>,
+    ) -> io::Result<()> {
+        if !self.backup.changes.is_empty() || !self.backup.keys.is_empty() {
+            return Err(io::Error::other(
+                "the backup still lists changes that were not put back",
+            ));
+        }
+        let fresh = Backup {
+            previous: self.backup.previous.clone(),
+            ..Backup::begin(endpoint, endpoint_name, enhancements)
+        };
+        if self.backup != fresh {
+            self.backup = fresh;
+            self.save()?;
+        }
+        Ok(())
     }
 
     /// Notes that the installation is about to be changed and not whole
@@ -1164,7 +1338,10 @@ pub(crate) mod tests {
         let refused = Journal::create_with(&scratch.file(), ENDPOINT, "Mic", None, &mut settle);
         let said = refused.unwrap_err().to_string();
         assert!(said.starts_with("held by a scanner; "), "{said}");
-        assert!(said.contains("`uninstall` first"), "{said}");
+        assert!(
+            said.contains("unfinished until the next `install`"),
+            "{said}"
+        );
     }
 
     #[test]
@@ -1530,6 +1707,108 @@ pub(crate) mod tests {
         std::fs::remove_file(scratch.file()).unwrap();
         std::fs::create_dir(scratch.file()).unwrap();
         assert!(Journal::load(&scratch.file()).is_err());
+    }
+
+    /// The table a replacement keeps, with these three filled in.
+    fn previous(endpoint: &str, library: &str, block: &str) -> String {
+        format!(
+            "[previous]\nendpoint = '{endpoint}'\nendpoint_name = \"Mic\"\nslot = \"efx\"\n\
+             library = '{library}'\nblock = '{block}'\n"
+        )
+    }
+
+    #[test]
+    fn only_a_library_and_a_block_of_deinklang_are_ever_put_back() {
+        let scratch = Scratch::new();
+        let head = format!("version = 1\nendpoint = '{ENDPOINT}'\nendpoint_name = \"Mic\"\n");
+        let library = r"C:\Program Files\Deinklang\deinklang_apo.dll";
+        let fine = format!("{head}{}", previous(ENDPOINT, library, "shared.bin"));
+        std::fs::write(scratch.file(), fine).unwrap();
+        let journal = Journal::load(&scratch.file()).unwrap().unwrap();
+        let kept = journal.backup.previous.unwrap();
+        assert_eq!(kept.library.as_deref(), Some(library));
+        assert!(!kept.unsigned);
+
+        for (text, reason) in [
+            (
+                previous(ENDPOINT, r"C:\Users\x\evil.dll", "shared.bin"),
+                "is not a library of Deinklang",
+            ),
+            (
+                previous(ENDPOINT, library, r"..\..\shared.bin"),
+                "is not a shared block",
+            ),
+            (
+                previous("{id}", library, "shared.bin"),
+                "does not name a microphone",
+            ),
+            ("block = 'setup.log'\n".to_owned(), "is not a shared block"),
+        ] {
+            std::fs::write(scratch.file(), format!("{head}{text}")).unwrap();
+            let error = Journal::load(&scratch.file()).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+            assert!(error.to_string().contains(reason), "{error}");
+        }
+    }
+
+    #[test]
+    fn a_backup_that_still_lists_changes_is_not_begun_anew() {
+        let scratch = Scratch::new();
+        let mut registry = registry();
+        let mut journal = Journal::create(&scratch.file(), ENDPOINT, "Mic", None).unwrap();
+        change_three(&mut journal, &mut registry);
+        let there = std::fs::read(scratch.file()).unwrap();
+        assert!(journal.renew(ENDPOINT, "Other", None).is_err());
+        assert_eq!(std::fs::read(scratch.file()).unwrap(), there);
+
+        journal.undo(&mut registry, Undo::Everything);
+        journal.renew(ENDPOINT, "Other", None).unwrap();
+        let loaded = Journal::load(&scratch.file()).unwrap().unwrap();
+        assert_eq!(loaded.backup.endpoint_name, "Other");
+    }
+
+    #[test]
+    fn what_is_replaced_is_remembered_until_the_new_one_is_whole() {
+        let scratch = Scratch::new();
+        let mut registry = registry();
+        let loaded = || Journal::load(&scratch.file()).unwrap().unwrap().backup;
+        let mut journal = Journal::create(&scratch.file(), ENDPOINT, "Mic", None).unwrap();
+        // Nothing that was never whole is worth going back to.
+        journal.supersede(None).unwrap();
+        assert_eq!(loaded().previous, None);
+
+        journal.finish(&mut registry, "efx").unwrap();
+        journal.supersede(Some("chain")).unwrap();
+        let previous = loaded().previous.unwrap();
+        assert_eq!(previous.slot, "efx");
+        assert_eq!(previous.mode.as_deref(), Some("chain"));
+        assert_eq!(loaded().slot, None);
+        // Interrupted and begun again: still the last that worked.
+        journal.supersede(None).unwrap();
+        journal.renew(ENDPOINT, "Other", None).unwrap();
+        assert_eq!(loaded().previous, Some(previous.clone()));
+
+        // Neither lost nor called whole if the end cannot be written.
+        let [_, _, next] = files(&scratch.file());
+        std::fs::create_dir(&next).unwrap();
+        assert!(journal.finish(&mut registry, "sfx").is_err());
+        assert_eq!(journal.backup.previous, Some(previous));
+        assert_eq!(loaded().slot, None);
+        std::fs::remove_dir(&next).unwrap();
+        journal.finish(&mut registry, "sfx").unwrap();
+        assert_eq!(loaded().previous, None);
+        assert_eq!(loaded().slot.as_deref(), Some("sfx"));
+
+        // A replacement that cannot be noted does not begin, and the copy,
+        // which was written already, does not say that it did.
+        let [file, copy, _] = files(&scratch.file());
+        std::fs::remove_file(&file).unwrap();
+        std::fs::create_dir(&file).unwrap();
+        assert!(journal.supersede(Some("chain")).is_err());
+        let whole = Journal::read(&copy).unwrap().unwrap().backup;
+        assert_eq!(whole, journal.backup);
+        assert_eq!(whole.slot.as_deref(), Some("sfx"));
+        assert_eq!(whole.previous, None);
     }
 
     #[test]

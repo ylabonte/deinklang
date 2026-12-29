@@ -66,7 +66,8 @@ pub enum Outcome {
     NothingLoaded {
         consent: bool,
     },
-    /// The new version did not run, the one before is back in place.
+    /// The new version did not run or could not be installed; the one before
+    /// is back in place.
     WentBack,
     /// Not everything could be put back, so the rest stays as well.
     UndoIncomplete,

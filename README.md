@@ -550,6 +550,7 @@ times a second, and an unoptimised build does not keep up.
 ```
 deinklang-apo-setup list                    the microphones, numbered
 deinklang-apo-setup install --endpoint 1    attach to microphone 1 and test
+deinklang-apo-setup install                 replace an older build, or repair
 deinklang-apo-setup mode chain              run the voice chain
 deinklang-apo-setup status                  what is installed, is it running
 deinklang-apo-setup uninstall               put everything back
@@ -558,22 +559,24 @@ deinklang-apo-setup start-audio             start Windows' sound again
 
 `install`, `uninstall` and `start-audio` ask for administrator rights, and
 only one of them works at a time. `install` first checks what it can
-without a change: that nothing is installed yet, that the microphone is
-connected, and that it can be recorded from. If not, it says so and the
-sound does not stop. Then it
+without a change: that the microphone is connected, that it can be recorded
+from, and what is installed already. If something is in the way, it says so
+and the sound does not stop. Then it
 
 1. stops the Windows audio services (all sound pauses for a few seconds),
-2. stores the library in `%ProgramFiles%\Deinklang`, under a name that
+2. takes back what an older installation changed, if there is one,
+3. stores the library in `%ProgramFiles%\Deinklang`, under a name that
    tells its build, and registers it,
-3. writes the effect into one slot of the chosen microphone, after
+4. writes the effect into one slot of the chosen microphone, after
    recording every registry value it is about to change in
    `%ProgramData%\Deinklang\backup.toml`,
-4. starts the services and opens the microphone in four ways (plain, as a
+5. starts the services and opens the microphone in four ways (plain, as a
    voice chat does, "raw", and both) to see whether the audio engine
    really runs the effect,
-5. tries the next slot if not, and takes everything back if no slot
+6. tries the next slot if not, and takes everything back if no slot
    works, or if the microphone does not open any more or hardly delivers
-   any audio, which says nothing about the slot.
+   any audio, which says nothing about the slot. An older installation is
+   put back then.
 
 A microphone has four slots for effects, and none works with every driver.
 The setup starts with the one Windows applies to every stream and says
@@ -582,16 +585,34 @@ restores exactly what the backup recorded; a value that something else
 changed in the meantime is left alone and named. Everything either command
 does is written to `%ProgramData%\Deinklang\setup.log`, which stays.
 
+**Updating** is `install` with the new setup. The effect stays on its
+microphone; its mode, its settings and the switch for unsigned effects are
+kept, and the slot that worked is tried first. `--endpoint` moves it to
+another microphone. The older library and the older settings are only
+removed once the new effect was seen to run; if it does not run, the older
+one is attached again as it was. With `--no-verify` nothing is tested, so
+they go at once and there is no way back. Settings that this build cannot
+read are not carried over, and `install` says so: the effect then has its
+default settings, in the mode it was in, or in the voice chain if that is
+not known. If the very same build is
+installed and everything is in place, `install` tests it and changes
+nothing; if anything is not in order, it installs anew, which repairs it.
+`--replace` does that in any case. A newer version is only replaced with
+`--downgrade`.
+
 If something goes wrong on the way:
 
 * **The window was closed, or the machine went down, in the middle.** The
   audio services are stopped and started several times while `install`
   runs. Closing the window starts them before the program goes; logging
-  off does not. `uninstall` puts back whatever was changed up to then,
+  off does not. `uninstall` puts back whatever was changed up to then;
+  `install` does that too and then installs anew, on the same microphone.
+  If something keeps it from that, it starts the sound, says what is in
+  the way, and leaves the rest as it is.
   `start-audio` starts the sound (as does `net start audiosrv` at an
   administrator's command prompt), and a restart of the computer brings
-  the sound back in any case. Until then `install` and `status` say that
-  something did not finish, and not that Deinklang is installed. Ctrl-C is
+  the sound back in any case. Until then `status` says that something did
+  not finish, and not that Deinklang is installed. Ctrl-C is
   ignored while the machine is being changed. Once the setup asks for
   Enter it is done, and its window can be closed in any way: the terminal
   it was started from still says what came of it, and the exit code does.
@@ -608,8 +629,8 @@ If something goes wrong on the way:
   before the setup says that it is done. Should it be damaged all the
   same, the effect turns the microphone down by 12 dB and does nothing
   else. `status` says so, and `mode chain` makes the file anew. If it is
-  missing, `uninstall` and `install` do. If the installation was
-  interrupted as well, `uninstall` is what helps.
+  missing, `install` does. If the installation was interrupted as well,
+  `uninstall` or `install` is what helps.
 * **A value cannot be put back.** Then nothing else is removed either:
   the effect stays registered and its library stays in place, because a
   microphone that names an effect Windows cannot find loses all its
@@ -628,12 +649,12 @@ If something goes wrong on the way:
   that name before the first installation: look at what is there, remove
   it, and run the setup again.
 
-The effect starts in **probe** mode: it turns the microphone down by 12 dB
-and does nothing else, which is easy to hear and to measure. `mode chain`
-switches to the voice chain, `mode chain --config config.toml` with the
-settings of a Deinklang configuration file (from the Linux program),
-`mode bypass` to doing nothing. The switch takes effect at once, in
-running calls too. The leveller is part of the settings of such a file
+The first time, the effect starts in **probe** mode: it turns the microphone
+down by 12 dB and does nothing else, which is easy to hear and to measure.
+`mode chain` switches to the voice chain, `mode chain --config config.toml`
+with the settings of a Deinklang configuration file (from the Linux
+program), `mode bypass` to doing nothing. The switch takes effect at once,
+in running calls too. The leveller is part of the settings of such a file
 (`levelling_db` under `[macros]`, or in a file saved in the expert view
 `enabled = true` under `[settings.leveller]`), and `status` shows the
 gain it adds.
@@ -677,19 +698,16 @@ was; `uninstall` puts that back.
 * Smart App Control (Windows 11) blocks unsigned libraries and has to be
   off.
 * A driver update or a larger Windows update can rewrite the microphone's
-  effects; then run `uninstall` and `install` again.
+  effects; then run `install` again.
 * There are no meters and no calibration for the effect;
   `deinklang-apo-setup status` shows the highest levels since the recording
   began.
 * Effect and setup have to come from the same build; `status` says whether
-  they do. The memory they share has a version, which the leveller raised to
-  2, and a block of another version is not used: `mode` and `status` of the
-  new setup say which version they found and change nothing, and `install`
-  does not replace an effect that is installed. For now, updating is
-  `uninstall` and then the new `install` (that `install` replaces an older
-  installation by itself is issue 34). Until then the installed effect goes
-  on as it was, also after a restart, in the mode and with the settings it
-  has; it knows nothing of the leveller.
+  they do. The memory they share has a version, which is in the name of its
+  file, and a block of another version is not used: `mode` and `status` of
+  a new setup say which version they found and change nothing. Until
+  `install` replaces it, the installed effect goes on as it was, also after
+  a restart, in the mode and with the settings it has.
 * Only 64-bit Intel/AMD is built and tested.
 
 ## How the code is organised

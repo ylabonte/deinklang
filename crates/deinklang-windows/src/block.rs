@@ -410,6 +410,38 @@ impl Block {
         Box::leak(Box::new(std::array::from_fn(|_| AtomicU32::new(0))))
     }
 
+    /// What the file of a block tells the object. For looking into a file
+    /// that is to be removed soon, which Windows refuses while it is mapped.
+    pub fn stored_control(bytes: &[u8]) -> Result<Control, Mismatch> {
+        let (stored, _) = bytes.as_chunks::<4>();
+        if stored.len() < WORDS {
+            return Err(Mismatch::Short(bytes.len() as u64));
+        }
+        let words = Self::zeroed();
+        for (word, bytes) in words.iter().zip(stored) {
+            word.store(u32::from_le_bytes(*bytes), Ordering::Relaxed);
+        }
+        let block = Self::attach(words)?;
+        // Caught while somebody was writing, it holds no set of settings
+        // that belong together.
+        let control = block.read_control().ok_or(Mismatch::NotABlock)?;
+        Ok(control.1)
+    }
+
+    /// The mode in the file of a block, also of one whose settings cannot be
+    /// used: versions 1 and 2 have it in the same place. A new version of
+    /// the effect takes it over from there. None if the word stands for no
+    /// mode.
+    pub fn stored_mode(bytes: &[u8]) -> Option<Mode> {
+        let (stored, _) = bytes.as_chunks::<4>();
+        let word = |at: usize| stored.get(at).map(|bytes| u32::from_le_bytes(*bytes));
+        if word(AT_MAGIC)? != MAGIC || !(1..=2).contains(&word(AT_VERSION)?) {
+            return None;
+        }
+        let mode = word(AT_MODE)?;
+        Mode::ALL.into_iter().find(|known| known.word() == mode)
+    }
+
     /// Where the block is in this process's memory.
     #[cfg(windows)]
     pub(crate) fn address(&self) -> *const std::ffi::c_void {
@@ -590,6 +622,62 @@ mod tests {
             Mismatch::Short(100).to_string(),
             "shared block is 100 bytes long instead of 512"
         );
+    }
+
+    #[test]
+    fn the_settings_can_be_read_from_the_bytes_of_the_file() {
+        let block = Block::in_memory(&control(Mode::Chain));
+        let bytes = |block: &Block| -> Vec<u8> {
+            let words = block.words.iter();
+            words
+                .flat_map(|word| word.load(Ordering::Relaxed).to_le_bytes())
+                .collect()
+        };
+        let stored = bytes(&block);
+        assert_eq!(Block::stored_control(&stored), Ok(control(Mode::Chain)));
+        assert_eq!(
+            Block::stored_control(&stored[1..]),
+            Err(Mismatch::Short(511))
+        );
+        assert_eq!(Block::stored_control(&[0; BYTES]), Err(Mismatch::NotABlock));
+        // A writer is half-way.
+        block.words[AT_SEQUENCE].fetch_add(1, Ordering::Relaxed);
+        assert_eq!(
+            Block::stored_control(&bytes(&block)),
+            Err(Mismatch::NotABlock)
+        );
+        block.words[AT_VERSION].store(1, Ordering::Relaxed);
+        assert_eq!(
+            Block::stored_control(&bytes(&block)),
+            Err(Mismatch::Version(1))
+        );
+    }
+
+    #[test]
+    fn the_mode_is_known_for_some_blocks_whose_settings_are_not() {
+        for mode in Mode::ALL {
+            let block = Block::in_memory(&control(mode));
+            let stored = |block: &Block| -> Option<Mode> {
+                let bytes: Vec<u8> = block
+                    .words
+                    .iter()
+                    .flat_map(|word| word.load(Ordering::Relaxed).to_le_bytes())
+                    .collect();
+                assert_eq!(Block::stored_mode(&bytes[..AT_MODE * 4]), None);
+                Block::stored_mode(&bytes)
+            };
+            assert_eq!(stored(&block), Some(mode));
+            block.words[AT_VERSION].store(1, Ordering::Relaxed);
+            assert_eq!(stored(&block), Some(mode));
+            block.words[AT_MODE].store(9, Ordering::Relaxed);
+            assert_eq!(stored(&block), None, "no mode this program knows");
+            block.words[AT_MODE].store(mode.word(), Ordering::Relaxed);
+            for (at, other) in [(AT_VERSION, 3), (AT_VERSION, 0), (AT_MAGIC, 0)] {
+                block.words[AT_VERSION].store(2, Ordering::Relaxed);
+                block.words[at].store(other, Ordering::Relaxed);
+                assert_eq!(stored(&block), None);
+            }
+        }
     }
 
     #[test]

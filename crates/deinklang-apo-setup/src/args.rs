@@ -12,12 +12,18 @@ pub enum Command {
     List,
     Status,
     Install {
-        /// Which microphone, as the user put it.
-        endpoint: String,
+        /// Which microphone, as the user put it; none for the one the
+        /// effect is on already.
+        endpoint: Option<String>,
         allow_unsigned: bool,
-        mode: Mode,
+        /// None for the one it is in already.
+        mode: Option<Mode>,
         slot: Option<Slot>,
         verify: bool,
+        /// Install anew even if everything is in place.
+        replace: bool,
+        /// Also over a newer version.
+        downgrade: bool,
         /// A library to install in place of the one the program carries.
         library: Option<PathBuf>,
     },
@@ -166,15 +172,17 @@ pub fn parse(arguments: impl IntoIterator<Item = String>) -> Result<Invocation, 
         "install" => {
             let mut endpoint = None;
             let mut allow_unsigned = false;
-            let mut chosen_mode = Mode::Probe;
+            let mut chosen_mode = None;
             let mut slot = None;
             let mut verify = true;
+            let mut replace = false;
+            let mut downgrade = false;
             let mut library = None;
             while let Some(option) = rest.next() {
                 match option.as_str() {
                     "--endpoint" => endpoint = Some(value(&option, &mut rest)?),
                     "--allow-unsigned" => allow_unsigned = true,
-                    "--mode" => chosen_mode = mode(&value(&option, &mut rest)?)?,
+                    "--mode" => chosen_mode = Some(mode(&value(&option, &mut rest)?)?),
                     "--slot" => {
                         let name = value(&option, &mut rest)?;
                         slot = Some(Slot::from_name(&name).ok_or_else(|| {
@@ -182,6 +190,8 @@ pub fn parse(arguments: impl IntoIterator<Item = String>) -> Result<Invocation, 
                         })?);
                     }
                     "--no-verify" => verify = false,
+                    "--replace" => replace = true,
+                    "--downgrade" => downgrade = true,
                     LIBRARY => library = Some(PathBuf::from(value(&option, &mut rest)?)),
                     other => return Err(format!("`install` takes no \"{other}\"")),
                 }
@@ -194,14 +204,13 @@ pub fn parse(arguments: impl IntoIterator<Item = String>) -> Result<Invocation, 
                 );
             }
             Command::Install {
-                endpoint: endpoint.ok_or(
-                    "`install` needs --endpoint: the number, GUID or name of a microphone from \
-                     `list`",
-                )?,
+                endpoint,
                 allow_unsigned,
                 mode: chosen_mode,
                 slot,
                 verify,
+                replace,
+                downgrade,
                 library,
             }
         }
@@ -293,28 +302,38 @@ mod tests {
         assert_eq!(
             command("install --endpoint 2"),
             Command::Install {
-                endpoint: "2".to_owned(),
+                endpoint: Some("2".to_owned()),
                 allow_unsigned: false,
-                mode: Mode::Probe,
+                mode: None,
                 slot: None,
                 verify: true,
+                replace: false,
+                downgrade: false,
                 library: None,
             }
         );
+        // On the microphone the effect is on, if it is on one.
+        assert!(matches!(
+            command("install"),
+            Command::Install { endpoint: None, .. }
+        ));
     }
 
     #[test]
     fn install_takes_its_options_in_any_order() {
         assert_eq!(
             command(
-                "install --no-verify --slot sfx --mode chain --allow-unsigned --endpoint {abc}"
+                "install --no-verify --slot sfx --downgrade --mode chain --allow-unsigned \
+                 --replace --endpoint {abc}"
             ),
             Command::Install {
-                endpoint: "{abc}".to_owned(),
+                endpoint: Some("{abc}".to_owned()),
                 allow_unsigned: true,
-                mode: Mode::Chain,
+                mode: Some(Mode::Chain),
                 slot: Some(Slot::Stream),
                 verify: false,
+                replace: true,
+                downgrade: true,
                 library: None,
             }
         );
@@ -327,7 +346,7 @@ mod tests {
         let spaced = parse(["install", "--endpoint", "Scarlett 2i2"].map(str::to_owned));
         assert!(matches!(
             spaced.unwrap().command,
-            Command::Install { endpoint, .. } if endpoint == "Scarlett 2i2"
+            Command::Install { endpoint: Some(endpoint), .. } if endpoint == "Scarlett 2i2"
         ));
     }
 
@@ -359,7 +378,6 @@ mod tests {
             ("selftest 1", "`selftest` takes no"),
             ("start-audio now", "`start-audio` takes no"),
             ("install --endpoint 1 --library", "--library needs a value"),
-            ("install", "needs --endpoint"),
             ("install --endpoint", "--endpoint needs a value"),
             (
                 "install --endpoint --allow-unsigned",

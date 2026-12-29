@@ -29,6 +29,7 @@ pub mod lock;
 pub mod names;
 pub mod plan;
 pub mod registry;
+pub mod replace;
 pub mod report;
 pub mod retry;
 pub mod selftest;

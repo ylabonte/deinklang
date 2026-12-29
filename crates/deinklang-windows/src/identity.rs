@@ -62,8 +62,26 @@ fn stem_and_extension() -> (&'static str, &'static str) {
 /// and below `%ProgramFiles%` (the library).
 pub const DIRECTORY: &str = "Deinklang";
 
-/// The shared block, in the directory below `%ProgramData%`.
-pub const BLOCK_FILE: &str = "shared.bin";
+/// The shared block, in the directory below `%ProgramData%`. The version of
+/// its layout ([`crate::block::VERSION`]) is in the name, so that a new
+/// effect never writes over the block of an older one, which is needed
+/// again if the new one does not run.
+pub const BLOCK_FILE: &str = "shared-2.bin";
+
+/// What it was called before its version was in the name.
+pub const UNNUMBERED_BLOCK_FILE: &str = "shared.bin";
+
+/// Whether a file of this name is the shared block of any version.
+pub fn is_block_name(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    let version = name
+        .strip_prefix("shared-")
+        .and_then(|rest| rest.strip_suffix(".bin"));
+    name == UNNUMBERED_BLOCK_FILE
+        || version.is_some_and(|digits| {
+            (1..=9).contains(&digits.len()) && digits.bytes().all(|byte| byte.is_ascii_digit())
+        })
+}
 
 /// Names a file to use as the shared block in place of the one below
 /// `%ProgramData%`. For tests, which must not touch an installation.
@@ -94,6 +112,31 @@ mod tests {
         );
         // Leading zeros in every group survive.
         assert_eq!(guid_string(1), "{00000000-0000-0000-0000-000000000001}");
+    }
+
+    #[test]
+    fn a_shared_block_is_known_by_its_name_whatever_its_version() {
+        assert_eq!(BLOCK_FILE, format!("shared-{}.bin", crate::block::VERSION));
+        for ours in [
+            BLOCK_FILE,
+            UNNUMBERED_BLOCK_FILE,
+            "SHARED-3.BIN",
+            "shared-12.bin",
+        ] {
+            assert!(is_block_name(ours), "{ours}");
+        }
+        for other in [
+            "",
+            "shared",
+            "shared-.bin",
+            "shared-x.bin",
+            "shared-3.bin.old",
+            "shared-1234567890.bin",
+            "backup.toml",
+            r"..\shared-3.bin",
+        ] {
+            assert!(!is_block_name(other), "{other}");
+        }
     }
 
     #[test]
