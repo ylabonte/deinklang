@@ -853,6 +853,10 @@ mod tests {
                 assert!(text.contains("`uninstall`") && text.contains("`install`"));
             }
         }
+        let error = io::Error::other("no console");
+        assert!(closing_not_noticed(true, &error).contains("leave it open"));
+        let unseen = closing_not_noticed(false, &error);
+        assert!(unseen.contains("no console") && !unseen.contains("window"));
         assert!(AUDIO_NOT_STARTED.contains("net start audiosrv"));
         for without_sound in [AUDIO_NOT_STARTED, WITHOUT_SOUND, STOPPED] {
             assert!(without_sound.contains("start-audio"), "{without_sound}");

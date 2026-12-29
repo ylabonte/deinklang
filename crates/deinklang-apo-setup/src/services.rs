@@ -500,9 +500,9 @@ mod tests {
             }
             if name == AUDIO {
                 self.request_start(BUILDER)?;
-            }
-            if self.on_its_way.is_some_and(|slow| slow.name == BUILDER) {
-                return Err(io::Error::other("the builder is stopping"));
+                if self.state(BUILDER)? != State::Running {
+                    return Err(io::Error::other("the builder is stopping"));
+                }
             }
             let two = [BUILDER, AUDIO].into_iter();
             self.running.extend(two.filter(|known| *known == name));
@@ -510,9 +510,7 @@ mod tests {
         }
 
         fn pause(&mut self, _: Duration) {
-            let Some(slow) = &mut self.on_its_way else {
-                return;
-            };
+            let slow = self.on_its_way.as_mut().expect("nothing to wait for");
             let left = if slow.runs > 0 {
                 &mut slow.runs
             } else {
