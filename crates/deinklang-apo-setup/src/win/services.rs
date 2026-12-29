@@ -186,8 +186,8 @@ impl Manager for ServiceManager {
 /// What the handler goes by.
 static WORK: Work = Work::new();
 
-/// Set when the console window is closing or the session ends: nothing may stop the audio
-/// services any more.
+/// Set when the console window is closing or the session ends: nothing may stop
+/// the audio services any more.
 static CLOSING: AtomicBool = AtomicBool::new(false);
 
 /// Set once this program asked a service to stop. Before that, services

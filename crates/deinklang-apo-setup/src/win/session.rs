@@ -18,7 +18,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, MSG, RegisterClassW,
     WINDOW_EX_STYLE, WM_CLOSE, WM_ENDSESSION, WM_QUERYENDSESSION, WNDCLASSW, WS_OVERLAPPED,
 };
-use windows::core::{HSTRING, w};
+use windows::core::{HSTRING, PCWSTR, w};
 
 use super::services;
 use crate::text;
@@ -38,9 +38,11 @@ pub fn guard() -> io::Result<()> {
     Ok(made?)
 }
 
+/// What the window is known by.
+const CLASS: PCWSTR = w!("DeinklangSetupSession");
+
 /// The window, which belongs to this thread and lasts as long as it.
 fn make_window() -> windows::core::Result<HWND> {
-    let name = w!("DeinklangSetupSession");
     // SAFETY: the names are constants, the function is one for messages, and
     // the module is the program itself.
     unsafe {
@@ -49,12 +51,12 @@ fn make_window() -> windows::core::Result<HWND> {
         RegisterClassW(&WNDCLASSW {
             lpfnWndProc: Some(on_message),
             hInstance: program,
-            lpszClassName: name,
+            lpszClassName: CLASS,
             ..Default::default()
         });
         CreateWindowExW(
             WINDOW_EX_STYLE::default(),
-            name,
+            CLASS,
             w!("Deinklang"),
             WS_OVERLAPPED,
             0,
@@ -111,33 +113,53 @@ unsafe extern "system" fn on_message(window: HWND, message: u32, w: WPARAM, l: L
 
 #[cfg(test)]
 mod tests {
-    use windows::Win32::UI::WindowsAndMessaging::{IsWindow, SendMessageW};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        FindWindowW, IsWindow, SMTO_NORMAL, SendMessageTimeoutW,
+    };
 
     use super::*;
+
+    /// What the window answers, asked from another thread as Windows does. A
+    /// window that has gone or that nobody tends has no answer.
+    fn ask(window: HWND, message: u32, w: usize) -> usize {
+        let mut answer = 0;
+        // SAFETY: a window that has gone is refused, and the answer has its
+        // place until the call returns.
+        let answered = unsafe {
+            let (w, l) = (WPARAM(w), LPARAM(0));
+            SendMessageTimeoutW(
+                window,
+                message,
+                w,
+                l,
+                SMTO_NORMAL,
+                10_000,
+                Some(&mut answer),
+            )
+        };
+        assert_ne!(answered.0, 0, "no answer to message {message:#x}");
+        answer
+    }
 
     /// All in one, because what is done is noted for the whole process.
     #[test]
     fn logging_off_is_asked_to_wait_until_the_work_is_done() {
-        let window = make_window().unwrap();
-        // SAFETY: the window is this thread's own and there until the end.
-        unsafe {
-            SendMessageW(window, WM_CLOSE, None, None);
-            assert!(IsWindow(Some(window)).as_bool(), "the guard stays");
-            assert_eq!(SendMessageW(window, WM_QUERYENDSESSION, None, None).0, 0);
-            // The user has chosen to stay.
-            SendMessageW(window, WM_ENDSESSION, Some(WPARAM(0)), None);
-            assert!(!services::closing());
-            // And then to go. No service was stopped, so none is started.
-            SendMessageW(window, WM_QUERYENDSESSION, None, None);
-            SendMessageW(window, WM_ENDSESSION, Some(WPARAM(1)), None);
-            assert!(services::closing());
-            services::done(0);
-            assert_eq!(SendMessageW(window, WM_QUERYENDSESSION, None, None).0, 1);
-        }
-    }
-
-    #[test]
-    fn the_guard_is_up_when_the_work_begins() {
         guard().unwrap();
+        // SAFETY: the name is a constant.
+        let window = unsafe { FindWindowW(CLASS, None) }.unwrap();
+        ask(window, WM_CLOSE, 0);
+        // SAFETY: takes any handle.
+        let there = unsafe { IsWindow(Some(window)) };
+        assert!(there.as_bool(), "the guard stays");
+        assert_eq!(ask(window, WM_QUERYENDSESSION, 0), 0);
+        // The user has chosen to stay.
+        ask(window, WM_ENDSESSION, 0);
+        assert!(!services::closing());
+        // And then to go. No service was stopped, so none is started.
+        assert_eq!(ask(window, WM_QUERYENDSESSION, 0), 0);
+        ask(window, WM_ENDSESSION, 1);
+        assert!(services::closing());
+        services::done(0);
+        assert_eq!(ask(window, WM_QUERYENDSESSION, 0), 1);
     }
 }

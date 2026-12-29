@@ -4,10 +4,11 @@
 //! The window starts the setup with administrator rights and without a
 //! window of its own. Windows gives it nothing of such a program but the
 //! exit code ([`crate::exit_code`]); how far the setup is, it reads in a file
-//! ([`crate::progress`]). Why it did not begin is in its log, unless the place
-//! of that is not its own; then the window looks what is in the way. And
-//! because the setup can be ended while Windows' sound is stopped, the last
-//! thing is to ask Windows whether that runs.
+//! ([`crate::progress`]). Why it did not begin is in its log, if it got as far
+//! as that. If the place of the log is not its own, the window looks what is in
+//! the way; for the rest it notes how to learn the reason. And because the
+//! setup can be ended while Windows' sound is stopped, the last thing is to ask
+//! Windows whether that runs.
 //!
 //! The order of all that is here and tested everywhere. Asking Windows is
 //! behind [`Starter`]; the real one is `crate::win::helper`.
@@ -118,6 +119,8 @@ pub fn run(starter: &mut dyn Starter, job: &Job, tell: &dyn Fn(Stage)) -> Outcom
     if matches!(outcome, Outcome::AlreadyWorking | Outcome::SoundNotStarted)
         || sound_runs(starter)
         || another_works(starter)
+        // One that was at work may have ended while its beat was looked for.
+        || sound_runs(starter)
     {
         return outcome;
     }
@@ -181,9 +184,14 @@ fn work(starter: &mut dyn Starter, job: &Job, tell: &dyn Fn(Stage)) -> Outcome {
         Job::Remove | Job::StartSound => Reach::Every,
     };
     let outcome = exit_code::outcome(code, reach);
-    if outcome == Outcome::PlaceRefused {
-        let reason = starter.in_the_way();
-        starter.note(reason.as_deref().unwrap_or(text::NOT_SEEN_IN_THE_WAY));
+    match outcome {
+        Outcome::PlaceRefused => {
+            let reason = starter.in_the_way();
+            starter.note(reason.as_deref().unwrap_or(text::NOT_SEEN_IN_THE_WAY));
+        }
+        // Also what ends before there is a log to write to.
+        Outcome::Failed | Outcome::Declined => starter.note(text::MAY_NOT_BE_LOGGED),
+        _ => {}
     }
     outcome
 }
@@ -465,7 +473,7 @@ mod tests {
         let mut stuck = Script::ending_with(1);
         stuck.sound = [Some(Sound::Changing)].into();
         assert_eq!(stuck.does(&Job::Remove).0, Outcome::SoundNotStarted);
-        assert_eq!(stuck.pauses, LOOKS + LOOKS_FOR_A_BEAT);
+        assert_eq!(stuck.pauses, 2 * LOOKS + LOOKS_FOR_A_BEAT);
     }
 
     #[test]
@@ -477,18 +485,27 @@ mod tests {
                 stage: Stage::Testing,
             })
         };
-        let after_declining = |progress: &[Option<Seen>]| {
+        let after_declining = |progress: &[Option<Seen>], sound: &[Sound]| {
             let mut script = Script::ending_with(0);
             script.refused = Some(1223);
-            script.sound = [Some(Sound::Stopped)].into();
+            script.sound = sound.iter().copied().map(Some).collect();
             script.progress = progress.to_vec().into();
             script.does(&Job::Remove).0
         };
         let working = [seen(7), None, seen(7), seen(8)];
-        assert_eq!(after_declining(&working), Outcome::Declined);
+        assert_eq!(
+            after_declining(&working, &[Sound::Stopped]),
+            Outcome::Declined
+        );
+        // It was done before a second beat was seen.
+        let done = [Sound::Stopped, Sound::Runs];
+        assert_eq!(after_declining(&[seen(7)], &done), Outcome::Declined);
         // Left by one that was ended.
         let left = [None, seen(7), None, seen(7)];
-        assert_eq!(after_declining(&left), Outcome::SoundNotStarted);
+        assert_eq!(
+            after_declining(&left, &[Sound::Stopped]),
+            Outcome::SoundNotStarted
+        );
     }
 
     #[test]
@@ -499,6 +516,19 @@ mod tests {
             script.in_the_way = seen.map(str::to_owned);
             assert_eq!(script.does(&attach(None)).0, Outcome::PlaceRefused);
             assert_eq!(script.notes[1..], [noted]);
+        }
+    }
+
+    #[test]
+    fn a_reason_the_setup_may_not_have_logged_comes_with_a_way_to_learn_it() {
+        // Misused, without the rights, failed; and two that say it all.
+        for (code, open) in [(2, true), (18, true), (20, true), (12, false), (0, false)] {
+            let mut script = Script::ending_with(code);
+            script.does(&Job::Remove);
+            assert_eq!(
+                script.notes.contains(&text::MAY_NOT_BE_LOGGED.to_owned()),
+                open
+            );
         }
     }
 

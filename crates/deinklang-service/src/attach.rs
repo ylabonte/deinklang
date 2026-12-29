@@ -100,7 +100,8 @@ pub enum Outcome {
     Unreadable,
     /// The helper ended without saying what came of it.
     Stopped,
-    /// Anything else; the helper's log says what.
+    /// Anything else. The helper's log says what, unless it ended before it
+    /// could write there.
     Failed,
 }
 

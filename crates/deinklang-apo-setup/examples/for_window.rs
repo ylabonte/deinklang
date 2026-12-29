@@ -2,34 +2,46 @@
 //! would learn of it. For trying that on a Windows machine without the window:
 //!
 //! ```text
-//! for_window PATH\TO\deinklang-apo-setup.exe install [GUID] [--replace] [--allow-unsigned]
+//! for_window PATH\TO\deinklang-apo-setup.exe install [--endpoint GUID] [--replace] [--allow-unsigned]
 //! for_window PATH\TO\deinklang-apo-setup.exe uninstall
 //! for_window PATH\TO\deinklang-apo-setup.exe start-audio
 //! ```
 //!
-//! This changes the machine, as the setup does.
+//! It takes what the setup itself takes, as far as the window can ask for it, and
+//! refuses the rest. This changes the machine, as the setup does.
 
 #[cfg(windows)]
 fn main() {
     use std::time::{Duration, Instant};
 
     use deinklang_apo_setup::Setup;
+    use deinklang_apo_setup::args::{self, Command};
     use deinklang_service::attach::{Attacher, Job, State};
     use windows::Win32::System::Console::GetConsoleWindow;
 
-    let arguments: Vec<String> = std::env::args().skip(1).collect();
-    let has = |flag: &str| arguments.iter().any(|argument| argument == flag);
-    let job = match arguments.get(1).map(String::as_str) {
-        Some("install") => Job::Attach {
-            microphone: arguments.get(2).filter(|it| !it.starts_with("--")).cloned(),
-            replace: has("--replace"),
-            consent: has("--allow-unsigned"),
+    let mut arguments = std::env::args().skip(1);
+    let program = arguments.next().unwrap_or_default();
+    let job = match args::parse(arguments).map(|read| read.command) {
+        Ok(Command::Install {
+            endpoint: microphone,
+            replace,
+            allow_unsigned: consent,
+            mode: None,
+            slot: None,
+            verify: true,
+            downgrade: false,
+            library: None,
+        }) => Job::Attach {
+            microphone,
+            replace,
+            consent,
         },
-        Some("uninstall") => Job::Remove,
-        Some("start-audio") => Job::StartSound,
-        _ => return println!("The setup's path, and install, uninstall or start-audio"),
+        Ok(Command::Uninstall) => Job::Remove,
+        Ok(Command::StartAudio) => Job::StartSound,
+        Err(reason) => return println!("{reason}"),
+        Ok(_) => return println!("Nothing the window asks for; see the head of this program"),
     };
-    let program = std::path::absolute(&arguments[0]).expect("a path");
+    let program = std::path::absolute(program).expect("a path");
     // SAFETY: takes nothing and cannot fail; without a console it is null.
     let owner = unsafe { GetConsoleWindow() };
     let setup = Setup::new(program, owner.0 as isize, |line| println!("log: {line}"));
