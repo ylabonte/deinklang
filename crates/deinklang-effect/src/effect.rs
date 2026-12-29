@@ -1,0 +1,473 @@
+//! The audio side itself: what is held, written and asked for.
+//!
+//! It holds the shared block and makes its own recording only while the
+//! installation is whole, this process has the claim and its user is the one
+//! in front of the machine. Whoever is not that one writes nothing. While a
+//! setup works it holds neither, so that the files can be removed and the
+//! self-test finds an effect at rest.
+
+use std::sync::Arc;
+use std::task::Poll;
+use std::time::Duration;
+
+use deinklang_apo_setup::endpoint::Presence;
+use deinklang_dsp::calibration::Frame;
+use deinklang_dsp::{Meters, Settings, supports};
+use deinklang_engine::{InputDevice, MeterSnapshot, SAMPLE_RATE};
+use deinklang_service::attach::Reach;
+use deinklang_service::audio::{Audio, Leaving};
+use deinklang_service::proto::{AudioState, Delivery};
+use deinklang_windows::block::{Counter, FrameReader, Levels, Trouble, VERSION};
+use deinklang_windows::{Block, Control, Mode};
+
+use crate::installation::{Installation, Whole};
+use crate::motion::{LIVE, Motion, STANDSTILL, Since};
+use crate::recording::{Hearing, Recording, kind};
+use crate::senses::{Mapped, Seen, Senses};
+use crate::state::{Facts, Way, microphone, state};
+
+/// How often it is looked whether the block still holds what was written, and
+/// how long after a failure it is opened again.
+const AGAIN: Duration = Duration::from_secs(1);
+
+/// After a pause this long nothing is concluded from what did not move
+/// meanwhile: the computer slept, and everything stood still.
+const PAUSE: Duration = STANDSTILL;
+
+/// How often the last word is tried. Every try can fail if others write
+/// without a pause, and the program has to come to an end.
+const LAST_TRIES: usize = 10;
+
+/// How much of its own recording is kept for the spectrum, in seconds.
+const KEPT_S: usize = 2;
+
+/// The shared block of the installation, while it is open.
+struct Held<M> {
+    mapped: M,
+    /// Of the block's own frames, for a calibration.
+    frames: FrameReader,
+    motion: Motion,
+    /// The number of blocks of audio when the meters were last read.
+    metered: u32,
+    /// When it is to be looked whether it holds what it should.
+    look_at: Duration,
+}
+
+impl<M: Mapped> Held<M> {
+    fn new(mapped: M, now: Duration) -> Self {
+        let block = mapped.block();
+        let status = block.status();
+        Self {
+            frames: FrameReader::new(block),
+            motion: Motion::new(&status, now),
+            metered: status.counter(Counter::Calls),
+            look_at: now,
+            mapped,
+        }
+    }
+
+    fn block(&self) -> Block<'_> {
+        self.mapped.block()
+    }
+
+    /// Sees to it that the block holds `control`. If others keep this from
+    /// getting through, the next look tries again.
+    fn keep(&mut self, control: &Control, now: Duration) {
+        self.keep_with(control, now, |block| block.write_control(control));
+    }
+
+    fn keep_with(&mut self, control: &Control, now: Duration, write: impl Fn(Block) -> bool) {
+        let there = self.block().read_control().map(|(_, there)| there);
+        if there == Some(control.as_read()) || write(self.block()) {
+            self.look_at = now + AGAIN;
+        }
+    }
+}
+
+/// The voice chain in the Windows audio engine, as the service sees it.
+pub struct Effect<S: Senses> {
+    senses: S,
+    /// The build of the effect that came with this program.
+    build: Option<u64>,
+    settings: Settings,
+    original: bool,
+    listening: bool,
+    /// The last word was said: nothing is written any more.
+    left: bool,
+
+    seen: Option<Arc<Seen>>,
+    looked_at: Duration,
+    held: Option<Held<S::Mapped>>,
+    way: Way,
+    /// When the block is to be opened again after a failure.
+    open_at: Duration,
+    /// The recording that was asked for last.
+    recording: Option<Recording>,
+    /// What it brought, for the spectrum, and the rate of that.
+    samples: Vec<f32>,
+    samples_rate: u32,
+    heard_at: Option<Duration>,
+    hears: Since,
+    others_record: Since,
+    in_spite: bool,
+    state: AudioState,
+}
+
+impl<S: Senses> Effect<S> {
+    /// `build` is the one this program came with
+    /// ([`deinklang_apo_setup::library::BUILD`]).
+    pub fn new(senses: S, build: Option<u64>) -> Self {
+        Self {
+            senses,
+            build,
+            settings: Settings::default(),
+            original: false,
+            listening: false,
+            left: false,
+            seen: None,
+            looked_at: Duration::ZERO,
+            held: None,
+            way: Way::Opening,
+            open_at: Duration::ZERO,
+            recording: None,
+            samples: Vec::new(),
+            samples_rate: 0,
+            heard_at: None,
+            hears: Since::default(),
+            others_record: Since::default(),
+            in_spite: false,
+            state: AudioState::Connecting,
+        }
+    }
+
+    fn control(&self, mode: Mode) -> Control {
+        Control {
+            mode,
+            original: self.original && mode == Mode::Chain,
+            settings: self.settings,
+        }
+    }
+
+    fn whole(&self) -> Option<&Whole> {
+        match &self.seen.as_ref()?.installation {
+            Installation::Whole(whole) => Some(whole),
+            _ => None,
+        }
+    }
+
+    /// Takes in how things are now, and does what follows from it.
+    fn look(&mut self) {
+        let now = self.senses.now();
+        if let Some(seen) = self.senses.seen() {
+            if self.seen.as_ref().map(|before| before.changes) != Some(seen.changes) {
+                self.begin_anew(now);
+            }
+            self.seen = Some(seen);
+        }
+        let Some(seen) = self.seen.clone() else {
+            return;
+        };
+        if now.saturating_sub(self.looked_at) >= PAUSE {
+            self.forget_the_time(now);
+        }
+        self.looked_at = now;
+
+        // Another build of the effect is no reason: the block has the same
+        // layout, and until it is replaced it is to do what is set.
+        let ours = match &seen.installation {
+            Installation::Whole(whole)
+                if whole.block == Some(VERSION)
+                    && seen.claimed
+                    && seen.session_active
+                    && !self.left =>
+            {
+                Some(whole)
+            }
+            _ => None,
+        };
+        self.look_after_the_block(ours.is_some(), seen.changes, now);
+        self.record(ours, &seen);
+        self.hear(&seen, now);
+        self.others_record
+            .note(seen.others_recording == Some(true), now);
+        self.conclude(&seen, now);
+    }
+
+    /// Nothing that was open belongs to what is installed now.
+    fn begin_anew(&mut self, now: Duration) {
+        self.held = None;
+        self.way = Way::Opening;
+        self.open_at = now;
+        self.in_spite = false;
+        self.forget_the_time(now);
+    }
+
+    fn forget_the_time(&mut self, now: Duration) {
+        self.heard_at = None;
+        self.hears = Since::default();
+        self.others_record = Since::default();
+        if let Some(held) = &mut self.held {
+            held.motion = Motion::new(&held.mapped.block().status(), now);
+        }
+    }
+
+    fn look_after_the_block(&mut self, ours: bool, installation: u32, now: Duration) {
+        if !ours {
+            self.held = None;
+            self.way = Way::Opening;
+            return;
+        }
+        let control = self.control(Mode::Chain);
+        if self.held.is_none() && now >= self.open_at {
+            match self.senses.map_block(installation, &control) {
+                // Until it is known, a failure is what was found last.
+                Poll::Pending => {}
+                Poll::Ready(Ok(mapped)) => {
+                    self.held = Some(Held::new(mapped, now));
+                    self.way = Way::Open;
+                }
+                Poll::Ready(Err(error)) => {
+                    self.way = Way::Blocked(Trouble::of(&error), error.to_string());
+                    self.open_at = now + AGAIN;
+                }
+            }
+        }
+        let Some(held) = &mut self.held else {
+            return;
+        };
+        if now >= held.look_at {
+            if !held.block().is_sound() {
+                // Whoever comes next could not open it: it is made anew the
+                // way a damaged one is.
+                self.held = None;
+                self.way = Way::Opening;
+                self.open_at = now;
+                return;
+            }
+            held.keep(&control, now);
+        }
+        held.block().beat_as_service();
+        let status = held.block().status();
+        held.motion.update(&status, now);
+    }
+
+    /// Asks for the recording that is needed now, if that is another one.
+    fn record(&mut self, ours: Option<&Whole>, seen: &Seen) {
+        let microphone = ours
+            .filter(|_| self.listening)
+            .zip(seen.endpoints.as_ref().ok())
+            .and_then(|(whole, endpoints)| Some((whole, microphone(endpoints, whole)?)))
+            .filter(|(_, microphone)| microphone.presence == Presence::Active);
+        let wanted = microphone.map(|(whole, microphone)| Recording {
+            installation: seen.changes,
+            endpoint: microphone.id.clone(),
+            mode: kind(whole.reaches.as_ref()),
+        });
+        if wanted != self.recording {
+            self.senses.record(wanted.as_ref());
+            self.recording = wanted;
+        }
+    }
+
+    fn hear(&mut self, seen: &Seen, now: Duration) {
+        if let Hearing::Open { rate } = seen.recording
+            && rate != self.samples_rate
+        {
+            self.samples.clear();
+            self.samples_rate = rate;
+        }
+        let before = self.samples.len();
+        self.senses.take_samples(&mut self.samples);
+        if self.samples.len() > before {
+            self.heard_at = Some(now);
+        }
+        // Nobody reads them during a calibration that nobody watches.
+        let most = KEPT_S * self.rate() as usize;
+        let excess = self.samples.len().saturating_sub(most);
+        self.samples.drain(..excess);
+        let lately = |at: Duration| now.saturating_sub(at) < LIVE;
+        self.hears.note(self.heard_at.is_some_and(lately), now);
+    }
+
+    fn conclude(&mut self, seen: &Seen, now: Duration) {
+        let motion = self.held.as_ref().map(|held| &held.motion);
+        let moves = motion.is_some_and(|motion| motion.moves(now));
+        let still = motion.is_some_and(|motion| motion.stands_still(now));
+        let live = motion.map(|motion| motion.live(now)).unwrap_or_default();
+        let off = seen
+            .effects
+            .as_ref()
+            .is_some_and(|it| it.effects_disabled());
+        self.in_spite = off && (self.in_spite || moves);
+        self.state = state(&Facts {
+            seen,
+            build: self.build,
+            way: &self.way,
+            moves,
+            live: &live,
+            in_spite: self.in_spite,
+            still_while_we_hear: still && self.hears.lasts(STANDSTILL, now),
+            still_while_others_record: still && self.others_record.lasts(STANDSTILL, now),
+        });
+    }
+
+    /// Puts what was just set into the block without waiting for the next
+    /// look.
+    fn write(&mut self) {
+        let control = self.control(Mode::Chain);
+        let now = self.senses.now();
+        if let Some(held) = &mut self.held {
+            held.look_at = now;
+            held.keep(&control, now);
+        }
+    }
+}
+
+/// The meters as the chain has them.
+fn extremes(levels: &Levels) -> Meters {
+    let Levels {
+        input_peak,
+        output_peak,
+        gate_db,
+        compressor_db,
+        deesser_db,
+        limiter_db,
+        voice,
+        leveller_db,
+        input_power,
+        output_power,
+    } = *levels;
+    Meters {
+        input_peak,
+        input_power,
+        output_peak,
+        output_power,
+        gate_db,
+        compressor_db,
+        deesser_db,
+        limiter_db,
+        voice,
+        leveller_db,
+    }
+}
+
+impl<S: Senses> Audio for Effect<S> {
+    /// Attaches nothing: that is the setup's work, which takes administrator
+    /// rights and the user's consent. Nor does `input` choose anything: which
+    /// microphone has the effect is a fact of the whole machine.
+    fn start(&mut self, _input: Option<&str>, settings: &Settings) {
+        self.settings = *settings;
+        self.write();
+        self.look();
+    }
+
+    fn state(&self) -> AudioState {
+        self.state.clone()
+    }
+
+    fn rate(&self) -> u32 {
+        let recording = match self.seen.as_ref().map(|seen| &seen.recording) {
+            Some(Hearing::Open { rate }) if *rate > 0 => Some(*rate),
+            _ => None,
+        };
+        // Any program can write to the block.
+        let reported = || {
+            let rate = self.held.as_ref()?.block().status().rate;
+            supports(rate as f32).then_some(rate)
+        };
+        recording.or_else(reported).unwrap_or(SAMPLE_RATE)
+    }
+
+    fn listen(&mut self, wanted: bool) {
+        self.listening = wanted;
+        self.look();
+    }
+
+    fn set_settings(&mut self, settings: &Settings) {
+        self.settings = *settings;
+        self.write();
+    }
+
+    fn set_bypass(&mut self, bypass: bool) {
+        self.original = bypass;
+        self.write();
+    }
+
+    fn poll(&mut self) {
+        self.look();
+    }
+
+    fn meters(&mut self) -> Option<MeterSnapshot> {
+        let held = self.held.as_mut()?;
+        let block = held.mapped.block();
+        let calls = block.status().counter(Counter::Calls);
+        let active = calls != held.metered;
+        held.metered = calls;
+        Some(MeterSnapshot::of(&extremes(&block.take_levels()), active))
+    }
+
+    fn read_frames(&mut self, into: &mut Vec<Frame>) {
+        if let Some(held) = &mut self.held {
+            held.frames.read(held.mapped.block(), into);
+        }
+    }
+
+    fn read_output(&mut self, into: &mut Vec<f32>) {
+        into.append(&mut self.samples);
+    }
+
+    fn inputs(&self) -> Option<Vec<InputDevice>> {
+        let endpoints = self.seen.as_ref()?.endpoints.as_ref().ok()?;
+        let usable = endpoints
+            .iter()
+            .filter(|endpoint| endpoint.presence == Presence::Active);
+        let device = usable.map(|endpoint| InputDevice {
+            id: endpoint.id.clone(),
+            name: endpoint.name.clone(),
+        });
+        Some(device.collect())
+    }
+
+    fn delivery(&self) -> Delivery {
+        Delivery::Direct
+    }
+
+    fn processed(&self) -> Option<InputDevice> {
+        let whole = self.whole()?;
+        let endpoints = self.seen.as_ref()?.endpoints.as_ref().ok();
+        // By the name it has now, if it is there: the user can change it.
+        let name = endpoints
+            .and_then(|endpoints| microphone(endpoints, whole))
+            .map_or(&whole.name, |endpoint| &endpoint.name);
+        Some(InputDevice {
+            id: whole.endpoint.clone(),
+            name: name.clone(),
+        })
+    }
+
+    fn reach(&self) -> Reach {
+        self.whole().map_or(Reach::Every, Whole::reach)
+    }
+
+    /// Asked to end, it gives other programs the microphone as it is. If only
+    /// the session ends nothing is written, and the voice stays processed
+    /// after the next start of the computer, before this program runs.
+    fn leave(&mut self, why: Leaving) {
+        if why == Leaving::Asked {
+            // Somebody else may be in front of the machine by now.
+            self.look();
+            let last = self.control(Mode::Bypass);
+            if let Some(held) = &self.held {
+                (0..LAST_TRIES).any(|_| held.block().write_control(&last));
+            }
+        }
+        self.left = true;
+        self.held = None;
+        if self.recording.take().is_some() {
+            self.senses.record(None);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

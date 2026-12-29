@@ -18,6 +18,7 @@ this document names the file instead of repeating it.
 | `deinklang-windows` | What the Windows effect and its setup share: names, and the block of memory through which settings go in and meters and measured frames come out; and, for the service as well, who may use a file or a pipe |
 | `deinklang-apo` | The Windows effect: the chain as a library for the Windows audio engine |
 | `deinklang-apo-setup` | Attaches the effect to a microphone and removes it again |
+| `deinklang-effect` | The service's audio side on Windows: looks after the effect in place of an engine of its own. Its decisions only so far; no program uses it yet |
 
 Two ideas run through all of them:
 
@@ -73,8 +74,9 @@ into. The Windows crates go another way that needs neither: they put the
 chain on the real microphone instead of offering a second one. The service
 and the window know both ways: the audio side says which one it goes
 (`Delivery` in `crates/deinklang-service/src/proto.rs`), and with it changes
-what the window asks the user to select. The second one, `Direct`, runs only
-in the tests so far, because the service has no audio side for Windows yet.
+what the window asks the user to select. The second one, `Direct`, is that of
+the [audio side for Windows](#the-audio-side-for-windows), and runs only in
+the tests so far, because that one has no way to Windows yet.
 
 ## The voice chain
 
@@ -167,8 +169,9 @@ throws away what has piled up when somebody begins to look.
 
 The Windows effect measures meters and frames as well and leaves them in the
 shared block, the frames from in front of the chain and in every mode. The
-setup's `status` shows the meters. Only tests read the frames so far
-(`FrameReader` in `crates/deinklang-windows/src/block.rs`).
+setup's `status` shows the meters. The audio side for Windows hands both to
+the service (`FrameReader` in `crates/deinklang-windows/src/block.rs` follows
+the frames), but no program uses it yet.
 
 ## The service
 
@@ -295,7 +298,8 @@ words that all sides map into memory. The number in its name,
   settings within the limits again and bounds what it puts out.
 * There is a place in it for the wish to hear the microphone as it is
   (`original`), and one for the beat of a service that looks after the
-  settings. The effect goes by both, but no program sets them yet.
+  settings. The effect goes by both. The audio side for Windows sets them, but
+  no program uses it yet.
 
 | File | Has |
 | --- | --- |
@@ -321,11 +325,43 @@ everywhere, against a machine in memory. The backup and the effect's library
 are written by plain code outside `src/win`, which the tests run on
 directories of their own.
 
+## The audio side for Windows
+
+`Effect` in `crates/deinklang-effect` is to the service what the engine is on
+Linux, behind the same interface (`Audio` in
+`crates/deinklang-service/src/audio.rs`). It processes nothing. It keeps the
+user's settings in the shared block, says how the effect is doing, and hands
+out the meters and frames that are in there.
+
+Everything it wants to know of Windows it asks of `Senses` (`senses.rs`), which
+never waits. So far only the tests have one, on a machine they make up; the one
+for the real Windows is the next step, and until then the program does not use
+this crate.
+
+* **Who may write.** Only the process that has the claim, for the user who is in
+  front of the machine, and only while the installation is whole. Everybody
+  else holds neither the block nor a recording. What somebody else wrote there
+  is put right within a second or so.
+* **What is installed** is read from the setup's backup (`installation.rs`).
+  One that names no slot is being changed as long as that file, or
+  `progress.toml` next to it, has changed within five seconds, and was left
+  behind otherwise. No setup writes `progress.toml` yet.
+* **Its own recording** runs only while somebody looks or calibrates, because
+  the effect works only while a program records. It is of a kind the self-test
+  saw go through the effect (`recording.rs`), and the spectrum is made of it.
+  The calibration takes the effect's frames instead.
+* **How it is doing** is one table (`state.rs`), read from the top. What stands
+  still is only known by watching it (`motion.rs`): that Windows does not run
+  the effect is said after two seconds in which it should have run.
+* **At the end** it switches the effect to bypass if somebody asked the program
+  to end, which gives the microphone back. If only the session ends it writes
+  nothing, and the voice stays processed.
+
 ## The platform layers
 
 | What | Where | Linux | Windows | Others |
 | --- | --- | --- | --- | --- |
-| Microphone in, virtual microphone out | `crates/deinklang-engine/src/backend` | PipeWire | none | none |
+| Microphone in, virtual microphone out | `crates/deinklang-engine/src/backend` | PipeWire | none: the effect takes its place, see [above](#the-audio-side-for-windows) | none |
 | One service per user, the way to it, starting and ending it | `crates/deinklang-service/src/host` | lock file, Unix socket, signals | lock file, named pipe; not told to end yet, and not in use | none |
 | Console, dialog, window options, graphics adapter, showing the folder with the logs | `crates/deinklang/src/native` | shared `other.rs` | `windows.rs` | shared `other.rs` |
 | Language the user wants | `crates/deinklang-text/src/locale.rs` | variables | Windows' list | variables on Unix, not macOS |
@@ -391,10 +427,10 @@ it uses switch the stage on. If the stage delays the signal, its delay belongs
 in `Settings::latency_samples` and `VoiceChain::warmup_samples`.
 
 **A new meter** goes through `Meters` (`chain.rs`), `merge` in the engine,
-`shared.rs`, the service's `proto.rs` and `wire.rs` (with a new `PROTOCOL`,
+`shared.rs` (`MeterSnapshot::of` is for both audio sides), the service's `proto.rs` and `wire.rs` (with a new `PROTOCOL`,
 unless the field may be missing there), `both` in `app.rs` and, for the
-effect, `Levels` in `block.rs` and `Instance::publish` in `instance.rs`, with
-a new [version](development.md#versions-of-formats) of the block. Every user
+effect, `Levels` in `block.rs`, `Instance::publish` in `instance.rs` and
+`extremes` in `crates/deinklang-effect/src/effect.rs`, with a new [version](development.md#versions-of-formats) of the block. Every user
 of the machine can read it there: the README under
 [Known limits](../README.md#known-limits) and `SECURITY.md` say what they
 learn.
