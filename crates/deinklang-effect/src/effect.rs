@@ -515,7 +515,7 @@ impl<S: Senses> Audio for Effect<S> {
     ///
     /// Only a block that is open can be told. While it is still being opened,
     /// or if that failed or it is found spoilt, this waits and tries again, for
-    /// [`LAST_PATIENCE`] at the most. If the block cannot be told by then the
+    /// `LAST_PATIENCE` at the most. If the block cannot be told by then the
     /// voice stays processed, and the log says so. While a setup is at work
     /// nothing is waited for or written: it keeps the mode there was.
     fn leave(&mut self, why: Leaving) {
