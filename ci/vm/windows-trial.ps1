@@ -33,6 +33,10 @@ Set-StrictMode -Version 2
 $ErrorActionPreference = "Stop"
 
 Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
+Add-Type -Namespace Deinklang -Name Native -MemberDefinition @"
+[DllImport("user32.dll", SetLastError = true)]
+public static extern bool PostMessage(IntPtr window, uint message, IntPtr first, IntPtr second);
+"@
 $Setup = Join-Path $Package "deinklang-apo-setup.exe"
 $Program = Join-Path $Package "deinklang.exe"
 $Task = "Deinklang trial"
@@ -86,12 +90,44 @@ function Start-Program {
     Start-ScheduledTask -TaskName $Task
 }
 
-function Get-Window {
+# The windows of the program that a user sees. Not by MainWindowHandle: the
+# program also has a tiny window that nobody sees, for messages, and Windows
+# may name that one.
+function Get-Windows {
+    $children = [Windows.Automation.TreeScope]::Children
+    $desktop = [Windows.Automation.AutomationElement]::RootElement
     foreach ($process in @(Get-Process deinklang -ErrorAction SilentlyContinue)) {
-        $process.Refresh()
-        if ($process.MainWindowHandle -ne [IntPtr]::Zero) { return $process }
+        $its = New-Object Windows.Automation.PropertyCondition(
+            [Windows.Automation.AutomationElement]::ProcessIdProperty, $process.Id)
+        foreach ($window in $desktop.FindAll($children, $its)) {
+            try {
+                $size = $window.Current.BoundingRectangle
+                if ($size.Width -gt 50 -and $size.Height -gt 50) { $window }
+            }
+            catch [Windows.Automation.ElementNotAvailableException] { }
+        }
+    }
+}
+
+# "#32770" is what Windows calls the class of its message boxes.
+function Test-Box($Window) {
+    try { return $Window.Current.ClassName -eq "#32770" }
+    catch [Windows.Automation.ElementNotAvailableException] { return $false }
+}
+
+function Get-Window {
+    foreach ($window in @(Get-Windows)) {
+        if (-not (Test-Box $window)) { return $window }
     }
     return $null
+}
+
+# What the X of a window does.
+function Send-Close($Window) {
+    try { $handle = [IntPtr]$Window.Current.NativeWindowHandle }
+    catch [Windows.Automation.ElementNotAvailableException] { return }
+    $close = 0x0010 # WM_CLOSE
+    [Deinklang.Native]::PostMessage($handle, $close, [IntPtr]::Zero, [IntPtr]::Zero) | Out-Null
 }
 
 # What is called $Name in any window of the program.
@@ -99,11 +135,8 @@ function Find-Element([string]$Name) {
     $named = New-Object Windows.Automation.PropertyCondition(
         [Windows.Automation.AutomationElement]::NameProperty, $Name)
     $below = [Windows.Automation.TreeScope]::Descendants
-    foreach ($process in @(Get-Process deinklang -ErrorAction SilentlyContinue)) {
-        $process.Refresh()
-        if ($process.MainWindowHandle -eq [IntPtr]::Zero) { continue }
+    foreach ($window in @(Get-Windows)) {
         try {
-            $window = [Windows.Automation.AutomationElement]::FromHandle($process.MainWindowHandle)
             $found = $window.FindFirst($below, $named)
             if ($null -ne $found) { return $found }
         }
@@ -127,7 +160,7 @@ function Push-Button([string]$Name) {
 # Closes the window the way its X does, and waits until the program is gone.
 function Close-Window([string]$OnClose) {
     $window = Get-Window
-    if ($null -ne $window) { $window.CloseMainWindow() | Out-Null }
+    if ($null -ne $window) { Send-Close $window }
     $gone = Wait-Until { $null -eq (Get-Process deinklang -ErrorAction SilentlyContinue) } 20
     Check "the program ends with its window ($OnClose)" $gone
 }
@@ -168,10 +201,14 @@ function Invoke-Trial {
     Check "and not any more" (Wait-Until { -not (Test-Status "The original is asked for") })
 
     Start-Program
-    # The words are in a message box, which stays until its button is pressed.
+    # The words are in a message box, which stays until it is closed. Its
+    # button cannot be pressed from here: seen from outside it is a surface
+    # without a way to press it.
     Check "a second start says that it is open" `
         (Wait-Until { $null -ne (Find-Element "Deinklang is already open.") })
-    if ($null -ne (Find-Element "OK")) { Push-Button "OK" }
+    foreach ($window in @(Get-Windows)) {
+        if (Test-Box $window) { Send-Close $window }
+    }
     Check "and leaves the first one alone" `
         (Wait-Until { @(Get-Process deinklang -ErrorAction SilentlyContinue).Count -eq 1 })
 
@@ -185,7 +222,12 @@ function Invoke-Trial {
     Check "the effect can be replaced under it" ((Invoke-Setup "install", "--replace") -eq 0)
     Check "and the window looks after the new one" `
         (Wait-Until { Test-Status "processing audio right now: the voice chain" } 30)
+    # Whoever closes the window cannot turn the original off any more.
+    Push-Button "Hear original"
+    Check "the original is asked for once more" `
+        (Wait-Until { Test-Status "The original is asked for" })
     Close-Window "background"
+    Check "the original ends with the window" (-not (Test-Status "The original is asked for"))
     Check "the voice stays processed" (Test-Status "Shared block: mode chain")
 
     Start-Window "quit"

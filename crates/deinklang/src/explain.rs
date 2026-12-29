@@ -381,6 +381,14 @@ mod tests {
         for words in wanted {
             assert!(script.contains(&format!("\"{words}\"")), "{words}");
         }
+        // A message box is found by its class, and closed: its button has no
+        // way to be pressed. The main window that Windows names may be one
+        // that nobody sees.
+        assert!(script.contains("\"#32770\""));
+        assert!(!script.contains("Push-Button \"OK\""));
+        for line in script.lines().filter(|line| !line.starts_with('#')) {
+            assert!(!line.contains("MainWindow"), "{line}");
+        }
     }
 
     #[test]
