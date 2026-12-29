@@ -170,6 +170,13 @@ pub fn locked_out(kind: &str, reason: &str) -> String {
     )
 }
 
+/// Said where nobody looks on, when trying the slots has taken too long
+/// ([`crate::install::LIMIT`]).
+pub const TIME_IS_UP: &str = "\
+This has taken three minutes, with the sound away for much of it. So no \
+further slot is tried, and what follows is about those that were. `install` in \
+a terminal tries them all, however long that takes.";
+
 /// Said when all slots were tried and the audio engine ran the effect in
 /// none.
 pub const NO_SLOT_RUNS: &str = "The audio engine did not run the effect in any slot.";
@@ -467,6 +474,12 @@ pub fn other_file_stays(what: &str, error: &io::Error) -> String {
 pub const NOT_STOPPING: &str = "\
 Not stopping half-way: the audio services may be down and the registry \
 half-changed. This ends by itself within a minute or two.";
+
+/// What Windows shows somebody who logs off or shuts down while the setup
+/// works for the window.
+pub const SESSION_WAITS: &str = "\
+Deinklang is changing the microphone's effects, and Windows' sound may be \
+stopped. This ends by itself within a few minutes.";
 
 /// Said by the program the user started when the one with administrator
 /// rights is gone without a word.

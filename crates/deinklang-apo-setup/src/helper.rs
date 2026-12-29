@@ -1,0 +1,440 @@
+//! The setup as the helper of the window: how the window has it do a job,
+//! and how it learns what came of it.
+//!
+//! The window starts the setup with administrator rights and without a
+//! window of its own. Windows gives it nothing of such a program but the
+//! exit code ([`crate::exit_code`]); how far the setup is, it reads in a file
+//! ([`crate::progress`]). And because the setup can be ended while Windows'
+//! sound is stopped, the last thing is always to ask Windows whether that
+//! runs.
+//!
+//! The order of all that is here and tested everywhere. Asking Windows is
+//! behind [`Starter`]; the real one is `crate::win::helper`.
+
+use std::io;
+
+use deinklang_service::attach::{Job, Outcome, Reach, Stage};
+use windows_codes::{ERROR_CANCELLED, ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND};
+
+use crate::args::FOR_WINDOW;
+use crate::endpoint::is_guid;
+use crate::exit_code;
+use crate::journal::guid_of;
+use crate::progress::Seen;
+use crate::services::Sound;
+
+/// Numbers of Windows, by its names. Here, so that what they mean is tested
+/// everywhere.
+mod windows_codes {
+    pub const ERROR_FILE_NOT_FOUND: i32 = 2;
+    pub const ERROR_PATH_NOT_FOUND: i32 = 3;
+    pub const ERROR_CANCELLED: i32 = 1223;
+}
+
+/// How often to look again while the audio services are on their way up or
+/// down: ten seconds, at four looks a second.
+const LOOKS: u32 = 40;
+
+/// What it takes to have the setup work.
+pub trait Starter {
+    /// Asks the user for administrator rights and starts the setup with
+    /// them. Returns the number of its process, once the user has answered.
+    fn start(&mut self, arguments: &[String]) -> io::Result<u32>;
+
+    /// Waits a moment for the setup to end; its exit code if it has.
+    fn wait(&mut self) -> io::Result<Option<u32>>;
+
+    /// What the setup's file says, if there is one to be trusted.
+    fn progress(&mut self) -> Option<Seen>;
+
+    /// Which programs the installation that is there now reaches.
+    fn reach(&mut self) -> Reach;
+
+    /// Whether Windows' sound runs. Needs no special rights.
+    fn sound(&mut self) -> io::Result<Sound>;
+
+    /// Waits a moment.
+    fn pause(&mut self);
+
+    /// Writes a line to the log of the window.
+    fn note(&mut self, line: &str);
+}
+
+/// The command line for a job. The microphone goes in as the GUID that names
+/// it, and only that: a number or a part of a name could mean another one.
+pub fn arguments(job: &Job) -> Result<Vec<String>, Outcome> {
+    let mut arguments = Vec::new();
+    match job {
+        Job::Attach {
+            microphone,
+            replace,
+            consent,
+        } => {
+            arguments.push("install");
+            if let Some(microphone) = microphone {
+                let guid = guid_of(microphone);
+                if !is_guid(guid) {
+                    return Err(Outcome::NoSuchMicrophone);
+                }
+                arguments.extend(["--endpoint", guid]);
+            }
+            // Without it the first installation would be the probe.
+            arguments.extend(["--mode", "chain"]);
+            arguments.extend(replace.then_some("--replace"));
+            arguments.extend(consent.then_some("--allow-unsigned"));
+        }
+        Job::Remove => arguments.push("uninstall"),
+        Job::StartSound => arguments.push("start-audio"),
+    }
+    arguments.push(FOR_WINDOW);
+    Ok(arguments.into_iter().map(str::to_owned).collect())
+}
+
+/// What it means that the setup could not be started.
+fn not_started(error: &io::Error) -> Outcome {
+    match error.raw_os_error() {
+        Some(ERROR_CANCELLED) => Outcome::Declined,
+        Some(ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND) => Outcome::PartMissing,
+        _ => Outcome::Failed,
+    }
+}
+
+/// Has the setup do `job` and returns when it is over. That Windows' sound
+/// does not run goes before whatever else came of it, also where the setup
+/// was never started: it is what the user notices, and what helps is the
+/// same. Only another setup at work has stopped it for a reason.
+pub fn run(starter: &mut dyn Starter, job: &Job, tell: &dyn Fn(Stage)) -> Outcome {
+    let outcome = work(starter, job, tell);
+    if outcome == Outcome::AlreadyWorking || sound_runs(starter) {
+        return outcome;
+    }
+    if outcome != Outcome::SoundNotStarted {
+        starter.note(&format!(
+            "Windows' sound does not run. The setup came to: {outcome:?}"
+        ));
+    }
+    Outcome::SoundNotStarted
+}
+
+fn work(starter: &mut dyn Starter, job: &Job, tell: &dyn Fn(Stage)) -> Outcome {
+    let arguments = match arguments(job) {
+        Ok(arguments) => arguments,
+        Err(outcome) => return outcome,
+    };
+    tell(Stage::Asking);
+    let process = match starter.start(&arguments) {
+        Ok(process) => process,
+        Err(error) => {
+            starter.note(&format!("The setup was not started: {error}"));
+            return not_started(&error);
+        }
+    };
+    tell(Stage::Preparing);
+    let code = loop {
+        match starter.wait() {
+            Ok(Some(code)) => break code,
+            Ok(None) => {}
+            Err(error) => {
+                starter.note(&format!("The setup cannot be waited for: {error}"));
+                return Outcome::Stopped;
+            }
+        }
+        // One that was ended may have left its file behind.
+        if let Some(seen) = starter.progress()
+            && seen.process == process
+        {
+            tell(seen.stage);
+        }
+    };
+    starter.note(&format!("The setup ended with code {code:#x}"));
+    let reach = match job {
+        Job::Attach { .. } => starter.reach(),
+        // Nothing to reach, as `Outcome::FINISHED` has it.
+        Job::Remove | Job::StartSound => Reach::Every,
+    };
+    exit_code::outcome(code, reach)
+}
+
+/// Whether Windows' sound runs. If Windows does not say, the setup's word
+/// stands.
+fn sound_runs(starter: &mut dyn Starter) -> bool {
+    for _ in 0..LOOKS {
+        match starter.sound() {
+            Ok(Sound::Changing) => starter.pause(),
+            Ok(sound) => return sound == Sound::Runs,
+            Err(error) => {
+                starter.note(&format!("Windows does not say if sound runs: {error}"));
+                return true;
+            }
+        }
+    }
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+    use std::collections::VecDeque;
+
+    use super::*;
+    use crate::args::{self, Command};
+    use deinklang_windows::Mode;
+
+    const GUID: &str = "{6b4e9d1c-0001-4a5b-8c7d-112233445566}";
+    const PROCESS: u32 = 4711;
+
+    /// A Windows that plays a script.
+    struct Script {
+        /// The arguments the setup was started with.
+        started: Option<Vec<String>>,
+        /// The error of Windows that keeps it from starting.
+        refused: Option<i32>,
+        /// What the file says at each look; the setup ends after the last.
+        progress: VecDeque<Option<Seen>>,
+        /// None if it cannot be waited for.
+        code: Option<u32>,
+        reach: Reach,
+        /// At each look; the last one stays.
+        sound: VecDeque<Option<Sound>>,
+        pauses: u32,
+        notes: Vec<String>,
+    }
+
+    impl Script {
+        fn ending_with(code: u32) -> Self {
+            Self {
+                started: None,
+                refused: None,
+                progress: VecDeque::new(),
+                code: Some(code),
+                reach: Reach::NotEvery,
+                sound: [Some(Sound::Runs)].into(),
+                pauses: 0,
+                notes: Vec::new(),
+            }
+        }
+
+        fn does(&mut self, job: &Job) -> (Outcome, Vec<Stage>) {
+            let stages = RefCell::new(Vec::new());
+            let outcome = run(self, job, &|stage| stages.borrow_mut().push(stage));
+            (outcome, stages.into_inner())
+        }
+    }
+
+    impl Starter for Script {
+        fn start(&mut self, arguments: &[String]) -> io::Result<u32> {
+            assert!(self.started.is_none(), "one question to the user");
+            if let Some(code) = self.refused {
+                return Err(io::Error::from_raw_os_error(code));
+            }
+            self.started = Some(arguments.to_vec());
+            Ok(PROCESS)
+        }
+
+        fn wait(&mut self) -> io::Result<Option<u32>> {
+            match self.code {
+                None => Err(io::Error::other("no such process")),
+                code if self.progress.is_empty() => Ok(code),
+                _ => Ok(None),
+            }
+        }
+
+        fn progress(&mut self) -> Option<Seen> {
+            self.progress.pop_front().flatten()
+        }
+
+        fn reach(&mut self) -> Reach {
+            self.reach
+        }
+
+        fn sound(&mut self) -> io::Result<Sound> {
+            let now = if self.sound.len() > 1 {
+                self.sound.pop_front().unwrap()
+            } else {
+                self.sound[0]
+            };
+            now.ok_or_else(|| io::Error::other("access denied"))
+        }
+
+        fn pause(&mut self) {
+            self.pauses += 1;
+        }
+
+        fn note(&mut self, line: &str) {
+            self.notes.push(line.to_owned());
+        }
+    }
+
+    fn attach(microphone: Option<&str>) -> Job {
+        Job::Attach {
+            microphone: microphone.map(str::to_owned),
+            replace: false,
+            consent: false,
+        }
+    }
+
+    #[test]
+    fn the_setup_reads_from_its_command_line_what_the_window_wants() {
+        let id = format!("{{0.0.1.00000000}}.{GUID}");
+        for (replace, consent) in [(false, false), (true, false), (false, true)] {
+            for microphone in [Some(id.clone()), None] {
+                let job = Job::Attach {
+                    microphone: microphone.clone(),
+                    replace,
+                    consent,
+                };
+                let read = args::parse(arguments(&job).unwrap()).unwrap();
+                assert!(read.for_window && !read.relaunched);
+                assert_eq!(
+                    read.command,
+                    Command::Install {
+                        endpoint: microphone.map(|_| GUID.to_owned()),
+                        allow_unsigned: consent,
+                        mode: Some(Mode::Chain),
+                        slot: None,
+                        verify: true,
+                        replace,
+                        downgrade: false,
+                        library: None,
+                    }
+                );
+            }
+        }
+        for (job, command) in [
+            (Job::Remove, Command::Uninstall),
+            (Job::StartSound, Command::StartAudio),
+        ] {
+            let read = args::parse(arguments(&job).unwrap()).unwrap();
+            assert_eq!((read.command, read.for_window), (command, true));
+        }
+    }
+
+    #[test]
+    fn a_name_that_is_no_identifier_never_gets_to_the_question() {
+        for name in ["", "1", "Scarlett", "--library", "{x}.{y} --library z"] {
+            let mut script = Script::ending_with(0);
+            let (outcome, stages) = script.does(&attach(Some(name)));
+            assert_eq!(outcome, Outcome::NoSuchMicrophone, "{name}");
+            assert!(stages.is_empty() && script.started.is_none(), "{name}");
+        }
+    }
+
+    #[test]
+    fn the_stages_are_those_of_the_setup_that_was_started() {
+        let seen = |process, stage| {
+            Some(Seen {
+                process,
+                beat: 1,
+                stage,
+            })
+        };
+        let trying = Stage::Trying { n: 1, of: 4 };
+        let mut script = Script::ending_with(0);
+        script.progress = [
+            // Left by one that was ended, before ours has written.
+            seen(PROCESS + 1, Stage::PuttingBack),
+            None,
+            seen(PROCESS, trying),
+            seen(PROCESS, Stage::Testing),
+        ]
+        .into();
+        let (outcome, stages) = script.does(&attach(Some(GUID)));
+        let expected = [Stage::Asking, Stage::Preparing, trying, Stage::Testing];
+        assert_eq!(stages, expected);
+        let (reach, tested) = (Reach::NotEvery, true);
+        assert_eq!(outcome, Outcome::Done { reach, tested });
+        assert_eq!(script.notes, ["The setup ended with code 0x0"]);
+    }
+
+    #[test]
+    fn the_exit_code_says_what_came_of_it() {
+        for (code, outcome) in [
+            (3, Outcome::AlreadyThere),
+            (4, Outcome::NothingLoaded { consent: false }),
+            (15, Outcome::WentBack),
+            // By the Task Manager, and by a crash.
+            (1, Outcome::Stopped),
+            (0xC000_0005, Outcome::Stopped),
+        ] {
+            let mut script = Script::ending_with(code);
+            assert_eq!(script.does(&attach(None)).0, outcome);
+        }
+        // What the setup does not attach reaches nobody, and misses nobody.
+        for job in [Job::Remove, Job::StartSound] {
+            let mut script = Script::ending_with(0);
+            assert_eq!(script.does(&job).0, Outcome::FINISHED);
+        }
+    }
+
+    #[test]
+    fn a_setup_that_is_not_started_changes_nothing_and_the_log_says_why() {
+        for (code, outcome) in [
+            (1223, Outcome::Declined),
+            (2, Outcome::PartMissing),
+            (3, Outcome::PartMissing),
+            // Blocked by a rule of the system.
+            (1260, Outcome::Failed),
+        ] {
+            let mut script = Script::ending_with(0);
+            script.refused = Some(code);
+            let (came_to, stages) = script.does(&Job::Remove);
+            assert_eq!((came_to, stages), (outcome, vec![Stage::Asking]));
+            assert!(script.notes[0].starts_with("The setup was not started: "));
+        }
+    }
+
+    #[test]
+    fn a_setup_that_cannot_be_watched_has_stopped_as_far_as_is_known() {
+        let mut script = Script::ending_with(0);
+        script.code = None;
+        assert_eq!(script.does(&Job::Remove).0, Outcome::Stopped);
+    }
+
+    #[test]
+    fn however_the_setup_ended_a_machine_without_sound_is_said_first() {
+        // Done, killed, and says so itself.
+        for code in [0, 1, 7] {
+            let mut script = Script::ending_with(code);
+            script.sound = [Some(Sound::Stopped)].into();
+            assert_eq!(script.does(&Job::Remove).0, Outcome::SoundNotStarted);
+            // What it came to is not lost, unless that says the same.
+            let kept = script.notes.iter().any(|note| note.contains("came to"));
+            assert_eq!(kept, code != 7, "{:?}", script.notes);
+        }
+        let mut declined = Script::ending_with(0);
+        declined.refused = Some(1223);
+        declined.sound = [Some(Sound::Stopped)].into();
+        assert_eq!(declined.does(&Job::StartSound).0, Outcome::SoundNotStarted);
+        // Another one is at work and has stopped it.
+        let mut busy = Script::ending_with(12);
+        busy.sound = [Some(Sound::Stopped)].into();
+        assert_eq!(busy.does(&Job::Remove).0, Outcome::AlreadyWorking);
+    }
+
+    #[test]
+    fn services_on_their_way_are_waited_for_but_not_for_ever() {
+        for (then, outcome) in [
+            (Sound::Runs, Outcome::Stopped),
+            (Sound::Stopped, Outcome::SoundNotStarted),
+        ] {
+            let mut script = Script::ending_with(1);
+            let changing = Some(Sound::Changing);
+            script.sound = [changing, changing, Some(then)].into();
+            assert_eq!(script.does(&Job::Remove).0, outcome);
+            assert_eq!(script.pauses, 2);
+        }
+        let mut stuck = Script::ending_with(1);
+        stuck.sound = [Some(Sound::Changing)].into();
+        assert_eq!(stuck.does(&Job::Remove).0, Outcome::SoundNotStarted);
+        assert_eq!(stuck.pauses, LOOKS);
+    }
+
+    #[test]
+    fn if_windows_does_not_say_whether_sound_runs_the_setup_s_word_stands() {
+        for (code, outcome) in [(0, Outcome::FINISHED), (7, Outcome::SoundNotStarted)] {
+            let mut script = Script::ending_with(code);
+            script.sound = [None].into();
+            assert_eq!(script.does(&Job::Remove).0, outcome);
+        }
+    }
+}

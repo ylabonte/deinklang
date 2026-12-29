@@ -4,6 +4,7 @@ use std::path::PathBuf;
 
 use deinklang_windows::Mode;
 
+use crate::endpoint::is_guid;
 use crate::plan::Slot;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -55,10 +56,16 @@ pub struct Invocation {
     /// The program started itself anew with administrator rights. Its
     /// window closes when it ends, so it waits for a key first.
     pub relaunched: bool,
+    /// The window of Deinklang started the program, with administrator
+    /// rights and out of sight ([`crate::helper`]).
+    pub for_window: bool,
 }
 
 /// The flag by which the program tells its elevated self apart.
 pub const RELAUNCHED: &str = "--relaunched-as-administrator";
+
+/// The flag by which the window has the program work for it.
+pub const FOR_WINDOW: &str = "--for-window";
 
 const LIBRARY: &str = "--library";
 
@@ -126,14 +133,46 @@ fn mode(name: &str) -> Result<Mode, String> {
 /// Reads the arguments after the program's name.
 pub fn parse(arguments: impl IntoIterator<Item = String>) -> Result<Invocation, String> {
     let mut arguments: Vec<String> = arguments.into_iter().collect();
-    let relaunched = arguments.iter().any(|argument| argument == RELAUNCHED);
-    arguments.retain(|argument| argument != RELAUNCHED);
+    let mut take = |flag: &str| {
+        let before = arguments.len();
+        arguments.retain(|argument| argument != flag);
+        arguments.len() < before
+    };
+    let (relaunched, for_window) = (take(RELAUNCHED), take(FOR_WINDOW));
+    let command = command(arguments)?;
+    if for_window {
+        fit_for_window(&command)?;
+    }
+    Ok(Invocation {
+        command,
+        relaunched,
+        for_window,
+    })
+}
+
+/// Holds what the window asks for to what it is to ask for. Nobody sees what
+/// such a setup says, so a microphone has to be named beyond doubt; and the
+/// library is the one inside this program, not a file somebody names to a
+/// program with administrator rights.
+fn fit_for_window(command: &Command) -> Result<(), String> {
+    let reason = match command {
+        Command::Install {
+            library: Some(_), ..
+        } => "installs no other library",
+        Command::Install {
+            endpoint: Some(endpoint),
+            ..
+        } if !is_guid(endpoint) => "needs the GUID of the microphone",
+        command if command.needs_administrator() => return Ok(()),
+        _ => "is for commands that change the machine",
+    };
+    Err(format!("{FOR_WINDOW} {reason}"))
+}
+
+fn command(arguments: Vec<String>) -> Result<Command, String> {
     let mut rest = arguments.into_iter();
     let Some(name) = rest.next() else {
-        return Ok(Invocation {
-            command: Command::Help,
-            relaunched,
-        });
+        return Ok(Command::Help);
     };
 
     // The value that has to follow an option.
@@ -147,7 +186,7 @@ pub fn parse(arguments: impl IntoIterator<Item = String>) -> Result<Invocation, 
         None => Ok(()),
     };
 
-    let command = match name.as_str() {
+    Ok(match name.as_str() {
         "help" | "--help" | "-h" | "/?" => Command::Help,
         "list" => {
             nothing_more(&mut rest)?;
@@ -229,10 +268,6 @@ pub fn parse(arguments: impl IntoIterator<Item = String>) -> Result<Invocation, 
             }
         }
         other => return Err(format!("unknown command \"{other}\"")),
-    };
-    Ok(Invocation {
-        command,
-        relaunched,
     })
 }
 
@@ -425,10 +460,37 @@ mod tests {
                 Ok(Invocation {
                     command: Command::Uninstall,
                     relaunched: true,
+                    for_window: false,
                 })
             );
         }
         assert!(!parsed("uninstall").unwrap().relaunched);
         assert!(parsed(RELAUNCHED).unwrap().relaunched);
+    }
+
+    #[test]
+    fn the_window_can_ask_for_changes_and_only_for_what_leaves_no_doubt() {
+        let guid = "{6b4e9d1c-0001-4a5b-8c7d-112233445566}";
+        for line in [
+            "uninstall --for-window".to_owned(),
+            "start-audio --for-window".to_owned(),
+            "install --for-window".to_owned(),
+            format!("--for-window install --endpoint {guid} --replace"),
+        ] {
+            let read = parsed(&line).unwrap();
+            assert!(read.for_window && !read.relaunched, "{line}");
+        }
+        assert!(!parsed("uninstall").unwrap().for_window);
+        for (line, reason) in [
+            ("--for-window", "commands that change"),
+            ("status --for-window", "commands that change"),
+            ("mode chain --for-window", "commands that change"),
+            ("install --endpoint 1 --for-window", "needs the GUID"),
+            ("install --endpoint Scarlett --for-window", "needs the GUID"),
+            ("install --library x.dll --for-window", "no other library"),
+        ] {
+            let refused = parsed(line).unwrap_err();
+            assert!(refused.contains(reason), "{line}: {refused}");
+        }
     }
 }

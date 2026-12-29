@@ -4,8 +4,10 @@
 
 mod elevation;
 mod endpoints;
+pub mod helper;
 mod registry;
 mod services;
+mod session;
 mod streams;
 
 use std::ffi::OsString;
@@ -14,6 +16,7 @@ use std::fs::File;
 use std::io::{self, Write};
 use std::os::windows::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 
 use deinklang_service::attach::{Outcome, Reach, Stage};
 use deinklang_windows::block::BYTES;
@@ -32,11 +35,13 @@ use windows::Win32::System::LibraryLoader::{
     LOAD_LIBRARY_SEARCH_SYSTEM32, SetDefaultDllDirectories,
 };
 use windows::Win32::System::SystemInformation::GetLocalTime;
+use windows::Win32::System::Threading::INFINITE;
 use windows::Win32::UI::Shell::{
     FOLDERID_ProgramData, FOLDERID_ProgramFiles, KF_FLAG_DEFAULT, SHGetKnownFolderPath,
 };
 use windows::core::{GUID, HSTRING};
 
+use self::elevation::Shown;
 use self::registry::WindowsRegistry;
 use self::services::ServiceManager;
 use crate::args::{self, Command, Invocation};
@@ -44,6 +49,7 @@ use crate::endpoint::Endpoint;
 use crate::install::{self, Request, System};
 use crate::journal::{self, Journal};
 use crate::library::{self, Library};
+use crate::progress::{self, Progress};
 use crate::registry::{Registry, Value};
 use crate::report::{self, BlockReport, Snapshot};
 use crate::selftest::{self, Judgement, ModeResult, StreamFault};
@@ -118,6 +124,8 @@ struct Paths {
     log: PathBuf,
     /// Held while a setup changes the machine ([`lock`]).
     lock: PathBuf,
+    /// Says how far it is ([`crate::progress`]).
+    progress: PathBuf,
 }
 
 impl Paths {
@@ -127,6 +135,7 @@ impl Paths {
             backup: directory.join(journal::BACKUP_FILE),
             log: directory.join("setup.log"),
             lock: directory.join("setup.lock"),
+            progress: directory.join(journal::PROGRESS_FILE),
             directory,
         })
     }
@@ -143,7 +152,7 @@ impl Paths {
     /// administrator rights writes there or follows what it finds.
     fn secure(&self) -> Result<(), String> {
         let secured = mapping::secure_directory(&self.directory).and_then(|()| {
-            [&self.log, &self.lock]
+            [&self.log, &self.lock, &self.progress]
                 .into_iter()
                 .chain(&journal::files(&self.backup))
                 .chain(&library::files(&self.directory, is_block_name)?)
@@ -186,16 +195,28 @@ struct Machine<'a> {
     paths: Paths,
     /// What there is to install, or why there is nothing.
     library: Result<Library, String>,
+    /// Goes, and with it the file, when the work is done.
+    progress: Option<Progress>,
+    /// When no further slot is to be tried; none where the user sees what is
+    /// going on.
+    deadline: Option<Instant>,
 }
 
 impl<'a> Machine<'a> {
+    /// For a setup that holds the lock, so that no other one writes the log
+    /// and the progress as well.
     fn new(out: &'a mut dyn Write, paths: Paths, library: Result<Library, String>) -> Self {
         let log = File::options().create(true).append(true).open(&paths.log);
         let path = paths.log.display().to_string();
+        let progress = Progress::begin(&paths.progress, progress::BEAT);
         let mut machine = Self::without_log(out, paths, library);
         match log {
             Ok(file) => machine.log = Some(file),
             Err(error) => machine.say(&format!("No log is written: {path}: {error}")),
+        }
+        match progress {
+            Ok(progress) => machine.progress = Some(progress),
+            Err(error) => machine.record(&format!("the window sees no progress: {error}")),
         }
         machine
     }
@@ -208,6 +229,8 @@ impl<'a> Machine<'a> {
             services: AudioServices::default(),
             paths,
             library,
+            progress: None,
+            deadline: None,
         }
     }
 
@@ -408,6 +431,14 @@ impl System for Machine<'_> {
 
     fn stage(&mut self, stage: Stage) {
         self.record(&format!("stage: {stage:?}"));
+        if let Some(progress) = &self.progress {
+            progress.stage(stage);
+        }
+    }
+
+    fn time_is_up(&self) -> bool {
+        self.deadline
+            .is_some_and(|deadline| Instant::now() >= deadline)
     }
 
     fn keep_log(&mut self) {
@@ -625,7 +656,8 @@ fn enter(paths: &Paths) -> Result<File, (Outcome, String)> {
 }
 
 /// Installs or removes the effect.
-fn change(command: &Command, out: &mut dyn Write) -> Outcome {
+fn change(invocation: &Invocation, out: &mut dyn Write) -> Outcome {
+    let begun = Instant::now();
     let paths = match Paths::new() {
         Ok(paths) => paths,
         Err(error) => return refuse(out, Outcome::Failed, format!("Paths: {error}")),
@@ -645,21 +677,23 @@ fn change(command: &Command, out: &mut dyn Write) -> Outcome {
         replace,
         downgrade,
         library,
-    } = command
+    } = &invocation.command
     else {
         let mut machine = Machine::new(out, paths, Err(String::new()));
         machine.record("uninstall");
         enable_privileges(&mut machine);
         return install::uninstall(&mut machine, &backup);
     };
-    if let Err(error) = endpoints::initialize_com() {
-        return refuse(out, Outcome::Failed, format!("COM: {error}"));
-    }
     let mut machine = Machine::new(out, paths, library_at_hand(library.as_deref()));
+    machine.deadline = invocation.for_window.then(|| begun + install::LIMIT);
     machine.record(&match endpoint {
         Some(endpoint) => format!("install on {endpoint}"),
         None => "install where it is".to_owned(),
     });
+    if let Err(error) = endpoints::initialize_com() {
+        machine.say(&format!("COM: {error}"));
+        return Outcome::Failed;
+    }
     enable_privileges(&mut machine);
     let request = Request {
         microphone: endpoint.as_deref(),
@@ -717,8 +751,13 @@ fn elevate(command: &Command, out: &mut dyn Write) -> Outcome {
     );
     let backup = || Paths::new().and_then(|paths| Journal::load(&paths.backup));
     let before = backup();
-    match elevation::run_elevated(&program, &args::command_line(&arguments)) {
+    let arguments = args::command_line(&arguments);
+    let ended = elevation::start_elevated(&program, &arguments, &Shown::InItsWindow)
+        .and_then(|process| process.wait(INFINITE));
+    match ended {
+        // There is no end to that wait but the end of the program.
         Ok(code) => {
+            let code = code.unwrap_or(exit_code::FAILED.into());
             // Only passed on as a code, which does not say what is reached.
             let outcome = exit_code::outcome(code, Reach::NotEvery);
             print(
@@ -746,9 +785,9 @@ fn with_rights(invocation: &Invocation, out: &mut dyn Write) -> Outcome {
     if elevation::is_elevated() {
         match &invocation.command {
             Command::StartAudio => start_sound(out),
-            command => change(command, out),
+            _ => change(invocation, out),
         }
-    } else if invocation.relaunched {
+    } else if invocation.relaunched || invocation.for_window {
         refuse(
             out,
             Outcome::Declined,
@@ -780,6 +819,11 @@ pub fn run(invocation: &Invocation, out: &mut dyn Write) -> u8 {
                          the setup says what came of it, and close it with Enter."
                     )],
                 );
+            }
+            if invocation.for_window
+                && let Err(error) = session::guard()
+            {
+                print(out, [format!("Logging off cannot be noticed: {error}.")]);
             }
             let code = exit_code::exit_code(with_rights(invocation, out));
             services::done(code);

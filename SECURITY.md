@@ -88,7 +88,12 @@ on Windows part of it runs inside the audio engine. So these matter most:
 * memory safety of the Windows effect, which Windows loads into its audio
   engine, and of everything else that uses `unsafe`;
 * the Windows setup tool, which runs with administrator rights: what it
-  writes, what it trusts when it runs again, and what it leaves behind;
+  writes, what it trusts when it runs again, and what it leaves behind. The
+  window is to start it later, after Windows has asked the user. It then takes
+  the identifier of a microphone and a few switches, and no path, and everybody
+  may read how far it is (`%ProgramData%\Deinklang\progress.toml`). What the
+  window reads there is only followed if an administrator or the system wrote
+  it, and is never more than something to show;
 * files the program reads: a recording given to `deinklang process` or a
   configuration file that makes it crash, hang or do worse;
 * the way the project is built: the workflows in `.github/workflows` and the
