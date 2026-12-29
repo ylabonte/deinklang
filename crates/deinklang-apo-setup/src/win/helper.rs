@@ -2,7 +2,7 @@
 
 use std::ffi::c_void;
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::time::Duration;
 
 use deinklang_service::attach::{Attacher, Attaching, Job, Reach, on_a_thread};
@@ -17,7 +17,7 @@ use super::elevation::{self, Process, Shown};
 use super::services::ServiceManager;
 use crate::args;
 use crate::helper::{self, Starter};
-use crate::journal::Journal;
+use crate::journal::{self, Journal};
 use crate::progress::{self, Seen};
 use crate::services::Sound;
 
@@ -61,7 +61,9 @@ impl Attacher for Setup {
                 program,
                 owner,
                 note,
-                paths: Paths::new().ok(),
+                paths: Paths::new()
+                    .map_err(|error| note(&format!("Windows does not name its folders: {error}")))
+                    .ok(),
                 process: None,
             };
             helper::run(&mut starter, &job, tell)
@@ -78,12 +80,15 @@ struct Windows {
     process: Option<Process>,
 }
 
-/// What `read` finds in a file the setup has written. Before the setup has
-/// run for the first time, any user can have put something there, and it need
-/// not even be a file.
-fn trusted<T>(path: &Path, read: impl FnOnce(&Path) -> Option<T>) -> Option<T> {
-    mapping::verify_file(path).ok()?;
-    read(path)
+/// What `read` finds, if all the `files` it may go by are the setup's. Before
+/// the setup has run for the first time, any user can have put something
+/// there, and it need not even be a file.
+fn trusted<T>(files: &[PathBuf], read: impl FnOnce() -> Option<T>) -> Option<T> {
+    files
+        .iter()
+        .try_for_each(|file| mapping::verify_file(file))
+        .ok()?;
+    read()
 }
 
 impl Starter for Windows {
@@ -111,12 +116,18 @@ impl Starter for Windows {
     }
 
     fn progress(&mut self) -> Option<Seen> {
-        trusted(&self.paths.as_ref()?.progress, progress::read)
+        let path = &self.paths.as_ref()?.progress;
+        trusted(std::slice::from_ref(path), || progress::read(path))
+    }
+
+    fn in_the_way(&mut self) -> Option<String> {
+        self.paths.as_ref()?.look().err()
     }
 
     fn reach(&mut self) -> Reach {
         let read = |paths: &Paths| {
-            trusted(&paths.backup, |path| Journal::load(path).ok()?)?
+            let path = &paths.backup;
+            trusted(&journal::files(path), || Journal::load(path).ok()?)?
                 .backup
                 .reaches
         };
@@ -167,7 +178,13 @@ mod tests {
     #[test]
     fn what_the_setup_cannot_have_written_is_not_read() {
         // Whoever it belongs to, a directory is no file.
-        let read = trusted(&std::env::temp_dir(), |_| Some(()));
-        assert_eq!(read, None);
+        let directory = std::env::temp_dir();
+        let nothing = directory.join("deinklang-no-such-backup.toml");
+        assert_eq!(
+            trusted(std::slice::from_ref(&nothing), || Some(())),
+            Some(())
+        );
+        // Nor if only the copy is somebody else's.
+        assert_eq!(trusted(&[nothing, directory], || Some(())), None);
     }
 }

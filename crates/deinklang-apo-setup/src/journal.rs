@@ -58,7 +58,7 @@
 use std::fs::File;
 #[cfg(not(windows))]
 use std::fs::rename;
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -82,6 +82,10 @@ const VERSION: u32 = 1;
 /// The last line. A file that was cut off can still be good TOML, only with
 /// a change missing or, worse, without the value a change replaced.
 const END: &str = "# end of the backup";
+
+/// More than any backup takes. A longer file was not written by the setup, and
+/// is damaged as far as reading it goes.
+const MOST: u64 = 1 << 22;
 
 /// How often and how long to wait for whoever is reading the file while it
 /// is to be replaced: one second. In tests nobody will let go of it.
@@ -626,12 +630,19 @@ impl Journal {
 
     /// Reads a backup file as far as its format goes.
     fn read(path: &Path) -> io::Result<Option<Self>> {
-        let text = match std::fs::read_to_string(path) {
-            Ok(text) => text,
+        let mut text = String::new();
+        // One byte more shows that it is longer than it can be.
+        match File::open(path).and_then(|file| file.take(MOST + 1).read_to_string(&mut text)) {
+            Ok(_) => {}
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(error),
+        }
+        let backup = if text.len() as u64 > MOST {
+            Err(io::Error::new(io::ErrorKind::InvalidData, "it is too long"))
+        } else {
+            parse(&text)
         };
-        let backup = parse(&text).map_err(|error| {
+        let backup = backup.map_err(|error| {
             io::Error::new(error.kind(), format!("{}: {error}", path.display()))
         })?;
         Ok(Some(Self {
@@ -1196,6 +1207,18 @@ pub(crate) mod tests {
         }
         std::fs::remove_file(copy(&scratch.file())).unwrap();
         assert!(Journal::load(&scratch.file()).is_err());
+    }
+
+    #[test]
+    fn a_file_longer_than_any_backup_is_damaged() {
+        let scratch = Scratch::new();
+        finished(&scratch);
+        let good = std::fs::read_to_string(scratch.file()).unwrap();
+        std::fs::write(scratch.file(), " ".repeat(MOST as usize) + &good).unwrap();
+        assert!(Journal::load(&scratch.file()).unwrap().unwrap().recovered);
+        std::fs::remove_file(copy(&scratch.file())).unwrap();
+        let error = Journal::load(&scratch.file()).unwrap_err();
+        assert!(error.to_string().contains("too long"), "{error}");
     }
 
     #[test]

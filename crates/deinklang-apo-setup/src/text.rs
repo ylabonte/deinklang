@@ -802,6 +802,12 @@ pub const ALREADY_WORKING: &str = "\
 Another setup of Deinklang is at work on this computer. Wait until it is \
 done. Nothing was changed.";
 
+/// For the log of the window, which looks with fewer rights than the setup.
+pub const NOT_SEEN_IN_THE_WAY: &str = "\
+The setup's directory, %ProgramData%\\Deinklang, is not in order. What is in the \
+way cannot be seen without administrator rights; `deinklang-apo-setup install` \
+in a terminal names it.";
+
 /// Said when the program was built without the effect inside.
 pub const NO_LIBRARY: &str = "\
 This setup was built without the effect inside, so there is nothing to \
@@ -923,6 +929,19 @@ The effect is in bypass mode and leaves the signal alone. \
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_time_a_setup_for_the_window_takes_is_the_one_that_is_named() {
+        assert_eq!(crate::install::LIMIT.as_secs(), 3 * 60);
+        assert!(TIME_IS_UP.contains("three minutes"));
+        let documentation = include_str!("../../../docs/architecture.md");
+        let words: Vec<&str> = documentation.split_whitespace().collect();
+        assert!(
+            words
+                .join(" ")
+                .contains("no further slot after three minutes")
+        );
+    }
     use crate::exit_code;
     use deinklang_service::attach::Reach;
 

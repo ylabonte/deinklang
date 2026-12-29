@@ -309,7 +309,7 @@ keeps the window waiting. For Windows that is `Setup` in
 
 | File | Has |
 | --- | --- |
-| `helper.rs` | The order of it: the command line, waiting, the stages, what the exit code means, and the last question, which is always whether Windows' sound runs |
+| `helper.rs` | The order of it: the command line, waiting, the stages, what the exit code means, what is in the way if the setup refuses its directory, and at the end whether Windows' sound runs |
 | `exit_code.rs` | The number for each outcome |
 | `progress.rs` | The file `progress.toml`, which a setup at work keeps up to date, at least once a second. A setup in a terminal does that too |
 | `win/helper.rs` | Starting the setup, its process, and the audio services, asked without special rights |
@@ -318,7 +318,9 @@ keeps the window waiting. For Windows that is `Setup` in
 With `--for-window` the setup shows nothing and waits for no key, takes a
 microphone by its GUID only and no library but its own, and begins no further
 slot after three minutes. If the user logs off meanwhile, it asks Windows to
-wait, and starts the sound if the user goes all the same. Nothing in the window
+wait, and starts the sound if the user goes all the same. What it says is in
+`setup.log`, also what it said before it could open that (`log.rs`), unless the
+directory is not its own or another setup is at work. Nothing in the window
 begins a job yet.
 `crates/deinklang-apo-setup/examples/for_window.rs` does what the window will,
 from a terminal.
