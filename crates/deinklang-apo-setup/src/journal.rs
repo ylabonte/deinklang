@@ -621,7 +621,9 @@ impl Journal {
                             io::ErrorKind::InvalidData | io::ErrorKind::Unsupported
                         ) =>
                     {
-                        // Both files are named, or the user looks for the
+                        // The copy is named next to what was wrong with the
+                        // backup, which names its own file except where its
+                        // bytes are no text. Otherwise the user looks for the
                         // other program at the wrong one. The system's number
                         // for a file in use does not survive that, so the
                         // kind has to say it.
