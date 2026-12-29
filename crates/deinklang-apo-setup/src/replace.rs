@@ -1334,8 +1334,9 @@ mod tests {
                 note_shut(&scratch.file());
             }
             let outcome = install(&mut system, &scratch.file(), &plain());
-            assert!(system.others_tried.is_empty());
-            assert_eq!(system.said(&text::known_to_be_shut(CHATS)), noted);
+            // The noted kind, in case that the note is out of date.
+            assert_eq!(system.others_tried, if noted { CHATS } else { &[] });
+            assert_eq!(system.said(&text::known_to_be_shut(CHATS, false)), noted);
             assert_eq!(system.said(text::NOT_MEASURED), !noted);
             if noted {
                 assert!(matches!(outcome, Outcome::Done { tested: true, .. }));
@@ -1368,7 +1369,7 @@ mod tests {
             system.fresh();
             let outcome = install(&mut system, &scratch.file(), &plain());
             let when = format!("{build}, {worse}: {outcome:?}");
-            assert!(system.said(&text::known_to_be_shut(CHATS)), "{when}");
+            assert!(system.said(&text::known_to_be_shut(CHATS, true)), "{when}");
             if worse {
                 assert_eq!(outcome, Outcome::WentBack);
                 assert_installed(&system, &scratch.file(), BUILD, &when);
@@ -1406,25 +1407,129 @@ mod tests {
 
     #[test]
     fn a_kind_that_opened_before_and_fails_for_no_telling_reason_is_named() {
-        let builds: [(&[u64], Reached); 2] = [
-            (&[BUILD], Reached::Unknown),
-            (&[OLDER, BUILD], Reached::StillShut),
-        ];
-        for (builds, reached) in builds {
+        for (builds, replace, slot) in [
+            (&[BUILD] as &[u64], false, Slot::Stream),
+            (&[OLDER, BUILD], false, Slot::Stream),
+            // Who asks for a slot in which every kind opens gets it.
+            (&[BUILD], true, Slot::Mode),
+        ] {
             let (mut system, scratch) = Older::new(BlockOf::This).another();
             let unclear = not_opened(0x8000_4005, "Unspecified error".to_owned());
             system.broken = builds.to_vec();
             system.refused = vec![
                 (Slot::Stream, EVERY_STREAM, Verdict::Ran),
                 (Slot::Stream, CHATS, unclear),
+                (Slot::Mode, EVERY_STREAM, Verdict::Ran),
             ];
+            let asked = Request { replace, ..plain() };
+            let outcome = install(&mut system, &scratch.file(), &asked);
+            assert!(matches!(outcome, Outcome::Done { tested: true, .. }));
+            assert_eq!(system.attached(&microphone().id), [slot]);
+            assert_eq!(system.said(text::LOOKING_ON), replace);
+            let worse = builds == [BUILD];
+            assert_eq!(system.said(&text::maybe_locked_out(CHATS, replace)), worse);
+            let reached = match (worse, replace) {
+                (_, true) => Reached::Ran,
+                (true, false) => Reached::Unknown,
+                (false, false) => Reached::StillShut,
+            };
+            assert_eq!(kept_reached(&scratch.file()), reached);
+            // Nothing to repair, and no sentence about no kind at all.
+            let outcome = install(&mut system, &scratch.file(), &plain());
+            assert_eq!(outcome, Outcome::AlreadyThere);
+            assert!(!system.said("of the kind  "), "{:?}", system.said);
+        }
+    }
+
+    #[test]
+    fn of_a_slot_that_is_not_kept_it_is_not_said_that_nothing_speaks_against_it() {
+        let (mut system, scratch) = Older::new(BlockOf::This).another();
+        let unclear = not_opened(0x8000_4005, "Unspecified error".to_owned());
+        // Both open with the older one.
+        system.broken = vec![BUILD];
+        system.refused = vec![
+            (Slot::Stream, EVERY_STREAM, Verdict::Ran),
+            (Slot::Stream, CHATS, unclear),
+            (Slot::Stream, &EVERY_STREAM[2..3], no_library()),
+            (Slot::Mode, EVERY_STREAM, Verdict::Ran),
+        ];
+        let outcome = install(&mut system, &scratch.file(), &plain());
+        assert_eq!(outcome, Outcome::FINISHED);
+        assert!(system.said("The effect runs in this slot, but a recording of the kind"));
+        assert!(!system.said("does not speak against the slot"));
+        assert_eq!(system.attached(&microphone().id), [Slot::Mode]);
+    }
+
+    #[test]
+    fn a_repair_looks_for_a_slot_in_which_a_noted_kind_opens() {
+        for searched in [true, false] {
+            let (mut system, scratch) = with_a_broken_driver();
+            note_shut(&scratch.file());
+            // The older one is broken itself.
+            let ordinary = &EVERY_STREAM[..1];
+            system.broken = vec![OLDER];
+            system.refused = vec![(Slot::Stream, ordinary, no_library())];
+            if !searched {
+                let unclear = not_opened(0x8000_4005, "Unspecified error".to_owned());
+                system.shut.push((Slot::Endpoint, ordinary, unclear));
+            }
             let outcome = install(&mut system, &scratch.file(), &plain());
             assert!(matches!(outcome, Outcome::Done { tested: true, .. }));
-            assert_eq!(system.tests, 1);
-            let worse = reached == Reached::Unknown;
-            assert_eq!(system.said(&text::maybe_locked_out(CHATS)), worse);
-            assert_eq!(kept_reached(&scratch.file()), reached);
+            assert!(system.said(text::LOOKING_ON));
+            let slot = if searched { Slot::Mode } else { Slot::Stream };
+            assert_eq!(system.attached(&microphone().id), [slot]);
+            assert_eq!(system.registered(), Some(library_of(BUILD)));
         }
+    }
+
+    #[test]
+    fn a_noted_kind_is_not_tried_twice() {
+        let (mut system, scratch) = with_a_broken_driver();
+        note_shut(&scratch.file());
+        let outcome = install(&mut system, &scratch.file(), &plain());
+        assert!(matches!(outcome, Outcome::Done { tested: true, .. }));
+        assert_eq!(system.others_tried, EVERY_STREAM[1..]);
+    }
+
+    #[test]
+    fn a_note_that_is_out_of_date_excuses_nothing_that_can_be_seen_to_open() {
+        for off in [false, true] {
+            let (mut system, scratch) = Older::new(BlockOf::This).another();
+            note_shut(&scratch.file());
+            // Voice chats open with the older one now, unlike the ordinary.
+            refuse_with(&mut system, &[BUILD], &Slot::ALL, CHATS);
+            system.microphone_fault = Some(stream_fault(SHUT[0].0, "words".to_owned()));
+            let (key, value) = (names::fx_key(GUID), Value::dword(off as u32));
+            let name = names::DISABLE_EFFECTS;
+            system.registry.set(&key, name, &value).unwrap();
+            system.registry.flush().unwrap();
+            let outcome = install(&mut system, &scratch.file(), &plain());
+            assert_eq!(system.said("did not open when the installation"), off);
+            if off {
+                // That they open says nothing then.
+                assert!(system.others_tried.is_empty());
+                assert!(system.said(&text::known_to_be_shut(CHATS, true)));
+                assert!(matches!(outcome, Outcome::Done { tested: true, .. }));
+            } else {
+                assert_eq!(system.others_tried, CHATS);
+                assert_eq!(outcome, Outcome::WentBack);
+                assert_installed(&system, &scratch.file(), OLDER, "back");
+            }
+        }
+    }
+
+    #[test]
+    fn without_the_test_nothing_is_said_of_what_is_held_against_the_effect() {
+        let (mut system, scratch) = with_a_broken_driver();
+        note_shut(&scratch.file());
+        let asked = Request {
+            verify: false,
+            ..plain()
+        };
+        let outcome = install(&mut system, &scratch.file(), &asked);
+        assert!(matches!(outcome, Outcome::Done { tested: false, .. }));
+        assert!(system.others_tried.is_empty());
+        assert!(!system.said("held against the new effect"));
     }
 
     #[test]
@@ -1437,6 +1542,8 @@ mod tests {
             assert_eq!(outcome, Outcome::WentBack);
             assert_installed(&system, &scratch.file(), OLDER, "back");
             assert_eq!(kept_reached(&scratch.file()), Reached::StillShut);
+            // It ran nowhere, which another run would not change.
+            assert!(!system.said(text::NOT_MEASURED));
         }
         // From another microphone, too.
         let (mut system, scratch) = with_a_broken_driver();
@@ -1447,7 +1554,7 @@ mod tests {
         system.broken.push(BUILD);
         let outcome = install(&mut system, &scratch.file(), &request(&second));
         assert_eq!(outcome, Outcome::WentBack);
-        assert!(!system.said(&text::known_to_be_shut(CHATS)));
+        assert!(!system.said(&text::known_to_be_shut(CHATS, false)));
         assert_eq!(kept_reached(&scratch.file()), Reached::StillShut);
     }
 

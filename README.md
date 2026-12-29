@@ -643,13 +643,16 @@ change and once more at the end, and the effect stays in the first slot that
 makes nothing worse. Deinklang may itself be the cause if it was on the
 microphone before, which `uninstall` shows, or another slot the
 cure: `install --replace` tries all slots for one in which every kind opens,
-with a pause of the sound for each, and if there is none takes the first that
-makes nothing worse. The next `install` of the same build knows what did not
-open and leaves the installation alone. If another kind is refused since, it
-looks for a better slot by itself, once. It forgets that a kind did not open
-once its test sees it open with audio enhancements switched on. If a kind that
-opened before fails with the effect for a reason that does not tell whether the
-effect is to blame, the effect stays and the setup says so in its window.
+with a pause of the sound for each, and if there is none takes the one it would
+have taken without `--replace`. It also does if a plain recording in one of them
+does not tell whether the slot works (step 6), and tries no more then. The next
+`install` of the same build knows what did not open and leaves the installation
+alone. If another kind is refused since, it looks for a better slot by itself,
+once. It forgets that a kind did not open once its test sees it open with audio
+enhancements switched on. If a kind that opened before fails with the effect for
+a reason that does not tell whether the effect is to blame, the effect stays and
+the setup says so in its window; `--replace` looks for a better slot then as
+well.
 
 If something goes wrong on the way:
 
@@ -790,8 +793,11 @@ was; `uninstall` puts that back.
   where not even a plain recording opens with Deinklang's effect on the
   microphone, nothing is compared either, except with what the installation
   before had noted; if that `install` ends without the effect, the next one
-  compares again. While enhancements are off, a kind noted as not opening
-  goes on to be excused, even if a newer driver has cured it.
+  compares again. Such a note can be out of date, because a newer driver has
+  cured the kind since, and then excuses a new effect that shuts it. The setup
+  tries the noted kinds first and drops the note for those that open, but not
+  while enhancements are off, and it cannot tell if the effect that is on the
+  microphone at that moment shuts them.
 * A driver update or a larger Windows update can rewrite the microphone's
   effects; then run `install` again.
 * There are no meters and no calibration for the effect yet, although it

@@ -68,7 +68,7 @@ pub fn after_self_test(
     let not_known = match selftest::judge(results, &Baseline::default()) {
         Judgement::Unclear => Some(text::MAY_KEEP_SHUT),
         Judgement::Untestable => Some(text::TOO_LITTLE_HEARD),
-        Judgement::Loaded | Judgement::StillShut | Judgement::LocksOut | Judgement::NotLoaded => {
+        Judgement::Loaded | Judgement::GoodEnough | Judgement::LocksOut | Judgement::NotLoaded => {
             None
         }
     };

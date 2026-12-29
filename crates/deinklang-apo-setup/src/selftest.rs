@@ -18,9 +18,9 @@
 //! | --- | --- | --- |
 //! | opened | refused | [`Judgement::LocksOut`] |
 //! | not known | refused | the same: nobody knows that it is no worse |
-//! | refused, or no telling why | either of these | [`Judgement::StillShut`] |
-//! | opened, or not known | no telling why | does not speak against the slot |
-//! | anything | opened | the same |
+//! | refused, or no telling why | either of these | [`Judgement::GoodEnough`] |
+//! | opened, or not known | no telling why | the same |
+//! | anything | opened | [`Judgement::Loaded`], if that is so of every kind |
 //!
 //! What opened and now does not, with no telling why, is named all the same
 //! ([`maybe_worse`]).
@@ -327,10 +327,11 @@ pub enum Judgement {
     /// none was kept from opening by an effect. A busy object counts:
     /// something is calling it.
     Loaded,
-    /// The same, but for a kind of stream that does not open, because of an
-    /// effect or for a reason that may be one, and did not before the
-    /// installation either. No program loses anything by that.
-    StillShut,
+    /// The same, but some other kind of stream does not open, and nothing
+    /// proves that this is worse than before: it did not open then either, or
+    /// the error does not tell whether an effect is to blame. A slot to keep,
+    /// unless one is looked for in which every kind opens.
+    GoodEnough,
     /// The engine loaded it, but because of an effect some kind of stream
     /// does not open that was not seen shut before: the one that every slot
     /// serves, or another while that one was heard. The programs that ask for
@@ -374,8 +375,8 @@ pub fn judge(results: &[ModeResult], before: &Baseline) -> Judgement {
             Judgement::Untestable
         } else if worse(results, before).is_some() {
             Judgement::LocksOut
-        } else if !Reaches::of(results, before).still_shut().is_empty() {
-            Judgement::StillShut
+        } else if !Baseline::of(results).shut().is_empty() {
+            Judgement::GoodEnough
         } else {
             Judgement::Loaded
         };
@@ -806,7 +807,8 @@ pub(crate) mod tests {
             ([no_library(), no_library(), Ran, Ran], Judgement::LocksOut),
             ([Ran, no_library(), Ran, Ran], Judgement::LocksOut),
             ([Ran, Ran, Ran, no_library()], Judgement::LocksOut),
-            ([Ran, gone(), NoAudio, unclear()], Judgement::Loaded),
+            ([Ran, gone(), NoAudio, DidNotRun], Judgement::Loaded),
+            ([Ran, gone(), NoAudio, unclear()], Judgement::GoodEnough),
             ([gone(), Ran, Ran, Ran], Judgement::Untestable),
             ([gone(), gone(), Ran, Ran], Judgement::Untestable),
             (
@@ -844,7 +846,7 @@ pub(crate) mod tests {
                 .map(|(mode, verdict)| ModeResult { mode, verdict })
                 .collect()
         };
-        use Judgement::{Loaded, LocksOut, NotLoaded, StillShut, Unclear, Untestable};
+        use Judgement::{GoodEnough, Loaded, LocksOut, NotLoaded, Unclear, Untestable};
         use Verdict::{Busy, DidNotRun, NoAudio, NotOffered, Ran};
         let gone = || Verdict::Unavailable("gone".to_owned());
         let unclear = || Verdict::Unclear("access denied".to_owned());
@@ -852,8 +854,8 @@ pub(crate) mod tests {
             (Ran, Earlier::Opened, LocksOut),
             (DidNotRun, Earlier::Opened, LocksOut),
             (Busy, Earlier::Opened, LocksOut),
-            (no_library(), Earlier::Shut, StillShut),
-            (unclear(), Earlier::Shut, StillShut),
+            (no_library(), Earlier::Shut, GoodEnough),
+            (unclear(), Earlier::Shut, GoodEnough),
             (NoAudio, Earlier::Unknown, LocksOut),
             (gone(), Earlier::Unknown, LocksOut),
             (NotOffered, Earlier::Unknown, LocksOut),
@@ -862,13 +864,12 @@ pub(crate) mod tests {
             assert_eq!(baseline.earlier(StreamMode::Raw), earlier);
             let shut = baseline.shut() == [StreamMode::Raw];
             assert_eq!(shut, earlier == Earlier::Shut);
-            let unclear_now = if shut { StillShut } else { Loaded };
             for (now, wanted) in [
                 ([Ran, Ran, no_library(), Ran], refused_now),
                 // Better, or nothing certain.
                 ([Ran, Ran, Ran, Ran], Loaded),
                 ([Ran, Ran, DidNotRun, Ran], Loaded),
-                ([Ran, Ran, unclear(), Ran], unclear_now),
+                ([Ran, Ran, unclear(), Ran], GoodEnough),
                 // Another kind is worse, or the ordinary one is.
                 ([Ran, no_library(), no_library(), Ran], LocksOut),
                 ([no_library(), Ran, no_library(), Ran], LocksOut),

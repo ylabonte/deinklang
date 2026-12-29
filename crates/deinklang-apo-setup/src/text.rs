@@ -213,24 +213,35 @@ pub fn shut_from_the_start(kinds: &[StreamMode], ours: bool) -> String {
 
 /// Said before the first change of kinds that are taken for shut because the
 /// installation that is there has noted so ([`crate::selftest::Baseline::recall`]).
-pub fn known_to_be_shut(kinds: &[StreamMode]) -> String {
+/// `off` is whether the microphone's effects are switched off.
+pub fn known_to_be_shut(kinds: &[StreamMode], off: bool) -> String {
+    let now = if off {
+        "If they open at the moment, that may be because audio enhancements are switched off, and \
+         this installation switches them on again."
+    } else {
+        "Whether they would open without Deinklang now is not known."
+    };
     format!(
         "Recordings of the kind {} did not open when the installation that was there was tested, \
-         and not before it either. That is not held against the new effect. If they open at the \
-         moment, it is because audio enhancements are switched off, and this installation \
-         switches them on again.",
+         and not before it either. That is not held against the new effect. {now}",
         named(kinds)
     )
 }
 
 /// Said in a slot that is good enough, of kinds that opened before and do
-/// not now, if the error does not tell why.
-pub fn maybe_locked_out(kinds: &[StreamMode]) -> String {
+/// not now, if the error does not tell why. `searches` is whether the other
+/// slots are tried for a better one anyway.
+pub fn maybe_locked_out(kinds: &[StreamMode], searches: bool) -> String {
+    let another = if searches {
+        ""
+    } else {
+        ", and `install --replace` without --slot looks for a slot in which every kind opens"
+    };
     format!(
         "Recordings of the kind {} opened before the first change and do not open with the \
          effect in this slot. Windows' reason, in the lines above, does not tell whether the \
          effect is to blame, so that does not speak against the slot. If programs are without \
-         the microphone from now on, `uninstall` takes the effect away.",
+         the microphone from now on, `uninstall` takes the effect away{another}.",
         named(kinds)
     )
 }
@@ -247,11 +258,18 @@ pub fn still_shut(kinds: &[StreamMode]) -> String {
 
 /// Added to that where the other slots are tried all the same.
 pub const LOOKING_ON: &str = "\
-The other slots are tried first, for one in which all of them open.";
+The other slots are tried first, for one in which every kind of recording opens.";
+
+/// Said instead of the outcome when that search comes to a slot of which the
+/// test does not tell enough.
+pub const SEARCH_ENDED: &str = "\
+An ordinary recording does not tell whether the effect works in this slot, and \
+the microphone may be to blame. So no further slot is tried, and the first that \
+was good enough is taken if it still is.";
 
 /// Said when an installation stays, or is in place, although some kinds of
-/// recording do not open. `searched` is whether all slots were tried for one
-/// in which they do.
+/// recording do not open. `searched` is whether the other slots were tried
+/// for one in which they do.
 pub fn kept_though_shut(kinds: &[StreamMode], searched: bool) -> String {
     let other_slots = if searched {
         "No slot was found in which the effect runs and all four kinds open."
@@ -969,6 +987,12 @@ mod tests {
             assert_eq!(said.contains("`install --replace`"), !searched);
             assert!(said.contains("newer driver") && said.contains("cannot be tested"));
             assert!(said.contains("Deinklang") && said.contains("`uninstall`"));
+        }
+        for yes in [false, true] {
+            let known = known_to_be_shut(kinds, yes);
+            assert_eq!(known.contains("enhancements are switched off"), yes);
+            let maybe = maybe_locked_out(kinds, yes);
+            assert_eq!(maybe.contains("`install --replace`"), !yes);
         }
         assert!(was_shut_before(kinds).contains("setup.log"));
         assert!(KEEPS_SHUT.contains("`install --replace` looks"));
