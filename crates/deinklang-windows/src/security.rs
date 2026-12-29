@@ -223,6 +223,11 @@ unsafe fn entries(list: *const ACL) -> io::Result<Option<Entries>> {
         let entry = |index| -> io::Result<Vec<u8>> {
             let mut entry = std::ptr::null_mut();
             GetAce(list, index, &mut entry)?;
+            // Windows promises an entry after a call that worked. Nothing is
+            // read through the pointer on the strength of that promise alone.
+            if entry.is_null() {
+                return Err(io::Error::other("Windows named no entry of the list"));
+            }
             let length = (*entry.cast::<ACE_HEADER>()).AceSize;
             Ok(std::slice::from_raw_parts(entry.cast::<u8>(), length.into()).to_vec())
         };
