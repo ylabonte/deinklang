@@ -52,11 +52,11 @@ on Windows part of it runs inside the audio engine. So these matter most:
   100 times a second, and more often where Windows works with shorter blocks)
   how loud the microphone is before and after the processing, how likely it
   is that somebody speaks, and how much each stage turns down or up.
-  No audio is in it. A user can also hold up the start of a recording, by
-  keeping the file to themselves while the audio engine has not opened it
-  yet (about ten seconds in a trial, longer together with a damaged file),
-  or leave that recording unprocessed. All of that is by design, and nothing
-  read from it is trusted. What counts
+  No audio is in it. While the audio engine has not opened the block's file
+  yet, a user can also hold up the start of a recording (about ten seconds in
+  a trial, and 50 seconds in the worst try together with a damaged file) or
+  leave a recording unprocessed. All of that is by design, and nothing read
+  from it is trusted. What counts
   is getting more out of it than that: crashing or taking over the audio
   engine, settings beyond their limits, or audio that reaches somebody it
   was not meant for. The registry values the setup writes and the directory

@@ -719,11 +719,15 @@ was; `uninstall` puts that back.
   where Windows works with shorter blocks): how loud the microphone is before
   and after the processing, how likely it is that somebody speaks, and how much
   each stage turns down or up. No audio is in the file. Programs that Windows
-  runs with less than ordinary rights (low integrity) cannot write it. A
-  program that keeps the file to itself at the moment the audio engine starts
-  can hold up the start of a recording: by about ten seconds in a trial, and
-  longer if it also damages the file, after which that recording is not
-  processed. Once the engine has the file, this no longer works.
+  runs with less than ordinary rights (low integrity) cannot write it. While
+  the audio engine has not opened the file yet (it does so for the first
+  recording), a program can get in its way, and writing is not needed for
+  that. Holding a lock on the file that it never gives up (an oplock) held up
+  the start of a recording by about ten seconds in a trial; where the program
+  also damaged the file, by 50 seconds in the worst try, and the recording
+  was not processed. Opening the file without sharing it leaves a recording
+  unprocessed, with no delay. Once the engine has the file, neither works
+  until the engine is started anew.
 * Effect and setup have to come from the same build; `status` says whether
   they do. The memory they share has a version, which is in the name of its
   file, and a block of another version is not used: `mode` and `status` of
