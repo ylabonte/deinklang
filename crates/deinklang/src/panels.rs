@@ -37,6 +37,10 @@ fn card_caption(ui: &Ui, rect: Rect, text: &str) {
 
 // --- No microphone yet ----------------------------------------------------
 
+/// How long a button says that it has copied something, in seconds: after
+/// that it says again what it does.
+const COPIED_S: f64 = 2.0;
+
 /// What stands in place of everything that works on the voice while no
 /// microphone is set up: what that means, and what to do about it. Until the
 /// window can do it itself, that is two commands.
@@ -64,8 +68,9 @@ pub fn set_up(app: &App, ui: &mut Ui) {
             say(Message::CommandInstall { setup }),
         ),
     ];
-    // Which command was copied last, for as long as the window is open.
+    // Which command was copied last, and when.
     let copied = egui::Id::unique("copied");
+    let now = ui.input(|i| i.time);
     let column = Rect::from_center_size(rect.center(), SIZE);
     place(ui, column, |ui| {
         ui.spacing_mut().item_spacing.y = 10.0;
@@ -96,8 +101,10 @@ pub fn set_up(app: &App, ui: &mut Ui) {
             let step = Rect::from_min_size(top + vec2(INDENT, 4.0), vec2(SIZE.x - INDENT, 74.0));
             let pressed = place(ui, step, |ui| {
                 words(ui, what, 13.5, theme::TEXT);
-                let copy = match ui.data(|data| data.get_temp::<usize>(copied)) {
-                    Some(last) if last == index => Message::Copied,
+                // No picture is asked for at the end of it: the window draws one
+                // a second even at rest.
+                let copy = match ui.data(|data| data.get_temp::<(usize, f64)>(copied)) {
+                    Some((last, at)) if last == index && now < at + COPIED_S => Message::Copied,
                     _ => Message::Copy,
                 };
                 let line = vec2(ui.available_width(), 40.0);
@@ -105,7 +112,7 @@ pub fn set_up(app: &App, ui: &mut Ui) {
                 widgets::command(ui, line, &command, &say(copy))
             });
             if pressed {
-                ui.data_mut(|data| data.insert_temp(copied, index));
+                ui.data_mut(|data| data.insert_temp(copied, (index, now)));
             }
         }
         ui.add_space(8.0);

@@ -3926,8 +3926,15 @@ fn the_commands_that_set_a_microphone_up_can_be_copied() {
             settle(&mut harness);
             assert_eq!(harness.get_all_by_label(&copied).count(), 1);
             assert_eq!(harness.get_all_by_label(&copy).count(), 1);
-            harness.ctx.data_mut(egui::util::IdTypeMap::clear);
-            settle(&mut harness);
+            // After a moment it is there to be pressed again, and the window
+            // is drawn again soon, whatever else happens.
+            assert!(next_frame(&harness) <= Duration::from_secs(1));
+            let steps = (0..500).find(|_| {
+                harness.step();
+                harness.query_all_by_label(&copied).count() == 0
+            });
+            assert!(steps.is_some_and(|steps| steps > 0), "{steps:?}");
+            assert_eq!(harness.get_all_by_label(&copy).count(), 2);
         }
         assert_eq!(layout_faults(&harness), [""; 0], "{language:?}");
     }
