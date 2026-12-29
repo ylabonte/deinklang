@@ -740,179 +740,19 @@ was; `uninstall` puts that back.
   a restart, in the mode and with the settings it has.
 * Only 64-bit Intel/AMD is built and tested.
 
-## How the code is organised
+## Working on the code
 
-| Crate | Contents |
-| --- | --- |
-| `deinklang-dsp` | The signal processing: plain arithmetic on samples, no devices, no threads, no operating system |
-| `deinklang-engine` | Runs the chain on the audio thread and talks to the audio system |
-| `deinklang-service` | What needs no window: the stored settings, the spectrum analysis, the calibration sequence, and the service that windows connect to, with both ends of the line between them |
-| `deinklang-text` | Everything the program says, in every language it speaks, and the choice of that language; knows nothing of a window |
-| `deinklang` | The window and the command line |
-| `deinklang-windows` | What the Windows effect and its setup share: names, and the block of memory through which settings go in and meters and measured frames come out |
-| `deinklang-apo` | The Windows effect: the chain as a library for the Windows audio engine |
-| `deinklang-apo-setup` | Attaches the effect to a microphone and removes it again |
+* [docs/architecture.md](docs/architecture.md): which crate does what, how
+  the voice and the settings travel on each system, and where a change
+  belongs.
+* [docs/development.md](docs/development.md): the checks a pull request
+  has to pass and how to run them locally, what the tests cover, how texts,
+  formats and dependencies are changed.
+* [CLAUDE.md](CLAUDE.md): the rules for changes, written for coding agents;
+  they hold for people as well.
 
-Every text of the window and the command line is in one table,
-`crates/deinklang-text/src/messages.rs`, with its wording in every language
-side by side and what it is filled in with as typed arguments. A message that
-lacks a language, or a wording whose placeholders do not match, does not
-build. Numbers and units are written there too (`numbers.rs`). The service
-and the engine report reasons, not sentences; the window and the command line
-put them into words. To add a text, add a message and say it with
-`Texts::say`; to add a language, add it to the list of languages in `lib.rs`
-and follow the compiler. Which languages the user wants is the one question
-that is asked differently on every system (`locale.rs`); Linux, other Unix
-systems and Windows are asked, macOS not yet, where the program speaks
-English unless told otherwise. The Windows setup tool speaks English only
-and keeps its own texts.
-
-The service is written once for every operating system, and tested
-without any. That part knows no sockets, files or signals: the requests
-and reports (`proto.rs`), their form on the line (`wire.rs`: one JSON
-document per line of at most 64 KiB, numbers checked after decoding, and
-the version of the protocol in the first line of each side), the state
-(`core.rs`), who is connected and who is told what (`hub.rs`), the loop
-that serves the connections (`server.rs`) and the client's side of the
-line (`client.rs`). What differs between systems stands behind the
-interfaces of `host/mod.rs`, with one implementation per system: the
-claim that makes it one service per user, where the service listens and
-how a client gets there, how the process is told to end, and how a
-window starts it. On Linux (`host/linux.rs`) that is a lock file and a
-Unix socket in `$XDG_RUNTIME_DIR/deinklang`, and the signals TERM, INT
-and HUP. A stand-in in memory (`host/memory.rs`) serves the tests. Windows
-and macOS each need an implementation of these interfaces and nothing
-else; the module documentation says what one has to provide. Until they
-have one, the window there is on its own, and would do the processing
-itself if it had sound.
-
-What a program with a window needs from the system besides sound is in
-`crates/deinklang/src/native`: the console of the prompt, a dialog where
-nobody reads the error output, the graphics adapter, the icon, how a path
-is written. Hardly anything of it is to be done anywhere but on Windows.
-The icon is drawn by the program itself (`icon.rs`), in the window as in
-the file Windows needs, `crates/deinklang/assets/deinklang.ico`, which a
-test holds against the drawing. That test leaves the file as it should be
-in `target/icon`, with a picture of every size: after a change to the
-drawing, look at them and copy the file from there.
-
-What is specific to a system about sound is in
-`crates/deinklang-engine/src/backend`. A platform has to deliver the
-microphone signal and offer the processed signal as a virtual microphone;
-the module documentation spells out the three items a new platform module
-provides. On Linux this takes no driver: a PipeWire node of the class
-`Audio/Source` is a microphone. Windows and macOS do need a virtual audio
-device (a signed driver, respectively an Audio Server plug-in), or an
-existing virtual cable to play into. The three Windows crates go another
-way that needs neither (see above): they put the chain on the real
-microphone instead of offering a second one. They build on every platform,
-to next to nothing where there is no Windows, so that their logic is
-tested everywhere. The service and the window know both ways: the audio
-side says which one it goes (`Delivery` in `crates/deinklang-service`),
-and with it changes what the window asks the user to select. The second
-one runs only in the tests so far, because the service has no audio side
-for Windows yet.
-
-## Tests
-
-```sh
-cargo test                                         # everything
-# pictures of every view in both languages, in target/preview
-cargo test -p deinklang render_views -- --ignored
-```
-
-Windows has no variables for the language as Linux has. So that a test, or
-you, can run the program in another one than the system's, it takes
-`DEINKLANG_SYSTEM_LANGUAGES` (language tags such as `de-AT,en`, the most
-wanted first) for what the system would answer, on every system.
-
-The interface tests run without a display. Rendering the pictures needs a
-graphics adapter. Two of the interface tests look at every view in both
-languages: one draws them with all texts from the table marked and fails on a
-word or a number that is not (it was written into the interface code, or
-handed to a message as a word), the other goes through the scenes the
-pictures are taken of and fails when a text is cut off, overlaps another,
-stands too close to one or does not fit its control.
-
-The service and its protocol are tested without a sound system: on
-connections in memory, with an audio side that plays a script. So is the
-window on a line to such a service: connecting, a service that dies and
-is replaced, a service of another version, a service that keeps another
-configuration file, whose settings count after each way a service can
-end, and a window that cannot be seen meanwhile. What Linux adds is tested
-on sockets in a temporary directory, their permissions included, and
-`crates/deinklang/tests/command_line.rs` runs `service`, `status` and
-`quit` as the programs they are, with a runtime directory of their own
-and no sound.
-
-The tests of the audio side (`crates/deinklang/tests/sound_system`) start a
-PipeWire server of their own for every test, with generated tones as
-microphones, and need its programs for that (`sudo apt install
-pipewire-bin`). The PipeWire you are logged in to is neither needed nor
-touched. They also run the service as a program: the virtual microphone
-is there while it runs, whatever windows come and go.
-
-Every pull request is checked for formatting, lints (warnings count as
-errors), tests, and the licences and advisories of the dependencies
-(`deny.toml`). It also may not lower the share of lines the tests run: there
-is no fixed bar, the pull request is measured against the commit it is aimed
-at. The run on `main` keeps its measurement of that commit for this; where
-there is none, the pull request's run makes it. Two lines are allowed for,
-because a few lines in the audio threads run or do not run depending on
-timing.
-
-The run leaves a summary as a comment on the pull request and keeps it up
-to date: how many tests passed and failed on Linux, by test program, and
-the share of lines, functions and regions the tests run, before and now;
-the same by crate; and the files with lines that are not run or whose
-share changed. The Windows tests have their summary on the page of the
-run, and pull requests from forks and from Dependabot get all of it there
-only.
-
-What the numbers are a share of: the code that is compiled on Linux, the
-unit tests inside the source files included; code that exists only on
-Windows is not part of them. Lines are what the check goes by. Regions are
-the stretches of code between two points where the program can go one way
-or another, so a line can count as run although one of its regions was
-not; they stand in for branches, which stable Rust cannot count yet.
-
-To get the summary locally, without the comparison
-([cargo-llvm-cov](https://github.com/taiki-e/cargo-llvm-cov) and Python
-3.10 or later required):
-
-```sh
-ci/coverage.sh /tmp/coverage && ci/report.py coverage /tmp/coverage
-```
-
-Everything is also built, linted and tested on Windows, but for the three
-longest tests of the voice chain, which hear the same code on Linux. The
-pictures of the views are drawn there as well and kept with the run
-(`views-on-windows`). A test loads the built library, the debug build and the
-release build, and drives it the way the audio engine does, on its own and as a
-part of another object, once through the `windows` crate and once through slot
-numbers taken from Microsoft's headers; two processes exchange settings, meters
-and measured frames through the shared block; and the setup's directory is
-checked for what it accepts and its lock for who can take it (these tests need
-administrator rights and are skipped without `-- --include-ignored`). The
-library of the package, which is built on Linux, is loaded and driven the same
-way, and the setup of the package is checked for carrying that very file. The
-setup's decisions are tested everywhere against a machine in memory: every
-single change it makes is let fail once, and the program ended before every
-one. Of `docs/windows-trial.md`, the commands, the self-test's output and the
-names of slots, registry values and directories are held against the setup's
-own; most of the other messages it quotes are not. Attaching to a real
-microphone is not tested automatically.
-
-Dependencies are kept up to date by Dependabot (`.github/dependabot.yml`):
-once a week it proposes newer crates (also the ones that only come in
-through others), actions and the Rust toolchain as pull requests. For
-crates it aims for versions that have been out for a week, for actions two
-days; a new toolchain is proposed as soon as it is out, because Dependabot
-cannot tell how old it is. The lock file in a pull request for crates can
-still hold younger releases, so the release dates of everything that
-changes are looked at before merging. Fixes for known vulnerabilities in
-crates come at once; the actions, pinned by commit, get theirs with the
-weekly run, which is why they wait less.
+`cargo test` runs the tests; what they need is under
+[Setting up](docs/development.md#setting-up).
 
 ## Good to know
 
