@@ -201,13 +201,35 @@ fn settled(path: PathBuf) -> PathBuf {
     }
 }
 
-/// Opens the window, on a line to the service of this user.
-fn window(start: line::Start, input: Option<String>) -> Result<(), String> {
-    let texts = start.texts;
-    let (config, wanted) = (start.config.clone(), start.wanted.clone());
+/// The configuration in `file`, or the one there is without any.
+fn configuration(file: Option<&Path>) -> Result<Config, config::Error> {
+    file.map_or_else(|| Ok(Config::default()), Config::load)
+}
+
+/// What `claim` gives, and what is `read` once that is held. A claim is waited
+/// for, and until then the settings are another program's, which saves them
+/// when it ends: what was read before would take the place of those.
+fn claimed_then_read<C, T>(
+    claim: impl FnOnce() -> Result<C, String>,
+    read: impl FnOnce() -> Result<T, String>,
+) -> Result<(C, T), String> {
+    let claim = claim()?;
+    Ok((claim, read()?))
+}
+
+/// Opens the window, on a line to the service of this user. `start` reads what
+/// it is started with, and `texts` are for what goes wrong before.
+fn window(
+    texts: Texts,
+    start: impl FnOnce() -> Result<line::Start, String>,
+    input: Option<String>,
+) -> Result<(), String> {
     let place = Native::for_this_user().and_then(|host| host.dialer());
     // Before there is a window, so that a second one never shows.
-    let place = explain::claimed(texts, line::arranged(place, native::claim))?;
+    let claim = || explain::claimed(texts, line::arranged(place, native::claim));
+    let (place, start) = claimed_then_read(claim, start)?;
+    let texts = start.texts;
+    let (config, wanted) = (start.config.clone(), start.wanted.clone());
     // The file the window has read, by the name a service would give it.
     let read = start.path.as_ref().map(|path| path.display().to_string());
     let launcher = NativeLauncher::new(line::starting(this_program, &start));
@@ -233,21 +255,22 @@ fn check_input(texts: Texts, input: Option<&str>, elsewhere: bool) -> Result<(),
 /// A failure comes back as what to tell the user about it.
 fn run(arguments: Arguments, wanted: Vec<String>) -> Result<ExitCode, Complaint> {
     let told = arguments.config.is_some();
-    let path = arguments.config.or_else(Config::path);
-    let mut config = match &path {
-        Some(path) => Config::load(path).map_err(|error| {
-            let texts = language_so_far(&wanted);
-            Complaint::new(
-                texts,
-                Failure::Failed(explain::configuration(texts, &error)),
-            )
-        })?,
-        None => Config::default(),
-    };
-    // What went wrong with the file was said under the name the user
-    // gave it. From here on it goes by one name.
-    let path = path.map(settled);
+    let file = arguments.config.or_else(Config::path);
+    let file = file.as_deref();
+    // For the language, and for a command that needs no claim. Whoever does
+    // reads the file again when nobody else can be about to write it.
+    let config = configuration(file).map_err(|error| {
+        let texts = language_so_far(&wanted);
+        Complaint::new(
+            texts,
+            Failure::Failed(explain::configuration(texts, &error)),
+        )
+    })?;
     let texts = Texts::new(config.language.resolve(&wanted));
+    let read = || configuration(file).map_err(|error| explain::configuration(texts, &error));
+    // What is wrong with the file is said under the name the user gave it.
+    // For everything else it goes by one name.
+    let path = file.map(|file| settled(file.to_owned()));
     let failed = |problem: String| Complaint::new(texts, Failure::Failed(problem));
     let input = arguments.input.as_deref();
     check_input(texts, input, native::SET_UP_ELSEWHERE).map_err(failed)?;
@@ -274,41 +297,46 @@ fn run(arguments: Arguments, wanted: Vec<String>) -> Result<ExitCode, Complaint>
         // Whatever comes first that is no option is the command, so
         // without a command there is nothing else either. The microphone
         // that was asked for is the service's to switch to.
-        let start = line::Start {
-            texts,
-            config,
-            path,
-            told,
-            wanted,
+        let start = || {
+            read().map(|config| line::Start {
+                texts: Texts::new(config.language.resolve(&wanted)),
+                config,
+                path,
+                told,
+                wanted,
+            })
         };
-        return window(start, arguments.input)
+        return window(texts, start, arguments.input)
             .map(|()| ExitCode::SUCCESS)
             .map_err(failed);
     }
-    if arguments.input.is_some() {
-        config.input = arguments.input;
-    }
+    let read_with_input = || {
+        read().map(|config| Config {
+            input: arguments.input.or(config.input),
+            ..config
+        })
+    };
 
     let outcome = match (command, arguments.positional.as_slice()) {
         (Some("service"), []) => {
             let names = names::in_the_language_of_the_system(&wanted);
-            let start = cli::ServiceStart {
-                config,
-                path,
-                lifetime: if arguments.for_window {
-                    Lifetime::WithWindows
-                } else {
-                    Lifetime::Stays
-                },
+            let lifetime = if arguments.for_window {
+                Lifetime::WithWindows
+            } else {
+                Lifetime::Stays
             };
             // What a service has to say goes where its complaints go:
             // nothing reads what it prints.
             let log = &mut logbook::pen();
             native().and_then(|host| {
-                claim().and_then(|claim| {
-                    let audio = || native::audio(names, claim);
-                    cli::service(texts, &host, audio, start, log)
-                })
+                let (claim, config) = claimed_then_read(claim, read_with_input)?;
+                let start = cli::ServiceStart {
+                    config,
+                    path,
+                    lifetime,
+                };
+                let audio = || native::audio(names, claim);
+                cli::service(texts, &host, audio, start, log)
             })
         }
         (Some("status"), []) => {
@@ -323,7 +351,7 @@ fn run(arguments: Arguments, wanted: Vec<String>) -> Result<ExitCode, Complaint>
         (Some("devices"), []) => cli::devices(texts, out),
         (Some("headless"), []) => {
             let names = names::in_the_language_of_the_system(&wanted);
-            claim().and_then(|claim| {
+            claimed_then_read(claim, read_with_input).and_then(|(claim, config)| {
                 let audio = native::audio(names, claim);
                 cli::headless(texts, audio, &config, arguments.seconds, out)
             })
@@ -605,6 +633,33 @@ mod tests {
         assert_eq!(settled(nowhere.clone()), nowhere);
         let root = std::path::absolute("/").unwrap();
         assert_eq!(settled("/".into()), root);
+        std::fs::remove_dir_all(&directory).unwrap();
+    }
+
+    #[test]
+    fn whoever_waited_for_the_claim_works_with_the_settings_of_the_one_before() {
+        let directory = std::env::temp_dir().join(format!("{ID}-claim-{}", std::process::id()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let file = directory.join("config.toml");
+        let read = || configuration(Some(&file)).map_err(|error| error.path.display().to_string());
+        // The one before saves as it ends, and only then is the claim free.
+        let ends = || {
+            std::fs::write(&file, "input = \"theirs\"").unwrap();
+            Ok("claim")
+        };
+        let (claim, config) = claimed_then_read(ends, read).unwrap();
+        assert_eq!((claim, config.input.as_deref()), ("claim", Some("theirs")));
+        // Without the claim nothing is read, and a broken file ends it there.
+        let refused = claimed_then_read(
+            || Err::<(), _>("taken".to_owned()),
+            || -> Result<(), _> { panic!("the file is another's") },
+        );
+        assert_eq!(refused, Err("taken".to_owned()));
+        std::fs::write(&file, "input = 3").unwrap();
+        let broken = claimed_then_read(|| Ok(()), read).unwrap_err();
+        assert_eq!(broken, file.display().to_string());
+        // Without a file there are the defaults.
+        assert_eq!(configuration(None).unwrap().input, None);
         std::fs::remove_dir_all(&directory).unwrap();
     }
 

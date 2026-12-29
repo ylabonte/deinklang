@@ -65,7 +65,9 @@ There is no service on Windows yet: the window does its work in its own
 process, on the [audio side for Windows](#the-audio-side-for-windows). Because
 two of them would write each other's settings over, it takes the lock of the
 service first (`arranged` in `crates/deinklang/src/line.rs`), and a second one
-says that the program is open already and ends. It cannot attach the effect
+says that the program is open already and ends. The settings are read once the
+lock is held (`claimed_then_read` in `crates/deinklang/src/main.rs`), because
+until then another one may still save them. It cannot attach the effect
 either; that is the setup's. The steps to both are the checklist in
 [a comment on issue 9](https://github.com/ylabonte/deinklang/issues/9#issuecomment-8139740682).
 
