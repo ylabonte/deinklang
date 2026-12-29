@@ -40,6 +40,13 @@ cargo test --locked -p deinklang --bin deinklang render_views -- --ignored
   even compiled there. After touching it, run
   [clippy for the Windows target](docs/development.md#windows-code-on-linux).
 
+In `.claude`: the skill `check` runs the format and the lints, those for
+Windows too where llvm-mingw is there, in its full form also the tests, and
+says what was not checked. `run-deinklang` shows the window without starting
+the program, and the agent `reviewer` does the review a change needs. A hook
+formats each Rust file you edit, and `rules` load with the files they are
+about. More: [For agents](docs/development.md#for-agents).
+
 ## The big picture
 
 - `deinklang-dsp` (the chain) is called by `deinklang-engine` (Linux),
@@ -53,9 +60,8 @@ cargo test --locked -p deinklang --bin deinklang render_views -- --ignored
 - On Windows, setup and effect meet only in the shared block
   (`deinklang-windows`). How far the window is there:
   [What runs where](docs/architecture.md#what-runs-where).
-- A new parameter of the chain touches a dozen places, several of which the
-  compiler does not name:
-  [the list](docs/architecture.md#where-a-change-belongs).
+- A new parameter of the chain touches several crates, and the compiler does
+  not name every place: [the list](docs/architecture.md#where-a-change-belongs).
 
 ## Rules
 
@@ -78,9 +84,10 @@ cargo test --locked -p deinklang --bin deinklang render_views -- --ignored
   (link the upstream issue if there is one, never file one only to have a
   link, and replace a dependency nobody maintains), and a warning accepted
   on purpose, for a lasting reason that is written next to it.
-- A new dependency has to pass `deny.toml` and `ci/licences.py`. Take
-  security updates at once, others after looking at what they change in
-  `Cargo.lock`.
+- A new dependency has to pass `deny.toml`, which a required check holds, and
+  `ci/licences.py`, which runs only while the Windows package is built. That
+  job is not required, so look at it. Take security updates at once, others
+  after looking at what they change in `Cargo.lock`.
 
 **Window and words**
 
@@ -94,7 +101,8 @@ cargo test --locked -p deinklang --bin deinklang render_views -- --ignored
 
 **Tests**
 
-- Everything is covered, and the coverage the CI measures must not fall.
+- Cover every change with tests; the coverage the CI measures must not fall.
+  It is measured on Linux, so code that exists only on Windows is not in it.
 - A test has to fail when the thing it is named after is broken. Reviewers
   break the code to see whether it does.
 

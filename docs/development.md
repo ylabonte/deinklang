@@ -54,8 +54,8 @@ first four have to be green before anything gets to `main`:
   `RUSTDOCFLAGS=-Dwarnings cargo doc --workspace --no-deps --locked`.
 
 As a rough measure, on a fast machine the whole test run takes one to two
-minutes and the coverage about four. In the CI the Windows audio effect takes
-longest, about half an hour.
+minutes and the coverage about four. In the CI the Windows audio effect usually
+takes longest, between ten and forty minutes.
 
 A last job, which checks nothing, leaves a summary as a comment on the pull
 request and keeps it up to date: how many tests passed and failed on Linux,
@@ -68,10 +68,12 @@ it there only.
 ## Running tests
 
 The commands for everything, one crate and one test are in
-[CLAUDE.md](../CLAUDE.md#commands). One test is named by its whole path, and
-`-- --list` in place of the name prints the paths. Two more:
+[CLAUDE.md](../CLAUDE.md#commands). One test is named by its whole path.
+More of them:
 
 ```sh
+# the paths of all tests of a crate
+cargo test --locked -p deinklang-text --lib -- --list
 # every test with "leveller" in its path
 cargo test --locked -p deinklang-dsp --lib leveller
 # a test program of its own, from the tests directory of a crate
@@ -124,18 +126,19 @@ server of its own for every test, with generated tones as microphones. The
 PipeWire you are logged in to is neither needed nor touched.
 
 **Windows.** Everything is also built, linted and tested on Windows, but for
-the three tests named above. A test loads the built library, the debug build
-and the release build, and drives it the way the audio engine does, on its
-own and as a part of another object, once through the `windows` crate and
-once through slot numbers taken from Microsoft's headers; two processes
-exchange settings and meters through the shared block; and the setup's
-directory is checked for what it accepts and its lock for who can take it.
-The library of the package, which is built on Linux, is loaded and driven
-the same way, and the setup of the package is checked for carrying that very
-file. The setup's decisions are tested everywhere against a machine in
-memory: every single change it makes is let fail once, and the program ended
-before every one. Attaching to a real microphone is not tested
-automatically; that is tried in a virtual machine.
+the three tests named above and what is Linux's own: its platform layers, the
+tests of the sound system, and in `command_line.rs` those of the service and a
+few others. A test loads the built library, the debug build and the release
+build, and drives it the way the audio engine does, on its own and as a part
+of another object, once through the `windows` crate and once through slot
+numbers taken from Microsoft's headers; two processes exchange settings and
+meters through the shared block; and the setup's directory is checked for
+what it accepts and its lock for who can take it. The library of the package,
+which is built on Linux, is loaded and driven the same way, and the setup of
+the package is checked for carrying that very file. The setup's decisions are
+tested everywhere against a machine in memory: every single change it makes
+is let fail once, and the program ended before every one. Attaching to a real
+microphone is not tested automatically; that is tried in a virtual machine.
 
 **The sheet for a trial**, `docs/windows-trial.md`, is held against the
 setup's own words by `crates/deinklang-apo-setup/tests/trial_sheet.rs`: the
@@ -161,6 +164,12 @@ every system.
 * Whether something allocates on the audio path is only seen by the tests of
   `deinklang-engine` and `deinklang-apo`. Run them after a change to
   `deinklang-dsp`.
+* Tests that open a socket need a short `TMPDIR`: the path of a socket has
+  to stay below 108 bytes. In a deep directory most tests of the sound system
+  fail and point to `pipewire-bin`, which is not what is missing. The tests of
+  the service in `crates/deinklang/tests/command_line.rs` and those of
+  `crates/deinklang-service/src/host/linux.rs` fail there as well, with "path
+  must be shorter than SUN_LEN".
 
 ### Pictures of the window
 
@@ -256,6 +265,10 @@ its own, apart from the version of the program:
 | The shared block of the Windows effect | `VERSION` in `crates/deinklang-windows/src/block.rs` | With every change of the layout: the order or number of the settings' words, a new meter or counter, a word that comes to mean something else |
 | The backup of the Windows setup | `VERSION` in `crates/deinklang-apo-setup/src/journal.rs` | When the format of the file changes; an older setup refuses a higher number |
 
+The configuration file, `config.toml`, has no number. A new key needs a
+default, so that older files load, and an older program ignores the key and
+drops it when it saves.
+
 A test notices a new key of the configuration, but not that a key has come
 to mean something else.
 
@@ -277,8 +290,10 @@ never change, and new ones are added at the end.
 accepted for now, each with its reason and what it waits for.
 `ci/licences.py` collects the licence texts for the Windows package. It
 fails if a crate brings none along and may not be used under one of those in
-`ci/licence-texts`. A comment in the `Cargo.toml` says why a
-dependency is there where that is not plain.
+`ci/licence-texts`. `ci/build-windows.sh` runs it, so in the CI it is a part
+of the job "Windows package", which is not required: a dependency without a
+licence text can be merged with every required check green. A comment in the
+`Cargo.toml` says why a dependency is there where that is not plain.
 
 Dependencies are kept up to date by Dependabot (`.github/dependabot.yml`):
 once a week it proposes newer crates (also the ones that only come in
@@ -307,3 +322,41 @@ follow `eframe`.
 5. The required checks green, every review thread resolved, and the branch
    up to date with `main`: after another pull request was merged, take
    `main` in and let the checks run again.
+
+## For agents
+
+What is in `.claude` is for [Claude Code](https://code.claude.com/docs/en/overview).
+The skills and the agent say themselves what they are for, and the rules in
+`.claude/rules` load with the files they are about. People can use the
+script of the skill `check` too: `.claude/skills/check/check.sh quick`, or
+`full`. Its commands are copies of those in `ci.yml`, but for the lints for
+the Windows target, the documentation comments and the tests of the hook, so
+whoever changes one there changes it here.
+
+After an edit of a Rust file, the hook `format-rust.py` formats that file
+and no other. Changes made by a shell command are not formatted. The hook
+needs Python 3 under the name `python3`. Without it edits go through
+unformatted, though Claude Code may report an error each time.
+`settings.json` starts the hook through a line of Python that looks first
+whether the script is there. Without that line, a branch that lacks the
+script would bring an error message after every edit.
+
+`main` is protected by GitHub's rules for it, which let nothing in but a pull
+request with its required checks green, and no forced push. The deny rules for
+forced pushes in `settings.json` are a reminder and no wall: they match only
+the text of a command.
+
+The agent `reviewer` keeps to its copy because it is told to, not because
+something stops it. That nobody starts the program against the user's session
+is left to the rule in [CLAUDE.md](../CLAUDE.md#rules): a command does not
+show reliably whether it would.
+
+`check.sh` runs the tests of the hook, in both forms; the CI does not. Run
+them after a change to the hook or to `settings.json`:
+
+```sh
+python3 .claude/hooks/tests/test_format_rust.py
+```
+
+What is for one person only goes into `.claude/settings.local.json` and
+`CLAUDE.local.md`, which git ignores.

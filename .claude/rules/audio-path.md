@@ -1,0 +1,21 @@
+---
+paths:
+  - "crates/deinklang-dsp/src/**/*.rs"
+  - "crates/deinklang-engine/src/**/*.rs"
+  - "crates/deinklang-apo/src/**/*.rs"
+  - "crates/deinklang-windows/src/block.rs"
+  - "crates/deinklang-windows/src/wire.rs"
+---
+
+# Code the audio thread may reach
+
+Which functions that are, and what they must not do:
+[On the audio path](../../docs/architecture.md#the-voice-chain).
+
+- After a change to the chain or the shared block, run
+  `cargo test --locked -p deinklang-dsp -p deinklang-engine -p deinklang-apo -p deinklang-windows`:
+  the first alone [does not see allocations](../../docs/development.md#traps).
+- Changed the leveller? Look at the
+  [figures in the README](../../README.md#speaking-from-further-away).
+- Renamed a test of `leveller_in_chain.rs`? See whether `ci.yml`
+  [names it](../../docs/development.md#running-tests).
