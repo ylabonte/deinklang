@@ -401,6 +401,12 @@ impl<'m> Core<'m> {
         self.stream.is_some()
     }
 
+    /// Whether it is the moment to look for the shared block again: there is
+    /// none, and no stream runs that began without it and goes on so.
+    pub fn needs_block(&self) -> bool {
+        self.block.is_none() && self.stream.is_none()
+    }
+
     /// Hands in the shared block that was missing before, for the streams
     /// that begin from now on. One that runs goes on without it.
     pub fn connect(&mut self, block: Block<'m>) {
@@ -495,10 +501,14 @@ impl<'m> Core<'m> {
         // New settings, if the tools wrote some and are done writing.
         if let Some(block) = block
             && stream.sequence != Some(block.sequence())
-            && let Some((sequence, control)) = block.read_control()
         {
-            stream.apply(control);
-            stream.sequence = Some(sequence);
+            let read = block.read_control();
+            // If there is nothing whole the old number counts no longer: the
+            // block may have been wiped, and its numbers begin anew then.
+            stream.sequence = read.map(|(sequence, _)| sequence);
+            if let Some((_, control)) = read {
+                stream.apply(control);
+            }
         }
 
         let _no_denormals = NoDenormals::new();
@@ -626,8 +636,10 @@ mod tests {
         assert_eq!(core.process(&mut buffer), Some(State::Bypassed));
         assert_eq!(buffer, input);
 
-        // It comes to be there. The stream that runs has no entry in it, and
-        // goes on as it began, also if the engine starts it once more.
+        // It comes to be there, and is not looked for before the stream has
+        // ended. If it is handed in all the same, the stream has no entry in
+        // it, and goes on as it began, also if the engine starts it once more.
+        assert!(!core.needs_block());
         let block = block(Mode::Probe);
         core.connect(block);
         let again = core.lock(&STEREO_48K, 480, 77);
@@ -938,6 +950,31 @@ mod tests {
         });
         core.process(&mut buffer);
         assert_eq!(buffer[0], 0.5 * PROBE_GAIN);
+    }
+
+    #[test]
+    fn a_stream_notices_a_block_that_was_wiped_and_made_anew() {
+        let words = zeroed();
+        let control = |mode| Control {
+            mode,
+            original: false,
+            settings: Settings::default(),
+        };
+        let block = Block::format(&words, &control(Mode::Bypass));
+        block.write_control(&control(Mode::Probe));
+        let mut core = locked(Some(block), &STEREO_48K, 480);
+        let number = block.sequence();
+        for word in words.iter() {
+            word.store(0, std::sync::atomic::Ordering::SeqCst);
+        }
+        let mut buffer = vec![0.5; 960];
+        assert_eq!(core.process(&mut buffer), Some(State::Probe));
+
+        // As `mode` does it, which comes to the same number.
+        let block = Block::format(&words, &control(Mode::Bypass));
+        block.write_control(&control(Mode::Bypass));
+        assert_eq!(block.sequence(), number);
+        assert_eq!(core.process(&mut buffer), Some(State::Bypassed));
     }
 
     #[test]

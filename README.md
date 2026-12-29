@@ -626,10 +626,11 @@ If something goes wrong on the way:
   setup says so and changes nothing: close that program and try again.
 * **The settings are damaged.** They are in `%ProgramData%\Deinklang` as well,
   in the file the effect shares with the setup, which is on the disk before the
-  setup says that it is done. Should it be damaged all the same, the effect
-  passes the microphone on unprocessed. `status` says so, and `mode chain`
-  makes the file anew; the effect takes it up when a program next opens the
-  microphone. If it is missing, `install` makes it. If the installation was
+  setup says that it is done. Should it be damaged all the same, a recording
+  that begins gets the microphone unprocessed. `status` says so, and `mode
+  chain` puts it right, with the default settings unless `--config` names a
+  file; the effect takes them up at the latest when a program next opens the
+  microphone. If the file is missing, `install` makes it. If the installation was
   interrupted as well, `uninstall` or `install` is what helps. The file of an
   effect of another version is not made anew, because that effect could not
   use it: the setup it was installed with can, and `install` with the new one
@@ -657,8 +658,9 @@ down by 12 dB and does nothing else, which is easy to hear and to measure.
 `mode chain` switches to the voice chain, `mode chain --config config.toml`
 with the settings of a Deinklang configuration file (from the Linux program),
 `mode bypass` to doing nothing. The switch takes effect at once, in running
-calls too. `mode` waits a moment and looks whether it stayed: if a program that
-looks after the settings itself has put its own back, it says so. The leveller
+calls too. `mode` waits a moment and looks whether mode and settings are what it
+wrote: if a program that looks after the settings itself has put its own back, or
+somebody else has set something at the same time, it says so. The leveller
 is part of the settings of such a file (`levelling_db` under `[macros]`, or in
 a file saved in the expert view `enabled = true` under `[settings.leveller]`),
 and `status` shows the gain it adds.

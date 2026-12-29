@@ -83,14 +83,15 @@ pub fn set(
         },
     };
     let mut saved = Ok(());
-    let stayed = shared_block::set(block, &control, || {
+    let set = shared_block::set(block, &control, || {
         saved = open.save();
         open.let_others_write();
     });
 
     let mut said = Vec::new();
-    if !stayed {
-        said.push(shared_block::OVERRULED.to_owned());
+    let stayed = set.is_ok();
+    if let Err(why) = set {
+        said.push(why.to_owned());
     }
     if let Err(error) = saved {
         said.push(shared_block::not_on_the_disk(&error, stayed));

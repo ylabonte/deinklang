@@ -183,21 +183,33 @@ pub const OVERRULED_WITHIN: Duration = Duration::from_millis(1_500);
 
 /// Said by `mode` when they did not.
 pub const OVERRULED: &str = "\
-The mode did not stay: somebody else has written other settings since. A \
-Deinklang that is running does that, because the effect goes by what is set in \
-it. Change the settings there, or quit it and run this again.";
+What was set did not stay: somebody else has written other settings at the same \
+time or since. A Deinklang that is running does that, because the effect goes \
+by what is set in it. Change the settings there, or quit it and run this again.";
 
-/// Writes `control` into the block and returns whether it still holds after
-/// `wait`.
-pub fn set(block: Block, control: &Control, wait: impl FnOnce()) -> bool {
-    block.write_control(control);
-    // As the effect reads it, which brings numbers into their range.
-    let written = block.read_control();
+/// Said by `mode` when they were not written, because others never let it get
+/// that far.
+pub const NOT_WRITTEN: &str = "\
+What was set did not get into the shared block: other programs kept writing \
+settings, until this one gave up. Quit a Deinklang that is running, and run \
+this again.";
+
+/// Writes `control` into the block. The error says why it is not what holds
+/// after `wait`.
+pub fn set(block: Block, control: &Control, wait: impl FnOnce()) -> Result<(), &'static str> {
+    let written = block.write_control(control);
     wait();
-    let holds = |read: Option<(u32, Control)>| read.map(|(_, control)| control);
-    holds(written).is_some_and(|written| {
-        written.mode == control.mode && holds(block.read_control()) == Some(written)
-    })
+    holds(block, control, written)
+}
+
+/// Whether the block holds `control`, whatever became of writing it. What it
+/// held right after that says nothing: others may have been quicker.
+fn holds(block: Block, control: &Control, written: bool) -> Result<(), &'static str> {
+    match block.read_control() {
+        Some((_, read)) if read == control.as_read() => Ok(()),
+        _ if written => Err(OVERRULED),
+        _ => Err(NOT_WRITTEN),
+    }
 }
 
 /// Said when what `mode` wrote may not outlive a power failure, whether the
@@ -220,6 +232,7 @@ mod tests {
     use deinklang_windows::Mode;
     use deinklang_windows::block::Mismatch;
     use deinklang_windows::identity::UNNUMBERED_BLOCK_FILE;
+    use std::sync::Barrier;
 
     fn error(mismatch: Mismatch) -> io::Error {
         io::Error::new(io::ErrorKind::InvalidData, mismatch)
@@ -240,15 +253,60 @@ mod tests {
             ..probe
         };
         chain.settings.input_gain_db = 1_000.0;
-        assert!(set(block, &chain, || {}));
+        assert_eq!(set(block, &chain, || {}), Ok(()));
         // Written once more, and the same.
-        assert!(set(block, &chain, || block.write_control(&chain)));
+        let again = || assert!(block.write_control(&chain));
+        assert_eq!(set(block, &chain, again), Ok(()));
         let mut others = chain;
         others.settings.output_gain_db = 3.0;
         for theirs in [probe, others] {
-            assert!(!set(block, &chain, || block.write_control(&theirs)));
+            let overrule = || assert!(block.write_control(&theirs));
+            assert_eq!(set(block, &chain, overrule), Err(OVERRULED));
+            // If they were not written, it says that. Unless they are there
+            // all the same: it may have given up right after the last step.
+            assert_eq!(holds(block, &chain, false), Err(NOT_WRITTEN));
+            assert_eq!(holds(block, &theirs, false), Ok(()));
         }
         assert!(OVERRULED.contains("Deinklang that is running"));
+    }
+
+    #[test]
+    fn of_two_that_set_something_at_once_only_one_is_told_that_it_did() {
+        // The same mode with other settings, which is easily overlooked.
+        let chain = |gain: f32| Control {
+            mode: Mode::Chain,
+            original: false,
+            settings: Settings {
+                input_gain_db: gain,
+                ..Settings::default()
+            },
+        };
+        let block = Block::in_memory(&chain(0.0));
+        let both = Barrier::new(2);
+        let setter = |gain: f32| {
+            let both = &both;
+            move || -> Vec<bool> {
+                (0..5_000)
+                    .map(|_| {
+                        both.wait();
+                        let set = set(block, &chain(gain), || {
+                            both.wait();
+                        });
+                        // Before anybody writes again.
+                        both.wait();
+                        set.is_ok()
+                    })
+                    .collect()
+            }
+        };
+        let (one, other) = std::thread::scope(|scope| {
+            let one = scope.spawn(setter(1.0));
+            let other = scope.spawn(setter(2.0));
+            (one.join().unwrap(), other.join().unwrap())
+        });
+        for (round, (one, other)) in one.into_iter().zip(other).enumerate() {
+            assert_ne!(one, other, "round {round}");
+        }
     }
 
     const DOUBTFUL: [Installation; 3] = [

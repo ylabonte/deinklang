@@ -626,11 +626,13 @@ unsafe extern "system" fn lock_for_process(
             }
             let max_frames = input.u32MaxFrameCount;
             let core = &mut *object.core.get();
-            if object.block().is_none()
+            if core.needs_block()
                 && let Some(block) = shared_block()
             {
                 // It was missing or damaged when the object was made, and
-                // this is the last moment at which a file may be opened.
+                // this is the last moment at which a file may be opened. Not
+                // for a stream that runs: it goes on without, and the delay
+                // reported for it goes by this block.
                 core.connect(*object.block.get_or_init(|| block));
             }
             match core.lock(&format, max_frames, GetCurrentProcessId()) {

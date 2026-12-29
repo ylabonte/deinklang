@@ -48,9 +48,17 @@
 //! * A writer that is held up while several others begin may come back to a
 //!   set that is somebody else's by now. It looks after every word, so it spoils
 //!   one word at most, which the seal gives away, and begins anew with another
-//!   number. Only if that happens and one of the two then dies can the set in
-//!   force stay spoilt. Running streams then keep the settings they have, new
-//!   ones pass the audio on as it came, and whoever writes next mends it.
+//!   number.
+//! * That has a price: writers can keep one another from ending. Two or three
+//!   that write once do not, but from four on each can be overtaken by the
+//!   others again and again. So a writer gives up after a while, and says so
+//!   ([`Block::write_control`]).
+//! * The set in force can stay spoilt. A writer that was held up may have
+//!   spoilt a word of it and then die or give up before it has written its own
+//!   anew. Or it puts its set in force so late that another writer has already
+//!   chosen the same one, which writes over it and then dies or gives up.
+//!   Running streams keep the settings they have meanwhile, new ones pass the
+//!   audio on as it came, and the next writer that gets through mends it.
 //!
 //! **Instances.** Windows may make one object for each stream, and all of
 //! them work with one block: see [`crate::instance`].
@@ -170,9 +178,10 @@ const _: () = assert!(RING.is_power_of_two() && SETS.is_power_of_two());
 /// wait for a writer.
 const READ_ATTEMPTS: usize = 3;
 
-/// How many steps a writer takes before it gives up: enough to begin a
-/// hundred times. Only somebody who writes without a pause, or who fills the
-/// block with nonsense, can keep it busy for that long.
+/// How many steps a writer takes before it gives up: enough to write a set a
+/// hundred times. One or two others that write once cannot keep it busy for
+/// that long. Three or more can if all of them advance at nearly the same pace,
+/// and so can somebody who writes without a pause.
 const WRITE_STEPS: usize = 100 * (SET + 4);
 
 /// The place of word `word` of entry `index`.
@@ -260,6 +269,17 @@ pub struct Control {
     /// not act on it yet, and nothing sets it.
     pub original: bool,
     pub settings: Settings,
+}
+
+impl Control {
+    /// This as [`Block::read_control`] returns it once it is in force: with
+    /// every number brought into its range.
+    pub fn as_read(&self) -> Self {
+        Self {
+            settings: wire::decode(&wire::encode(&self.settings)),
+            ..*self
+        }
+    }
 }
 
 /// What the object did with the most recent block of audio.
@@ -525,7 +545,11 @@ impl<'m> Block<'m> {
         let block = Self { words };
         // The sequence number goes on from whatever is there: somebody who
         // has the memory mapped still notices that the settings are new. So
-        // do the last numbers given out, which must not come up twice.
+        // do the last numbers given out, which must not come up twice. If the
+        // numbers themselves were wiped they begin anew, and may come to the
+        // one a stream has: that is why the object forgets its number when it
+        // finds nothing whole. If others do not let this writer through, the
+        // block has no settings yet, or theirs.
         block.write_control(control);
         let in_force = set_of(block.sequence());
         for (at, word) in words.iter().enumerate() {
@@ -579,26 +603,25 @@ impl<'m> Block<'m> {
 
     // The tools' side.
 
-    /// Hands new settings to the object. If somebody else does the same
-    /// meanwhile, the settings of one of the two are in force afterwards, and
-    /// whole.
-    pub fn write_control(&self, control: &Control) {
+    /// Hands new settings to the object. Returns whether they got through:
+    /// they were put in force, and what was in force right after that was
+    /// whole. If somebody else wrote at the same time, that may be theirs
+    /// already.
+    ///
+    /// If not, others kept writing until this one gave up. Nothing is known
+    /// then about what is in force, not even that it is whole.
+    pub fn write_control(&self, control: &Control) -> bool {
         self.write_words(
             control.mode.word(),
             u32::from(control.original),
             &wire::encode(&control.settings),
-        );
+        )
     }
 
     /// The same for words that need not make sense, as any program may write
     /// them: the object has to cope with those.
-    pub fn write_words(&self, mode: u32, original: u32, settings: &[u32; wire::WORDS]) {
-        let mut writer = Writer::new(*self, mode, original, settings);
-        for _ in 0..WRITE_STEPS {
-            if writer.step() {
-                return;
-            }
-        }
+    pub fn write_words(&self, mode: u32, original: u32, settings: &[u32; wire::WORDS]) -> bool {
+        Writer::new(*self, mode, original, settings).run(|| {})
     }
 
     /// The last number given to settings, and the one to take next.
@@ -615,14 +638,22 @@ impl<'m> Block<'m> {
     /// Takes the number that comes after `last`. Of several that have seen the
     /// same one, one gets it.
     fn take_number(&self, last: u32, number: u32) -> bool {
-        self.words[AT_LAST_SETTINGS]
+        let taken = self.words[AT_LAST_SETTINGS]
             .compare_exchange(last, number, Ordering::AcqRel, Ordering::Relaxed)
-            .is_ok()
+            .is_ok();
+        // The other half of the fence in `overtaken`: nobody sees a word of
+        // this writer before the number.
+        fence(Ordering::SeqCst);
+        taken
     }
 
     /// Whether so many numbers were given since this one that its set may be
-    /// somebody else's by now.
+    /// somebody else's by now. To be asked after every word: if one was put
+    /// over the word of a later writer, this says so. Without the fence the
+    /// processor could look at the number before others can see the word, and
+    /// a second one would go out.
     fn overtaken(&self, number: u32) -> bool {
+        fence(Ordering::SeqCst);
         let last = self.words[AT_LAST_SETTINGS].load(Ordering::Acquire);
         last.wrapping_sub(number) >= SETS
     }
@@ -819,6 +850,15 @@ impl<'m> Writer<'m> {
         }
     }
 
+    /// Takes steps until it is done, or gives up. Returns whether it is done.
+    /// `before` is called before each step: the tests let others write there.
+    fn run(&mut self, mut before: impl FnMut()) -> bool {
+        (0..WRITE_STEPS).any(|_| {
+            before();
+            self.step()
+        })
+    }
+
     /// Changes at most one word of the block. Returns whether that was all.
     fn step(&mut self) -> bool {
         let Some(number) = self.number else {
@@ -952,7 +992,7 @@ mod tests {
 
         let mut changed = control(Mode::Chain);
         changed.settings.output_gain_db = 3.0;
-        block.write_control(&changed);
+        assert!(block.write_control(&changed));
 
         let (second, read) = block.read_control().unwrap();
         assert_ne!(first, second);
@@ -1008,6 +1048,17 @@ mod tests {
     /// at the result.
     const NUMBERED: usize = 2;
     const STEPS: usize = NUMBERED + SET + 2;
+
+    /// Numbers below the one asked for, the same ones in every run.
+    fn random() -> impl FnMut(u32) -> u32 {
+        let mut seed = 0x00C0_FFEE_u32;
+        move |below| {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed % below
+        }
+    }
 
     /// Takes steps until the writer is done.
     fn finish(writer: &mut Writer) {
@@ -1214,13 +1265,7 @@ mod tests {
     #[test]
     fn whatever_the_order_of_many_writers_nothing_is_ever_mixed() {
         let words = zeroed();
-        let mut seed = 0x00C0_FFEE_u32;
-        let mut random = |below: u32| {
-            seed ^= seed << 13;
-            seed ^= seed >> 17;
-            seed ^= seed << 5;
-            seed % below
-        };
+        let mut random = random();
         for round in 0..2_000 {
             let when = format!("round {round}");
             let block = Block::format(&words, &numbered(0));
@@ -1299,14 +1344,116 @@ mod tests {
                         .fetch_add(SETS, Ordering::Relaxed);
                 }
             });
-            // That this comes back is the test.
-            for number in 0..100 {
-                block.write_control(&numbered(number));
+            // That this comes back is one half of the test. The other: as
+            // nobody else writes settings, those are in force of which it says
+            // that they got through. It goes on until some did not, which takes
+            // a moment if the other thread has not begun yet.
+            let mut lost = 0;
+            let mut wrong = false;
+            for number in 1..200_000 {
+                // Settings within their limits, which come out as they went in.
+                let control = numbered(number % 100);
+                let through = block.write_control(&control);
+                let read = block.read_control().map(|(_, control)| control);
+                if read != Some(control) {
+                    lost += 1;
+                    wrong |= through;
+                }
+                if lost == 20 {
+                    break;
+                }
             }
             done.store(true, Ordering::Relaxed);
+            assert!(!wrong);
         });
-        block.write_control(&numbered(7));
+        assert!(block.write_control(&numbered(7)));
         assert_eq!(block.read_control().unwrap().1, numbered(7));
+    }
+
+    #[test]
+    fn a_writer_that_gives_up_says_so() {
+        let block = Block::in_memory(&numbered(0));
+        let mut steps = 0;
+        let through = writer(block, 1).run(|| {
+            // Before each of its steps as many others begin as there are sets.
+            steps += 1;
+            block
+                .word(AT_LAST_SETTINGS)
+                .fetch_add(SETS, Ordering::Relaxed);
+        });
+        assert!(!through);
+        assert_eq!(steps, WRITE_STEPS, "bounded");
+        assert_eq!(block.read_control().unwrap().1, numbered(0));
+
+        // One that nobody disturbs is done long before.
+        steps = 0;
+        assert!(writer(block, 2).run(|| steps += 1));
+        assert_eq!(steps, STEPS);
+        assert_eq!(block.read_control().unwrap().1, numbered(2));
+    }
+
+    #[test]
+    fn two_or_three_writers_never_keep_one_another_from_ending() {
+        let words = zeroed();
+        let mut random = random();
+        for round in 0..2_000 {
+            let when = format!("round {round}");
+            let block = Block::format(&words, &numbered(0));
+            let mut writers: Vec<_> = (1..=2 + round % 2)
+                .map(|it| (writer(block, it), 0))
+                .collect();
+            // Step by step, in any order, and nobody dies.
+            while !writers.is_empty() {
+                let chosen = random(writers.len() as u32) as usize;
+                let (writer, steps) = &mut writers[chosen];
+                *steps += 1;
+                assert!(*steps <= WRITE_STEPS, "{when}");
+                if writer.step() {
+                    writers.swap_remove(chosen);
+                }
+            }
+            let (_, control) = block.read_control().unwrap();
+            assert!((1..=3).any(|it| control == numbered(it)), "{when}");
+        }
+    }
+
+    #[test]
+    fn a_set_put_in_force_late_may_be_written_over_until_somebody_writes_again() {
+        let block = Block::in_memory(&numbered(0));
+        // Everything but its number is written when it is held up.
+        let mut held = writer(block, 1);
+        for _ in 0..NUMBERED + SET {
+            assert!(!held.step());
+        }
+        assert!(block.write_control(&numbered(2)));
+        // Two die with a number, and the next one has chosen the same set.
+        for _ in 0..2 {
+            let mut dead = writer(block, 3);
+            for _ in 0..NUMBERED {
+                dead.step();
+            }
+        }
+        let mut other = writer(block, 4);
+        other.step();
+        assert_eq!(
+            other.next.map(|(_, it)| set_of(it)),
+            held.number.map(set_of)
+        );
+        finish(&mut held);
+        let mut effect = Effect::default();
+        effect.look(block);
+        assert_eq!(effect.has.unwrap().1, numbered(1));
+        // It writes over what is in force now, and dies.
+        for _ in 0..10 {
+            assert!(!other.step());
+        }
+        assert_eq!(block.read_control(), None);
+        effect.look(block);
+        assert_eq!(effect.has.unwrap().1, numbered(1), "a stream that runs");
+        // Whoever writes next mends it.
+        assert!(block.write_control(&numbered(5)));
+        effect.look(block);
+        assert_eq!(effect.has.unwrap().1, numbered(5));
     }
 
     #[test]

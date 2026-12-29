@@ -156,6 +156,13 @@ pub fn status(registry: &dyn Registry, snapshot: &Snapshot) -> io::Result<Vec<St
     Ok(lines)
 }
 
+/// Said of a block that is in order but for its settings.
+const NOT_WHOLE: &str = "\
+THE SETTINGS IN IT ARE NOT WHOLE. A recording that begins now gets the \
+microphone unprocessed; one that is running keeps the settings it has. \
+`deinklang-apo-setup mode chain` writes new ones: the default settings, or \
+those of a file with `--config FILE`.";
+
 fn block(report: &BlockReport, lines: &mut Vec<String>) {
     let BlockReport {
         control,
@@ -165,9 +172,7 @@ fn block(report: &BlockReport, lines: &mut Vec<String>) {
     } = report;
     lines.push(match control {
         Some(control) => format!("Shared block: mode {}", control.mode.name()),
-        None => {
-            "Shared block: the settings in it are not whole (`mode` writes new ones)".to_owned()
-        }
+        None => format!("Shared block: {NOT_WHOLE}"),
     });
 
     let calls = now.calls_since(earlier);
@@ -550,10 +555,7 @@ mod tests {
         report.now = block.status();
         report.control = None;
         let lines = lines(&report);
-        assert_eq!(
-            lines[0],
-            "Shared block: the settings in it are not whole (`mode` writes new ones)"
-        );
+        assert_eq!(lines[0], format!("Shared block: {NOT_WHOLE}"));
         assert_eq!(lines.last().unwrap(), "  Last error: 0x887D0003");
     }
 
