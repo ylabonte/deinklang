@@ -70,7 +70,7 @@ use serde::{Deserialize, Serialize};
 use crate::endpoint::is_guid;
 use crate::names;
 use crate::registry::{Registry, Value, same_name};
-use crate::retry::{patiently, pause};
+use crate::retry::{in_use, patiently, pause};
 use crate::selftest::Reaches;
 use crate::text;
 #[cfg(windows)]
@@ -621,7 +621,18 @@ impl Journal {
                             io::ErrorKind::InvalidData | io::ErrorKind::Unsupported
                         ) =>
                     {
-                        return Err(error);
+                        // Both files are named, or the user looks for the
+                        // other program at the wrong one. The system's number
+                        // for a file in use does not survive that, so the
+                        // kind has to say it.
+                        let kind = if in_use(&error) {
+                            io::ErrorKind::ResourceBusy
+                        } else {
+                            error.kind()
+                        };
+                        let copy = copy.display();
+                        let reason = format!("{damage}; its copy {copy}: {error}");
+                        return Err(io::Error::new(kind, reason));
                     }
                     _ => return Err(damage),
                 };
@@ -1225,6 +1236,28 @@ pub(crate) mod tests {
         std::fs::create_dir(copy(&scratch.file())).unwrap();
         let error = Journal::load(&scratch.file()).unwrap_err();
         assert_ne!(error.kind(), io::ErrorKind::InvalidData);
+        for file in [scratch.file(), copy(&scratch.file())] {
+            let named = format!("{}: ", file.display());
+            assert!(error.to_string().contains(&named), "{error}");
+        }
+    }
+
+    /// Only Windows keeps others from reading a file one has open.
+    #[cfg(windows)]
+    #[test]
+    fn a_copy_that_somebody_has_open_is_said_to_be_in_use() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let scratch = Scratch::new();
+        finished(&scratch);
+        let copy = copy(&scratch.file());
+        std::fs::copy(scratch.file(), &copy).unwrap();
+        std::fs::write(scratch.file(), "").unwrap();
+        let alone = File::options().read(true).share_mode(0).open(&copy);
+        let error = Journal::load(&scratch.file()).unwrap_err();
+        assert!(in_use(&error), "{error}");
+        drop(alone.unwrap());
+        assert!(Journal::load(&scratch.file()).unwrap().unwrap().recovered);
     }
 
     #[test]

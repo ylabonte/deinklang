@@ -616,7 +616,10 @@ fn an_effect_that_runs_with_the_effects_switched_off_is_remembered() {
     let mut instance = Instance::join(bench.block(), stream(1));
     let state = bench.pass(1, |_| run(&mut instance, State::Chain));
     assert_eq!(state, AudioState::Ready);
-    // So it is with another installation, whose switch is one of its own.
+    // So it is with another installation, also if its effects are switched off
+    // from the first look.
+    assert_eq!(bench.when(|seen| seen.changes = 6), off);
+    // And its switch is one of its own.
     bench.when(|seen| {
         seen.changes = 7;
         seen.effects = None;
@@ -732,6 +735,22 @@ fn quitting_gives_the_microphone_back_and_the_end_of_the_session_does_not() {
         assert_eq!((block.sequence(), block.service_beat()), (sequence, beat));
         assert!(!bench.world().is_open() && bench.last_recording().is_none());
     }
+}
+
+#[test]
+fn the_last_word_is_tried_again_if_others_keep_it_out() {
+    let mut bench = Bench::started();
+    let last = bench.effect.control(Mode::Bypass);
+    let mut tries = 0;
+    let held = bench.effect.held.as_mut().unwrap();
+    held.write_last(|block| {
+        tries += 1;
+        tries == 5 && block.write_control(&last)
+    });
+    assert_eq!((bench.told(), tries), (last, 5));
+    // They may never stop, and the program has to end.
+    let held = bench.effect.held.as_mut().unwrap();
+    held.write_last(|_| false);
 }
 
 #[test]

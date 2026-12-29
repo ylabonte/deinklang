@@ -128,7 +128,10 @@ impl Motion {
     }
 
     /// Whether an instance processes audio that came while `since` already
-    /// held.
+    /// held. One that found every entry taken comes when it gets one, which
+    /// may be long after it began. To tell that, the numbers given out would
+    /// have to be followed too, and it takes more than [`ENTRIES`] streams at
+    /// once: it is accepted.
     pub fn has_begun_during(&self, since: &Since, now: Duration) -> bool {
         self.instances.iter().flatten().any(|instance| {
             instance.lives(now) && instance.came_at.is_some_and(|at| since.began_before(at))

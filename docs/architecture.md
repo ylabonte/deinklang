@@ -356,7 +356,10 @@ this crate.
   has the effects of the microphone switched off, only a stream that began
   after that proves that ours runs all the same: Windows may let one that ran
   before keep it until it ends. So an effect that does run in spite of the
-  switch can be called switched off until the next recording begins.
+  switch can be called switched off until Windows makes a new instance of it.
+  In the endpoint slot all recordings are expected to share one, the program's
+  own among them: while the window records, it can stay that way however many
+  calls begin.
 * **At the end** it switches the effect to bypass if somebody asked the program
   to end, which gives the microphone back. It can do so only if the shared
   block is open at that moment: it does not wait for one that is still being

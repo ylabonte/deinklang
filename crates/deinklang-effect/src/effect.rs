@@ -76,6 +76,11 @@ impl<M: Mapped> Held<M> {
         self.keep_with(control, now, |block| block.write_control(control));
     }
 
+    /// Writes what is to stay when nobody looks after the block any more.
+    fn write_last(&self, mut write: impl FnMut(Block) -> bool) {
+        (0..LAST_TRIES).any(|_| write(self.block()));
+    }
+
     fn keep_with(&mut self, control: &Control, now: Duration, write: impl Fn(Block) -> bool) {
         let there = self.block().read_control().map(|(_, there)| there);
         if there == Some(control.as_read()) || write(self.block()) {
@@ -301,7 +306,9 @@ impl<S: Senses> Effect<S> {
         // until it ends, so only one that began later is proof. The price: if
         // this program starts, or the switch comes, during a recording that the
         // effect goes on serving, the effects are called switched off until
-        // Windows makes a new instance.
+        // Windows makes a new instance. Where streams share one, as in the
+        // endpoint slot, our own recording keeps the old one: it can stay so
+        // for as long as a window is open, whatever other programs begin.
         let runs = motion.is_some_and(|motion| motion.has_begun_during(&self.off, now));
         let left_out = still_while_we_hear || still_while_others_record;
         self.in_spite = off && !left_out && (self.in_spite || runs);
@@ -470,7 +477,7 @@ impl<S: Senses> Audio for Effect<S> {
             self.look();
             let last = self.control(Mode::Bypass);
             if let Some(held) = &self.held {
-                (0..LAST_TRIES).any(|_| held.block().write_control(&last));
+                held.write_last(|block| block.write_control(&last));
             }
         }
         self.left = true;
