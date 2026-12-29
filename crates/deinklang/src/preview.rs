@@ -770,7 +770,7 @@ fn a_window_with_sound_moves_steadily_and_comes_to_rest_when_the_sound_ends() {
         next_frame(&harness) > 10 * interval
     });
     assert!(steps.is_some_and(|steps| steps > 10), "{steps:?}");
-    assert_eq!(harness.state().meters.input.hold, SILENCE_DB);
+    assert!(harness.state().meters.input.hold <= crate::widgets::METER_FLOOR_DB);
 }
 
 #[test]

@@ -380,8 +380,15 @@ is refused the audio API.
   to give back. If only the session ends, or the window is closed with
   `on_close = "background"`, the voice stays processed, and it writes only if
   the original was to be heard: then that this has ended. The hub does the same
-  on every system when its last window goes (`Hub::disconnect`). If the block was not open yet, the effect goes on as it was
-  told before, which the log says.
+  on every system when its last window goes (`Hub::disconnect`). If the block
+  was not open yet, the effect goes on as it was told before, which the log
+  says.
+* **At rest.** While one measurement looks like the last (`still.rs` in
+  `crates/deinklang-service`), whoever watches is told once a second. The window
+  on Windows is the clock of its own hub, and eframe draws a frame for each time
+  it looks. So it looks once a second then, too, and the thread that records
+  wakes it when the sound becomes louder or quieter. What the effect holds back
+  is not in that recording and shows with the next look.
 
 ## The platform layers
 
@@ -389,7 +396,7 @@ is refused the audio API.
 | --- | --- | --- | --- | --- |
 | Microphone in, virtual microphone out | `crates/deinklang-engine/src/backend` | PipeWire | none: the effect takes its place, see [above](#the-audio-side-for-windows) | none |
 | One service per user, the way to it, starting and ending it | `crates/deinklang-service/src/host` | lock file, Unix socket, signals | lock file, named pipe; not told to end yet, and only the lock in use | none |
-| Console, dialog, window options, graphics adapter, showing the folder with the logs; which audio side it is, and what makes a program without a service the only one | `crates/deinklang/src/native` | shared `other.rs` | `windows.rs` | shared `other.rs` |
+| Console, dialog, window options, graphics adapter, showing the folder with the logs, whether the screen is locked; which audio side it is, and what makes a program without a service the only one | `crates/deinklang/src/native` | shared `other.rs` | `windows.rs` | shared `other.rs` |
 | What Windows says of its microphones, its sessions and its user | `crates/deinklang-effect/src/threads.rs` (`Platform`) | none | `win.rs` | none |
 | Language the user wants | `crates/deinklang-text/src/locale.rs` | variables | Windows' list | variables on Unix, not macOS |
 | Place of the files | `crates/deinklang-service/src/paths.rs` | XDG directories | `%APPDATA%`, `%LOCALAPPDATA%` | macOS its own, else XDG |

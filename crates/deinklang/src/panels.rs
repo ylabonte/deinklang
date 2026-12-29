@@ -17,7 +17,7 @@ use eframe::egui::{
 
 use crate::app::{App, GAP, Level, place};
 use crate::explain;
-use crate::spectrum::{self, MAX_HZ, MIN_HZ};
+use crate::spectrum::{self, MAX_HZ, MIN_HZ, SPECTRUM_FLOOR_DB};
 use crate::theme;
 use crate::widgets::{self, ButtonKind, Knob, Slider};
 use crate::wizard::{Phase, SILENCE_S, SPEECH_S};
@@ -219,7 +219,7 @@ fn level_color(db: f32) -> Color32 {
 /// The tone curve spans this many dB up and down.
 const CURVE_RANGE_DB: f32 = 15.0;
 /// Levels at the bottom and top edge of the spectrum.
-const SPECTRUM_RANGE_DB: (f32, f32) = (-100.0, -10.0);
+const SPECTRUM_RANGE_DB: (f32, f32) = (SPECTRUM_FLOOR_DB, -10.0);
 
 pub fn tone(app: &App, ui: &mut Ui, settings: &Settings) {
     let rect = ui.max_rect();

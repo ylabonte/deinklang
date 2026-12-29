@@ -8,6 +8,8 @@
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
+use deinklang_service::still::Ear;
+
 use crate::recording::{Hearing, Recording, Refusal};
 
 /// How long after the end of a stream, or after the first try that failed, it
@@ -161,6 +163,9 @@ pub struct Recorder<M: Microphones> {
     failed: bool,
     /// What was taken in this turn.
     taken: Vec<f32>,
+    ear: Ear,
+    /// Whether that sounded different from what was before.
+    noticed: bool,
 }
 
 impl<M: Microphones> Recorder<M> {
@@ -172,7 +177,14 @@ impl<M: Microphones> Recorder<M> {
             open_at: Duration::ZERO,
             failed: false,
             taken: Vec::new(),
+            ear: Ear::default(),
+            noticed: false,
         }
+    }
+
+    /// Whether what the last turn has brought became louder or quieter.
+    pub fn noticed(&self) -> bool {
+        self.noticed
     }
 
     /// The wish this goes by. If there is another by now, the next turn is due
@@ -187,6 +199,7 @@ impl<M: Microphones> Recorder<M> {
     /// `heard` is not locked while Windows is asked: whoever draws the window
     /// waits for it.
     pub fn turn(&mut self, heard: &Mutex<Heard>, now: impl Fn() -> Duration) -> Option<Duration> {
+        self.noticed = false;
         let (number, wanted) = {
             let heard = locked(heard);
             (heard.number, heard.wanted.clone())
@@ -228,6 +241,7 @@ impl<M: Microphones> Recorder<M> {
         let taken = &mut self.taken;
         if self.stream.as_mut().is_some_and(|it| listen(it, taken)) {
             let taken = std::mem::take(&mut self.taken);
+            self.noticed = self.ear.notices(&taken);
             self.tell(heard, |heard| heard.keep(&taken));
             self.taken = taken;
             return Some(EVERY);

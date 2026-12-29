@@ -11,6 +11,7 @@ use std::task::Poll;
 use std::thread;
 use std::time::{Duration, Instant};
 
+use deinklang_service::client::Notify;
 use deinklang_windows::Control;
 
 use crate::looking::{self, Looker, Machine};
@@ -41,6 +42,8 @@ struct Shared {
     heard: Mutex<Heard>,
     /// Something else is wanted of the recording, or it is over.
     wanted: Condvar,
+    /// Called when the recording begins to sound different.
+    wake: Mutex<Option<Notify>>,
     over: Mutex<bool>,
     ended: Condvar,
 }
@@ -77,6 +80,7 @@ impl<P: Platform, C> Threads<P, C> {
             seen: Mutex::new(None),
             heard: Mutex::default(),
             wanted: Condvar::new(),
+            wake: Mutex::new(None),
             over: Mutex::new(false),
             ended: Condvar::new(),
         });
@@ -123,6 +127,13 @@ fn record<P: Platform>(platform: &P, began: Instant, shared: &Shared) {
     let mut recorder = Recorder::new(platform.microphones());
     loop {
         let pause = recorder.turn(&shared.heard, || began.elapsed());
+        if recorder.noticed() {
+            // Called with nothing locked: whoever is woken comes for more.
+            let wake = locked(&shared.wake).clone();
+            if let Some(wake) = wake {
+                wake();
+            }
+        }
         let heard = locked(&shared.heard);
         let nothing_new =
             |heard: &mut Heard| heard.number() == recorder.number() && !is_over(shared);
@@ -167,6 +178,10 @@ impl<P: Platform, C> Senses for Threads<P, C> {
 
     fn take_samples(&mut self, into: &mut Vec<f32>) {
         locked(&self.shared.heard).take(into);
+    }
+
+    fn wake_with(&mut self, wake: Notify) {
+        *locked(&self.shared.wake) = Some(wake);
     }
 
     fn map_block(&mut self, installation: u32, control: &Control) -> Poll<io::Result<P::Mapped>> {
@@ -435,6 +450,29 @@ mod tests {
         eventually("the end of the recording", || {
             (world.0.streams.load(Ordering::SeqCst) == 0).then_some(())
         });
+    }
+
+    #[test]
+    fn the_recording_wakes_whoever_looks_when_sound_begins() {
+        let directory = Directory::new();
+        let world = Scripted::with(block());
+        let mut side = start(&world, &directory, None);
+        let woken = Arc::new(AtomicUsize::new(0));
+        let count = woken.clone();
+        side.wake_with(Arc::new(move || {
+            count.fetch_add(1, Ordering::SeqCst);
+        }));
+        side.record(Some(&recording()));
+        eventually("the first sound", || {
+            (woken.load(Ordering::SeqCst) == 1).then_some(())
+        });
+        // The tone goes on as it was, which is nothing to be woken for.
+        let mut samples = Vec::new();
+        eventually("more of it", || {
+            side.take_samples(&mut samples);
+            (samples.len() > 5).then_some(())
+        });
+        assert_eq!(woken.load(Ordering::SeqCst), 1);
     }
 
     #[test]

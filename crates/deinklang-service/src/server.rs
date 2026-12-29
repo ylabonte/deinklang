@@ -1346,16 +1346,36 @@ mod tests {
         }
     }
 
+    /// Has the displays move: of a silence little is said.
+    fn speak(service: &Service) {
+        let mut script = service.audio.script();
+        let louder = script.meter_readings % 2 == 0;
+        script.meters = Some(deinklang_engine::MeterSnapshot {
+            input_peak_db: if louder { -10.0 } else { -30.0 },
+            input_rms_db: -40.0,
+            output_peak_db: -20.0,
+            output_rms_db: -40.0,
+            gate_db: 0.0,
+            compressor_db: 0.0,
+            deesser_db: 0.0,
+            limiter_db: 0.0,
+            leveller_db: 0.0,
+            voice: 0.0,
+            active: true,
+        });
+    }
+
     #[test]
     fn a_client_that_does_not_read_holds_nobody_up() {
         // A write to it is not given up within the time of this test: if
         // the service waited for it anywhere, nothing below would happen.
         let host = narrow(PATIENCE * 100);
-        let _service = Service::start(&host);
+        let service = Service::start(&host);
         let _stuck = stuck(&host);
         // The service watches the displays for it, and what it says of
         // them does not fit into the line for long.
         eventually("a write to it to be held up", || {
+            speak(&service);
             host.held_up().then_some(())
         });
 
@@ -1382,6 +1402,7 @@ mod tests {
         // It is given up on after the time a write may stall, and then
         // it is no client any more: no window is counted ...
         eventually("the write to it to be given up", || {
+            speak(&service);
             (host.given_up() == 1).then_some(())
         });
         eventually("the stuck client to be let go of", || {

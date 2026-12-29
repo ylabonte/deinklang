@@ -12,6 +12,8 @@
 //! * `prepare(options, texts, icon)`: what the window is to be opened with.
 //!   `icon` draws the one for systems that ask the window for it.
 //! * `opened(context)`: what is left to do once the window is there.
+//! * `locked()`: whether the user has locked the screen, so that nobody sees
+//!   the window, if the system says so.
 //! * `plain(path)`: a path that was looked up, the way users write it.
 //! * `folders()`: how to show a folder to the user, if this program has any
 //!   to show there.
@@ -50,7 +52,7 @@ mod platform;
 mod platform;
 
 pub use platform::{
-    SET_UP_ELSEWHERE, audio, claim, console, dialog, inputs, plain, prepare, version,
+    SET_UP_ELSEWHERE, audio, claim, console, dialog, inputs, locked, plain, prepare, version,
 };
 
 /// Shows a text to the user in a window of the system's and returns when

@@ -16,6 +16,7 @@ use deinklang_dsp::{Meters, Settings, supports};
 use deinklang_engine::{InputDevice, MeterSnapshot, SAMPLE_RATE};
 use deinklang_service::attach::Reach;
 use deinklang_service::audio::{Audio, Leaving};
+use deinklang_service::client::Notify;
 use deinklang_service::proto::{AudioState, Delivery};
 use deinklang_windows::block::{Counter, FrameReader, Levels, Trouble, VERSION};
 use deinklang_windows::{Block, Control, Mode};
@@ -534,6 +535,17 @@ impl<S: Senses> Audio for Effect<S> {
 
     fn reach(&self) -> Reach {
         self.whole().map_or(Reach::Every, Whole::reach)
+    }
+
+    fn wake_with(&mut self, wake: Notify) {
+        self.senses.wake_with(wake);
+    }
+
+    /// It is the recording that is listened to, which has what comes out of the
+    /// effect. What the effect holds back shows on the meter of the microphone
+    /// with the next look.
+    fn wakes(&self) -> bool {
+        self.hears.lasts(Duration::ZERO, self.looked_at)
     }
 
     /// Asked to end, it gives other programs the microphone as it is. If only

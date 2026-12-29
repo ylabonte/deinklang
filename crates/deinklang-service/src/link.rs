@@ -6,6 +6,7 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use crate::audio::Audio;
+use crate::client::Notify;
 use crate::host;
 use crate::hub::{ClientId, Hub};
 use crate::proto::{AudioState, Event, Lifetime, Request, Role};
@@ -150,6 +151,12 @@ impl<A: Audio> Local<A> {
     /// ([`Hub::set_tray`]).
     pub fn set_tray(&self, there: bool) {
         self.shared.borrow_mut().hub.set_tray(there);
+    }
+
+    /// Has the audio side wake the window when sound begins
+    /// ([`Audio::wake_with`]).
+    pub fn wake_with(&self, wake: Notify) {
+        self.shared.borrow_mut().hub.wake_with(wake);
     }
 
     /// Another window on the same hub. It leaves the time to the first.

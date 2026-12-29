@@ -130,7 +130,7 @@ pub fn arranged<D, C>(
 /// without a service. It says on `log` that it does, unless there is no
 /// service on this system at all: then every window does.
 /// `launcher` starts a service if none is running, and `wake` tells the
-/// window that there is something new.
+/// window that there is something new, or that sound has begun.
 pub fn of_a_window<D: Dialer, C, A: Audio + 'static>(
     place: Result<D, Alone<C>>,
     launcher: Box<dyn Launcher>,
@@ -152,6 +152,7 @@ pub fn of_a_window<D: Dialer, C, A: Audio + 'static>(
             let texts = start.texts;
             let audio = |names| audio(names, claim);
             let link = local(audio, &start.config, start.path, &start.wanted);
+            link.wake_with(wake);
             // How every window works on a system is no news for a log that
             // is read when something is wrong.
             if why != Fault::NoPlace(NoPlace::Unsupported) {
@@ -358,6 +359,8 @@ mod tests {
         let (link, said) = line_of(Err(fault), &audio, start(Language::En, false));
         assert_eq!((link.line(), said.as_str()), (Line::Up, ""));
         assert_eq!(audio.script().starts.len(), 1);
+        // The audio side can wake the window, which has no other clock.
+        assert!(audio.script().wake.is_some());
     }
 
     #[test]

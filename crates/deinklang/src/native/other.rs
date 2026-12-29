@@ -28,6 +28,11 @@ pub fn prepare(options: &mut eframe::NativeOptions, _texts: Texts, icon: fn() ->
 
 pub fn opened(_context: &eframe::CreationContext<'_>) {}
 
+/// Nobody says. A desktop that locks the screen may stop asking for pictures.
+pub fn locked() -> bool {
+    false
+}
+
 /// Looking a path up puts nothing in front of it.
 pub fn plain(path: PathBuf) -> PathBuf {
     path

@@ -6,7 +6,7 @@ use std::cell::RefCell;
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 
 use deinklang_effect::win::{self, OnWindows};
 use deinklang_engine::identity::NAME;
@@ -33,6 +33,9 @@ use windows::Win32::System::Console::{
     STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, SetStdHandle,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::RemoteDesktop::{
+    NOTIFY_FOR_THIS_SESSION, WTSRegisterSessionNotification, WTSUnRegisterSessionNotification,
+};
 use windows::Win32::System::SystemInformation::OSVERSIONINFOW;
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi};
@@ -47,8 +50,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     PostThreadMessageW, SIZE_MINIMIZED, SM_CXICON, SM_CXSMICON, SPI_SETWORKAREA, SW_HIDE,
     SW_SHOWMAXIMIZED, SW_SHOWMINNOACTIVE, SW_SHOWNA, SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOZORDER,
     SendMessageW, SetClassLongPtrW, SetWindowLongPtrW, SetWindowPlacement, SetWindowPos,
-    WINDOWPLACEMENT, WM_APP, WM_DPICHANGED, WM_NULL, WM_SETICON, WM_SETTINGCHANGE, WM_SIZE,
-    WNDPROC,
+    WINDOWPLACEMENT, WM_APP, WM_DESTROY, WM_DPICHANGED, WM_NULL, WM_SETICON, WM_SETTINGCHANGE,
+    WM_SIZE, WM_WTSSESSION_CHANGE, WNDPROC, WTS_SESSION_LOCK, WTS_SESSION_UNLOCK,
 };
 use windows::core::{HSTRING, PCWSTR, w};
 
@@ -161,6 +164,7 @@ pub fn opened(context: &eframe::CreationContext<'_>) {
     let window = HWND(handle.hwnd.get() as *mut c_void);
     put_icons(window);
     mind_the_settings(window);
+    hear_of_the_lock(window);
     fit(window);
     wake_after_a_crash();
 }
@@ -190,6 +194,23 @@ fn put_icons(window: HWND) {
                 SetClassLongPtrW(window, of_the_class, icon);
             }
         }
+    }
+}
+
+/// Whether this user's screen is locked, from what the window was told.
+static LOCKED: AtomicBool = AtomicBool::new(false);
+
+pub fn locked() -> bool {
+    LOCKED.load(Ordering::Relaxed)
+}
+
+/// Has Windows tell the window when the user locks the screen, and when they
+/// are back. If it is refused, the window goes on as if somebody looked.
+fn hear_of_the_lock(window: HWND) {
+    // SAFETY: The window is this thread's own and there. That it goes is
+    // said to Windows in `minding_settings`.
+    if let Err(error) = unsafe { WTSRegisterSessionNotification(window, NOTIFY_FOR_THIS_SESSION) } {
+        log::warn!("Windows does not say when the screen is locked: {error}");
     }
 }
 
@@ -272,6 +293,16 @@ unsafe extern "system" fn minding_settings(
                 let place = edges(&placement.rcNormalPosition);
                 REFIT.with_borrow_mut(|refit| refit.minimised(place, dpi));
             }
+        }
+        WM_WTSSESSION_CHANGE => match w.0 as u32 {
+            WTS_SESSION_LOCK => LOCKED.store(true, Ordering::Relaxed),
+            WTS_SESSION_UNLOCK => LOCKED.store(false, Ordering::Relaxed),
+            _ => {}
+        },
+        WM_DESTROY => {
+            // SAFETY: The window is there until this has returned. It says so
+            // if nothing was to be told to it, which is no harm.
+            let _ = unsafe { WTSUnRegisterSessionNotification(window) };
         }
         // The toolkit can give a size to a window that still is minimised.
         WM_SIZE if shown(window) != Shown::Minimised && REFIT.with_borrow_mut(Refit::back) => {
@@ -553,6 +584,7 @@ mod tests {
         CreateWindowExW, DestroyWindow, DispatchMessageW, GWL_STYLE, GetClassLongPtrW, MSG,
         PM_REMOVE, PeekMessageW, SPI_GETWORKAREA, SW_SHOWNOACTIVATE, ShowWindow,
         SystemParametersInfoW, WINDOW_EX_STYLE, WM_GETTEXTLENGTH, WS_MAXIMIZE, WS_OVERLAPPEDWINDOW,
+        WTS_CONSOLE_CONNECT,
     };
     use windows::core::w;
 
@@ -622,6 +654,30 @@ mod tests {
             SendMessageW(window, WM_SETTINGCHANGE, None, None);
             DestroyWindow(window).unwrap();
         }
+    }
+
+    #[test]
+    fn the_window_hears_that_the_screen_is_locked_and_that_the_user_is_back() {
+        let window = hidden_window(200, 100);
+        mind_the_settings(window);
+        hear_of_the_lock(window);
+        assert!(!locked());
+        let tell = |what: u32| {
+            // SAFETY: The window is this thread's own and there.
+            unsafe {
+                let what = Some(WPARAM(what as usize));
+                SendMessageW(window, WM_WTSSESSION_CHANGE, what, None);
+            }
+        };
+        tell(WTS_SESSION_LOCK);
+        assert!(locked());
+        // Anything else that happens to the session changes nothing.
+        tell(WTS_CONSOLE_CONNECT);
+        assert!(locked());
+        tell(WTS_SESSION_UNLOCK);
+        assert!(!locked());
+        // SAFETY: As above.
+        unsafe { DestroyWindow(window) }.unwrap();
     }
 
     /// Where the window is.

@@ -273,7 +273,8 @@ change that while the window is open. Look at these:
   `Active` while another program records, and `Ready` otherwise.
 * The levels and the spectrum move when you speak, also while your voice chat
   is using the microphone. For that the window records by itself for as long
-  as it is seen; Windows shows that the microphone is in use.
+  as it is open; Windows shows that the microphone is in use. It stops while the
+  window is minimised or the screen is locked, and not while others cover it.
 * `Calibrate` measures your room and your voice. Then listen to a recording of
   yourself once more.
 * `Hear original` lets every program hear the untreated microphone until you

@@ -313,7 +313,9 @@ pub enum Event {
     /// A problem that came up, or the news that it is gone.
     Notice(Option<Notice>),
     Inputs(Vec<InputDevice>),
-    /// Reported at every tick while watched.
+    /// Reported at the rate of the displays while watched, and once a second
+    /// while one moment looks like the last ([`crate::still`]). Until the
+    /// next, everything is as this says.
     Live(Live),
     /// Where the calibration with this `id` stands, whenever that
     /// changes. [`Phase::Intro`] means it is over without a result:

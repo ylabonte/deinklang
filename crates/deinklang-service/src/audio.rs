@@ -12,6 +12,7 @@ use deinklang_engine::{
 };
 
 use crate::attach::Reach;
+use crate::client::Notify;
 use crate::proto::{AudioState, Delivery};
 
 /// Why an audio side is let go of.
@@ -61,6 +62,14 @@ pub trait Audio {
     fn processed(&self) -> Option<InputDevice>;
     /// Whether every program gets the processed voice.
     fn reach(&self) -> Reach;
+    /// Hands over what wakes whoever looks at the displays, for an audio side
+    /// that notices by itself when sound begins.
+    fn wake_with(&mut self, _wake: Notify) {}
+    /// Whether it would notice that now, and say so. If so it need not be
+    /// asked again and again while the displays are at rest.
+    fn wakes(&self) -> bool {
+        false
+    }
     /// Called once, before this audio side goes, unless the program is ended
     /// by force. One whose processing goes with it has nothing to do for
     /// that.
@@ -224,7 +233,6 @@ impl Audio for System {
 }
 
 /// What a [`Scripted`] audio side reports, and what was asked of it.
-#[derive(Debug)]
 pub struct Script {
     pub state: AudioState,
     pub rate: u32,
@@ -253,6 +261,9 @@ pub struct Script {
     pub bypass: bool,
     pub meter_readings: usize,
     pub signal_readings: usize,
+    /// What it was given to say that sound has begun, and whether it would.
+    pub wake: Option<Notify>,
+    pub wakes: bool,
     /// Everything that was said about whether anybody listens.
     pub listens: Vec<bool>,
     /// Measures `input`, and the rate it does that at.
@@ -305,6 +316,8 @@ impl Scripted {
             bypass: false,
             meter_readings: 0,
             signal_readings: 0,
+            wake: None,
+            wakes: false,
             listens: Vec::new(),
             framer: Framer::new(SAMPLE_RATE),
             framed_rate: SAMPLE_RATE,
@@ -395,6 +408,14 @@ impl Audio for Scripted {
 
     fn reach(&self) -> Reach {
         self.script().reach
+    }
+
+    fn wake_with(&mut self, wake: Notify) {
+        self.script().wake = Some(wake);
+    }
+
+    fn wakes(&self) -> bool {
+        self.script().wakes
     }
 
     fn leave(&mut self, why: Leaving) {

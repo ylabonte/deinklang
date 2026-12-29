@@ -381,25 +381,29 @@ operating system other than Linux), the window does the processing
 itself. Without `XDG_RUNTIME_DIR` it says so on its error output. On Windows
 every window does it (see [below](#the-window)).
 
-A window that is minimised or covered goes on like any other: it follows
+A window that nobody sees goes on like any other: it follows
 what the service does, comes to the next one if that one ends, and hands
 on what was set. Only the displays rest, where the window can know that
 nobody sees them, and the service does not measure for them:
 
 * Minimised, on Windows and on Linux with X11.
+* While the screen is locked, on Windows.
 * Covered completely, on X11, if the X server reports it. With a
   compositor, as most desktops have one, it may not.
 * On Wayland no program is told either of the two. A desktop may stop
   asking for new pictures of a window that it does not show; after about a
   second of that, the displays rest. If it goes on asking, they go on.
 
-A window on Windows that is covered and not minimised is drawn as before.
+A window on Windows that others cover counts as seen: it is drawn, and
+[records](#the-window), as before. Minimise it if it is in the way.
 What is set is saved whether the window can be seen or not.
 
-While there is sound, the window is drawn some thirty times a second, and
-ten times if the processor has to draw it for want of a graphics card.
-Without sound it is drawn when something changes, and once a second while
-the microphone has failed: by that it knows that the service still works.
+While the levels or the spectrum move, the window is drawn some thirty times
+a second, and twice a second if the processor has to draw it for want of a
+graphics card. While they stand still, as in complete silence, it is drawn
+about once a second, and when something else changes. A microphone is seldom
+that silent: what little noise reaches the spectrum moves it. A window on Linux
+that does the processing itself is drawn at the full rate in silence, too.
 
 A window that comes to another service than the one it was on shows what
 that service has: a service knows best what is in its file. In two cases
@@ -535,9 +539,10 @@ Linux. Its settings are kept in `%APPDATA%\deinklang\config\config.toml`.
   program changes the effect's settings while the window is open, the window
   puts its own back within a second or so.
 * The effect works only while something records. So the window records from
-  the microphone by itself while it can be seen or calibrates, and Windows
-  shows that the microphone is in use. That recording is for the spectrum and
-  is not kept. If Windows refuses it, or it is not in the format of the audio
+  the microphone by itself while it is open, also behind other windows, and
+  Windows shows that the microphone is in use. It stops while the window is
+  minimised or the screen is locked, unless it calibrates. That recording is
+  for the spectrum and is not kept. If Windows refuses it, or it is not in the format of the audio
   engine (32-bit float), there is no spectrum. If another program has
   the microphone in exclusive mode, the window says so.
 * The voice stays processed when the window is closed, with the settings it

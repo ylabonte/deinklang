@@ -178,6 +178,29 @@ fn settings_are_written_at_the_start_and_with_every_change() {
 }
 
 #[test]
+fn every_control_of_the_simple_view_reaches_the_block() {
+    let turn: [fn(&mut Config); 7] = [
+        |config| config.macros.denoise = 0.9,
+        |config| config.macros.deess = 0.9,
+        |config| config.macros.density = 0.9,
+        |config| config.macros.levelling_db = 9.0,
+        |config| config.macros.warmth = 0.9,
+        |config| config.macros.presence = 0.9,
+        |config| config.macros.air = 0.9,
+    ];
+    for (number, turn) in turn.into_iter().enumerate() {
+        let mut bench = Bench::new();
+        let mut config = Config::default();
+        bench.effect.start(None, &config.effective_settings());
+        let before = bench.told().settings;
+        turn(&mut config);
+        bench.effect.set_settings(&config.effective_settings());
+        assert_ne!(bench.told().settings, before, "{number}");
+        assert_eq!(bench.told().settings, config.effective_settings());
+    }
+}
+
+#[test]
 fn what_others_write_is_put_right_within_a_second() {
     let mut bench = Bench::started();
     let ours = bench.told();
@@ -456,6 +479,27 @@ fn it_records_while_somebody_listens_and_the_microphone_is_there() {
     bench.effect.listen(true);
     let mode = StreamMode::Raw;
     assert_eq!(bench.last_recording(), Some(Recording { mode, ..ours }));
+}
+
+#[test]
+fn sound_that_begins_is_noticed_only_while_our_own_recording_brings_something() {
+    let mut bench = Bench::started();
+    bench.effect.listen(true);
+    assert!(!bench.effect.wakes(), "nothing has arrived");
+    bench.pass(1, |world| world.samples = vec![0.0; 4_800]);
+    assert!(bench.effect.wakes());
+    // Asked once a second only it still does.
+    for _ in 0..3 {
+        let mut world = bench.world();
+        world.now += Duration::from_secs(1);
+        world.samples = vec![0.0; 48_000];
+        drop(world);
+        bench.effect.poll();
+        assert!(bench.effect.wakes());
+    }
+    // If the recording ends, somebody has to look.
+    bench.pass(10, |_| {});
+    assert!(!bench.effect.wakes());
 }
 
 #[test]

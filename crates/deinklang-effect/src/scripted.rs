@@ -14,6 +14,7 @@ use deinklang_apo_setup::registry::Value;
 use deinklang_apo_setup::replace::build_name;
 use deinklang_apo_setup::selftest::{Reached, Reaches};
 use deinklang_dsp::Settings;
+use deinklang_service::client::Notify;
 use deinklang_windows::block::VERSION;
 use deinklang_windows::identity::{CLSID, guid_string};
 use deinklang_windows::instance::Stream;
@@ -190,6 +191,8 @@ impl Senses for Scripted {
     fn take_samples(&mut self, into: &mut Vec<f32>) {
         into.append(&mut self.0.borrow_mut().samples);
     }
+
+    fn wake_with(&mut self, _wake: Notify) {}
 
     fn map_block(&mut self, installation: u32, control: &Control) -> Poll<io::Result<Open>> {
         let world = &mut *self.0.borrow_mut();

@@ -443,7 +443,7 @@ pub fn knob(ui: &mut Ui, rect: Rect, value: &mut f32, knob: &Knob, texts: Texts)
 }
 
 /// Lowest level the meters show.
-pub const METER_FLOOR_DB: f32 = -60.0;
+pub use deinklang_service::still::METER_FLOOR_DB;
 
 /// Colour zones of a level meter: plenty of room, getting loud, close to
 /// clipping.

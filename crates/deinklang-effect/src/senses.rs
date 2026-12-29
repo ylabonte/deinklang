@@ -9,6 +9,7 @@ use std::task::Poll;
 use std::time::Duration;
 
 use deinklang_apo_setup::endpoint::{Endpoint, FxState};
+use deinklang_service::client::Notify;
 use deinklang_windows::{Block, Control};
 
 use crate::installation::Installation;
@@ -35,6 +36,10 @@ pub trait Senses {
     /// the end of `into`. What nobody takes is dropped after two seconds, and
     /// what came at another rate as soon as the rate changes.
     fn take_samples(&mut self, into: &mut Vec<f32>);
+
+    /// What to call when the recording becomes louder or quieter by enough to
+    /// be seen, from whichever thread notices.
+    fn wake_with(&mut self, wake: Notify);
 
     /// The block of the installation with this number
     /// ([`Seen::changes`]). A damaged one is made anew and then holds
