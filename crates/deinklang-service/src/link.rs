@@ -201,12 +201,16 @@ impl<A: Audio> Link for Local<A> {
 
     fn close(&mut self) {
         let mut shared = self.shared.borrow_mut();
-        shared.hub.disconnect(self.client);
-        shared.waiting.remove(&self.client);
+        // First the last word of the audio side, which it tries again if it
+        // does not get through, and which ends the original. Were the window
+        // disconnected before, that would end the original by itself, with one
+        // try, and process the voice for a moment that is to go out untouched.
         if self.drives {
             let why = shared.hub.leaving_with_the_window();
             shared.hub.close(why);
         }
+        shared.hub.disconnect(self.client);
+        shared.waiting.remove(&self.client);
     }
 
     fn line(&self) -> Line {
@@ -298,6 +302,8 @@ mod tests {
             assert!(audio.script().bypass, "{on_close:?}");
             first.close();
             assert!(!audio.script().bypass, "{on_close:?}");
+            // The audio side was still to end it itself, with its last word.
+            assert_eq!(audio.script().bypass_at_leaving, Some(true));
         }
     }
 

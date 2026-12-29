@@ -248,6 +248,8 @@ pub struct Script {
     pub reach: Reach,
     /// Everything that was said about why this audio side goes.
     pub leavings: Vec<Leaving>,
+    /// Whether the original was passed on when the last of these was said.
+    pub bypass_at_leaving: Option<bool>,
     /// A file that somebody else writes, and what was in it when the last
     /// of these was said: shows which of the two came first.
     pub watched_file: Option<PathBuf>,
@@ -308,6 +310,7 @@ impl Scripted {
             processed: None,
             reach: Reach::Every,
             leavings: Vec::new(),
+            bypass_at_leaving: None,
             watched_file: None,
             file_at_leaving: None,
             starts: Vec::new(),
@@ -421,6 +424,7 @@ impl Audio for Scripted {
     fn leave(&mut self, why: Leaving) {
         let mut script = self.script();
         script.leavings.push(why);
+        script.bypass_at_leaving = Some(script.bypass);
         let file = script.watched_file.as_ref();
         script.file_at_leaving = file.and_then(|file| std::fs::read_to_string(file).ok());
     }

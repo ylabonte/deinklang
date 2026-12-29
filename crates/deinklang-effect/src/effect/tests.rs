@@ -6,9 +6,11 @@ use deinklang_apo_setup::plan::Slot;
 use deinklang_apo_setup::selftest::{Reached, Reaches, StreamMode};
 use deinklang_dsp::calibration::judge;
 use deinklang_dsp::util::lin_to_db;
-use deinklang_service::config::Config;
+use deinklang_service::config::{Config, OnClose};
 use deinklang_service::core::{Core, Report};
-use deinklang_service::proto::ProcessorTrouble;
+use deinklang_service::hub::Hub;
+use deinklang_service::link::{Link, Local};
+use deinklang_service::proto::{Lifetime, ProcessorTrouble, Request};
 use deinklang_service::wizard::Phase;
 use deinklang_windows::block::{State, zeroed};
 use deinklang_windows::instance::{Instance, Stream};
@@ -815,6 +817,33 @@ fn quitting_gives_the_microphone_back_and_the_end_of_the_session_does_not() {
         let block = bench.block();
         assert_eq!((block.sequence(), block.service_beat()), (sequence, beat));
         assert!(!bench.world().is_open() && bench.last_recording().is_none());
+    }
+}
+
+#[test]
+fn closing_the_window_while_the_original_is_heard_writes_once() {
+    // Twice would be the processed voice for as long as it takes to save, in
+    // between two stretches of the untouched one.
+    for (on_close, mode) in [
+        (OnClose::Background, Mode::Chain),
+        (OnClose::Quit, Mode::Bypass),
+    ] {
+        let bench = Bench::started();
+        let block = bench.block();
+        let config = Config {
+            on_close,
+            ..Config::default()
+        };
+        let core = Core::new(bench.effect, config, None);
+        let mut window = Local::new(Hub::new(core, None, Lifetime::Stays));
+        window.send(Request::Watch(true));
+        window.send(Request::SetBypass(true));
+        let told = || block.read_control().unwrap().1;
+        assert!(told().original);
+        let last = block.sequence();
+        window.close();
+        assert_eq!((told().mode, told().original), (mode, false));
+        assert_eq!(block.sequence(), last + 1, "{on_close:?}");
     }
 }
 

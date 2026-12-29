@@ -2,9 +2,10 @@
 //!
 //! It holds the shared block and makes its own recording only while the
 //! installation is whole, this process has the claim and its user is the one
-//! in front of the machine. Whoever is not that one writes nothing. While a
-//! setup works it holds neither, so that the files can be removed and the
-//! self-test finds an effect at rest.
+//! in front of the machine. Whoever is not that one stops writing with the next
+//! look, about a second later at the most. While a setup works it holds
+//! neither, so that the files can be removed and the self-test finds an effect
+//! at rest.
 
 use std::sync::Arc;
 use std::task::Poll;
@@ -543,7 +544,8 @@ impl<S: Senses> Audio for Effect<S> {
 
     /// It is the recording that is listened to, which has what comes out of the
     /// effect. What the effect holds back shows on the meter of the microphone
-    /// with the next look.
+    /// with the next look, and so does everything if the recording is in a
+    /// format that is not known, which is taken for silence.
     fn wakes(&self) -> bool {
         self.hears.lasts(Duration::ZERO, self.looked_at)
     }
@@ -553,7 +555,9 @@ impl<S: Senses> Audio for Effect<S> {
     /// the computer, before this program runs. So nothing is written then, unless
     /// the original was to be heard: the effect would pass that on until it has
     /// missed the beat of this program for seconds. A block that was not open by
-    /// then holds what it held before, and the log says so.
+    /// then holds what it held before, and the log says so. A window that is
+    /// closed with `on_close = "background"` comes through here. Logging off does
+    /// not: Windows ends the process, and the original ends with the beat.
     ///
     /// Only a block that is open can be told. While it is still being opened,
     /// or if that failed or it is found spoilt, this waits and tries again, for

@@ -384,8 +384,8 @@ impl<A: Audio> Hub<A> {
 
     /// How long the next tick can wait: the rate of the displays while
     /// somebody looks or a measurement records, unless they are at rest and
-    /// the audio side says so by itself when sound begins, and until a change has
-    /// waited long enough to be written; a little longer than that rate
+    /// the audio side says so by itself when sound begins, and until a change
+    /// has waited long enough to be written; a little longer than that rate
     /// while something is about to happen without anybody asking; a second
     /// otherwise, also for displays that a failed microphone, or none that
     /// was set up, leaves with nothing to show. Where the system has no
@@ -698,6 +698,18 @@ mod tests {
         let window = arrived(&mut hub, Role::Window);
         hub.handle(window, Request::SetBypass(true));
         assert!(!untouched(&mut hub));
+    }
+
+    #[test]
+    fn a_command_that_ends_takes_the_original_from_nobody() {
+        // Commands come and go all the time, and none of them shows it.
+        let (mut hub, audio) = hub();
+        let tools = [Role::Tool, Role::Tool].map(|role| arrived(&mut hub, role));
+        hub.handle(tools[0], Request::SetBypass(true));
+        for tool in tools {
+            hub.disconnect(tool);
+            assert!(audio.script().bypass);
+        }
     }
 
     #[test]
