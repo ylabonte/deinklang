@@ -91,15 +91,19 @@ pub fn in_the_first_terminal(
     let older_kept = *command != Command::Uninstall
         && matches!(now, Ok(Some(journal)) if journal.backup.keeps_older());
     // No exit code says that an effect stayed although some recordings do
-    // not open. The backup does.
-    let shut = match (outcome, now) {
-        (Outcome::Done { .. } | Outcome::AlreadyThere, Ok(Some(journal))) if installs => {
-            journal.backup.reaches.unwrap_or_default().still_shut()
-        }
-        _ => Vec::new(),
+    // not open, or may not. The backup does.
+    let reaches = match now {
+        Ok(Some(journal)) if installs => journal.backup.reaches,
+        _ => None,
+    };
+    let (shut, unknown) = match (outcome, reaches) {
+        (Outcome::Done { .. }, Some(reaches)) => (reaches.still_shut(), reaches.unknown()),
+        (Outcome::AlreadyThere, Some(reaches)) => (reaches.still_shut(), Vec::new()),
+        _ => Default::default(),
     };
     text::in_the_first_terminal(outcome, Installation::of(now), older_kept, none_left)
         .chain((!shut.is_empty()).then(|| text::was_shut_before(&shut)))
+        .chain((!unknown.is_empty()).then(|| text::not_told(&unknown)))
         .collect()
 }
 

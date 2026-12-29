@@ -1374,7 +1374,8 @@ mod tests {
         let fails = |code| not_opened(code, "words".to_owned());
         // The microphone's fault, by the error, although it can be heard.
         let gone = fails(0x8889_000F);
-        for verdict in [fails(0x8000_4005), gone, Verdict::NoAudio] {
+        let not_offered = Verdict::NotOffered;
+        for verdict in [fails(0x8000_4005), gone, Verdict::NoAudio, not_offered] {
             for (builds, replace, only, slot) in [
                 (&[BUILD] as &[u64], false, None, Slot::Stream),
                 (&[OLDER, BUILD], false, None, Slot::Stream),
@@ -1395,9 +1396,11 @@ mod tests {
                     slot: only,
                     ..plain()
                 };
+                let before = Journal::load(&scratch.file());
                 let outcome = install(&mut system, &scratch.file(), &asked);
                 assert!(matches!(outcome, Outcome::Done { tested: true, .. }));
                 assert_eq!(system.attached(&microphone().id), [slot], "{verdict:?}");
+                let terminal = read_later(&system, &scratch.file(), &command(), outcome, &before).0;
                 let searches = replace && only.is_none();
                 assert_eq!(system.said(text::LOOKING_ON), searches);
                 let worse = builds == [BUILD];
@@ -1406,14 +1409,71 @@ mod tests {
                 let reached = match (worse, searches) {
                     (_, true) => Reached::Ran,
                     (false, false) if matches!(verdict, Verdict::Unclear(_)) => Reached::StillShut,
+                    (false, false) if verdict == Verdict::NotOffered => Reached::NotOffered,
                     _ => Reached::Unknown,
                 };
                 assert_eq!(kept_reached(&scratch.file()), reached);
+                // The first terminal does not leave it at "Done." either.
+                let told = terminal.contains(&text::not_told(CHATS));
+                assert_eq!(told, reached == Reached::Unknown, "{terminal}");
                 // Nothing to repair, and no sentence about no kind at all.
                 let outcome = install(&mut system, &scratch.file(), &plain());
                 assert_eq!(outcome, Outcome::AlreadyThere);
                 assert!(!system.said("of the kind  "), "{:?}", system.said);
+                // Nothing new of it, nor where nothing was tested.
+                let untested = Request {
+                    verify: false,
+                    replace: true,
+                    ..plain()
+                };
+                for asked in [plain(), untested] {
+                    let outcome = install(&mut system, &scratch.file(), &asked);
+                    let terminal =
+                        read_later(&system, &scratch.file(), &command(), outcome, &before).0;
+                    assert!(!terminal.contains("told nothing certain"), "{terminal}");
+                }
             }
+        }
+    }
+
+    /// What the setup and README say about the way out, for every way in which
+    /// a kind can be taken away without a telling reason.
+    #[test]
+    fn a_better_slot_is_found_after_uninstall_and_not_always_without_it() {
+        let fails = |code| not_opened(code, "words".to_owned());
+        for (verdict, without) in [
+            (fails(0x8000_4005), Slot::Mode),
+            (fails(0x8889_000F), Slot::Stream),
+            (Verdict::NoAudio, Slot::Stream),
+            (Verdict::NotOffered, Slot::Stream),
+        ] {
+            let (mut system, scratch) = Older::new(BlockOf::This).another();
+            system.shut = vec![(Slot::Stream, CHATS, verdict.clone())];
+            uninstall(&mut system, &scratch.file());
+            let microphone = microphone();
+            let first = Request {
+                microphone: Some(microphone.guid()),
+                ..plain()
+            };
+            let search = Request {
+                replace: true,
+                ..first.clone()
+            };
+            let mut comes_to = |asked: &Request| {
+                system.fresh();
+                let outcome = install(&mut system, &scratch.file(), asked);
+                assert!(matches!(outcome, Outcome::Done { tested: true, .. }));
+                let slots = system.attached(&microphone.id);
+                if asked.replace {
+                    uninstall(&mut system, &scratch.file());
+                }
+                slots
+            };
+            assert_eq!(comes_to(&first), [Slot::Stream]);
+            assert_eq!(comes_to(&search), [without], "{verdict:?}");
+            // That one took it off again.
+            assert_eq!(comes_to(&search), [Slot::Mode], "{verdict:?}");
+            assert_eq!(comes_to(&first), [Slot::Stream], "{verdict:?}");
         }
     }
 

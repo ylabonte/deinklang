@@ -20,7 +20,7 @@
 //! | not known | refused | the same: nobody knows that it is no worse |
 //! | refused, or no telling why | either of these | [`Judgement::GoodEnough`] |
 //! | opened, or not known | no telling why | the same |
-//! | opened | no audio, or the microphone is away | the same |
+//! | opened | no audio, not offered, or the microphone is away | the same |
 //! | anything | opened | [`Judgement::Loaded`], if that is so of every kind |
 //!
 //! What opened and now does not, or delivers nothing, with no telling why, is
@@ -329,9 +329,10 @@ pub enum Judgement {
     /// The same, but some other kind of stream does not open, and nothing
     /// proves that this is worse than before: it did not open then either, or
     /// the error does not tell whether an effect is to blame. Or it opened
-    /// then and delivers nothing now, or its error is one of the microphone,
-    /// from which an ordinary recording was heard all the same. A slot to
-    /// keep, unless one is looked for in which every kind opens.
+    /// then and delivers nothing now or is not offered any more, or its error
+    /// is one of the microphone, from which an ordinary recording was heard
+    /// all the same. A slot to keep, unless one is looked for in which every
+    /// kind opens.
     GoodEnough,
     /// The engine loaded it, but because of an effect some kind of stream
     /// does not open that was not seen shut before: the one that every slot
@@ -429,11 +430,12 @@ pub fn worse<'a>(results: &'a [ModeResult], before: &Baseline) -> Option<(Stream
 }
 
 /// The kinds of stream that opened before and do not now, or deliver nothing,
-/// for a reason that does not tell whether an effect is to blame.
+/// for a reason that does not tell whether an effect is to blame. Raw mode that
+/// is not offered any more is one: it may be the effect that has cost it.
 pub fn maybe_worse(results: &[ModeResult], before: &Baseline) -> Vec<StreamMode> {
     results
         .iter()
-        .filter(|result| unheard(result))
+        .filter(|result| unheard(result) || result.verdict == Verdict::NotOffered)
         .map(|result| result.mode)
         .filter(|mode| before.earlier(*mode) == Earlier::Opened)
         .collect()
@@ -461,8 +463,8 @@ pub enum Reached {
     /// before there was this reads it as unknown.
     StillShut,
     /// The kind of stream could not be tested, delivered nothing to tell
-    /// by, or another program kept the object busy. Also what anything a
-    /// later version writes is read as.
+    /// by, is not offered any more, or another program kept the object busy.
+    /// Also what anything a later version writes is read as.
     #[default]
     #[serde(other)]
     Unknown,
@@ -488,9 +490,12 @@ impl Reaches {
                     Reached::StillShut
                 }
                 Some(Verdict::DidNotRun | Verdict::Refused(_)) => Reached::DidNotRun,
-                Some(Verdict::NotOffered) => Reached::NotOffered,
+                Some(Verdict::NotOffered) if before.earlier(mode) != Earlier::Opened => {
+                    Reached::NotOffered
+                }
                 Some(
                     Verdict::Busy
+                    | Verdict::NotOffered
                     | Verdict::NoAudio
                     | Verdict::Unavailable(_)
                     | Verdict::Unclear(_),
@@ -513,8 +518,17 @@ impl Reaches {
     /// The kinds that did not open, neither before the installation nor
     /// with it.
     pub fn still_shut(&self) -> Vec<StreamMode> {
-        let shut = |mode: &StreamMode| self.all()[*mode as usize] == Reached::StillShut;
-        StreamMode::ALL.into_iter().filter(shut).collect()
+        self.noted_as(Reached::StillShut)
+    }
+
+    /// The kinds of which the test told nothing certain.
+    pub fn unknown(&self) -> Vec<StreamMode> {
+        self.noted_as(Reached::Unknown)
+    }
+
+    fn noted_as(&self, reached: Reached) -> Vec<StreamMode> {
+        let is = |mode: &StreamMode| self.all()[*mode as usize] == reached;
+        StreamMode::ALL.into_iter().filter(is).collect()
     }
 
     /// The same note after a later test: what did not open then and does now
@@ -882,6 +896,7 @@ pub(crate) mod tests {
                 ([Ran, Ran, unclear(), Ran], GoodEnough),
                 ([Ran, Ran, NoAudio, Ran], silent_now),
                 ([Ran, Ran, gone(), Ran], silent_now),
+                ([Ran, Ran, NotOffered, Ran], silent_now),
                 // Another kind is worse, or the ordinary one is.
                 ([Ran, no_library(), no_library(), Ran], LocksOut),
                 ([no_library(), Ran, no_library(), Ran], LocksOut),
@@ -897,7 +912,10 @@ pub(crate) mod tests {
                 let still = (unclear || matches!(now[2].verdict, Verdict::Refused(_))) && shut;
                 assert_eq!(kept.raw == Reached::StillShut, still);
                 let maybe = maybe_worse(&now, &baseline).contains(&StreamMode::Raw);
-                assert_eq!(maybe, unheard(&now[2]) && opened);
+                let not_offered = now[2].verdict == NotOffered;
+                assert_eq!(maybe, (unheard(&now[2]) || not_offered) && opened);
+                // What was there before is not called missing.
+                assert_eq!(kept.raw == Reached::NotOffered, not_offered && !opened);
                 assert_eq!(Baseline::kept_with(Some(kept)).shut().len(), still as usize);
             }
         }

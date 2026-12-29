@@ -115,7 +115,8 @@ the tree's. One cargo build at a time.
   formats" in `docs/development.md` says what has to change along.
 - **Setup of the effect**: ended between any two steps, or failing at one, is
   everything still taken back, or the older installation back or kept on
-  record? Exit codes stay what they were.
+  record? Is no slot kept in which Windows refuses a kind of recording that the
+  same run saw open? Exit codes stay what they were.
 - **Systems**: is it written once, in the shared part? Code under
   `cfg(windows)` is not compiled by a test on Linux; the lints for Windows
   compile it, and only Windows runs it.

@@ -3899,6 +3899,8 @@ pub(crate) mod tests {
                 0 | 1 => not_opened(0x8000_4005, "Unspecified error".to_owned()),
                 2 => not_opened(0x8889_000F, "No endpoint".to_owned()),
                 3 => Verdict::NoAudio,
+                // Only raw mode can be missing.
+                4 if kinds.start > 1 => Verdict::NotOffered,
                 _ => no_library(),
             };
             (Slot::ALL[self.below(4)], &EVERY_STREAM[kinds], verdict)

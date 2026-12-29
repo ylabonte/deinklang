@@ -267,7 +267,7 @@ its own, apart from the version of the program:
 | --- | --- | --- |
 | The line between window and service | `PROTOCOL` in `crates/deinklang-service/src/wire.rs` | Said there under "Growing"; among others with every new key of the configuration |
 | The shared block of the Windows effect | `VERSION` in `crates/deinklang-windows/src/block.rs` | With every change of the layout: the order or number of the settings' words, a new meter or counter, a word that comes to mean something else |
-| The backup of the Windows setup | `VERSION` in `crates/deinklang-apo-setup/src/journal.rs` | When the format of the file changes; an older setup refuses a higher number |
+| The backup of the Windows setup | `VERSION` in `crates/deinklang-apo-setup/src/journal.rs` | When the format of the file changes; an older setup refuses a higher number. Not for a new word for what the self-test saw of a kind of recording, such as `still-shut`: an older setup reads it as unknown |
 
 The configuration file, `config.toml`, has no number. A new key needs a
 default, so that older files load, and an older program ignores the key and
@@ -299,7 +299,8 @@ The exit codes of the setup
 (`crates/deinklang-apo-setup/src/exit_code.rs`) are read by the setup that
 started itself anew with administrator rights, and later by the window: they
 never change, and new ones are added at the end. A code says what came of the
-new installation only. Whether an older one is gone or kept is in the backup:
+new installation only. Whether an older one is gone or kept, and which kinds
+of recording did not open or told nothing in the test, is in the backup:
 see `in_the_first_terminal` in `report.rs`.
 
 ## Dependencies and licences

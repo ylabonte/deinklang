@@ -224,13 +224,17 @@ pub fn known_to_be_shut(kinds: &[StreamMode]) -> String {
 }
 
 /// Said in a slot that is good enough, of kinds that opened before and do
-/// not now, or deliver nothing, if that does not tell why. `searches` is whether the other
-/// slots are tried for a better one anyway.
+/// not now, or deliver nothing, if that does not tell why. `searches` is whether
+/// the other slots are tried for a better one anyway. `install --replace` alone
+/// would try the kinds with this effect on the microphone, where one that is
+/// silent or away is not seen to open, and may so be content with this slot.
 pub fn maybe_locked_out(kinds: &[StreamMode], searches: bool) -> String {
     let another = if searches {
         ""
     } else {
-        ", and `install --replace` without --slot looks for a slot in which every kind opens"
+        ", with its mode and settings. After that `install --replace` looks for a slot in \
+         which every such kind opens: with --endpoint, with --allow-unsigned if that was needed, \
+         and without --slot. Without `uninstall` first it may be content with this slot again"
     };
     format!(
         "Recordings of the kind {} opened before the first change and, with the effect in this \
@@ -289,6 +293,17 @@ pub fn was_shut_before(kinds: &[StreamMode]) -> String {
         "Recordings of the kind {} did not open when this installation was tested, and not before \
          it either, so it stayed all the same. %ProgramData%\\Deinklang\\setup.log says what to \
          look at.",
+        named(kinds)
+    )
+}
+
+/// Said in that terminal of the kinds of which the test of an installation that
+/// stays told nothing certain. Why is not in the backup, only in the log.
+pub fn not_told(kinds: &[StreamMode]) -> String {
+    format!(
+        "The test told nothing certain of recordings of the kind {}. If a program is without the \
+         microphone from now on, `uninstall` takes the effect away; \
+         %ProgramData%\\Deinklang\\setup.log says what the test showed.",
         named(kinds)
     )
 }
@@ -1016,8 +1031,9 @@ mod tests {
         assert!(known_to_be_shut(kinds).contains("is not known"));
         for yes in [false, true] {
             let maybe = maybe_locked_out(kinds, yes);
-            assert_eq!(maybe.contains("`install --replace`"), !yes);
+            assert_eq!(maybe.contains("After that `install --replace`"), !yes);
         }
+        assert!(not_told(kinds).contains("setup.log"));
         assert!(was_shut_before(kinds).contains("setup.log"));
         for advice in [KEEPS_SHUT, MAY_KEEP_ANOTHER_SHUT] {
             assert!(advice.contains("`install --replace` looks"));

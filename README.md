@@ -653,10 +653,16 @@ does not tell whether the slot works (step 6), and tries no more then. The next
 `install` of the same build knows what did not open and leaves the installation
 alone. If another kind is refused since, it looks for a better slot by itself,
 once. It forgets that a kind did not open once its test sees it open with audio
-enhancements switched on. If a kind that opened before fails with the effect for
-a reason that does not tell whether the effect is to blame, or delivers hardly
-any audio, the effect stays and the setup says so in its window; `--replace`
-looks for a better slot then as well.
+enhancements switched on.
+
+**If a kind that opened before is lost without a telling reason**, because it
+fails with an error that does not say whether an effect is to blame, delivers
+hardly any audio or is not offered any more, the effect stays and the setup names
+the kind in its window. What finds a better slot then, if there is one, is
+`uninstall`, which also drops the mode and the settings, and after that
+`install --replace` with `--endpoint` (and with `--allow-unsigned` if that was
+needed). `--replace` alone may end in the same slot with "Done.", because it
+compares with what opens while the effect is on the microphone.
 
 If something goes wrong on the way:
 
@@ -793,6 +799,12 @@ was; `uninstall` puts that back.
   whether an effect is to blame, also where `install` leaves the installation
   as it is. It does as well if the effect runs for no kind, or if a plain
   recording tells too little.
+* An `install` without `--replace` does not try another slot because a kind of
+  recording that opened before now fails for a reason that does not tell whether
+  an effect is to blame, or delivers hardly any audio. The effect stays in that
+  slot, and the setup names the kind ("Installing and removing" says what helps).
+  If no slot opens every kind, `--replace` returns to the first that was good
+  enough, even if a later one lost fewer kinds.
 * What was so before the installation is not known in every case. If a broken
   effect of the driver does no harm because audio enhancements are switched
   off, everything opens before, and the installation has to switch them on:

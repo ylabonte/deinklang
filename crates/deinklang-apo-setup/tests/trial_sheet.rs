@@ -153,6 +153,14 @@ fn the_sheet_names_what_the_setup_names() {
             &text::was_shut_before(&[StreamMode::Raw]),
         ),
         (
+            "Recordings of the kind \"raw\" opened before the first change",
+            &text::maybe_locked_out(&[StreamMode::Raw], false),
+        ),
+        (
+            "The test told nothing certain of recordings of the kind \"raw\"",
+            &text::not_told(&[StreamMode::Raw]),
+        ),
+        (
             "It was not tried first which kinds of recording open without the new effect",
             text::NOT_MEASURED,
         ),

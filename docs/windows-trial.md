@@ -144,6 +144,15 @@ Other answers for a kind of stream:
   did not open when this installation was tested`. Note the reason.
 * `could not be tested`, with the reason.
 
+If a kind other than `default` opened before the installation and now could not
+be tested, delivers hardly any audio or is not offered any more, the place is kept
+all the same. The setup then says, for the kind `raw` for instance, `Recordings of
+the kind "raw" opened before the first change`, and what to do if a program is
+without the microphone: first `uninstall`, then `install --replace` with
+`--endpoint`. `install --replace` alone may end in the same place. The first window
+says `The test told nothing certain of recordings of the kind "raw"`. Note which
+kind it was, and what the line in the table said.
+
 The first kind, `default`, is how an ordinary program records. If hardly any
 audio arrived there, or it could not be tested, no further place is tried,
 whatever the other kinds showed, and everything is taken back. The setup then

@@ -268,6 +268,15 @@ everywhere, against a machine in memory. The backup and the effect's library
 are written by plain code outside `src/win`, which the tests run on
 directories of their own.
 
+A slot in which Windows refuses some kind of recording because of an effect is
+not kept, unless that is no worse than before: the four kinds are tried before
+the first change as well (`Baseline` in `selftest.rs`). A slot that is only no
+worse, or in which a kind fails without a telling reason, is `GoodEnough`: a
+plain `install` keeps it, `--replace` and a repair try the others first. A kind
+that stayed shut is noted in the backup as `still-shut`, so that the next
+`install` does not repair it again. The note never excuses a kind that the same
+run saw open.
+
 ## The platform layers
 
 | What | Where | Linux | Windows | Others |
