@@ -684,17 +684,20 @@ makes nothing worse. Deinklang may itself be the cause if it was on the
 microphone before, which `uninstall` shows, or another slot the
 cure: if Windows says that it could not load or start an effect, `install
 --replace` tries all slots for one in which every kind opens, with a pause of the
-sound for each, and if there is none takes the one it would have taken without
-`--replace`. It also does if the test in one of them does not tell clearly what is
-wrong, and tries no more then. If Windows' reason is not that clear, or the kind
-delivers hardly any audio, `--replace` stays in the first slot that will do as
-well: it works, and leaving it can cost the microphone ("Known limits"). The next
+sound for each, and if there is none takes the first that made nothing worse. A
+slot in which the microphone does not offer raw recordings any more, as in the
+legacy one, does not end that search and is only taken if there is nothing better.
+If the test in a slot does not tell clearly what is wrong, `--replace` tries no
+more and goes back to the one that was good enough. If Windows' reason is not
+that clear in the first slot that will do, or the kind delivers hardly any audio
+there, `--replace` stays in it as well: it works, and leaving it can cost the
+microphone ("Known limits"). How a search ended, the setup says. The next
 `install` of the same build knows what did not open and leaves the installation
 alone. If another kind is refused since, it looks for a better slot by itself,
 once. It forgets that a kind did not open once its test sees it open with audio
 enhancements switched on.
 
-**If a kind that opened before is lost without a telling reason**, because it
+**If a kind that opened before is lost and Windows blames no effect**, because it
 fails with an error that does not say whether an effect is to blame, delivers
 hardly any audio or is not offered any more, the effect stays and the setup names
 the kind in its window. Another slot can then be tried by hand:
@@ -841,10 +844,12 @@ was; `uninstall` puts that back.
   as it is. It does as well if the effect runs for no kind, or if a plain
   recording tells too little, or another kind delivers hardly any audio.
 * `install` does not try another slot because a kind of recording fails for a
-  reason that does not tell whether an effect is to blame, delivers hardly any
-  audio or is not offered any more, not even with `--replace`. The effect stays
-  in that slot, and the setup names the kind if it opened before ("Installing
-  and removing" says what can be tried).
+  reason that does not tell whether an effect is to blame, or delivers hardly any
+  audio, not even with `--replace`. The effect stays in that slot, and the setup
+  names the kind if it opened before ("Installing and removing" says what can be
+  tried). If raw recordings are not offered any more, `--replace` and a repair do
+  try the others, but not once Deinklang is in that slot already: the setup then
+  cannot see that they were offered without it.
 * A broken effect of the driver can cost the microphone altogether while other
   slots are tried. Seen on Windows 11 26H2 with one in the mode slot (MFX) that
   kept voice chats shut: with Deinklang in the stream slot (SFX) no recording
@@ -854,9 +859,10 @@ was; `uninstall` puts that back.
   good once Deinklang had taken the place of the broken effect (`install
   --endpoint 1 --slot mfx`, with enhancements off if it does not begin
   otherwise) or that effect worked again. The setup does not see this and may say
-  that everything is as it was. It can happen with `--slot sfx`, and if a new
-  build is refused in every slot; the search of `--replace` ends in the mode slot,
-  unless the microphone is taken away in the middle.
+  that everything is as it was. It can happen whenever the stream slot is tried
+  over such an effect and Deinklang does not end up in the mode slot: with `--slot
+  sfx`, for example, if a build is refused in every slot, or if something fails or
+  is interrupted on the way. Nobody knows whether these are all the ways.
 * What a slot leaves out, as seen on Windows 11 26H2 with and without an effect of
   the driver in the other slots: in the endpoint slot (EFX) the effect ran for
   every kind of recording. In the stream and the mode slot raw recordings, with or
@@ -864,8 +870,8 @@ was; `uninstall` puts that back.
   (LFX) the microphone did not offer raw recordings any more, every time;
   programs then record in another way. In the other three slots Deinklang never
   took a kind away by itself.
-* If no slot opens every kind, `--replace` returns to the first that was good
-  enough, even if a later one lost fewer kinds.
+* If no slot opens every kind, `--replace` returns to the first in which every
+  kind that is shut was so before, even if fewer are in a later one.
 * What was so before the installation is not known in every case. If a broken
   effect of the driver does no harm because audio enhancements are switched
   off, everything opens before, and the installation has to switch them on:
