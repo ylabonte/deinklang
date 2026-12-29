@@ -124,7 +124,7 @@ impl Paths {
     fn new() -> io::Result<Self> {
         let directory = known_folder(&FOLDERID_ProgramData)?.join(DIRECTORY);
         Ok(Self {
-            backup: directory.join("backup.toml"),
+            backup: directory.join(journal::BACKUP_FILE),
             log: directory.join("setup.log"),
             lock: directory.join("setup.lock"),
             directory,

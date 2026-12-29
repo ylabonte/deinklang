@@ -275,8 +275,8 @@ pub struct Control {
     /// Whether the user wants to hear the microphone as it is for a moment,
     /// with the chain running on unheard: the first channel, on all of them.
     /// It matters only in [`Mode::Chain`], and counts only while the
-    /// service's beat moves ([`Block::beat_as_service`]). No program of this
-    /// workspace sets it yet.
+    /// service's beat moves ([`Block::beat_as_service`]). Only the service's
+    /// audio side for Windows sets it, which no program uses yet.
     pub original: bool,
     pub settings: Settings,
 }
@@ -611,6 +611,13 @@ impl<'m> Block<'m> {
     /// Uses `words` as a block if they pass [`Self::check`].
     pub fn attach(words: &'m Words) -> Result<Self, Mismatch> {
         Self::check(words).map(|()| Self { words })
+    }
+
+    /// Whether this is still a block. Any program can write over its head, and
+    /// then nobody can open it any more, although it goes on working for those
+    /// who have it.
+    pub fn is_sound(&self) -> bool {
+        Self::check(self.words).is_ok()
     }
 
     /// Uses `words`, which have passed [`Self::check`] before. Whatever has
@@ -1005,6 +1012,21 @@ mod tests {
             original: false,
             settings: Macros::default().to_settings(&Calibration::default()),
         }
+    }
+
+    #[test]
+    fn a_block_whose_head_somebody_wrote_over_is_none_any_more() {
+        let control = Control {
+            mode: Mode::Chain,
+            original: false,
+            settings: Settings::default(),
+        };
+        let words = Box::leak(zeroed());
+        let block = Block::format(words, &control);
+        assert!(block.is_sound());
+        words[0].store(0, Ordering::Relaxed);
+        assert!(!block.is_sound());
+        assert!(Block::attach(words).is_err());
     }
 
     #[test]
