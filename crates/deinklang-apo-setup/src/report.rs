@@ -57,7 +57,8 @@ pub fn enhancements_note(
 
 /// What `selftest` says after its table: what it means that the microphone's
 /// effects are switched off, if they are, and what to do if recordings do
-/// not open or an ordinary one tells nothing.
+/// not open or an ordinary one tells nothing. Whatever makes it end with a
+/// failure is said here or in the table.
 pub fn after_self_test(
     registry: &dyn Registry,
     guid: &str,
@@ -68,9 +69,8 @@ pub fn after_self_test(
     let not_known = match selftest::judge(results, &Baseline::default()) {
         Judgement::Unclear => Some(text::MAY_KEEP_SHUT),
         Judgement::Untestable => Some(text::TOO_LITTLE_HEARD),
-        Judgement::Loaded | Judgement::GoodEnough | Judgement::LocksOut | Judgement::NotLoaded => {
-            None
-        }
+        Judgement::GoodEnough => Some(text::MAY_KEEP_ANOTHER_SHUT),
+        Judgement::Loaded | Judgement::LocksOut | Judgement::NotLoaded => None,
     };
     Ok([note, refused, not_known].into_iter().flatten().collect())
 }
@@ -364,7 +364,7 @@ mod tests {
             (with(1, no_library()), true, Some(text::KEEPS_SHUT)),
             (with(0, no_library()), true, Some(text::KEEPS_SHUT)),
             (with(0, unclear()), true, Some(text::MAY_KEEP_SHUT)),
-            (with(1, unclear()), true, None),
+            (with(1, unclear()), true, Some(text::MAY_KEEP_ANOTHER_SHUT)),
             (
                 with(0, Verdict::NoAudio),
                 true,

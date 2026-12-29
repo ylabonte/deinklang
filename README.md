@@ -571,8 +571,9 @@ back; only a microphone that Windows does not offer at all still ends it.
 It also tries which of the other three kinds of recording of step 5 open
 before the installation, and names those that do not: the new effect cannot be
 blamed for that, and it does not keep it out. Not in the two cases in which it
-goes on although an ordinary recording fails, nor after an interruption: what is
-on the microphone then may keep a kind shut that opens without it. Then it
+goes on although an ordinary recording fails, nor where an interruption left
+Deinklang's effect on the microphone: that may keep a kind shut that opens
+without it. Then it
 
 1. stops the Windows audio services (all sound pauses for a few seconds),
 2. takes back what an older installation changed, if there is one,
@@ -635,7 +636,10 @@ version is only replaced with `--downgrade`. An update has to pass the same
 test as a first installation, and is measured by what opened with the older
 build: if a kind of recording that did is refused with the new one in every
 slot, the new one does not stay and the older one comes back, unless it is a
-plain recording that is refused with it as well (step 6).
+plain recording that is refused with it as well (step 6). A kind that opens
+right before the update counts in any case, also if it did not when the older
+build was installed, and if it opens only because audio enhancements are
+switched off.
 
 **If a kind of recording does not open anyway**, voice chats for instance,
 because an effect of the driver is broken, the setup says so before its first
@@ -784,20 +788,24 @@ was; `uninstall` puts that back.
   open before the installation, the effect stays, but nobody knows whether
   programs that record this way will get it once they can; `selftest` tells
   then. Until then `selftest` goes on to report the kind and ends with a
-  failure.
+  failure. It ends with one whenever a kind of recording does not open,
+  whatever the reason and whoever is to blame, also where `install` leaves the
+  installation as it is, and says what to try. It does as well if the effect
+  runs for none of them, or a plain recording tells too little.
 * What was so before the installation is not known in every case. If a broken
   effect of the driver does no harm because audio enhancements are switched
   off, everything opens before, and the installation has to switch them on:
   what is refused then counts against it, and if that is so in every slot,
-  Deinklang does not stay. After an installation that was interrupted, and
-  where not even a plain recording opens with Deinklang's effect on the
-  microphone, nothing is compared either, except with what the installation
-  before had noted; if that `install` ends without the effect, the next one
-  compares again. Such a note can be out of date, because a newer driver has
-  cured the kind since, and then excuses a new effect that shuts it. The setup
-  tries the noted kinds first and drops the note for those that open, but not
-  while enhancements are off, and it cannot tell if the effect that is on the
-  microphone at that moment shuts them.
+  Deinklang does not stay. An update then goes back to the older build and
+  leaves enhancements switched on, so the next `install` sees for itself what
+  does not open. Where an interruption left
+  Deinklang's effect on the microphone, and where not even a plain recording
+  opens with it there, nothing is compared either, except with what the
+  installation before had noted; if that `install` ends without the effect, the
+  next one compares again. Such a note can be out of date, because a newer
+  driver has cured the kind since, and then excuses a new effect that shuts it.
+  The setup tries the noted kinds first and excuses none that opens, but it
+  cannot tell if the effect that is on the microphone at that moment shuts them.
 * A driver update or a larger Windows update can rewrite the microphone's
   effects; then run `install` again.
 * There are no meters and no calibration for the effect yet, although it

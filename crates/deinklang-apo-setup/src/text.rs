@@ -212,18 +212,13 @@ pub fn shut_from_the_start(kinds: &[StreamMode], ours: bool) -> String {
 }
 
 /// Said before the first change of kinds that are taken for shut because the
-/// installation that is there has noted so ([`crate::selftest::Baseline::recall`]).
-/// `off` is whether the microphone's effects are switched off.
-pub fn known_to_be_shut(kinds: &[StreamMode], off: bool) -> String {
-    let now = if off {
-        "If they open at the moment, that may be because audio enhancements are switched off, and \
-         this installation switches them on again."
-    } else {
-        "Whether they would open without Deinklang now is not known."
-    };
+/// installation that is there has noted so ([`crate::selftest::Baseline::recall`]),
+/// and that were not seen to open now.
+pub fn known_to_be_shut(kinds: &[StreamMode]) -> String {
     format!(
         "Recordings of the kind {} did not open when the installation that was there was tested, \
-         and not before it either. That is not held against the new effect. {now}",
+         and not before it either. That is not held against the new effect. Whether they would \
+         open without Deinklang now is not known.",
         named(kinds)
     )
 }
@@ -325,14 +320,15 @@ before). It is not kept: some programs would be without the microphone. The \
 driver's own effects may be the cause as well as this one. No other slot was \
 tried; `install --replace` without --slot tries them in turn.";
 
-/// Added to that after an interruption, and where an ordinary recording did
-/// not open before: nothing else was tried then.
+/// Added to that where an interruption left the effect on the microphone, and
+/// where an ordinary recording did not open before: nothing else was tried
+/// then.
 pub const NOT_MEASURED: &str = "\
 It was not tried first which kinds of recording open without the new effect, \
-because an earlier installation or removal had not finished, or because an \
-ordinary recording did not open either. If only other kinds were refused in \
-some slot, run `install` once more: once it can try them first, those that do \
-not open anyway do not count.";
+because an earlier installation or removal had not finished and had left \
+Deinklang's effect on the microphone, or because an ordinary recording did not \
+open either. If only other kinds were refused in some slot, run `install` once \
+more: once it can try them first, those that do not open anyway do not count.";
 
 /// Why the effect stays in no slot. `ran` is whether it ran in one that
 /// keeps some recordings from opening, `one` whether --slot named the only
@@ -813,6 +809,16 @@ Programs whose recordings do not open are without the microphone. `install \
 --replace` looks for a slot in which all of them open; `uninstall` takes \
 Deinklang's effect away.";
 
+/// Said by `selftest` when an ordinary recording opens and another kind does
+/// not, and the error does not tell why.
+pub const MAY_KEEP_ANOTHER_SHUT: &str = "\
+An ordinary recording opens, but not every other kind does, and Windows' \
+reason does not tell whether an effect is to blame. Programs that record that \
+way may be without the microphone. Run `selftest` again, in case it was only \
+for a moment. If it stays like that, `install --replace` looks for a slot in \
+which every kind opens; `uninstall` takes Deinklang's effect away, which shows \
+whether it is the cause.";
+
 /// Said by `selftest` when an ordinary recording did not open and the error
 /// does not tell why.
 pub const MAY_KEEP_SHUT: &str = "\
@@ -953,6 +959,7 @@ mod tests {
             NOT_PUT_BACK,
             KEEPS_SHUT,
             MAY_KEEP_SHUT,
+            MAY_KEEP_ANOTHER_SHUT,
         ] {
             assert!(back.contains("`uninstall`"), "{back}");
         }
@@ -988,14 +995,15 @@ mod tests {
             assert!(said.contains("newer driver") && said.contains("cannot be tested"));
             assert!(said.contains("Deinklang") && said.contains("`uninstall`"));
         }
+        assert!(known_to_be_shut(kinds).contains("is not known"));
         for yes in [false, true] {
-            let known = known_to_be_shut(kinds, yes);
-            assert_eq!(known.contains("enhancements are switched off"), yes);
             let maybe = maybe_locked_out(kinds, yes);
             assert_eq!(maybe.contains("`install --replace`"), !yes);
         }
         assert!(was_shut_before(kinds).contains("setup.log"));
-        assert!(KEEPS_SHUT.contains("`install --replace` looks"));
+        for advice in [KEEPS_SHUT, MAY_KEEP_ANOTHER_SHUT] {
+            assert!(advice.contains("`install --replace` looks"));
+        }
     }
 
     #[test]

@@ -278,22 +278,20 @@ impl Baseline {
     /// the same.
     pub fn kept_with(reaches: Option<Reaches>) -> Self {
         let mut baseline = Self::default();
-        baseline.recall(reaches, false);
+        baseline.recall(reaches);
         baseline
     }
 
     /// Adds the kinds that did not open even before the installation that is
-    /// there now, by its note, and returns them. Not those that were seen to
-    /// open since, unless the microphone's effects are switched `off`: then
-    /// the one that is to blame does not run, but it will again, because
-    /// every installation switches them on.
-    pub fn recall(&mut self, noted: Option<Reaches>, off: bool) -> Vec<StreamMode> {
+    /// there now, by its note, and returns them. What was seen goes before
+    /// what is remembered: a kind that opened just now is never among them.
+    /// Not even while the microphone's effects are switched off, although the
+    /// installation switches them on and may so bring back what shuts it. The
+    /// programs that ask for it have the microphone now and would lose it, and
+    /// in another slot they may not.
+    pub fn recall(&mut self, noted: Option<Reaches>) -> Vec<StreamMode> {
         let mut kinds = noted.unwrap_or_default().still_shut();
-        kinds.retain(|mode| match self.earlier(*mode) {
-            Earlier::Opened => off,
-            Earlier::Unknown => true,
-            Earlier::Shut => false,
-        });
+        kinds.retain(|mode| self.earlier(*mode) == Earlier::Unknown);
         for mode in &kinds {
             self.note(*mode, Earlier::Shut);
         }
@@ -904,26 +902,25 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_noted_kind_is_shut_until_it_is_seen_to_open_with_the_effects_on() {
+    fn a_noted_kind_is_taken_for_shut_only_if_it_was_not_seen_to_open() {
         let noted = Reaches {
             default: Reached::Ran,
             communications: Reached::StillShut,
             ..Reaches::default()
         };
         let chats = StreamMode::Communications;
-        for (verdict, off, adds, later) in [
-            (Verdict::Ran, false, false, Reached::Ran),
-            (Verdict::DidNotRun, false, false, Reached::DidNotRun),
-            (Verdict::Ran, true, true, Reached::Ran),
-            (Verdict::NoAudio, false, true, Reached::StillShut),
-            (no_library(), false, false, Reached::StillShut),
+        for (verdict, adds, later) in [
+            (Verdict::Ran, false, Reached::Ran),
+            (Verdict::DidNotRun, false, Reached::DidNotRun),
+            (Verdict::NoAudio, true, Reached::StillShut),
+            (no_library(), false, Reached::StillShut),
         ] {
             let mut results = results(&[]);
             results[1].verdict = verdict;
             let mut baseline = Baseline::of(&results);
-            let added = baseline.recall(Some(noted), off);
+            let added = baseline.recall(Some(noted));
             assert_eq!(added == [chats], adds, "{results:?}");
-            assert_eq!(baseline.excuses(chats), adds || later == Reached::StillShut);
+            assert_eq!(baseline.excuses(chats), later == Reached::StillShut);
             // Of the others the note says what it did.
             let updated = Reaches {
                 communications: later,

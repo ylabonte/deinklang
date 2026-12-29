@@ -34,20 +34,23 @@
 //!   the slot is taken after all that would have been without the search. No
 //!   search if it did not run because audio enhancements are switched off:
 //!   the slot is not to blame for that.
-//! * After an interruption, and where not even an ordinary recording opens
-//!   with Deinklang's effect on the microphone, nothing is measured: what is
-//!   there is half-done or broken work, and a kind that it keeps shut may
-//!   have opened without it. The run that excuses nothing leaves either a new
-//!   effect that works or a machine in order, which the next one can measure.
+//! * Where an interruption left Deinklang's effect on the microphone, and
+//!   where not even an ordinary recording opens with it there, nothing is
+//!   measured: what is there is half-done or broken work, and a kind that it
+//!   keeps shut may have opened without it. The run that excuses nothing
+//!   leaves either a new effect that works or a machine in order, which the
+//!   next one can measure.
 //! * An installation that is kept although a kind stays shut notes that
 //!   down ([`selftest::Reached::StillShut`]), so that the next `install`
 //!   finds it in place and does not repair it again. The note is from a time
-//!   when the machine was in order, so it holds in the two cases above, for an
-//!   update and for the installation that is put back, until the kind is seen
-//!   to open with audio enhancements on ([`Baseline::recall`]). In those two
-//!   cases the noted kinds are tried for that alone. That one does not open
-//!   then proves nothing: the note may be out of date, and what is on the
-//!   microphone to blame.
+//!   when the machine was in order, so it stands in for what this run cannot
+//!   see ([`Baseline::recall`]). It never goes before what this run did see: a
+//!   kind that opened before the first change is not excused, whatever is
+//!   noted, and not because audio enhancements are off either. So in the two
+//!   cases above the noted kinds are tried for that alone. That one does not
+//!   open then proves nothing: the note may be out of date, and what is on
+//!   the microphone to blame. For the next run the note holds until the kind
+//!   is seen to open with audio enhancements on.
 //!
 //! Then:
 //!
@@ -725,9 +728,10 @@ fn prepare(
     let unfinished = there_already.is_some() && whole.is_none();
     let mut tested = None;
     let mut because = String::new();
-    let off = FxState::read(system, endpoint.guid())
-        .map_err(unreadable)?
-        .effects_disabled();
+    let state = FxState::read(system, endpoint.guid()).map_err(unreadable)?;
+    let off = state.effects_disabled();
+    // What an interruption left there may itself keep a kind shut.
+    let left_behind = unfinished && state.names_ours();
     if let Some(journal) = &mut there {
         (because, tested) = replacing(
             system,
@@ -744,7 +748,7 @@ fn prepare(
     job.thorough |= tested
         .as_ref()
         .is_some_and(|results| !off || selftest::loaded(results));
-    let measured = request.verify && !unfinished && opened;
+    let measured = request.verify && !left_behind && opened;
     if measured {
         job.baseline = match &tested {
             Some(results) => Baseline::of(results),
@@ -775,16 +779,16 @@ fn prepare(
                 if request.verify {
                     // The note may be out of date. What opens even now is not
                     // excused by it.
-                    if !measured && !off {
+                    if !measured {
                         for mode in previous.reaches.unwrap_or_default().still_shut() {
                             if system.try_microphone(&endpoint.id, mode).is_ok() {
                                 job.baseline.note(mode, Earlier::Opened);
                             }
                         }
                     }
-                    let noted = job.baseline.recall(previous.reaches, off);
+                    let noted = job.baseline.recall(previous.reaches);
                     if !noted.is_empty() {
-                        system.say(&text::known_to_be_shut(&noted, off));
+                        system.say(&text::known_to_be_shut(&noted));
                     }
                 }
             }
@@ -1418,6 +1422,13 @@ fn test(system: &mut dyn System, journal: &mut Journal, job: &Job) -> io::Result
     let Some(previous) = &job.previous else {
         return Ok(judged);
     };
+    // Its own note is about the time before it, so it stays true whatever
+    // opened just now while something else was on the microphone.
+    let mut noted = job.baseline;
+    for mode in previous.reaches.unwrap_or_default().still_shut() {
+        noted.note(mode, Earlier::Shut);
+    }
+    journal.backup.reaches = Some(Reaches::of(&results, &noted));
     // The one that is put back may have been like that all along, or need a
     // reboot: only that ordinary recordings do not open speaks against it.
     if shut {
@@ -1820,6 +1831,9 @@ pub(crate) mod tests {
         pub broken_driver: Option<(Slot, &'static [StreamMode], Verdict)>,
         /// The recordings of the other kinds that were tried.
         pub others_tried: Vec<StreamMode>,
+        /// The kinds that were seen to open before the sound was stopped for
+        /// the first time.
+        pub seen_open: Vec<StreamMode>,
         /// Whether the endpoint slot, too, runs nothing while the
         /// microphone's effects are switched off. The others never do.
         pub endpoint_obeys: bool,
@@ -1923,6 +1937,13 @@ pub(crate) mod tests {
             self.tests = 0;
             self.recordings = 0;
             self.others_tried.clear();
+            self.seen_open.clear();
+        }
+
+        fn see(&mut self, mode: StreamMode, opens: bool) {
+            if opens && !self.steps.iter().any(|step| step == "stop audio") {
+                self.seen_open.push(mode);
+            }
         }
 
         fn step(&mut self, name: &'static str) -> io::Result<()> {
@@ -2091,6 +2112,7 @@ pub(crate) mod tests {
                 Some(Verdict::Unclear(reason)) => Err(StreamFault::Unclear(reason)),
             };
             if mode != StreamMode::Default {
+                self.see(mode, by_an_effect.is_ok());
                 self.others_tried.push(mode);
                 return by_an_effect;
             }
@@ -2216,6 +2238,10 @@ pub(crate) mod tests {
                         .set(&names::fx_key(guid), name, &value)
                         .unwrap();
                 }
+            }
+            for result in &results {
+                let opens = Earlier::of(&result.verdict) == Earlier::Opened;
+                self.see(result.mode, opens);
             }
             self.failing.append(&mut self.failing_after_test);
             if self.locks_after_test {
@@ -3718,6 +3744,241 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_kind_that_opens_now_is_not_excused_by_a_note_because_the_effects_are_off() {
+        const NEXT: u64 = 0xAC;
+        let microphone = microphone();
+        let asked = request(&microphone);
+        for (build, there_is_one) in [(NEXT, true), (BUILD, true), (NEXT, false)] {
+            let scratch = Scratch::new();
+            let mut system = with_a_broken_driver(no_library());
+            if !there_is_one {
+                for slot in [Slot::Mode, Slot::PreMix] {
+                    system.shut.push((slot, CHATS, no_library()));
+                }
+            }
+            install(&mut system, &scratch.file(), &asked);
+            assert_eq!(system.attached(&microphone.id), [Slot::Endpoint]);
+            let reaches = kept_reaches(&scratch.file());
+            assert_eq!(reaches.communications, Reached::StillShut);
+
+            // As the setup advises, to see whether an effect is to blame.
+            switch_effects(&mut system, 1);
+            system.carries = build;
+            system.endpoint_obeys = true;
+            system.fresh();
+            let outcome = install(&mut system, &scratch.file(), &asked);
+            let when = format!("{build}, {there_is_one}: {outcome:?}");
+            assert!(system.seen_open.contains(&CHATS[0]), "{when}");
+            for untrue in ["did not before", "not before it either", "as before"] {
+                assert!(!system.said(untrue), "{when}: {untrue}");
+            }
+            assert!(system.said("It opened before the installation."), "{when}");
+            let reached = kept_reaches(&scratch.file()).communications;
+            if there_is_one {
+                // As without a note, and as with --replace.
+                assert_eq!(outcome, Outcome::FINISHED, "{when}");
+                assert_eq!(system.attached(&microphone.id), [Slot::Mode]);
+                assert_eq!(system.registered(), Some(library_of(build)));
+                assert_eq!(reached, Reached::Ran, "{when}");
+                continue;
+            }
+            assert_eq!(outcome, Outcome::WentBack, "{when}");
+            assert_eq!(system.tests, 5, "every slot, and the one before");
+            assert_eq!(system.registered(), Some(library_of(BUILD)), "{when}");
+            assert_eq!(system.attached(&microphone.id), [Slot::Endpoint]);
+            assert_eq!(reached, Reached::StillShut, "it was so before that one");
+            // Now the effects are on, and the next run sees it shut itself.
+            system.fresh();
+            let outcome = install(&mut system, &scratch.file(), &asked);
+            assert!(matches!(outcome, Outcome::Done { tested: true, .. }));
+            assert_eq!(system.registered(), Some(library_of(NEXT)));
+            let reached = kept_reaches(&scratch.file()).communications;
+            assert_eq!(reached, Reached::StillShut);
+        }
+    }
+
+    #[test]
+    fn no_slot_is_looked_for_where_the_effect_only_did_not_run_because_the_effects_are_off() {
+        let scratch = Scratch::new();
+        let mut system = with_a_broken_driver(no_library());
+        // Whatever the switch says, and the setup has said so.
+        system.shut.push((Slot::Endpoint, CHATS, no_library()));
+        let microphone = microphone();
+        let asked = request(&microphone);
+        install(&mut system, &scratch.file(), &asked);
+        switch_effects(&mut system, 1);
+        system.endpoint_obeys = true;
+        system.fresh();
+        let outcome = install(&mut system, &scratch.file(), &asked);
+        assert!(matches!(outcome, Outcome::Done { tested: true, .. }));
+        assert!(system.said("because audio enhancements are switched off"));
+        assert!(!system.said(text::LOOKING_ON));
+        assert_eq!(system.attached(&microphone.id), [Slot::Endpoint]);
+        assert_eq!(system.tests, 2, "before, and in the one slot");
+    }
+
+    #[test]
+    fn where_the_effect_was_not_seen_to_run_a_slot_is_looked_for_in_which_every_kind_opens() {
+        let scratch = Scratch::new();
+        let mut system = with_a_broken_driver(no_library());
+        let microphone = microphone();
+        let mut asked = request(&microphone);
+        asked.slot = Some(Slot::Stream);
+        install(&mut system, &scratch.file(), &asked);
+        assert_eq!(system.attached(&microphone.id), [Slot::Stream]);
+        // The audio engine passes it by, with the effects switched on.
+        system.working.retain(|(slot, _)| *slot != Slot::Stream);
+        asked.slot = None;
+        let outcome = install(&mut system, &scratch.file(), &asked);
+        assert!(system.said("because the audio engine does not run it"));
+        // Not the endpoint slot, which would do for an update.
+        assert!(system.said(text::LOOKING_ON));
+        assert_eq!(outcome, Outcome::FINISHED);
+        assert_eq!(system.attached(&microphone.id), [Slot::Mode]);
+    }
+
+    /// Numbers that look random and are the same every time (xorshift).
+    struct Dice(u64);
+
+    impl Dice {
+        fn below(&mut self, end: usize) -> usize {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            (self.0 >> 32) as usize % end
+        }
+
+        fn one_in(&mut self, n: usize) -> bool {
+            self.below(n) == 0
+        }
+
+        fn fault(&mut self) -> (Slot, &'static [StreamMode], Verdict) {
+            let kinds = [1..2, 2..3, 3..4, 1..3, 1..4, 0..1];
+            // Ordinary recordings now and then: where they are refused, the
+            // others hardly matter.
+            let kinds = kinds[self.below(kinds.len())].clone();
+            let verdict = if self.one_in(5) {
+                not_opened(0x8000_4005, "Unspecified error".to_owned())
+            } else {
+                no_library()
+            };
+            (Slot::ALL[self.below(4)], &EVERY_STREAM[kinds], verdict)
+        }
+    }
+
+    /// The same machine, whose installation has no note of a kind that did not
+    /// open before it.
+    fn without_the_note(system: &FakeSystem, backup: &Path) -> (FakeSystem, Scratch) {
+        let scratch = Scratch::new();
+        if let Some(mut journal) = Journal::load(backup).unwrap() {
+            journal.save().unwrap();
+            for (from, to) in journal::files(backup)
+                .iter()
+                .zip(journal::files(&scratch.file()))
+            {
+                if from.exists() {
+                    std::fs::copy(from, to).unwrap();
+                }
+            }
+            let mut journal = Journal::load(&scratch.file()).unwrap().unwrap();
+            let there = &mut journal.backup;
+            let previous = there.previous.as_mut();
+            let noted = previous.and_then(|previous| previous.reaches.as_mut());
+            for reaches in noted.into_iter().chain(there.reaches.as_mut()) {
+                for reached in [
+                    &mut reaches.communications,
+                    &mut reaches.raw,
+                    &mut reaches.communications_raw,
+                ] {
+                    if *reached == Reached::StillShut {
+                        *reached = Reached::Unknown;
+                    }
+                }
+            }
+            journal.save().unwrap();
+        }
+        (system.clone(), scratch)
+    }
+
+    /// What the driver, the builds, the user and the power do to one machine
+    /// after another. Whatever a file remembers and however the switch for
+    /// audio enhancements stands: no slot is kept that refuses a kind this run
+    /// saw open before its first change, and the search is the one of a machine
+    /// without any note.
+    #[test]
+    fn no_slot_is_kept_that_shuts_what_the_same_run_saw_open() {
+        // How often it came to that, with the effects on and off, for a kind
+        // that was noted as shut.
+        let mut tempted = [0; 2];
+        for seed in 1..=600 {
+            let mut dice = Dice(0x9E37_79B9_7F4A_7C15 ^ seed);
+            let scratch = Scratch::new();
+            let mut system = with_a_broken_driver(no_library());
+            let microphone = microphone();
+            for run in 0..5 {
+                system.broken_driver = (!dice.one_in(4)).then(|| dice.fault());
+                system.shut.clear();
+                while dice.one_in(2) {
+                    system.shut.push(dice.fault());
+                }
+                // One build has faults of its own.
+                system.broken = vec![BUILD + 2];
+                system.refused = Slot::ALL
+                    .map(|slot| (slot, EVERY_STREAM, Verdict::Ran))
+                    .to_vec();
+                while dice.one_in(2) {
+                    system.refused.push(dice.fault());
+                }
+                system.carries = BUILD + dice.below(3) as u64;
+                system.endpoint_obeys = dice.one_in(2);
+                let off = dice.below(2);
+                switch_effects(&mut system, off as u32);
+                system.fresh();
+                let mut asked = request(&microphone);
+                asked.replace = dice.one_in(4);
+                asked.slot = dice.one_in(8).then(|| Slot::ALL[dice.below(4)]);
+                if dice.one_in(5) {
+                    ended(&mut system, 1 + dice.below(60), |system| {
+                        install(system, &scratch.file(), &asked);
+                    });
+                    system.end_at = None;
+                    continue;
+                }
+
+                let there = Journal::load(&scratch.file()).unwrap();
+                let noted = there.map_or(Vec::new(), |journal| {
+                    let there = journal.backup;
+                    let previous = there.previous.and_then(|previous| previous.reaches);
+                    let reaches = there.reaches.filter(|_| there.slot.is_some());
+                    reaches.or(previous).unwrap_or_default().still_shut()
+                });
+                let (mut other, other_scratch) = without_the_note(&system, &scratch.file());
+                let outcome = install(&mut system, &scratch.file(), &asked);
+                let when = format!("seed {seed}, run {run}, off {off}: {outcome:?}");
+                let open = &system.seen_open;
+                if noted.iter().all(|kind| open.contains(kind)) {
+                    let came_to = install(&mut other, &other_scratch.file(), &asked);
+                    assert_eq!(came_to, outcome, "{when}");
+                    assert_eq!(other.steps, system.steps, "{when}");
+                    let slots = system.attached(&microphone.id);
+                    assert_eq!(other.attached(&microphone.id), slots, "{when}");
+                }
+                if !matches!(outcome, Outcome::Done { .. }) {
+                    continue;
+                }
+                let kept = kept_reaches(&scratch.file()).still_shut();
+                for kind in open {
+                    tempted[off] += noted.contains(kind) as usize;
+                    let now = system.shut_by_an_effect(&microphone.id, *kind);
+                    assert!(!matches!(now, Some(Verdict::Refused(_))), "{when}");
+                    assert!(!kept.contains(kind), "{when}: {kind:?}");
+                }
+            }
+        }
+        assert!(tempted.into_iter().all(|times| times > 20), "{tempted:?}");
+    }
+
+    #[test]
     fn a_note_that_cannot_be_brought_up_to_date_does_not_cost_the_answer() {
         let scratch = Scratch::new();
         let mut system = with_a_broken_driver(no_library());
@@ -3932,8 +4193,8 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn after_an_interruption_nothing_is_excused_until_the_machine_is_in_order() {
-        let mut attached = 0;
+    fn after_an_interruption_nothing_is_excused_while_something_of_it_is_on_the_microphone() {
+        let (mut attached, mut clean) = (0, 0);
         for at in 1.. {
             let scratch = Scratch::new();
             let mut system = with_a_broken_driver(no_library());
@@ -3942,7 +4203,8 @@ pub(crate) mod tests {
                 system.shut.push((slot, CHATS, no_library()));
             }
             let microphone = microphone();
-            let asked = request(&microphone);
+            let mut asked = request(&microphone);
+            asked.replace = true;
             let was_ended = ended(&mut system, at, |system| {
                 install(system, &scratch.file(), &asked);
             });
@@ -3953,11 +4215,20 @@ pub(crate) mod tests {
             let unfinished = Journal::load(&scratch.file())
                 .unwrap()
                 .is_some_and(|journal| journal.backup.slot.is_none());
-            attached += (!system.attached(&microphone.id).is_empty() && unfinished) as usize;
+            let ours = !system.attached(&microphone.id).is_empty();
+            // All four slots were to be tried, one after the other.
+            asked.replace = false;
             system.fresh();
             let mut outcome = install(&mut system, &scratch.file(), &asked);
-            if unfinished {
-                let when = format!("change {at}");
+            let when = format!("change {at}");
+            if unfinished && !ours {
+                // The driver's effect alone is to blame, as anyone can see.
+                clean += 1;
+                assert_eq!(system.others_tried, EVERY_STREAM[1..], "{when}");
+                assert!(matches!(outcome, Outcome::Done { tested: true, .. }));
+                assert!(system.said(&text::shut_from_the_start(CHATS, false)));
+            } else if unfinished {
+                attached += 1;
                 assert_eq!(outcome, Outcome::NothingLoaded { consent: false }, "{when}");
                 assert!(system.others_tried.is_empty(), "{when}");
                 assert!(system.said(text::NOT_MEASURED), "{when}");
@@ -3970,7 +4241,7 @@ pub(crate) mod tests {
                 Outcome::Done { tested: true, .. } | Outcome::AlreadyThere
             ));
         }
-        assert!(attached > 0);
+        assert!(attached > 0 && clean > 0);
     }
 
     #[test]
