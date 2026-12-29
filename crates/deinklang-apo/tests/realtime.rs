@@ -131,9 +131,9 @@ fn a_running_stream_at_another_rate_does_not_allocate() {
             // Switching the noise suppression off and on again, in blocks
             // that line up with nothing.
             let mut odd = vec![0.0_f32; 333 * 2];
-            block.write_control(&chain(false));
+            assert!(block.write_control(&chain(false)));
             assert_eq!(allocations_while_processing(&mut core, &mut odd, 200), 0);
-            block.write_control(&chain(true));
+            assert!(block.write_control(&chain(true)));
             assert_eq!(allocations_while_processing(&mut core, &mut odd, 200), 0);
             assert_eq!(block.status().state, State::Chain);
         })
@@ -158,11 +158,11 @@ fn switching_the_noise_suppression_on_in_a_running_stream_does_not_allocate() {
 
         // Blocks that do not line up with the network's frames of 480.
         let mut odd = vec![0.0_f32; 441 * 2];
-        block.write_control(&chain(false));
+        assert!(block.write_control(&chain(false)));
         assert_eq!(allocations_while_processing(&mut core, &mut odd, 50), 0);
-        block.write_control(&chain(true));
+        assert!(block.write_control(&chain(true)));
         assert_eq!(allocations_while_processing(&mut core, &mut odd, 200), 0);
-        block.write_control(&chain(false));
+        assert!(block.write_control(&chain(false)));
         assert_eq!(allocations_while_processing(&mut core, &mut odd, 200), 0);
     })
     .join()
@@ -193,20 +193,20 @@ fn switching_the_noise_suppression_on_at_another_rate_does_not_allocate() {
             );
 
             let mut odd = vec![0.0_f32; 333 * 2];
-            block.write_control(&chain(false));
+            assert!(block.write_control(&chain(false)));
             assert_eq!(
                 allocations_while_processing(&mut core, &mut odd, 50),
                 0,
                 "{rate} Hz"
             );
-            block.write_control(&chain(true));
+            assert!(block.write_control(&chain(true)));
             assert_eq!(
                 allocations_while_processing(&mut core, &mut odd, 200),
                 0,
                 "{rate} Hz"
             );
             assert_eq!(block.status().state, State::Chain);
-            block.write_control(&chain(false));
+            assert!(block.write_control(&chain(false)));
             assert_eq!(
                 allocations_while_processing(&mut core, &mut odd, 200),
                 0,
@@ -283,7 +283,7 @@ fn switching_the_leveller_on_in_a_running_stream_does_not_allocate() {
             .iter()
             .enumerate()
             {
-                block.write_control(control);
+                assert!(block.write_control(control));
                 assert_eq!(
                     allocations_while_processing(&mut core, &mut odd, 200),
                     0,
@@ -392,7 +392,7 @@ fn whatever_becomes_of_the_block_and_the_other_streams_nothing_is_allocated() {
                 let settings = std::array::from_fn(|at| {
                     words[at + round].load(std::sync::atomic::Ordering::Relaxed)
                 });
-                block.write_words(mode, seed, &settings);
+                assert!(block.write_words(mode, seed, &settings));
                 assert_eq!(allocations_while_processing(core, &mut buffer, 3), 0);
                 assert!(buffer.iter().all(|sample| sample.is_finite()));
                 assert_eq!(core.process(&mut buffer), Some(state), "round {round}");

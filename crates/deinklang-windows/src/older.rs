@@ -217,7 +217,7 @@ mod tests {
         let words = zeroed();
         let settings = wire::encode(&Settings::default());
         for (mode, known) in [(2, Some(Mode::Chain)), (9, None)] {
-            Block::format(&words, &control(Mode::Probe)).write_words(mode, 0, &settings);
+            assert!(Block::format(&words, &control(Mode::Probe)).write_words(mode, 0, &settings));
             let today: Vec<_> = words
                 .iter()
                 .map(|word| word.load(Ordering::Relaxed))

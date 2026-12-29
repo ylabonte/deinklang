@@ -194,6 +194,25 @@ What was set did not get into the shared block: other programs kept writing \
 settings, until this one gave up. Quit a Deinklang that is running, and run \
 this again.";
 
+/// Why `install` does not go on with a block it could not write to.
+const KEPT_OUT: &str = "other programs kept writing settings, until this one gave up";
+
+/// Gets the settings of an installation into its block and onto the disk.
+/// `write` returns whether they got through ([`Block::write_control`]).
+///
+/// `save` comes before the installation counts as done: Windows would leave
+/// the block in memory for minutes, and a power failure in them would leave a
+/// file of zeros.
+pub fn prepare(
+    write: impl FnOnce() -> bool,
+    save: impl FnOnce() -> io::Result<()>,
+) -> io::Result<()> {
+    if !write() {
+        return Err(io::Error::other(KEPT_OUT));
+    }
+    save()
+}
+
 /// Writes `control` into the block. The error says why it is not what holds
 /// after `wait`.
 pub fn set(block: Block, control: &Control, wait: impl FnOnce()) -> Result<(), &'static str> {
@@ -232,7 +251,24 @@ mod tests {
     use deinklang_windows::Mode;
     use deinklang_windows::block::Mismatch;
     use deinklang_windows::identity::UNNUMBERED_BLOCK_FILE;
+    use std::cell::Cell;
     use std::sync::Barrier;
+
+    #[test]
+    fn an_installation_does_not_go_on_without_its_settings() {
+        let saved = Cell::new(0);
+        let save = || {
+            saved.set(saved.get() + 1);
+            Ok(())
+        };
+        let error = prepare(|| false, save).unwrap_err();
+        assert_eq!(error.to_string(), KEPT_OUT);
+        assert_eq!(saved.get(), 0);
+        prepare(|| true, save).unwrap();
+        assert_eq!(saved.get(), 1);
+        let full = prepare(|| true, || Err(io::Error::other("full")));
+        assert_eq!(full.unwrap_err().to_string(), "full");
+    }
 
     fn error(mismatch: Mismatch) -> io::Error {
         io::Error::new(io::ErrorKind::InvalidData, mismatch)

@@ -222,7 +222,7 @@ mod tests {
 
         fn let_others_write(&self) {
             if let Some(others) = &self.others {
-                self.block().write_control(others);
+                assert!(self.block().write_control(others));
             }
         }
     }

@@ -576,7 +576,7 @@ and the sound does not stop. Then it
 6. tries the next slot if not, and takes everything back if no slot
    works, or if the microphone does not open any more or hardly delivers
    any audio, which says nothing about the slot. An older installation is
-   put back then.
+   put back then, and also if anything else fails on the way.
 
 A microphone has four slots for effects, and none works with every driver.
 The setup starts with the one Windows applies to every stream and says
@@ -590,8 +590,10 @@ microphone; its mode, its settings and the switch for unsigned effects are
 kept, and the slot that worked is tried first. `--endpoint` moves it to
 another microphone. The older library and the older settings are only
 removed once the new effect was seen to run; if it does not run, the older
-one is attached again as it was. With `--no-verify` nothing is tested, so
-they go at once and there is no way back. Settings that this build cannot
+one is attached again as it was. If its mode and settings cannot be written
+back into the file it shares with the setup, it is attached all the same, and
+`install` says so. With `--no-verify` nothing is tested, so
+those go at once and there is no way back. Settings that this build cannot
 read are not carried over, and `install` says so: the effect then has its
 default settings, in the mode it was in, or in the voice chain if that is
 not known. If the very same build is

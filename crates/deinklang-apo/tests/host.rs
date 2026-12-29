@@ -165,11 +165,11 @@ fn in_mode(mode: Mode) -> (Block<'static>, MutexGuard<'static, ()>) {
         .turn
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    host.block.write_control(&Control {
+    assert!(host.block.write_control(&Control {
         mode,
         original: false,
         settings: chain_settings(),
-    });
+    }));
     (host.block, turn)
 }
 
@@ -978,11 +978,11 @@ fn new_settings_reach_a_running_stream() {
     assert_eq!(buffer, vec![0.5; 480]);
     assert_eq!(block.status().state, State::Bypassed);
 
-    block.write_control(&Control {
+    assert!(block.write_control(&Control {
         mode: Mode::Probe,
         original: false,
         settings: chain_settings(),
-    });
+    }));
     process(&object, &mut buffer, None, 480, false);
     assert_eq!(buffer, vec![0.5 * PROBE_GAIN; 480]);
     assert_eq!(unlock(&object), S_OK);

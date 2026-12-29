@@ -375,15 +375,10 @@ impl System for Machine<'_> {
         let path = self.paths.block(BLOCK_FILE);
         let prepared = (|| {
             let mapped = mapping::open_or_create(&path, control)?;
-            if !mapped.block().write_control(control) {
-                return Err(io::Error::other(
-                    "other programs kept writing settings, until this one gave up",
-                ));
-            }
-            // Before the installation counts as done: Windows would leave
-            // it in memory for minutes, and a power failure in them would
-            // leave a file of zeros.
-            mapped.save(&path)
+            shared_block::prepare(
+                || mapped.block().write_control(control),
+                || mapped.save(&path),
+            )
         })();
         let what = format!(
             "files: shared block {} in {} mode",

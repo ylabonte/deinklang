@@ -779,6 +779,33 @@ mod tests {
     }
 
     #[test]
+    fn settings_that_do_not_get_into_the_block_do_not_cost_the_installation() {
+        let kept_out = text::settings_not_put_back(&io::Error::other("prepare block went wrong"));
+        for block in BLOCKS {
+            let when = format!("{block:?}");
+            let (mut system, scratch) = Older::new(block).another();
+            let there = system.registry.contents();
+            let blocks = system.blocks.clone();
+            // The new one stops at that, and the way back meets it again.
+            system.failing.push("prepare block");
+            let outcome = install(&mut system, &scratch.file(), &plain());
+            assert_eq!(outcome, Outcome::WentBack, "{when}");
+            assert!(system.said("The installation failed: prepare block went wrong"));
+            assert_no_verdict(&system);
+            assert_installed(&system, &scratch.file(), OLDER, &when);
+            assert_eq!(system.registry.contents(), there, "{when}");
+            assert_eq!(system.blocks, blocks, "{when}");
+            assert!(system.audio_running, "{when}");
+            // Only where the two share a block is there something to put back.
+            assert_eq!(system.said(&kept_out), block == BlockOf::This, "{when}");
+
+            system.failing.clear();
+            assert!(removed(&mut system, &scratch.file()), "{when}");
+            assert_original(&system, &when);
+        }
+    }
+
+    #[test]
     fn an_effect_value_that_stays_on_another_microphone_does_not_cost_the_installation() {
         let second = second_microphone();
         let stray = names::fx_key(second.guid());

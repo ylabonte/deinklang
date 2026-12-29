@@ -687,7 +687,7 @@ mod tests {
                 let mut buffer = input.clone();
                 assert_eq!(core.process(&mut buffer), Some(State::Bypassed));
                 assert_eq!(buffer, input, "{rubbish:x}");
-                block.write_words(rubbish.max(3), rubbish, &[rubbish; wire::WORDS]);
+                assert!(block.write_words(rubbish.max(3), rubbish, &[rubbish; wire::WORDS]));
             }
         }
     }
@@ -849,11 +849,11 @@ mod tests {
             }
             settings.highpass.enabled = true;
             settings.highpass.freq_hz = 440.0;
-            block.write_control(&Control {
+            assert!(block.write_control(&Control {
                 mode: Mode::Chain,
                 original: false,
                 settings,
-            });
+            }));
             let mut buffer = [second.clone(), second.clone()].concat();
             for chunk in buffer.chunks_mut(2 * frames) {
                 core.process(chunk);
@@ -883,11 +883,11 @@ mod tests {
         assert_eq!(block.status().rate, 50_000);
 
         // The probe needs no particular rate.
-        block.write_control(&Control {
+        assert!(block.write_control(&Control {
             mode: Mode::Probe,
             original: false,
             settings: Settings::default(),
-        });
+        }));
         core.process(&mut buffer);
         assert_eq!(buffer[0], input[0] * PROBE_GAIN);
         assert_eq!(block.status().state, State::Probe);
@@ -903,7 +903,7 @@ mod tests {
 
         let mut control = block.read_control().unwrap().1;
         control.mode = Mode::Bypass;
-        block.write_control(&control);
+        assert!(block.write_control(&control));
         let mut buffer = vec![0.5; 960];
         core.process(&mut buffer);
         assert_eq!(buffer[0], 0.5);
@@ -914,11 +914,11 @@ mod tests {
             plain.set_stage_enabled(stage, false);
         }
         plain.output_gain_db = -6.0;
-        block.write_control(&Control {
+        assert!(block.write_control(&Control {
             mode: Mode::Chain,
             original: false,
             settings: plain,
-        });
+        }));
         let mut buffer = vec![0.5; 96_000];
         for chunk in buffer.chunks_mut(960) {
             core.process(chunk);
@@ -944,10 +944,10 @@ mod tests {
         core.process(&mut buffer);
         assert_eq!(buffer[0], 0.5, "still the settings from before");
 
-        block.write_control(&Control {
+        assert!(block.write_control(&Control {
             mode: Mode::Probe,
             ..bypass
-        });
+        }));
         core.process(&mut buffer);
         assert_eq!(buffer[0], 0.5 * PROBE_GAIN);
     }
@@ -961,7 +961,7 @@ mod tests {
             settings: Settings::default(),
         };
         let block = Block::format(&words, &control(Mode::Bypass));
-        block.write_control(&control(Mode::Probe));
+        assert!(block.write_control(&control(Mode::Probe)));
         let mut core = locked(Some(block), &STEREO_48K, 480);
         let number = block.sequence();
         for word in words.iter() {
@@ -972,7 +972,7 @@ mod tests {
 
         // As `mode` does it, which comes to the same number.
         let block = Block::format(&words, &control(Mode::Bypass));
-        block.write_control(&control(Mode::Bypass));
+        assert!(block.write_control(&control(Mode::Bypass)));
         assert_eq!(block.sequence(), number);
         assert_eq!(core.process(&mut buffer), Some(State::Bypassed));
     }
@@ -989,11 +989,11 @@ mod tests {
         for stage in deinklang_dsp::Stage::ALL {
             plain.set_stage_enabled(stage, false);
         }
-        block.write_control(&Control {
+        assert!(block.write_control(&Control {
             mode: Mode::Chain,
             original: false,
             settings: plain,
-        });
+        }));
         let mut buffer = vec![0.25; 48_000];
         core.process(&mut buffer);
         // The transparent chain only shifts phases; the end is steady.
@@ -1180,7 +1180,7 @@ mod tests {
                 }
             });
             // 2 is the chain.
-            block.write_words(2, 0, &settings);
+            assert!(block.write_words(2, 0, &settings));
 
             // Mostly a loud signal, now and then what a broken driver
             // delivers.
@@ -1381,7 +1381,7 @@ mod tests {
 
         let mut control = chain.read_control().unwrap().1;
         control.settings.denoise.enabled = false;
-        chain.write_control(&control);
+        assert!(chain.write_control(&control));
         assert_eq!(latency(Some(chain), 48_000), 24_791);
 
         assert_eq!(latency(Some(block(Mode::Probe)), 48_000), 0);

@@ -28,7 +28,9 @@
 //!    the block of the one before go.
 //! 6. If no slot works, or anything fails on the way, take everything
 //!    back. If there was an installation before, attach that one again, by
-//!    the same steps 3 and 4.
+//!    the same steps 3 and 4. That its settings do not get into the shared
+//!    block does not keep it from that: every user can write there, and so
+//!    could cost the machine its effect.
 //!
 //! So there are never two installations in the registry, and between the
 //! two there is none: the originals are read when the older one is taken
@@ -868,8 +870,16 @@ fn attach(
     let enhancements = original.get(names::DISABLE_EFFECTS);
     // Before the backup names it: until then the settings are taken from the
     // block before, and not from whatever is in this file.
-    if let Some(control) = &job.control {
-        system.prepare_block(control)?;
+    if let Some(control) = &job.control
+        && let Err(error) = system.prepare_block(control)
+    {
+        // The installation that is put back ran before without this, and does
+        // so again: with other settings, or with none, it is still better than
+        // no effect at all.
+        if job.previous.is_none() {
+            return Err(error);
+        }
+        system.say(&text::settings_not_put_back(&error));
     }
     journal.renew(&job.endpoint, &job.endpoint_name, enhancements)?;
 

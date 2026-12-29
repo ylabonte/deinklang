@@ -51,11 +51,11 @@ fn settings_cross_to_another_process_and_its_report_comes_back() {
     let block = mapped.block();
     let mut reader = FrameReader::new(block);
     assert_eq!(block.status().counter(Counter::Calls), 0);
-    block.write_control(&Control {
+    assert!(block.write_control(&Control {
         mode: Mode::Chain,
         original: false,
         settings: settings(),
-    });
+    }));
 
     let mut other = Command::new(std::env::current_exe().unwrap())
         .args(["--exact", "the_other_side_of_the_block", "--nocapture"])
