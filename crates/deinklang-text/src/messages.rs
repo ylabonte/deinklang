@@ -435,13 +435,14 @@ messages! {
     // program's name. `setup` is the program that sets the microphone up: until
     // the window can do that itself, what helps is said by its commands.
 
+    /// If the one that is installed is newer, the setup says that it takes
+    /// `--downgrade` as well.
     ProcessorOutdated { name: &'a str, setup: &'a str } => {
         en: "This microphone was set up with another version of {name}, which \
-             your settings do not reach. Run {setup} install: it puts this one \
-             in its place",
+             your settings do not reach. Run {setup} install to replace it",
         de: "Das Mikrofon wurde mit einer anderen Version von {name} \
-             eingerichtet; Einstellungen wirken nicht. Hilfe: {setup} \
-             install ersetzt sie durch diese",
+             eingerichtet; Einstellungen wirken nicht. Führe {setup} install \
+             aus, um sie zu ersetzen",
     }
     /// What the setup's `status` says of it as well. Not `uninstall`: if an
     /// earlier installation was being replaced, that would cost it.
@@ -450,14 +451,15 @@ messages! {
              hear you unprocessed. Run {setup} install: it finishes or undoes \
              that",
         de: "{name} ist an diesem Mikrofon nur teilweise eingerichtet; \
-             andere hören dich womöglich unbearbeitet. Hilfe: {setup} \
-             install",
+             andere hören dich womöglich unbearbeitet. Führe {setup} install \
+             aus, um das zu beheben",
     }
     ProcessorUnreadable { name: &'a str, setup: &'a str } => {
         en: "{name} cannot read how this microphone was set up. Run {setup} \
              uninstall: it takes everything back or says what is in the way",
         de: "{name} kann nicht lesen, wie dieses Mikrofon eingerichtet wurde. \
-             {setup} uninstall nimmt alles zurück oder nennt das Hindernis",
+             Führe {setup} uninstall aus: Das nimmt alles zurück oder nennt das \
+             Hindernis",
     }
     /// Undone by hand and not by the setup: that is one switch and leaves
     /// the sound running.
@@ -473,7 +475,8 @@ messages! {
              you unprocessed. Run {setup} install: it tests and repairs \
              that",
         de: "Windows führt {name} an diesem Mikrofon nicht aus; andere hören \
-             dich unbearbeitet. Hilfe: {setup} install prüft und repariert das",
+             dich unbearbeitet. Führe {setup} install aus: Das prüft und \
+             repariert es",
     }
     /// `rate` is what the microphone is set to.
     ProcessorWrongRate { name: &'a str, rate: Amount } => {

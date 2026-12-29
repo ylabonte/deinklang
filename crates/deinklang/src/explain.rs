@@ -543,8 +543,7 @@ mod tests {
             said(Language::En, Some(&microphone)),
             [
                 "This microphone was set up with another version of Deinklang, which your \
-                 settings do not reach. Run deinklang-apo-setup install: it puts this one in \
-                 its place",
+                 settings do not reach. Run deinklang-apo-setup install to replace it",
                 "Deinklang is only partly set up on this microphone, so others may hear you \
                  unprocessed. Run deinklang-apo-setup install: it finishes or undoes \
                  that",

@@ -754,7 +754,7 @@ pub fn install(system: &mut dyn System, backup: &Path, request: &Request) -> Out
         job.endpoint_name,
         journal::guid_of(&job.endpoint)
     ));
-    system.say(&text::keep_open(journal.backup.keeps_older()));
+    system.say(&text::keep_open(way_on(&journal)));
 
     let stopped = system.stop_audio();
     if found {
@@ -766,7 +766,7 @@ pub fn install(system: &mut dyn System, backup: &Path, request: &Request) -> Out
             journal.backup.endpoint_name
         ));
         if !take_back(system, &mut journal, Undo::Untouched) {
-            return left_incomplete(system, &journal);
+            return left_incomplete(system, way_on(&journal));
         }
     }
 
@@ -908,7 +908,7 @@ fn go_back(
             system.say(text::NO_WAY_BACK);
             Err(false)
         }
-        Ok(Back::Incomplete) => Ok(left_incomplete(system, journal)),
+        Ok(Back::Incomplete) => Ok(left_incomplete(system, way_on(journal))),
         Err(error) => {
             system.say(&format!("Putting it back failed again: {error}."));
             Ok(leave_unfinished(system, journal))
@@ -949,7 +949,7 @@ fn put_back(
 /// backup stay, from which the next `install` can put it back.
 fn leave_unfinished(system: &mut dyn System, journal: &mut Journal) -> Outcome {
     if !detach(system, journal) {
-        return left_incomplete(system, journal);
+        return left_incomplete(system, way_on(journal));
     }
     let started = start_audio(system);
     system.say(text::NOT_PUT_BACK);
@@ -1316,7 +1316,7 @@ fn roll_back(
     replaced: bool,
 ) -> Option<Outcome> {
     if !detach(system, &mut journal) {
-        return Some(left_incomplete(system, &journal));
+        return Some(left_incomplete(system, way_on(&journal)));
     }
     // Its files go next, and nothing may say then that it is kept. If that
     // cannot be noted down, they stay.
@@ -1369,11 +1369,16 @@ fn roll_back(
     (!started).then_some(Outcome::SoundNotStarted)
 }
 
+/// What helps if `install` does not get through, by what the backup says.
+fn way_on(journal: &Journal) -> &'static str {
+    text::finish(journal.backup.keeps_older())
+}
+
 /// What is left if a value could not be put back: the effect stays whole,
 /// and the sound comes back.
-fn left_incomplete(system: &mut dyn System, journal: &Journal) -> Outcome {
+fn left_incomplete(system: &mut dyn System, way_on: &str) -> Outcome {
     let started = start_audio(system);
-    system.say(&text::undo_incomplete(journal.backup.keeps_older()));
+    system.say(&text::undo_incomplete(way_on));
     if started {
         Outcome::UndoIncomplete
     } else {
@@ -1465,7 +1470,7 @@ pub fn uninstall(system: &mut dyn System, backup: &Path) -> Outcome {
         // be stopped: the removal is what helps, also without that note.
         journal.backup.previous = None;
     }
-    system.say(&text::keep_open(false));
+    system.say(&text::keep_open(text::PUT_BACK));
     system.stage(Stage::PuttingBack);
     let stopped = system.stop_audio();
     report(system, "Stopping the audio services", stopped);
@@ -1486,7 +1491,7 @@ pub fn uninstall(system: &mut dyn System, backup: &Path) -> Outcome {
                 .any(|change| change.name == names::SWITCH);
             if !take_back(system, journal, Undo::Untouched) {
                 // The effect stays whole: no sweeping, no removing.
-                return left_incomplete(system, journal);
+                return left_incomplete(system, text::PUT_BACK);
             }
             if switch_restored {
                 system.say(text::SWITCH_RESTORED);

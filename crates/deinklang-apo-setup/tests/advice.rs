@@ -15,9 +15,12 @@ fn advised(text: &str) -> Option<&str> {
 fn the_window_and_the_setup_give_the_same_advice() {
     // Interrupted, with an earlier installation that is kept and without.
     for older_kept in [false, true] {
+        let way_on = text::finish(older_kept);
         for said in [
             text::unfinished(older_kept),
             text::still_unfinished(older_kept),
+            text::undo_incomplete(way_on),
+            text::keep_open(way_on),
         ] {
             assert_eq!(advised(&said), Some("install"), "{said}");
             // And what the other one does.

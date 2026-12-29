@@ -803,7 +803,7 @@ mod tests {
                 };
                 let outcome = install(&mut system, &scratch.file(), &asked);
                 assert_eq!(outcome, Outcome::WentBack, "{when}");
-                assert!(system.said(&text::keep_open(true)), "{when}");
+                assert!(system.said(&text::keep_open(text::OLDER_KEPT)), "{when}");
                 assert_eq!(system.registry.contents(), there, "{when}");
                 assert_eq!(system.blocks, blocks, "{when}");
                 assert_eq!(system.libraries, [library_of(OLDER)].into(), "{when}");
@@ -1324,7 +1324,7 @@ mod tests {
         system.failing.push("look for the library");
         let outcome = install(&mut system, &scratch.file(), &plain());
         assert_eq!(outcome, Outcome::UndoIncomplete);
-        assert!(system.said(&text::undo_incomplete(true)));
+        assert!(system.said(&text::undo_incomplete(text::OLDER_KEPT)));
         assert!(!system.said(text::NOT_PUT_BACK));
         system.assert_no_dangling_effect("locked");
         system.registry.refuse.clear();
@@ -1740,7 +1740,7 @@ mod tests {
                 assert_installed(&system, &scratch.file(), OLDER, "back");
             } else {
                 assert_eq!(outcome, Outcome::UndoIncomplete);
-                assert!(system.said(&text::undo_incomplete(true)));
+                assert!(system.said(&text::undo_incomplete(text::OLDER_KEPT)));
                 assert!(!system.said("as it was before"));
                 system.registry.refuse.clear();
                 assert!(removed(&mut system, &scratch.file()));
@@ -2627,7 +2627,10 @@ mod tests {
             Outcome::Done { .. } => assert_installed(system, backup, BUILD, when),
             Outcome::WentBack => assert_installed(system, backup, OLDER, when),
             Outcome::UndoIncomplete => {
-                assert!(system.said(&text::undo_incomplete(true)), "{when}");
+                assert!(
+                    system.said(&text::undo_incomplete(text::OLDER_KEPT)),
+                    "{when}"
+                );
                 assert_eq!(Journal::load(backup).unwrap().unwrap().backup.slot, None);
             }
             _ if system.said(text::NOT_PUT_BACK) => {
