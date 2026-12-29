@@ -94,7 +94,7 @@ pub fn in_the_first_terminal(
     // not open. The backup does.
     let shut = match (outcome, now) {
         (Outcome::Done { .. } | Outcome::AlreadyThere, Ok(Some(journal))) if installs => {
-            Baseline::kept_with(journal.backup.reaches).shut()
+            journal.backup.reaches.unwrap_or_default().still_shut()
         }
         _ => Vec::new(),
     };

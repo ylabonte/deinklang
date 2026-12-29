@@ -18,8 +18,12 @@
 //! | --- | --- | --- |
 //! | opened | refused | [`Judgement::LocksOut`] |
 //! | not known | refused | the same: nobody knows that it is no worse |
-//! | refused, or no telling why | refused | [`Judgement::StillShut`] |
-//! | anything | not refused | does not speak against the slot |
+//! | refused, or no telling why | either of these | [`Judgement::StillShut`] |
+//! | opened, or not known | no telling why | does not speak against the slot |
+//! | anything | opened | the same |
+//!
+//! What opened and now does not, with no telling why, is named all the same
+//! ([`maybe_worse`]).
 //!
 //! The ordinary recording is not measured by that. Without it an
 //! installation is of no use, whoever is to blame.
@@ -273,13 +277,27 @@ impl Baseline {
     /// The kinds that did not open before an installation that was kept all
     /// the same.
     pub fn kept_with(reaches: Option<Reaches>) -> Self {
-        Self(reaches.unwrap_or_default().all().map(|reached| {
-            if reached == Reached::StillShut {
-                Earlier::Shut
-            } else {
-                Earlier::Unknown
-            }
-        }))
+        let mut baseline = Self::default();
+        baseline.recall(reaches, false);
+        baseline
+    }
+
+    /// Adds the kinds that did not open even before the installation that is
+    /// there now, by its note, and returns them. Not those that were seen to
+    /// open since, unless the microphone's effects are switched `off`: then
+    /// the one that is to blame does not run, but it will again, because
+    /// every installation switches them on.
+    pub fn recall(&mut self, noted: Option<Reaches>, off: bool) -> Vec<StreamMode> {
+        let mut kinds = noted.unwrap_or_default().still_shut();
+        kinds.retain(|mode| match self.earlier(*mode) {
+            Earlier::Opened => off,
+            Earlier::Unknown => true,
+            Earlier::Shut => false,
+        });
+        for mode in &kinds {
+            self.note(*mode, Earlier::Shut);
+        }
+        kinds
     }
 
     /// The kinds that did not open.
@@ -309,9 +327,9 @@ pub enum Judgement {
     /// none was kept from opening by an effect. A busy object counts:
     /// something is calling it.
     Loaded,
-    /// The same, but for a kind of stream that is refused because of an
-    /// effect and did not open before the installation either. No program
-    /// loses anything by that.
+    /// The same, but for a kind of stream that does not open, because of an
+    /// effect or for a reason that may be one, and did not before the
+    /// installation either. No program loses anything by that.
     StillShut,
     /// The engine loaded it, but because of an effect some kind of stream
     /// does not open that was not seen shut before: the one that every slot
@@ -356,7 +374,7 @@ pub fn judge(results: &[ModeResult], before: &Baseline) -> Judgement {
             Judgement::Untestable
         } else if worse(results, before).is_some() {
             Judgement::LocksOut
-        } else if refusal(results).is_some() {
+        } else if !Reaches::of(results, before).still_shut().is_empty() {
             Judgement::StillShut
         } else {
             Judgement::Loaded
@@ -403,6 +421,17 @@ pub fn worse<'a>(results: &'a [ModeResult], before: &Baseline) -> Option<(Stream
     })
 }
 
+/// The kinds of stream that opened before and do not now, for a reason that
+/// does not tell whether an effect is to blame.
+pub fn maybe_worse(results: &[ModeResult], before: &Baseline) -> Vec<StreamMode> {
+    results
+        .iter()
+        .filter(|result| matches!(result.verdict, Verdict::Unclear(_)))
+        .map(|result| result.mode)
+        .filter(|mode| before.earlier(*mode) == Earlier::Opened)
+        .collect()
+}
+
 /// Whether the results prove that the audio engine loaded the object at
 /// all.
 pub fn loaded(results: &[ModeResult]) -> bool {
@@ -419,13 +448,14 @@ pub enum Reached {
     DidNotRun,
     /// There is no such stream on this microphone.
     NotOffered,
-    /// It is refused because of an effect, and did not open before the
-    /// installation either. Kept so that the next `install` does not take it
-    /// for something to repair. A setup from before there was this reads it
-    /// as unknown.
+    /// It does not open, because of an effect or for a reason that may be
+    /// one, and did not before the installation either. Kept so that the next
+    /// `install` does not take it for something to repair. A setup from
+    /// before there was this reads it as unknown.
     StillShut,
     /// The kind of stream could not be tested, delivered nothing to tell
-    /// by, or another program kept the object busy. Also what anything a later version writes is read as.
+    /// by, or another program kept the object busy. Also what anything a
+    /// later version writes is read as.
     #[default]
     #[serde(other)]
     Unknown,
@@ -447,7 +477,9 @@ impl Reaches {
             let result = results.iter().find(|result| result.mode == mode);
             match result.map(|result| &result.verdict) {
                 Some(Verdict::Ran) => Reached::Ran,
-                Some(Verdict::Refused(_)) if before.excuses(mode) => Reached::StillShut,
+                Some(Verdict::Refused(_) | Verdict::Unclear(_)) if before.excuses(mode) => {
+                    Reached::StillShut
+                }
                 Some(Verdict::DidNotRun | Verdict::Refused(_)) => Reached::DidNotRun,
                 Some(Verdict::NotOffered) => Reached::NotOffered,
                 Some(
@@ -459,12 +491,36 @@ impl Reaches {
                 | None => Reached::Unknown,
             }
         };
+        Self::each(reached)
+    }
+
+    fn each(reached: impl Fn(StreamMode) -> Reached) -> Self {
         Self {
             default: reached(StreamMode::Default),
             communications: reached(StreamMode::Communications),
             raw: reached(StreamMode::Raw),
             communications_raw: reached(StreamMode::CommunicationsRaw),
         }
+    }
+
+    /// The kinds that did not open, neither before the installation nor
+    /// with it.
+    pub fn still_shut(&self) -> Vec<StreamMode> {
+        let shut = |mode: &StreamMode| self.all()[*mode as usize] == Reached::StillShut;
+        StreamMode::ALL.into_iter().filter(shut).collect()
+    }
+
+    /// The same note after a later test: what did not open then and does now
+    /// is no longer called shut.
+    pub fn updated(&self, results: &[ModeResult]) -> Self {
+        let seen = Baseline::of(results);
+        let now = Self::of(results, &seen);
+        let still = self.still_shut();
+        Self::each(|mode| {
+            let opens = still.contains(&mode) && seen.earlier(mode) == Earlier::Opened;
+            let from = if opens { &now } else { self };
+            from.all()[mode as usize]
+        })
     }
 
     /// By kind, in the order of [`StreamMode::ALL`].
@@ -806,12 +862,13 @@ pub(crate) mod tests {
             assert_eq!(baseline.earlier(StreamMode::Raw), earlier);
             let shut = baseline.shut() == [StreamMode::Raw];
             assert_eq!(shut, earlier == Earlier::Shut);
+            let unclear_now = if shut { StillShut } else { Loaded };
             for (now, wanted) in [
                 ([Ran, Ran, no_library(), Ran], refused_now),
                 // Better, or nothing certain.
                 ([Ran, Ran, Ran, Ran], Loaded),
                 ([Ran, Ran, DidNotRun, Ran], Loaded),
-                ([Ran, Ran, unclear(), Ran], Loaded),
+                ([Ran, Ran, unclear(), Ran], unclear_now),
                 // Another kind is worse, or the ordinary one is.
                 ([Ran, no_library(), no_library(), Ran], LocksOut),
                 ([no_library(), Ran, no_library(), Ran], LocksOut),
@@ -823,8 +880,11 @@ pub(crate) mod tests {
                 let now = results(now);
                 assert_eq!(judge(&now, &baseline), wanted, "{earlier:?}, {now:?}");
                 let kept = Reaches::of(&now, &baseline);
-                let still = matches!(now[2].verdict, Verdict::Refused(_)) && shut;
+                let unclear = matches!(now[2].verdict, Verdict::Unclear(_));
+                let still = (unclear || matches!(now[2].verdict, Verdict::Refused(_))) && shut;
                 assert_eq!(kept.raw == Reached::StillShut, still);
+                let maybe = maybe_worse(&now, &baseline).contains(&StreamMode::Raw);
+                assert_eq!(maybe, unclear && earlier == Earlier::Opened);
                 assert_eq!(Baseline::kept_with(Some(kept)).shut().len(), still as usize);
             }
         }
@@ -840,6 +900,36 @@ pub(crate) mod tests {
         assert!(text.contains("communications = \"still-shut\""), "{text}");
         assert_eq!(toml::from_str::<Reaches>(&text).unwrap(), kept);
         assert_eq!(Baseline::kept_with(None), Baseline::default());
+    }
+
+    #[test]
+    fn a_noted_kind_is_shut_until_it_is_seen_to_open_with_the_effects_on() {
+        let noted = Reaches {
+            default: Reached::Ran,
+            communications: Reached::StillShut,
+            ..Reaches::default()
+        };
+        let chats = StreamMode::Communications;
+        for (verdict, off, adds, later) in [
+            (Verdict::Ran, false, false, Reached::Ran),
+            (Verdict::DidNotRun, false, false, Reached::DidNotRun),
+            (Verdict::Ran, true, true, Reached::Ran),
+            (Verdict::NoAudio, false, true, Reached::StillShut),
+            (no_library(), false, false, Reached::StillShut),
+        ] {
+            let mut results = results(&[]);
+            results[1].verdict = verdict;
+            let mut baseline = Baseline::of(&results);
+            let added = baseline.recall(Some(noted), off);
+            assert_eq!(added == [chats], adds, "{results:?}");
+            assert_eq!(baseline.excuses(chats), adds || later == Reached::StillShut);
+            // Of the others the note says what it did.
+            let updated = Reaches {
+                communications: later,
+                ..noted
+            };
+            assert_eq!(noted.updated(&results), updated, "{results:?}");
+        }
     }
 
     #[test]

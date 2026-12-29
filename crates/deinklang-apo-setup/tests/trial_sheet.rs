@@ -153,7 +153,7 @@ fn the_sheet_names_what_the_setup_names() {
             &text::was_shut_before(&[StreamMode::Raw]),
         ),
         (
-            "Because an earlier installation or removal had not finished, it was not tried first",
+            "It was not tried first which kinds of recording open without the new effect",
             text::NOT_MEASURED,
         ),
         (

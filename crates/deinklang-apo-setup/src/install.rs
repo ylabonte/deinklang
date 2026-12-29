@@ -30,15 +30,20 @@
 //! * With --replace, and where the installed build is replaced because
 //!   recordings do not open with it or it was not seen to run, the other
 //!   slots are tried first for one in which every kind opens. If there is
-//!   none, the first that is no worse than before is taken after all.
-//! * After an interruption nothing is excused: what is on the microphone is
-//!   what that run left there, and a kind that its half-done work
-//!   keeps shut may have opened before. The run that is not excused leaves
-//!   either a new effect that works or a machine in order, which the
-//!   next one can measure.
+//!   none, the first that is no worse than before is taken after all. Not if
+//!   it did not run because audio enhancements are switched off: the slot is
+//!   not to blame for that.
+//! * After an interruption, and where not even an ordinary recording opens
+//!   with Deinklang's effect on the microphone, nothing is measured: what is
+//!   there is half-done or broken work, and a kind that it keeps shut may
+//!   have opened without it. The run that excuses nothing leaves either a new
+//!   effect that works or a machine in order, which the next one can measure.
 //! * An installation that is kept although a kind stays shut notes that
 //!   down ([`selftest::Reached::StillShut`]), so that the next `install`
-//!   finds it in place and does not repair it again.
+//!   finds it in place and does not repair it again. The note is from a time
+//!   when the machine was in order, so it holds in the two cases above, for an
+//!   update and for the installation that is put back, until the kind is seen
+//!   to open with audio enhancements on ([`Baseline::recall`]).
 //!
 //! Then:
 //!
@@ -301,6 +306,8 @@ struct Ready {
     /// Whether an ordinary recording opened before the first change, or was
     /// not tried.
     opened: bool,
+    /// Whether the other kinds were tried then.
+    measured: bool,
 }
 
 /// One installation to bring about.
@@ -559,16 +566,18 @@ fn older_is_on(there: &Backup, endpoint: &Endpoint, state: &FxState) -> bool {
 /// Then what an older build left behind goes, which needs no pause of the
 /// sound: it was in use when it was to be removed, or that was interrupted.
 /// `opened` is whether an ordinary recording opens with it. With the reason
-/// comes what the test showed, if there was one.
+/// comes what the test showed, if there was one. What it noted as shut and
+/// opens now is struck from the note.
 fn replacing(
     system: &mut dyn System,
-    there: &Backup,
+    journal: &mut Journal,
     request: &Request,
     endpoint: &Endpoint,
     build: u64,
     block: Option<&Control>,
     opened: bool,
 ) -> Result<(String, Option<Vec<ModeResult>>), Refusal> {
+    let there = &journal.backup;
     let untested = |reason: String| Ok((reason, None));
     let reason =
         replace::why_replace(system, there, request, endpoint, build, block).map_err(unreadable)?;
@@ -596,12 +605,12 @@ fn replacing(
         for line in selftest::table(&results) {
             system.say(&line);
         }
-        let known = Baseline::kept_with(there.reaches);
+        let noted = there.reaches;
+        let known = Baseline::kept_with(noted);
         let reason = match selftest::judge(&results, &known) {
             Judgement::Loaded => None,
             Judgement::StillShut => {
-                let still = Reaches::of(&results, &known);
-                let shut = Baseline::kept_with(Some(still)).shut();
+                let shut = Reaches::of(&results, &known).still_shut();
                 system.say(&text::kept_though_shut(&shut, false));
                 None
             }
@@ -622,11 +631,18 @@ fn replacing(
         if let Some(reason) = reason {
             return Ok((reason, Some(results)));
         }
+        // With the effects switched off that it opens says nothing.
+        if let Some(noted) = noted
+            && !off
+            && let Err(error) = journal.note_reaches(noted.updated(&results))
+        {
+            system.say(&format!("What opens now could not be noted: {error}."));
+        }
     }
     if off {
         system.say(text::ENHANCEMENTS_OFF_BUT_RUNS);
     }
-    tidy(system, there);
+    tidy(system, &journal.backup);
     Err((Outcome::AlreadyThere, text::ALREADY_THERE.to_owned()))
 }
 
@@ -702,10 +718,13 @@ fn prepare(
     let unfinished = there_already.is_some() && whole.is_none();
     let mut tested = None;
     let mut because = String::new();
-    if let Some(journal) = &there {
+    let off = FxState::read(system, endpoint.guid())
+        .map_err(unreadable)?
+        .effects_disabled();
+    if let Some(journal) = &mut there {
         (because, tested) = replacing(
             system,
-            &journal.backup,
+            journal,
             request,
             &endpoint,
             build,
@@ -713,8 +732,13 @@ fn prepare(
             opened,
         )?;
     }
-    job.thorough |= tested.is_some();
-    if request.verify && !unfinished {
+    // If it only does not run because the effects are switched off, the slot
+    // is not to blame.
+    job.thorough |= tested
+        .as_ref()
+        .is_some_and(|results| !off || selftest::loaded(results));
+    let measured = request.verify && !unfinished && opened;
+    if measured {
         job.baseline = match &tested {
             Some(results) => Baseline::of(results),
             None => measure(system, &endpoint)?,
@@ -741,6 +765,12 @@ fn prepare(
             job.unsigned |= previous.unsigned;
             if same_name(&previous.endpoint, &endpoint.id) {
                 job.first = Slot::from_name(&previous.slot);
+                if request.verify {
+                    let noted = job.baseline.recall(previous.reaches, off);
+                    if !noted.is_empty() {
+                        system.say(&text::known_to_be_shut(&noted));
+                    }
+                }
             }
         }
     }
@@ -767,6 +797,7 @@ fn prepare(
         job,
         before,
         opened,
+        measured,
     })
 }
 
@@ -835,6 +866,7 @@ pub fn install(system: &mut dyn System, backup: &Path, request: &Request) -> Out
         job,
         before,
         opened,
+        measured,
     } = match begun.and_then(|()| prepare(system, backup, there, request)) {
         Ok(ready) => ready,
         Err((outcome, reason)) => {
@@ -882,7 +914,7 @@ pub fn install(system: &mut dyn System, backup: &Path, request: &Request) -> Out
                 system.say(text::after_install(control.mode));
             }
             let reaches = journal.backup.reaches;
-            let shut = Baseline::kept_with(reaches).shut();
+            let shut = reaches.unwrap_or_default().still_shut();
             if !shut.is_empty() {
                 let searched = job.thorough && job.only.is_none();
                 system.say(&text::kept_though_shut(&shut, searched));
@@ -895,7 +927,7 @@ pub fn install(system: &mut dyn System, backup: &Path, request: &Request) -> Out
         Ok(Attempt::NotLoaded { locks_out }) => {
             ran = locks_out;
             system.say(text::no_slot(ran, job.only.is_some()));
-            if ran && unfinished {
+            if ran && !measured {
                 system.say(text::NOT_MEASURED);
             }
             Outcome::NothingLoaded {
@@ -1099,11 +1131,12 @@ fn way_back(
             mode: mode.unwrap_or(before.mode),
             ..before
         });
-    // What was measured on another microphone says nothing about this one.
+    // What was measured on another microphone says nothing about this one,
+    // but what it noted itself does.
     let baseline = if same_name(&previous.endpoint, &tried.endpoint) {
         tried.baseline
     } else {
-        Baseline::default()
+        Baseline::kept_with(previous.reaches)
     };
     Ok(Some(Job {
         endpoint: previous.endpoint.clone(),
@@ -1348,9 +1381,11 @@ fn test(system: &mut dyn System, journal: &mut Journal, job: &Job) -> io::Result
     }
     let reaches = Reaches::of(&results, &job.baseline);
     if judged == Judgement::StillShut {
-        system.say(&text::still_shut(
-            &Baseline::kept_with(Some(reaches)).shut(),
-        ));
+        system.say(&text::still_shut(&reaches.still_shut()));
+    }
+    let maybe = selftest::maybe_worse(&results, &job.baseline);
+    if matches!(judged, Judgement::Loaded | Judgement::StillShut) && !maybe.is_empty() {
+        system.say(&text::maybe_locked_out(&maybe));
     }
     // The one thing that cannot be found out again afterwards.
     system.keep_log();
@@ -3580,6 +3615,100 @@ pub(crate) mod tests {
             assert!(removed(&mut system, &scratch.file()));
             assert_eq!(system.registry.contents(), original);
         }
+    }
+
+    fn switch_effects(system: &mut FakeSystem, off: u32) {
+        let key = names::fx_key(GUID);
+        let value = Value::dword(off);
+        let registry = &mut system.registry;
+        registry.set(&key, names::DISABLE_EFFECTS, &value).unwrap();
+        registry.flush().unwrap();
+    }
+
+    #[test]
+    fn a_kind_that_fails_for_no_telling_reason_before_and_after_is_not_passed_over_in_silence() {
+        let unclear = not_opened(0x8000_4005, "Unspecified error".to_owned());
+        let scratch = Scratch::new();
+        let mut system = with_a_broken_driver(unclear);
+        let microphone = microphone();
+        let mut asked = request(&microphone);
+        let outcome = install(&mut system, &scratch.file(), &asked);
+        assert!(matches!(outcome, Outcome::Done { tested: true, .. }));
+        assert!(system.said(&text::kept_though_shut(CHATS, false)));
+        assert!(!system.said(&text::maybe_locked_out(CHATS)));
+        let reaches = kept_reaches(&scratch.file());
+        assert_eq!(reaches.communications, Reached::StillShut);
+        // It was noted, so a clearer answer is nothing to repair.
+        system.broken_driver = Some((Slot::Mode, CHATS, no_library()));
+        assert_eq!(
+            install(&mut system, &scratch.file(), &asked),
+            Outcome::AlreadyThere
+        );
+        // Who wants every kind to open gets the slot in which they do.
+        let unclear = not_opened(0x8000_4005, "Unspecified error".to_owned());
+        system.broken_driver = Some((Slot::Mode, CHATS, unclear));
+        asked.replace = true;
+        assert_eq!(
+            install(&mut system, &scratch.file(), &asked),
+            Outcome::FINISHED
+        );
+        assert_eq!(system.attached(&microphone.id), [Slot::Mode]);
+    }
+
+    #[test]
+    fn that_a_kind_opens_while_the_effects_are_off_does_not_strike_it_from_the_note() {
+        let scratch = Scratch::new();
+        let mut system = with_a_broken_driver(no_library());
+        let microphone = microphone();
+        let asked = request(&microphone);
+        for (off, reached) in [
+            (0, Reached::StillShut),
+            (1, Reached::StillShut),
+            (0, Reached::Ran),
+        ] {
+            switch_effects(&mut system, off);
+            if reached == Reached::Ran {
+                system.broken_driver = None;
+            }
+            system.fresh();
+            let outcome = install(&mut system, &scratch.file(), &asked);
+            // The endpoint slot runs in spite of the switch.
+            let last = system.said.last().unwrap();
+            assert!(system.tests == 1, "{last}");
+            assert_eq!(system.said(text::ENHANCEMENTS_OFF_BUT_RUNS), off == 1);
+            assert!(outcome == Outcome::AlreadyThere || reached == Reached::StillShut);
+            assert_eq!(kept_reaches(&scratch.file()).communications, reached);
+        }
+
+        // Something new to repair there is still a reason to look for a slot
+        // in which every kind opens.
+        system.shut.push((Slot::Endpoint, CHATS, no_library()));
+        switch_effects(&mut system, 1);
+        assert_eq!(
+            install(&mut system, &scratch.file(), &asked),
+            Outcome::FINISHED
+        );
+        assert!(system.said(text::LOOKING_ON));
+        assert_ne!(system.attached(&microphone.id), [Slot::Endpoint]);
+    }
+
+    #[test]
+    fn a_note_that_cannot_be_brought_up_to_date_does_not_cost_the_answer() {
+        let scratch = Scratch::new();
+        let mut system = with_a_broken_driver(no_library());
+        let microphone = microphone();
+        let asked = request(&microphone);
+        install(&mut system, &scratch.file(), &asked);
+        system.broken_driver = None;
+        let [_, _, next] = journal::files(&scratch.file());
+        std::fs::create_dir(&next).unwrap();
+        assert_eq!(
+            install(&mut system, &scratch.file(), &asked),
+            Outcome::AlreadyThere
+        );
+        assert!(system.said("What opens now could not be noted"));
+        let reaches = kept_reaches(&scratch.file());
+        assert_eq!(reaches.communications, Reached::StillShut);
     }
 
     #[test]

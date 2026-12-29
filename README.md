@@ -570,7 +570,9 @@ fails with, because that may be the cause and the older installation can come
 back; only a microphone that Windows does not offer at all still ends it.
 It also tries which of the other three kinds of recording of step 5 open
 before the installation, and names those that do not: the new effect cannot be
-blamed for that, and it does not keep it out. Then it
+blamed for that, and it does not keep it out. Not in the two cases in which it
+goes on although an ordinary recording fails, nor after an interruption: what is
+on the microphone then may keep a kind shut that opens without it. Then it
 
 1. stops the Windows audio services (all sound pauses for a few seconds),
 2. takes back what an older installation changed, if there is one,
@@ -638,12 +640,16 @@ plain recording that is refused with it as well (step 6).
 **If a kind of recording does not open anyway**, voice chats for instance,
 because an effect of the driver is broken, the setup says so before its first
 change and once more at the end, and the effect stays in the first slot that
-makes nothing worse. An older build may itself be the cause, or another slot the
+makes nothing worse. Deinklang may itself be the cause if it was on the
+microphone before, which `uninstall` shows, or another slot the
 cure: `install --replace` tries all slots for one in which every kind opens,
 with a pause of the sound for each, and if there is none takes the first that
 makes nothing worse. The next `install` of the same build knows what did not
 open and leaves the installation alone. If another kind is refused since, it
-looks for a better slot by itself, once.
+looks for a better slot by itself, once. It forgets that a kind did not open
+once its test sees it open with audio enhancements switched on. If a kind that
+opened before fails with the effect for a reason that does not tell whether the
+effect is to blame, the effect stays and the setup says so in its window.
 
 If something goes wrong on the way:
 
@@ -780,9 +786,12 @@ was; `uninstall` puts that back.
   effect of the driver does no harm because audio enhancements are switched
   off, everything opens before, and the installation has to switch them on:
   what is refused then counts against it, and if that is so in every slot,
-  Deinklang does not stay. After an installation that was interrupted nothing
-  is compared either, because what is on the microphone then is a half-done
-  work; if that `install` ends without the effect, the next one compares again.
+  Deinklang does not stay. After an installation that was interrupted, and
+  where not even a plain recording opens with Deinklang's effect on the
+  microphone, nothing is compared either, except with what the installation
+  before had noted; if that `install` ends without the effect, the next one
+  compares again. While enhancements are off, a kind noted as not opening
+  goes on to be excused, even if a newer driver has cured it.
 * A driver update or a larger Windows update can rewrite the microphone's
   effects; then run `install` again.
 * There are no meters and no calibration for the effect yet, although it
