@@ -493,6 +493,49 @@ pub fn shut_without_us(reason: &str) -> String {
     )
 }
 
+/// Said of a microphone the effect is or was on that nobody could try.
+/// `on_record` is whether the backup has its formats.
+pub fn not_looked_at(name: &str, on_record: bool) -> String {
+    let no_record = if on_record {
+        String::new()
+    } else {
+        format!(" {NO_RECORD}")
+    };
+    format!(
+        "Not looked at: {name}. Windows does not offer it now, so whether it opens for an \
+         ordinary recording is not known.{no_record}"
+    )
+}
+
+/// Said where a removal ends without the audio services.
+pub const NOBODY_LOOKED: &str = "\
+Without them no microphone could be tried, so whether the ones the effect was \
+on open is not known.";
+
+/// Added where a leftover is removed: no backup says what belongs there.
+pub const LEFTOVER_NOT_LOOKED_AT: &str = "\
+This step does not look whether that microphone opens.";
+
+/// Said when an installation is taken back and the backup has nothing of the
+/// formats of these microphones. `opens` is whether every microphone it was on
+/// was seen to open.
+pub fn taken_back_without_a_record(names: &str, opens: bool) -> String {
+    let opens = if opens {
+        " An ordinary recording opens."
+    } else {
+        ""
+    };
+    format!(
+        "What the installation changed is taken back.{opens} Whether what Windows keeps of the \
+         microphone's formats is as it was is not known ({names}). {NO_RECORD}"
+    )
+}
+
+/// What to call a microphone whose name nobody knows.
+pub fn unnamed(endpoint: &str) -> String {
+    format!("microphone {endpoint} (its name is not known)")
+}
+
 /// Added to the reason if the backup has nothing of the formats.
 pub const NO_RECORD: &str = "\
 There is no record of what Windows keeps of the microphone's formats, as after \
@@ -506,8 +549,8 @@ cause: a newer driver may help, or \"Audio enhancements\" switched off in the \
 microphone's Windows sound settings.";
 
 /// Said when the effect is gone and the backup stays, because it may hold the
-/// only copy of the formats. The reason names the microphone ([`about`]): it
-/// may be another one than the effect was on last.
+/// only copy of the formats. The reason names every microphone that is about
+/// ([`about`]): it may be another one than the effect was on last.
 pub fn formats_kept(reason: &str) -> String {
     format!(
         "Deinklang's effect is off the microphone, but the backup was kept. It holds what \
@@ -515,8 +558,9 @@ pub fn formats_kept(reason: &str) -> String {
          microphone, and it is not certain that all of that is in place to stay. {reason}. Run \
          `uninstall` to try again. If it comes to the same again, an effect of the driver may \
          be the cause: \"Audio enhancements\" switched off in the microphone's Windows sound \
-         settings may help, or a newer driver. If that microphone is gone for good, delete \
-         %ProgramData%\\Deinklang\\backup.toml instead: nothing else in it is needed any more."
+         settings may help, or a newer driver. Only if every microphone named here is gone for \
+         good, delete %ProgramData%\\Deinklang\\backup.toml instead: nothing else in it is needed \
+         any more."
     )
 }
 

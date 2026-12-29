@@ -761,11 +761,15 @@ If something goes wrong on the way:
   finish. If it is gone for good, delete
   `%ProgramData%\Deinklang\backup.toml` once `uninstall` has said that the
   effect is off and the backup was kept: nothing else in it is needed then. If
+  `uninstall` names several microphones there, delete it only if all of them are
+  gone for good: it may hold the only copy of what the others need. If
   nothing was missing, nobody has to see the microphone work, and the backup
   goes also while it is unplugged; it only stays if the services did not stop or
-  start. That everything is as it was before is only said if the microphone
-  opens. Otherwise the setup names the reason, or, if the microphone could not
-  be tried, says it of the registry alone.
+  start. After an installation that is taken back, the setup says that everything
+  is as it was before only if every microphone the effect was on opens and there
+  is such a record of each. Otherwise it names the reason. If a microphone could
+  not be tried, it says so, and speaks of the registry alone; without a record it
+  says that it is not known whether the formats are as they were.
 * **`%ProgramData%\Deinklang` is refused.** `install` and `uninstall` work
   with administrator rights and follow the backup they find there. So the
   directory and the files in it have to belong to the administrators or
@@ -835,7 +839,12 @@ was; `uninstall` puts that back.
 * An installation made by such an earlier version has no record of these
   formats either, and an update does not add one, because Windows may hold
   others while the effect is there. The setup still looks whether the
-  microphone opens once the effect is off, and says so if it does not.
+  microphone opens once the effect is off, also if the effect moved to another
+  one, and says so if it does not, or if Windows does not offer the microphone
+  and it could not look. If the setup is ended while it takes everything back,
+  the next run looks only at the microphone the effect was on last and at those
+  on record. Where there is no backup at all, `uninstall` removes the effect
+  and does not look.
   `uninstall` and then `install` makes a record, if the microphone works in
   between.
 * An effect of the driver could keep a recording from ever coming back; this

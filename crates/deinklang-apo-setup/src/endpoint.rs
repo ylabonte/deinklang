@@ -8,6 +8,9 @@ use deinklang_windows::identity::{CLSID, guid_string};
 use crate::names::{self, pid};
 use crate::registry::{Registry, Value, same_name};
 
+/// Stands in the list for the name of a microphone that Windows does not tell.
+pub const NO_NAME: &str = "(no name)";
+
 /// Whether an endpoint can be used right now. The numbers are the
 /// `DEVICE_STATE_*` flags of `mmdeviceapi.h`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

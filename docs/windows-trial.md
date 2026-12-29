@@ -157,12 +157,12 @@ Installed? Go on with section 6.
 
 Then it says `The audio engine did not run the effect in any slot.` and
 `Everything is as it was before.` You can stop here; that is a result. If it
-says `What the installation changed is taken back` in place of the second line,
+says `What the installation changed is taken back, but` in place of the second line,
 the microphone does not open, and with
 `Deinklang's effect is off the microphone, but the backup was kept` it is not
 certain that it will. `The registry is as it was before.` means that the
-microphone could not be tried. Send `setup.log` (section 9); if the backup was
-kept, run `uninstall` too.
+microphone could not be tried; the line that begins with `Not looked at` names
+it. Send `setup.log` (section 9); if the backup was kept, run `uninstall` too.
 
 If it says `The audio engine ran the effect, but in no slot that leaves every
 kind of recording working` instead, everything was taken back as well, but the
@@ -282,13 +282,14 @@ appear. Then run `list` and `status` again and compare them with section 3.
 If it says `Not everything could be put back` or
 `Deinklang's effect is off the microphone, but the backup was kept`, run
 `uninstall` again, with the microphone plugged in and no other program using
-it; the record of what is left is kept. The second line names the microphone it
+it; the record of what is left is kept. The line names every microphone it
 is about, which may be one the effect was on before. If it says so a second
 time, send `setup.log` (section 9). While it works, it records from the
 microphone for a moment, to see whether it opens, and the sound may stop a
-second time. If it says `What the installation changed is taken back`, the
+second time. If it says `What the installation changed is taken back, but`, the
 microphone did not open: that line has the reason. Send `setup.log`
-(section 9).
+(section 9). `Not looked at` names a microphone that Windows did not offer: plug
+it in and try it in another program.
 
 What the installation changes, and what `uninstall` does with it:
 
