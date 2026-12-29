@@ -136,14 +136,20 @@ Other answers for a kind of stream:
   in which programs may be left without the microphone. Note the reason.
 * `could not be tested`, with the reason.
 
-If the first kind, `default`, did not open or hardly delivered anything, the
-setup says `Not enough audio arrived from the microphone`, whatever the other
-kinds showed. No further place is tried then, and everything is taken back. Check that the microphone works in another
-program, for instance the Windows sound settings, and install again.
+The first kind, `default`, is how an ordinary program records. If hardly any
+audio arrived there, or it could not be tested, no further place is tried,
+whatever the other kinds showed, and everything is taken back. The setup then
+says one of these:
 
-The same happens after `An ordinary recording opened before the installation
-and does not open`: there Windows' reason fits the effect as well as the microphone,
-and the setup says how to find out which it is.
+* `Not enough audio arrived from the microphone`. This comes after `hardly any
+  audio arrived from the microphone`, and after `could not be tested` if
+  Windows' reason is that the microphone is gone or in use. Check that it
+  works in another program, for instance the Windows sound settings, and
+  install again.
+* `An ordinary recording opened before the installation and does not open`.
+  This comes after `could not be tested` with any other reason, for instance
+  that access is denied. Such a reason fits the effect as well as the
+  microphone, and the setup says how to find out which it is.
 
 Installed? Go on with section 6.
 
@@ -304,9 +310,11 @@ trial, switch it on again.
 .\deinklang-apo-setup start-audio
 ```
 
-* **The window was closed in the middle, or the PC went down.** Run
-  `uninstall`: it puts back what was changed up to then. If an earlier
-  package was installed and you want to keep it, run `install` instead.
+* **The window was closed in the middle, or the PC went down.** Run `status`.
+  If its first line says `did not finish`, it also says what to run:
+  `uninstall` puts back what was changed up to then, and `install` if an
+  earlier package was being replaced. If it does not say so, nothing has to be
+  put back.
 * **The microphone is silent or sounds wrong.** `mode bypass` takes the
   processing out at once, `uninstall` the whole effect.
 * **`Deinklang is installed already`.** This very build is, and it runs;
@@ -345,15 +353,18 @@ trial, switch it on again.
   program still had the old file open, and the next `install` or `uninstall`
   tries again.
 * **`The setup ended before it was done`.** The second window was closed too
-  early or ended by force. Run what the next line says, and `start-audio` if
-  there is no sound.
+  early or ended by force. Do what the next lines say, and run `start-audio`
+  if there is no sound. After `Nothing is known that would have to be put
+  back`, do not run `uninstall` unless you want to remove what is installed.
 * **`An installation or a removal of Deinklang did not finish`.** If no other
   window of the setup is open, run `uninstall`; it puts back what was
   changed. `install` does the same and then installs anew. If there is no
   sound, run `start-audio`.
 * **`The installation that was there before is kept`.** An earlier package
   was being replaced. Run `install`: it brings the earlier one back if the
-  new one does not stay. `uninstall` removes both.
+  new one does not stay. `uninstall` removes both. Once you have run that, the
+  earlier one does not come back: if it did not get through, run `uninstall`
+  again.
 * **`Another setup of Deinklang is at work`.** Another window of the setup
   is still open and working. Wait for it.
 * **The microphone `cannot be recorded from`.** Windows does not let desktop

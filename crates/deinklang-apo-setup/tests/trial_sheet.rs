@@ -186,6 +186,10 @@ fn the_sheet_names_what_the_setup_names() {
             text::OLDER_KEPT,
         ),
         (
+            "Nothing is known that would have to be put back",
+            text::NOTHING_OPEN,
+        ),
+        (
             "The setup ended before it was done",
             text::came_to(Outcome::Stopped),
         ),

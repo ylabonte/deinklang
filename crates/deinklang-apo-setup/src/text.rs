@@ -101,6 +101,13 @@ The installation that was there before is kept. Run `install`: it tries the \
 new build once more and, if that does not stay, brings the one before back if \
 it still can. `uninstall` removes that one too.";
 
+/// What to do if the setup ended before it was done, and the backup tells of
+/// nothing unfinished: it had changed nothing yet, or was done but for the
+/// last words. Not `uninstall`, which would remove what is installed.
+pub const NOTHING_OPEN: &str = "\
+Nothing is known that would have to be put back. `status` says what is \
+installed now; if that is not what you asked for, run the same command again.";
+
 fn way_on(older_kept: bool) -> &'static str {
     if older_kept { OLDER_KEPT } else { PUT_BACK }
 }
@@ -573,6 +580,7 @@ pub fn in_the_first_terminal(
 ) -> impl Iterator<Item = String> {
     let more = match outcome {
         Outcome::AlreadyWorking => None,
+        Outcome::Stopped if !unfinished => Some(NOTHING_OPEN.to_owned()),
         Outcome::UndoIncomplete | Outcome::Stopped => Some(way_on(older_kept).to_owned()),
         _ => unfinished.then(|| self::unfinished(older_kept)),
     };
@@ -641,6 +649,15 @@ pub const MAY_KEEP_SHUT: &str = "\
 Windows' reason does not tell whether it is the effect's fault or the \
 microphone's that an ordinary recording does not open. If the microphone does \
 not work in other programs either, `uninstall` takes Deinklang's effect away.";
+
+/// Said by `selftest` when an ordinary recording did not open for a reason
+/// that is the microphone's, or hardly delivered, whatever the others did.
+pub const TOO_LITTLE_HEARD: &str = "\
+Too little arrived from the microphone in an ordinary recording to tell \
+whether programs get the effect: it may have been unplugged, may start slowly, \
+or another program keeps it to itself. Check that it works in another program, \
+close that one, and run `selftest` again. If it works there and this ends the \
+same way again, the effect may be the cause; `uninstall` takes it away.";
 
 /// What to do after an installation in which no slot loaded.
 pub fn nothing_loaded(switch_set: bool) -> &'static str {
@@ -823,6 +840,8 @@ mod tests {
         for enough in [Outcome::UndoIncomplete, Outcome::Stopped] {
             assert_eq!(told(enough, true), [came_to(enough), PUT_BACK]);
         }
+        let stopped = Outcome::Stopped;
+        assert_eq!(told(stopped, false), [came_to(stopped), NOTHING_OPEN]);
         let working = Outcome::AlreadyWorking;
         assert_eq!(told(working, true), [came_to(working)]);
         // Whatever the exit code, it is said if the older one is gone too.

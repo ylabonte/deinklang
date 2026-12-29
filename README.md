@@ -564,10 +564,11 @@ from, and what is installed already. If something is in the way, it says so
 and the sound does not stop. There is one exception: if the microphone does
 not open while Deinklang's effect is on it, and Windows' error says that an
 effect could not be loaded or does not tell the cause, `install` goes on,
-because installing anew is the repair. After an update that did not finish
-it goes on whatever the recording fails with, because what the update left on
-the microphone may be the cause and the older installation can come back;
-only a microphone that Windows does not offer at all still ends it. Then it
+because installing anew is the repair. If an update did not finish and what it
+installed is still on the microphone, `install` goes on whatever the recording
+fails with, because that may be the cause and the older installation can come
+back; only a microphone that Windows does not offer at all still ends it.
+Then it
 
 1. stops the Windows audio services (all sound pauses for a few seconds),
 2. takes back what an older installation changed, if there is one,
@@ -584,7 +585,7 @@ only a microphone that Windows does not offer at all still ends it. Then it
    the others: some programs would be without the microphone), and takes
    everything back if no slot works. It also does that, without trying
    another slot, if a plain recording does not open or hardly delivers any
-   audio, even if the effect ran for the others: because the microphone is
+   audio, whatever the other three showed: because the microphone is
    gone or in use, which says nothing about the slot, or because Windows'
    error does not tell whether the effect or the microphone is to blame.
    It says which of the two it is. An older installation is put
@@ -640,7 +641,9 @@ If something goes wrong on the way:
   `install` does that too and then installs anew, on the same microphone.
   If it was an update, the older installation is kept until the new one is
   whole: `install` brings it back if the new build does not stay, and
-  `uninstall` removes it too. `status` says which of the two cases it is.
+  `uninstall` removes it too. It gives the older one up before its first
+  change, so a removal that did not get through is finished with `uninstall`.
+  `status` says which of the two cases it is.
   If something keeps `install` from going on, it starts the sound, says what
   is in the way, and leaves the rest as it is.
   `start-audio` starts the sound (as does `net start audiosrv` at an
@@ -657,7 +660,10 @@ If something goes wrong on the way:
   copy and says so. If both are damaged, or a newer Deinklang wrote the
   file, nothing is changed.
 * **The backup is in use.** If another program has the file open, the
-  setup says so and changes nothing: close that program and try again.
+  setup says so and changes nothing: close that program and try again. If it
+  cannot be written only when neither the new nor the older installation can
+  stay, the microphone is without Deinklang, the files of the older one are
+  left in place, and `status` calls the installation unfinished.
 * **The settings are damaged.** They are in `%ProgramData%\Deinklang` as
   well, in the file the effect shares with the setup, which is on the disk
   before the setup says that it is done. Should it be damaged all the

@@ -44,7 +44,7 @@
 //!   on the disk has the original back. So it may name too much, which is
 //!   harmless, and never too little.
 //! * It names a slot only while an installation is whole
-//!   ([`Journal::finish`], [`Journal::reopen`]).
+//!   ([`Journal::finish`], [`Journal::abandon`]).
 //! * Its copy, `backup.toml.old`, is written first and knows the same, so
 //!   that nothing is lost if the file itself is damaged. The copy alone
 //!   means nothing: whether there is an installation is the file's to say.
@@ -221,13 +221,20 @@ pub struct Backup {
 
 /// Whether an `install` that found the backup `before` and left `now` ended
 /// with the installation that was there gone, and none in its place. Its
-/// exit code says what came of the new one only.
+/// exit code says what came of the new one only. The file may be there
+/// still, without the older one: that is given up before its files go
+/// ([`Journal::abandon`]).
 pub fn none_left(before: &io::Result<Option<Journal>>, now: &io::Result<Option<Journal>>) -> bool {
     let was_there = matches!(
         before,
         Ok(Some(Journal { backup, .. })) if backup.slot.is_some() || backup.previous.is_some()
     );
-    was_there && matches!(now, Ok(None))
+    let gone = match now {
+        Ok(None) => true,
+        Ok(Some(Journal { backup, .. })) => backup.slot.is_none() && backup.previous.is_none(),
+        Err(_) => false,
+    };
+    was_there && gone
 }
 
 /// The GUID in the identifier of a microphone (see `Endpoint::guid`).
@@ -684,13 +691,24 @@ impl Journal {
         let Some(previous) = self.backup.as_previous(mode) else {
             return Ok(());
         };
-        let whole = self.backup.clone();
-        self.backup.previous = Some(previous);
-        self.backup.slot = None;
+        self.rewrite(Backup {
+            previous: Some(previous),
+            slot: None,
+            ..self.backup.clone()
+        })
+    }
+
+    /// Puts `next` in the place of what the backup says, or leaves it as it
+    /// is if that fails.
+    fn rewrite(&mut self, next: Backup) -> io::Result<()> {
+        if self.backup == next {
+            return Ok(());
+        }
+        let before = std::mem::replace(&mut self.backup, next);
         let saved = self.save();
         if saved.is_err() {
             // One of the two files may say it already.
-            self.backup = whole;
+            self.backup = before;
             let _ = self.save();
         }
         saved
@@ -722,13 +740,16 @@ impl Journal {
         Ok(())
     }
 
-    /// Notes that the installation is about to be changed and not whole
-    /// from here on. If this fails, nothing may be changed.
-    pub fn reopen(&mut self) -> io::Result<()> {
-        if self.backup.slot.take().is_some() {
-            self.save()?;
-        }
-        Ok(())
+    /// Notes that all of Deinklang is about to go: the installation is not
+    /// whole from here on, and one that was to be replaced does not come
+    /// back. If this fails, no file may be removed, and nothing changed that
+    /// was not under way already.
+    pub fn abandon(&mut self) -> io::Result<()> {
+        self.rewrite(Backup {
+            slot: None,
+            previous: None,
+            ..self.backup.clone()
+        })
     }
 
     /// Removes the files: nothing is left to put back. The file itself
@@ -1134,7 +1155,7 @@ pub(crate) mod tests {
         assert!(!journal.recovered);
         assert_eq!(journal.backup, whole);
         // It is written over by the next version, and gone with that.
-        journal.reopen().unwrap();
+        journal.abandon().unwrap();
         assert!(!next.exists());
         let journal = Journal::load(&scratch.file()).unwrap().unwrap();
         assert_eq!(journal.backup.slot, None);
@@ -1401,11 +1422,11 @@ pub(crate) mod tests {
         std::fs::remove_dir(newer(&scratch.file())).unwrap();
         journal.finish(&mut registry, "efx").unwrap();
         assert_eq!(slot().as_deref(), Some("efx"));
-        journal.reopen().unwrap();
+        journal.abandon().unwrap();
         assert_eq!(slot(), None);
         // Open already: nothing to write, so nothing that could fail.
         std::fs::create_dir(newer(&scratch.file())).unwrap();
-        journal.reopen().unwrap();
+        journal.abandon().unwrap();
     }
 
     #[test]
@@ -1828,6 +1849,32 @@ pub(crate) mod tests {
         assert_eq!(whole, journal.backup);
         assert_eq!(whole.slot.as_deref(), Some("sfx"));
         assert_eq!(whole.previous, None);
+    }
+
+    #[test]
+    fn what_was_to_be_replaced_is_given_up_with_everything_else_or_not_at_all() {
+        let scratch = Scratch::new();
+        let loaded = || Journal::load(&scratch.file()).unwrap().unwrap().backup;
+        let mut journal = Journal::create(&scratch.file(), ENDPOINT, "Mic", None).unwrap();
+        journal.finish(&mut registry(), "efx").unwrap();
+        journal.supersede(None).unwrap();
+        let noted = journal.backup.clone();
+        assert!(noted.keeps_older());
+
+        let [file, copy, _] = files(&scratch.file());
+        let text = std::fs::read(&file).unwrap();
+        std::fs::remove_file(&file).unwrap();
+        std::fs::create_dir(&file).unwrap();
+        assert!(journal.abandon().is_err());
+        assert_eq!(journal.backup, noted);
+        // The copy, which was written already, does not say otherwise.
+        assert_eq!(Journal::read(&copy).unwrap().unwrap().backup, noted);
+
+        std::fs::remove_dir(&file).unwrap();
+        std::fs::write(&file, text).unwrap();
+        journal.abandon().unwrap();
+        assert!(!loaded().keeps_older());
+        assert_eq!((loaded().slot, loaded().previous), (None, None));
     }
 
     #[test]

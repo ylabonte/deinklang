@@ -3,15 +3,18 @@
 use std::io;
 
 use deinklang_dsp::util::lin_to_db;
+use deinklang_service::attach::Outcome;
 use deinklang_windows::block::{Counter, Levels};
 use deinklang_windows::{Control, State, Status};
 
+use crate::args::Command;
 use crate::endpoint::{Endpoint, FxState};
-use crate::journal::Journal;
+use crate::journal::{self, Journal};
 use crate::names;
 use crate::plan::Slot;
 use crate::registry::Registry;
 use crate::selftest::{self, Judgement, ModeResult};
+use crate::shared_block::Installation;
 use crate::text;
 
 /// The microphones, numbered the way `install --endpoint` counts them.
@@ -54,21 +57,38 @@ pub fn enhancements_note(
 
 /// What `selftest` says after its table: what it means that the microphone's
 /// effects are switched off, if they are, and what to do if recordings do
-/// not open.
+/// not open or an ordinary one tells nothing.
 pub fn after_self_test(
     registry: &dyn Registry,
     guid: &str,
     results: &[ModeResult],
 ) -> io::Result<Vec<&'static str>> {
     let note = enhancements_note(registry, guid, selftest::loaded(results))?;
-    let advice = if selftest::refusal(results).is_some() {
-        Some(text::KEEPS_SHUT)
-    } else if selftest::judge(results) == Judgement::Unclear {
-        Some(text::MAY_KEEP_SHUT)
-    } else {
-        None
+    let refused = selftest::refusal(results).map(|_| text::KEEPS_SHUT);
+    let not_known = match selftest::judge(results) {
+        Judgement::Unclear => Some(text::MAY_KEEP_SHUT),
+        Judgement::Untestable => Some(text::TOO_LITTLE_HEARD),
+        Judgement::Loaded | Judgement::LocksOut | Judgement::NotLoaded => None,
     };
-    Ok(note.into_iter().chain(advice).collect())
+    Ok([note, refused, not_known].into_iter().flatten().collect())
+}
+
+/// What the terminal a command was given in says once the setup with
+/// administrator rights came to `outcome`. `before` and `now` are what
+/// loading the backup came to before and after.
+pub fn in_the_first_terminal(
+    command: &Command,
+    outcome: Outcome,
+    before: &io::Result<Option<Journal>>,
+    now: &io::Result<Option<Journal>>,
+) -> Vec<String> {
+    let unfinished = Installation::of(now) == Installation::Unfinished;
+    let none_left = matches!(command, Command::Install { .. }) && journal::none_left(before, now);
+    // Who wants everything gone is not sent to `install`, even if the
+    // removal ended before it could note that down.
+    let older_kept = *command != Command::Uninstall
+        && matches!(now, Ok(Some(journal)) if journal.backup.keeps_older());
+    text::in_the_first_terminal(outcome, unfinished, older_kept, none_left).collect()
 }
 
 /// The shared block, read twice a moment apart.
@@ -304,6 +324,7 @@ mod tests {
             results
         };
         let unclear = || not_opened(0x8000_4005, "Unspecified error".to_owned());
+        let gone = || not_opened(0x8889_0004, "it is gone".to_owned());
         for (results, runs, advice) in [
             (results(&StreamMode::ALL), true, None),
             (results(&[]), false, None),
@@ -311,6 +332,13 @@ mod tests {
             (with(0, no_library()), true, Some(text::KEEPS_SHUT)),
             (with(0, unclear()), true, Some(text::MAY_KEEP_SHUT)),
             (with(1, unclear()), true, None),
+            (
+                with(0, Verdict::NoAudio),
+                true,
+                Some(text::TOO_LITTLE_HEARD),
+            ),
+            (with(0, gone()), true, Some(text::TOO_LITTLE_HEARD)),
+            (with(1, Verdict::NoAudio), true, None),
         ] {
             let says = |registry| after_self_test(registry, GUID, &results).unwrap();
             assert_eq!(says(&on), Vec::from_iter(advice), "{results:?}");
@@ -321,6 +349,18 @@ mod tests {
             };
             let both: Vec<_> = std::iter::once(note).chain(advice).collect();
             assert_eq!(says(&off), both, "{results:?}");
+        }
+        // One kind is refused, and of the ordinary one nothing is known.
+        for (plain, advice) in [
+            (unclear(), text::MAY_KEEP_SHUT),
+            (gone(), text::TOO_LITTLE_HEARD),
+        ] {
+            let mut results = with(2, no_library());
+            results[0].verdict = plain;
+            assert_eq!(
+                after_self_test(&on, GUID, &results).unwrap(),
+                [text::KEEPS_SHUT, advice]
+            );
         }
         // It speaks of the switch, and not of recordings that do not open.
         assert!(!text::ENHANCEMENTS_OFF_BUT_RUNS.contains("There is nothing to repair"));

@@ -48,7 +48,8 @@
 //! the backup file first. The file is there before the sound stops for the
 //! first time and goes after everything else is done; one that is there
 //! already is carried on and not removed in between. It says that an
-//! installation is whole only while nothing is being done to it. So
+//! installation is whole only while nothing is being done to it, and names
+//! one that was to be replaced only while that one can come back. So
 //! whatever ends the program half-way, the next one knows that it did:
 //! `uninstall` takes back what the file lists, and `install` does the same
 //! and goes on from there.
@@ -399,6 +400,7 @@ fn try_recording(system: &mut dyn System, endpoint: &str) -> Result<(), StreamFa
 /// from opening: a new installation is what repairs that. If a replacement
 /// left it there and the older installation can come back, that goes for
 /// whatever the microphone runs into, as long as Windows offers it at all.
+/// Not if it is the older one that is on it: that is what would come back.
 /// Returns whether it opened.
 fn can_be_tested(
     system: &mut dyn System,
@@ -414,10 +416,10 @@ fn can_be_tested(
     let Err(fault) = tried else {
         return Ok(true);
     };
-    let ours = FxState::read(system, endpoint.guid())
-        .map_err(unreadable)?
-        .names_ours();
+    let state = FxState::read(system, endpoint.guid()).map_err(unreadable)?;
+    let ours = state.names_ours();
     let keeps_older = there.is_some_and(Backup::keeps_older);
+    let older_is_on = there.is_some_and(|there| older_is_on(there, endpoint, &state));
     let certain = matches!(fault, StreamFault::Refused(_));
     // `uninstall` would cost the older one.
     let silent_since = if there.is_some() && !keeps_older {
@@ -431,7 +433,7 @@ fn can_be_tested(
             return Ok(false);
         }
         StreamFault::Denied(reason) | StreamFault::Unavailable(reason)
-            if ours && keeps_older && !away =>
+            if ours && keeps_older && !older_is_on && !away =>
         {
             system.say(&text::blocked_by_the_unfinished(name, &reason));
             return Ok(false);
@@ -459,6 +461,16 @@ fn can_be_tested(
         outcome,
         format!("{name} cannot be {what}: {reason}.{helps}"),
     ))
+}
+
+/// Whether what a replacement that did not finish left on the microphone is
+/// the installation it was to replace, not taken off yet or back again.
+fn older_is_on(there: &Backup, endpoint: &Endpoint, state: &FxState) -> bool {
+    there.previous.as_ref().is_some_and(|previous| {
+        previous.library == there.library
+            && same_name(&previous.endpoint, &endpoint.id)
+            && Slot::from_name(&previous.slot).is_none_or(|slot| slot.holds_ours(state))
+    })
 }
 
 /// Why the installation that is there is replaced, or the refusal if there
@@ -1281,6 +1293,18 @@ fn roll_back(
     if !detach(system, &mut journal) {
         return Some(left_incomplete(system, &journal));
     }
+    // Its files go next, and nothing may say then that it is kept. If that
+    // cannot be noted down, they stay.
+    if let Err(error) = journal.abandon() {
+        system.say(&text::not_updated(&error));
+        let started = start_audio(system);
+        system.say(&text::unfinished(journal.backup.keeps_older()));
+        return Some(if started {
+            Outcome::Failed
+        } else {
+            Outcome::SoundNotStarted
+        });
+    }
     let library = system.remove_libraries(None);
     report(system, "Removing the library", library);
     let block = system.remove_blocks(None);
@@ -1401,8 +1425,9 @@ pub fn uninstall(system: &mut dyn System, backup: &Path) -> Outcome {
             return Outcome::Unreadable;
         }
     };
+    // Whoever removes everything does not want an older one back either.
     if let Some(journal) = &mut journal
-        && let Err(error) = journal.reopen()
+        && let Err(error) = journal.abandon()
     {
         system.say(&format!(
             "{} Nothing was changed. Run `uninstall` to try again.",
@@ -3101,6 +3126,73 @@ pub(crate) mod tests {
         }
     }
 
+    /// `docs/windows-trial.md`, by its paragraphs and points, each on one
+    /// line.
+    fn sheet() -> Vec<String> {
+        let sheet = include_str!("../../../docs/windows-trial.md").replace("\r\n", "\n");
+        sheet
+            .replace("\n* ", "\n\n* ")
+            .split("\n\n")
+            .map(|part| part.split_whitespace().collect::<Vec<_>>().join(" "))
+            .collect()
+    }
+
+    #[test]
+    fn the_trial_sheet_tells_what_follows_from_each_answer_of_an_ordinary_recording() {
+        let sheet = sheet();
+        let about = |quotes: [&str; 2]| {
+            let mut parts = sheet
+                .iter()
+                .filter(|part| quotes.iter().all(|quote| part.contains(quote)));
+            let part = parts.next();
+            assert!(part.is_some() && parts.next().is_none(), "{quotes:?}");
+            part.unwrap()
+        };
+        let not_enough = "Not enough audio arrived from the microphone";
+        let opened = "An ordinary recording opened before the installation and does not open";
+        let refused = "With the effect in this slot an ordinary recording does not open";
+        for (verdict, answer, says, tests) in [
+            (
+                no_library(),
+                "did NOT open, Windows could not load or start an effect",
+                refused,
+                4,
+            ),
+            (
+                Verdict::NoAudio,
+                "hardly any audio arrived from the microphone",
+                not_enough,
+                1,
+            ),
+            (
+                not_opened(0x8889_0004, "it is gone".to_owned()),
+                "could not be tested",
+                not_enough,
+                1,
+            ),
+            (
+                not_opened(0x8007_0005, "Access is denied.".to_owned()),
+                "could not be tested",
+                opened,
+                1,
+            ),
+        ] {
+            let scratch = Scratch::new();
+            let mut system = unloadable(&verdict);
+            install(&mut system, &scratch.file(), &request(&microphone()));
+            assert_eq!(system.tests, tests, "{says}");
+            for wanted in [refused, not_enough, opened] {
+                assert_eq!(system.said(wanted), wanted == says, "{verdict:?}: {wanted}");
+            }
+            let line = system.said.iter().find(|line| line.contains(answer));
+            assert!(line.unwrap().trim_start().starts_with("default"));
+            let part = about([answer, says]);
+            assert_eq!(part.contains("tries the next place"), tests > 1, "{part}");
+        }
+        let stops = about(["The first kind, `default`,", "no further place is tried"]);
+        assert!(stops.contains("whatever the other kinds showed"), "{stops}");
+    }
+
     const ORDINARY: &[StreamMode] = &[StreamMode::Default, StreamMode::Communications];
 
     /// The driver's own effect is broken, for which Windows had switched the
@@ -3267,7 +3359,7 @@ pub(crate) mod tests {
         let [file, copy, next] = journal::files(&scratch.file());
         let finished = std::fs::read(&copy).unwrap();
         let mut journal = Journal::load(&file).unwrap().unwrap();
-        journal.reopen().unwrap();
+        journal.abandon().unwrap();
         std::fs::write(&copy, finished).unwrap();
         std::fs::write(&next, "").unwrap();
 

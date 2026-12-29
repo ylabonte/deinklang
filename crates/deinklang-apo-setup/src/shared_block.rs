@@ -161,7 +161,7 @@ mod tests {
         journal.finish(&mut bare_machine(), "efx").unwrap();
         assert_eq!(load(), Installation::Whole);
         // As at the beginning of a removal.
-        journal.reopen().unwrap();
+        journal.abandon().unwrap();
         assert_eq!(load(), Installation::Unfinished);
         for file in journal::files(&scratch.file()) {
             std::fs::write(file, "not a backup").unwrap();

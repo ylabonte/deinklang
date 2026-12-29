@@ -210,8 +210,9 @@ pub enum Judgement {
     /// none was kept from opening by an effect. A busy object counts:
     /// something is calling it.
     Loaded,
-    /// The engine loaded it, but some kind of stream does not open because
-    /// of an effect. The programs that ask for that kind would have no
+    /// The engine loaded it, but because of an effect some kind of stream
+    /// does not open: the one that every slot serves, or another while that
+    /// one was heard. The programs that ask for that kind would have no
     /// microphone, which is worse than one without this effect.
     LocksOut,
     /// A stream that every slot serves went past it or did not open because
@@ -243,12 +244,14 @@ pub fn judge(results: &[ModeResult]) -> Judgement {
         let plain_unheard = results
             .iter()
             .any(|result| result.mode == StreamMode::Default && unheard(result));
-        return if refusal(results).is_some() {
-            Judgement::LocksOut
-        } else if unclear(results) {
+        // First what is not known of the stream that counts: with that,
+        // nothing certain can be said about the slot.
+        return if unclear(results) {
             Judgement::Unclear
         } else if plain_unheard {
             Judgement::Untestable
+        } else if refusal(results).is_some() {
+            Judgement::LocksOut
         } else {
             Judgement::Loaded
         };
@@ -632,6 +635,10 @@ pub(crate) mod tests {
             ([unclear(), DidNotRun, gone(), gone()], Judgement::Unclear),
             ([gone(), unclear(), gone(), gone()], Judgement::Untestable),
             ([unclear(), Ran, Ran, Ran], Judgement::Unclear),
+            // Another kind is refused, but the ordinary one tells nothing.
+            ([NoAudio, Ran, no_library(), Ran], Judgement::Untestable),
+            ([gone(), Ran, no_library(), Ran], Judgement::Untestable),
+            ([unclear(), Ran, no_library(), Ran], Judgement::Unclear),
         ] {
             let results: Vec<_> = StreamMode::ALL
                 .into_iter()

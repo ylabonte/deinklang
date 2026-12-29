@@ -736,13 +736,10 @@ fn elevate(command: &Command, out: &mut dyn Write) -> Outcome {
         Ok(code) => {
             // Only passed on as a code, which does not say what is reached.
             let outcome = exit_code::outcome(code, Reach::NotEvery);
-            let now = backup();
-            let unfinished = Installation::of(&now) == Installation::Unfinished;
-            let none_left =
-                matches!(command, Command::Install { .. }) && journal::none_left(&before, &now);
-            let older_kept = matches!(&now, Ok(Some(journal)) if journal.backup.keeps_older());
-            let lines = text::in_the_first_terminal(outcome, unfinished, older_kept, none_left);
-            print(out, lines);
+            print(
+                out,
+                report::in_the_first_terminal(command, outcome, &before, &backup()),
+            );
             outcome
         }
         Err(error) if error.raw_os_error() == Some(ERROR_CANCELLED.0 as i32) => refuse(
