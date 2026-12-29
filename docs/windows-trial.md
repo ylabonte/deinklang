@@ -342,6 +342,9 @@ trial, switch it on again.
     the microphone in another program. If it does not work there either, run
     `uninstall`.
   * `Whether it works could not be told`: listen for yourself.
+  * `The mode and the settings that the effect had before could not be put
+    back`: it runs with what is there instead. `status` shows the mode, and
+    `mode` sets it.
 
   Only if Windows says that it could not load or start an effect for an
   ordinary recording with the earlier one too, or if its library or its

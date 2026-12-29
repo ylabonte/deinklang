@@ -166,6 +166,10 @@ fn the_sheet_names_what_the_setup_names() {
         ),
         ("Whether it works could not be told", text::BACK_UNTESTED),
         (
+            "The mode and the settings that the effect had before could not be put back",
+            &text::settings_not_put_back(&std::io::Error::other("")),
+        ),
+        (
             "The effect that was there before could not be put back",
             text::NOT_PUT_BACK,
         ),

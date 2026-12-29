@@ -82,7 +82,7 @@ still ends it: the programs of one user are not protected from each
 other, and that is not a boundary Deinklang defends; that
 every user logged on to a Windows machine can change the effect's settings,
 keep others from changing them (`mode` then says that it did not get through,
-and `install` stops and puts back what was there before it),
+and `install` stops and puts back what was there before it, if it can),
 and read the level of the microphone while the effect runs;
 that installing the Windows effect needs administrator rights; that Windows
 may refuse to load it because it is not signed; and that `install

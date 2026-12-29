@@ -1532,6 +1532,189 @@ mod tests {
         assert!(!system.said(&text::settings_not_put_back(&full)));
     }
 
+    /// The beginning of what is said of an older effect that is back without
+    /// its settings, and of one whose settings are only not on the disk.
+    const NOT_BACK: &str =
+        "The mode and the settings that the effect had before could not be put back";
+    const NOT_SAFE: &str = "The mode and the settings that the effect had before are back, but";
+
+    /// A replacement that is asked for another mode, and gets as far as a
+    /// test: from there on these steps fail.
+    fn failing_after_test(steps: &[&'static str]) -> (FakeSystem, Scratch) {
+        let (mut system, scratch) = Older::new(BlockOf::This).another();
+        system.broken.push(BUILD);
+        system.failing_after_test = steps.to_vec();
+        (system, scratch)
+    }
+
+    fn in_another_mode() -> Request<'static> {
+        Request {
+            mode: Some(Mode::Bypass),
+            ..plain()
+        }
+    }
+
+    #[test]
+    fn whatever_the_test_of_the_one_before_shows_its_lost_settings_are_said_once() {
+        type Spoil = fn(&mut FakeSystem);
+        let shows: [(Spoil, Option<String>); 4] = [
+            (|_| {}, None),
+            (
+                |system| system.broken.push(OLDER),
+                Some(text::back_not_run(true)),
+            ),
+            (
+                |system| system.unheard_from_test = Some((5, Verdict::NoAudio)),
+                Some(text::BACK_UNTESTED.to_owned()),
+            ),
+            (
+                |system| {
+                    let unspecified = not_opened(SHUT[1].0, "unspecified".to_owned());
+                    system.unheard_from_test = Some((5, unspecified));
+                },
+                Some(text::BACK_UNCLEAR.to_owned()),
+            ),
+        ];
+        for (spoil, shown) in shows {
+            // What the new one had set is still there, or not.
+            for (step, says, not, mode) in [
+                ("prepare block", NOT_BACK, NOT_SAFE, Mode::Bypass),
+                ("save block", NOT_SAFE, NOT_BACK, Mode::Chain),
+            ] {
+                let when = format!("{step}, {shown:?}");
+                let (mut system, scratch) = failing_after_test(&[step]);
+                spoil(&mut system);
+                let outcome = install(&mut system, &scratch.file(), &in_another_mode());
+                assert_eq!(outcome, Outcome::WentBack, "{when}");
+                assert_installed(&system, &scratch.file(), OLDER, &when);
+                assert_eq!(system.mode(), Some(mode), "{when}");
+                // Not a step that is tried once more with a pause of the sound.
+                assert!(!system.said("This is tried once more."), "{when}");
+                assert!(!system.said(not), "{when}");
+                assert!(!system.said("exactly as it was"), "{when}");
+                // After what the test showed, and before the last word.
+                let place = |part: &str| {
+                    let mut lines = system.said.iter();
+                    lines.position(|line| line.starts_with(part))
+                };
+                let said = system.said.iter().filter(|line| line.starts_with(says));
+                assert_eq!(said.count(), 1, "{when}");
+                assert_eq!(place(says), Some(system.said.len() - 2), "{when}");
+                if let Some(shown) = &shown {
+                    assert!(place(shown).unwrap() < place(says).unwrap(), "{when}");
+                }
+                assert_eq!(
+                    system.said.last().unwrap(),
+                    text::came_to(Outcome::WentBack)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn of_one_that_does_not_come_back_nothing_is_said_about_its_settings() {
+        type Spoil = fn(&mut FakeSystem);
+        let ends: [(Spoil, Outcome, &str); 3] = [
+            (
+                refuse_both,
+                Outcome::NothingLoaded { consent: true },
+                text::BACK_SHUT,
+            ),
+            (
+                |system| system.libraries.clear(),
+                Outcome::NothingLoaded { consent: true },
+                text::NO_WAY_BACK,
+            ),
+            (
+                |system| system.locks_after_test = true,
+                Outcome::UndoIncomplete,
+                "Not everything could be put back",
+            ),
+        ];
+        for step in ["prepare block", "save block"] {
+            for (spoil, came_to, why) in &ends {
+                let when = format!("{step}, {why}");
+                let (mut system, scratch) = failing_after_test(&[step]);
+                spoil(&mut system);
+                let outcome = install(&mut system, &scratch.file(), &in_another_mode());
+                assert_eq!(outcome, *came_to, "{when}");
+                assert!(system.said(why), "{when}");
+                assert!(!system.said(NOT_BACK) && !system.said(NOT_SAFE), "{when}");
+                let gone = *came_to != Outcome::UndoIncomplete;
+                assert_eq!(system.said(text::NONE_LEFT), gone, "{when}");
+                if gone {
+                    assert_original(&system, &when);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn one_that_is_kept_for_later_gets_its_mode_and_settings_back_then() {
+        for still_kept_out in [false, true] {
+            let when = format!("still kept out: {still_kept_out}");
+            let (mut system, scratch) = failing_after_test(&["prepare block", "start audio"]);
+            let outcome = install(&mut system, &scratch.file(), &in_another_mode());
+            assert_eq!(outcome, Outcome::SoundNotStarted, "{when}");
+            assert!(system.said("This is tried once more."), "{when}");
+            assert!(system.said(text::NOT_PUT_BACK), "{when}");
+            assert!(!system.said(NOT_BACK), "{when}");
+            assert_eq!(system.mode(), Some(Mode::Bypass), "{when}");
+
+            system.failing.clear();
+            system.fresh();
+            if still_kept_out {
+                system.failing_after_test.push("prepare block");
+            }
+            let outcome = install(&mut system, &scratch.file(), &plain());
+            assert_eq!(outcome, Outcome::WentBack, "{when}");
+            assert_installed(&system, &scratch.file(), OLDER, &when);
+            assert_eq!(system.said(NOT_BACK), still_kept_out, "{when}");
+            // The mode it had is noted down, and not what the block holds.
+            let mode = if still_kept_out {
+                Mode::Bypass
+            } else {
+                Mode::Chain
+            };
+            let holds = system.read_block(BLOCK_FILE).unwrap();
+            assert_eq!((holds.mode, holds.settings), (mode, settings()), "{when}");
+        }
+    }
+
+    #[test]
+    fn settings_that_the_second_try_puts_back_are_not_called_lost() {
+        let older = Older::new(BlockOf::This);
+        let run = |fail_at, fail_too| {
+            let (mut system, scratch) = older.another();
+            system.broken.push(BUILD);
+            (system.fail_at, system.fail_too) = (fail_at, fail_too);
+            let outcome = install(&mut system, &scratch.file(), &in_another_mode());
+            (system, outcome)
+        };
+        // The change that puts the settings back.
+        let (whole, _) = run(None, None);
+        let first = (1..=whole.changes)
+            .find(|at| run(Some(*at), None).0.said(NOT_BACK))
+            .unwrap();
+        let (once, outcome) = run(Some(first), None);
+        assert_eq!(outcome, Outcome::WentBack);
+        assert_eq!(once.mode(), Some(Mode::Bypass));
+
+        let mut second_try = 0;
+        for second in first + 1..=once.changes {
+            let (system, outcome) = run(Some(first), Some(second));
+            let when = format!("changes {first} and {second}: {outcome:?}");
+            let lost = outcome == Outcome::WentBack && system.mode() == Some(Mode::Bypass);
+            assert_eq!(system.said(NOT_BACK), lost, "{when}");
+            if system.said("This is tried once more.") {
+                second_try += 1;
+                assert_eq!(outcome, Outcome::WentBack, "{when}");
+                assert_eq!(system.mode(), Some(Mode::Chain), "{when}");
+            }
+        }
+        assert!(second_try > 10, "{second_try}");
+    }
+
     #[test]
     fn an_effect_value_that_stays_on_another_microphone_does_not_cost_the_installation() {
         let second = second_microphone();

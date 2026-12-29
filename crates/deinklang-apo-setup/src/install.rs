@@ -774,7 +774,7 @@ pub fn install(system: &mut dyn System, backup: &Path, request: &Request) -> Out
     let mut ran = false;
     let attempt = stopped.and_then(|()| attach(system, &mut journal, &job, &mut original));
     let ended = match attempt {
-        Ok(Attempt::Installed(slot)) => {
+        Ok(Attempt::Installed { slot, .. }) => {
             tidy(system, &journal.backup);
             system.say(&format!("Installed as {}.", slot.title()));
             system.say(slot.limits());
@@ -849,13 +849,12 @@ fn leave_as_it_is(
 
 /// What came of putting the installation before back.
 enum Back {
-    InPlace,
+    /// `settings` is whether it has its mode and its settings again.
+    InPlace { settings: Result<(), NotPrepared> },
     /// Windows cannot load or start an effect for an ordinary recording with
     /// it. It is off the microphone again. `ran` is whether it ran for other
     /// kinds all the same.
-    Shut {
-        ran: bool,
-    },
+    Shut { ran: bool },
     /// Its library or its microphone is gone, or this program does not know
     /// its slot.
     Nowhere,
@@ -883,8 +882,16 @@ fn go_back(
         back = put_back(system, journal, before, original);
     }
     match back {
-        Ok(Back::InPlace) => {
+        Ok(Back::InPlace { settings }) => {
             tidy(system, &journal.backup);
+            // Not where it failed: that try may not have been the last, and
+            // the effect may not have stayed.
+            if let Err(why) = settings {
+                system.say(&match why {
+                    NotPrepared::NotWritten(error) => text::settings_not_put_back(&error),
+                    NotPrepared::NotOnTheDisk(error) => text::settings_not_on_the_disk(&error),
+                });
+            }
             // Why is said already, and is not always that it did not run.
             system.say(text::came_to(Outcome::WentBack));
             Ok(match ended {
@@ -930,7 +937,7 @@ fn put_back(
         return Ok(Back::Incomplete);
     }
     Ok(match attach(system, journal, &job, original)? {
-        Attempt::Installed(_) => Back::InPlace,
+        Attempt::Installed { settings, .. } => Back::InPlace { settings },
         other => Back::Shut {
             ran: matches!(other, Attempt::NotLoaded { locks_out: true }),
         },
@@ -1041,12 +1048,15 @@ fn restore_enhancements(
 
 /// What came of trying the slots.
 enum Attempt {
-    Installed(Slot),
+    /// `settings` is an error only for an installation that is put back: it
+    /// is there although they are not, or not safely, in its shared block.
+    Installed {
+        slot: Slot,
+        settings: Result<(), NotPrepared>,
+    },
     /// No slot works. The audio services are stopped. `locks_out` is whether
     /// the object ran in one, but some kind of recording did not open there.
-    NotLoaded {
-        locks_out: bool,
-    },
+    NotLoaded { locks_out: bool },
     /// The microphone did not open for the test, or hardly delivered.
     Untestable,
     /// It did not open, and that may be the effect's fault or its own.
@@ -1087,20 +1097,17 @@ fn attach(
     let enhancements = original.get(names::DISABLE_EFFECTS);
     // Before the backup names it: until then the settings are taken from the
     // block before, and not from whatever is in this file.
-    if let Some(control) = &job.control
-        && let Err(why) = system.prepare_block(control)
-    {
-        // The installation that is put back ran before without this, and does
-        // so again: with other settings, or with none, it is still better than
-        // no effect at all.
-        if job.previous.is_none() {
-            return Err(why.into());
-        }
-        system.say(&match why {
-            NotPrepared::NotWritten(error) => text::settings_not_put_back(&error),
-            NotPrepared::NotOnTheDisk(error) => text::settings_not_on_the_disk(&error),
-        });
-    }
+    let settings = match &job.control {
+        Some(control) => system.prepare_block(control),
+        None => Ok(()),
+    };
+    // The installation that is put back ran before without this, and does so
+    // again: with other settings, or with none, it is still better than no
+    // effect at all.
+    let settings = match settings {
+        Err(why) if job.previous.is_none() => return Err(why.into()),
+        settings => settings,
+    };
     journal.renew(&job.endpoint, &job.endpoint_name, enhancements)?;
 
     let library = match &job.previous {
@@ -1158,7 +1165,7 @@ fn attach(
         match test(system, journal, job)? {
             Judgement::Loaded => {
                 journal.finish(system, slot.name())?;
-                return Ok(Attempt::Installed(slot));
+                return Ok(Attempt::Installed { slot, settings });
             }
             Judgement::Untestable => return Ok(Attempt::Untestable),
             Judgement::Unclear => return Ok(Attempt::Unclear),
@@ -1607,6 +1614,9 @@ pub(crate) mod tests {
         /// What Windows itself writes into the microphone's effects key
         /// while the self-test of the given number (from 1) runs.
         pub windows_writes: Vec<(usize, &'static str, Value)>,
+        /// Steps that fail from the end of the first self-test on, by the
+        /// names of `failing`.
+        pub failing_after_test: Vec<&'static str>,
         /// From the first self-test on, the microphone's effects key takes
         /// no more writes.
         pub locks_after_test: bool,
@@ -1966,6 +1976,7 @@ pub(crate) mod tests {
                         .unwrap();
                 }
             }
+            self.failing.append(&mut self.failing_after_test);
             if self.locks_after_test {
                 self.registry.refuse.push("FxProperties".to_owned());
             }
