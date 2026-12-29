@@ -107,7 +107,8 @@ What is not obvious from that list:
 **On the audio path** (everything that `VoiceChain::process` and
 `set_settings`, the engine's `AudioCallback` and the effect's
 `Core::process` reach) nothing may allocate, take a lock, wait, call the
-system or panic. `VoiceChain::new` allocates all the chain will ever need.
+system or panic, nor go on for as long as another program likes.
+`VoiceChain::new` allocates all the chain will ever need.
 The noise suppression library is the exception to work around: it allocates
 on the first frame it runs on a thread. So engine and effect put a frame
 through a denoiser nobody hears in their first block (`WARM` in
@@ -137,9 +138,10 @@ that was set; the limits (`limits` in
 
 From there, on Linux, the settings go to the audio thread by value through a
 queue without locks, and the newest is applied at the start of the next
-block. For the Windows effect the setup writes them as 32-bit words into the
-shared block (`mode chain --config FILE`), and the effect takes them over at
-its next block of audio.
+block. For the Windows effect the setup (`install` and `mode`) writes them
+into the [shared block](#the-windows-effect-and-its-setup), always the whole
+set together with the mode, and the effect takes them over at its next block
+of audio.
 
 **The way back.** The engine publishes its meters in atomics
 (`crates/deinklang-engine/src/shared.rs`), and copies the raw and the
@@ -150,6 +152,11 @@ raw one, before the input gain it is to find, in frames
 and works out the spectrum only while a client has said that it shows them.
 The engine goes on collecting the extremes meanwhile, which is why the core
 throws away what has piled up when somebody begins to look.
+
+The Windows effect measures meters and frames as well and leaves them in the
+shared block, the frames from in front of the chain and in every mode. The
+setup's `status` shows the meters. Only tests read the frames so far
+(`FrameReader` in `crates/deinklang-windows/src/block.rs`).
 
 ## The service
 
@@ -218,20 +225,39 @@ talks to; its head explains why the tables of functions are written by hand.
 No panic may leave a function the engine calls: it would end the process all
 sound runs through.
 
-**The shared block** (`crates/deinklang-windows`) is 128 words of 32 bits in
-a file that both sides map: settings and mode go in, counters, state and
-meters come out. `block.rs` has the layout and how a set of settings is
-handed over without a lock, `wire.rs` the order of the settings. Every user
-of the machine may write the file, so nothing read from it is trusted: the
-effect brings the settings within the limits again and bounds what it puts
-out.
+**The shared block** (`crates/deinklang-windows`) is a small file of 32-bit
+words that all sides map into memory. The number in its name,
+`shared-N.bin`, is the version of its layout (`BLOCK_FILE` in `identity.rs`).
+
+* Settings and mode go in as one whole set with a checksum, without a lock.
+  Several programs may write at the same time. The one that ends last is in
+  force, and one that the others keep from ending gives up and says so. The
+  effect takes only a set that is whole. Without one, a running stream keeps
+  the settings it has, and a new one passes the audio on as it came.
+* Reports come out. Windows may make one object of the effect for each
+  stream. Each has an entry of its own for its state, as long as there is
+  room, and all add to the same counters. Meters and measured frames come
+  from only one of them, the reporter.
+* Every user of the machine may write the file, so nothing read from it is
+  trusted, and the checksum protects from nobody: the effect brings the
+  settings within the limits again and bounds what it puts out.
+* There are places in it for a service that looks after the settings, and for
+  hearing the microphone as it is. Nothing uses them yet.
+
+| File | Has |
+| --- | --- |
+| `block.rs` | The layout, and how settings are written and read |
+| `wire.rs` | The order of the settings within a set |
+| `instance.rs` | What the effect does with the block while a stream runs |
+| `older.rs` | What the blocks of earlier versions hold, so that the setup can carry mode and settings over and see an older effect run |
+| `mapping.rs` | The file: who may do what with it, opening and mending it. On Windows only |
 
 **The setup** (`crates/deinklang-apo-setup`) writes the registry entries
 that attach the effect. The rules, in the heads of `lib.rs` and
 `install.rs`: every change is in the backup file before it is made; the
 audio engine is shown to run the effect by a self-test, and the registry is
 never taken as proof; whatever fails is taken back. All decisions are made
-against the interfaces `Registry`, `System` and `Manager`, and only
+against the interfaces `Registry`, `System`, `Manager` and `Files`, and only
 `src/win` calls Windows. What to do in what order is therefore tested
 everywhere, against a machine in memory. The backup and the effect's library
 are written by plain code outside `src/win`, which the tests run on
@@ -275,8 +301,11 @@ are listed here:
    `crates/deinklang-service/src/wire.rs`. A test there fails until it is
    done, and says what else to bring up to date.
 3. The words for the Windows effect: `crates/deinklang-windows/src/wire.rs`
-   (at the end, so that the words before keep their places), and with them a
-   new version of the block. What belongs to that is in
+   (at the end, so that the words before keep their places). The sets in
+   `block.rs` have room for exactly these words, so `SET` grows with them,
+   which the compiler asks for. The block gets a new version, and
+   `older.rs` has to give the parameter its default where an older block
+   lacks it. What else belongs to that is in
    [development.md](development.md#versions-of-formats).
 4. The control in `crates/deinklang/src/panels.rs`, with its texts. If its
    range is new, the test
@@ -286,8 +315,11 @@ are listed here:
 **A new meter** goes through `Meters` (`chain.rs`), `merge` in the engine,
 `shared.rs`, the service's `proto.rs` and `wire.rs` (with a new `PROTOCOL`,
 unless the field may be missing there), `both` in `app.rs` and, for the
-effect, the block, with a new
-[version](development.md#versions-of-formats).
+effect, `Levels` in `block.rs` and `Instance::publish` in `instance.rs`, with
+a new [version](development.md#versions-of-formats) of the block. Every user
+of the machine can read it there: the README under
+[Known limits](../README.md#known-limits) and `SECURITY.md` say what they
+learn.
 
 **A new request** goes through `proto.rs`, `wire.rs` (with a new `PROTOCOL`)
 and `Hub::handle`; a new report through `proto.rs`, `wire.rs`, `mailbox.rs`

@@ -273,12 +273,22 @@ drops it when it saves.
 A test notices a new key of the configuration, but not that a key has come
 to mean something else.
 
-With the version of the block change: `BLOCK_FILE` in
-`crates/deinklang-windows/src/identity.rs`, which carries the number so that
-the block of the older effect is left alone; the versions
-`Block::stored_mode` reads; and the file's name in `docs/windows-trial.md`
-and in the example at the head of `crates/deinklang-apo-setup/src/journal.rs`.
-No test looks at that example.
+With the version of the block change:
+
+* `BLOCK_FILE` in `crates/deinklang-windows/src/identity.rs`, which carries
+  the number so that the block of the older effect is left alone, and the
+  file's name in `docs/windows-trial.md`. Tests hold both.
+* `crates/deinklang-windows/src/older.rs`: it has to learn the layout that was
+  today's until then, for the settings, the mode and the count of blocks of
+  audio. Otherwise `install` loses mode and settings of the effect it replaces,
+  and cannot see an older one run that it puts back. No test notices.
+* `meanwhile` in `crates/deinklang-apo-setup/src/shared_block.rs`: what an
+  effect without its block does, by version. It says of every older one that
+  it turns the microphone down, which is right for versions 1 and 2 only.
+* The tests of the setup that take `shared-4.bin` for the block of a later
+  version.
+* The example at the head of `crates/deinklang-apo-setup/src/journal.rs`. No
+  test looks at it.
 
 The exit codes of the setup
 (`crates/deinklang-apo-setup/src/exit_code.rs`) are read by the setup that

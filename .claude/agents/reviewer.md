@@ -105,10 +105,10 @@ the tree's. One cargo build at a time.
    suspect. What you only suppose, you report as supposed.
 5. Look through the lenses below that the diff touches.
 
-- **Audio path**: allocation, lock, wait, system call or panic in anything
-  the audio thread reaches; the first block; silence, extremes and numbers
-  that are none; every rate. The allocations are counted only in
-  `deinklang-engine` and `deinklang-apo`.
+- **Audio path**: allocation, lock, wait, system call, panic or a loop that
+  others can keep going, in anything the audio thread reaches; the first
+  block; silence, extremes and numbers that are none; every rate. The
+  allocations are counted only in `deinklang-engine` and `deinklang-apo`.
 - **Hostile input**: whatever is read from the shared block, the socket or
   the setup's files, with any value and changing while it is read.
 - **Formats**: would a program of another version get it wrong? "Versions of

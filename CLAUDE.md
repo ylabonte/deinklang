@@ -71,8 +71,9 @@ about. More: [For agents](docs/development.md#for-agents).
   a system goes behind a platform layer, because Linux, Windows and later
   macOS are to offer the same features.
 - On the audio path (the chain, the engine's callback, the effect inside the
-  Windows audio engine): no allocation, lock, system call or panic. A slip
-  there is a drop-out, or takes down the sound of the whole machine.
+  Windows audio engine): no allocation, lock, system call, panic or loop
+  without a bound. A slip there is a drop-out, or takes down the sound of
+  the whole machine.
 - Whatever is read from the shared block or the service's socket is hostile
   input: other programs can write there.
 - Raise a format's version when a program of another version would get the
