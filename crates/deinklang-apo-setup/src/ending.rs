@@ -187,7 +187,6 @@ mod tests {
     use crate::install::{install, uninstall};
     use crate::journal::tests::Scratch;
     use crate::plan::Slot;
-    use crate::services::ConsoleEvent;
 
     /// What the thread that works leaves when the program ends while it
     /// waits.
@@ -274,16 +273,16 @@ mod tests {
         }
     }
 
-    /// A machine on which the session is ending, without sound.
+    /// A machine on which the session is ending, still without sound.
     fn ending() -> FakeSystem {
         let mut system = FakeSystem::new(vendor_machine(), &[]);
-        system.work.answer(ConsoleEvent::Closing, || {});
+        system.let_the_end_begin();
         system.audio_running = false;
         system
     }
 
     /// Whether `act` came back, and did not wait for the end of the program.
-    fn comes_back(system: &mut FakeSystem, act: impl FnOnce(&mut dyn System)) -> bool {
+    fn comes_back(system: &mut FakeSystem, act: fn(&mut dyn System)) -> bool {
         let work = system.work.clone();
         let ended = catch_unwind(AssertUnwindSafe(|| {
             act(&mut UntilTheEnd::new(system, &work, end));

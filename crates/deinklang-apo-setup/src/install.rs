@@ -1706,6 +1706,13 @@ pub(crate) mod tests {
             }
         }
 
+        /// The session ends. The other thread has started the sound then;
+        /// `services` has the tests of that.
+        pub fn let_the_end_begin(&mut self) {
+            self.work.answer(ConsoleEvent::Closing, Default::default);
+            self.audio_running = true;
+        }
+
         /// Notes what is begun although the end has.
         fn begin(&mut self, what: &str) {
             if self.work.closing() {
@@ -1723,10 +1730,7 @@ pub(crate) mod tests {
             }
             self.begin(&format!("change {}", self.changes));
             if self.closes_at == Some(self.changes) {
-                // The other thread starts the sound; `services` has the tests
-                // of that.
-                self.work.answer(ConsoleEvent::Closing, || {});
-                self.audio_running = true;
+                self.let_the_end_begin();
             }
             if self.end_at == Some(self.changes) {
                 // Unwinds without the noise of a panic.
