@@ -23,6 +23,27 @@ use std::sync::atomic::{AtomicU16, Ordering};
 pub const BUILDER: &str = "AudioEndpointBuilder";
 pub const AUDIO: &str = "Audiosrv";
 
+/// Whether the machine has sound, by its two audio services.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Sound {
+    Runs,
+    Stopped,
+    /// At least one of them is about to start or to stop.
+    Changing,
+}
+
+impl Sound {
+    /// What follows from the two services, each of which runs, or does not,
+    /// or is on its way to either (none).
+    pub fn of(services: [Option<bool>; 2]) -> Self {
+        match services {
+            [Some(true), Some(true)] => Self::Runs,
+            [Some(_), Some(_)] => Self::Stopped,
+            _ => Self::Changing,
+        }
+    }
+}
+
 /// The service manager, as far as stopping and starting needs it.
 pub trait Manager {
     fn is_stopped(&mut self, name: &str) -> io::Result<bool>;
@@ -113,7 +134,9 @@ pub enum ConsoleEvent {
     /// Ctrl-C or Ctrl-Break: somebody wants the program to stop.
     Interrupt,
     /// The window is closed, the user logs off or the machine shuts down:
-    /// the program is ended within seconds, whatever it is doing.
+    /// the program is ended within seconds, whatever it is doing. A setup
+    /// that works for the window learns of the last two in another way
+    /// (`crate::win::session`), and treats them the same.
     Closing,
 }
 
@@ -166,6 +189,11 @@ impl Work {
 
     fn code(&self) -> Option<u8> {
         u8::try_from(self.0.load(Ordering::SeqCst)).ok()
+    }
+
+    /// Whether the user may log off without waiting for this program.
+    pub fn may_go(&self) -> bool {
+        self.code().is_some()
     }
 
     /// While the machine is being changed, an interrupt is not obeyed: the
@@ -457,6 +485,26 @@ mod tests {
         assert_eq!(interrupted, (Answer::GoOn, false));
         let closed = answered(&work, ConsoleEvent::Closing);
         assert_eq!(closed, (Answer::LetGo, true));
+    }
+
+    #[test]
+    fn logging_off_waits_for_the_work_and_not_for_a_setup_that_is_done() {
+        let work = Work::new();
+        assert!(!work.may_go());
+        work.done(0);
+        assert!(work.may_go());
+    }
+
+    #[test]
+    fn there_is_sound_only_if_both_services_run() {
+        let (up, down, on_its_way) = (Some(true), Some(false), None);
+        assert_eq!(Sound::of([up, up]), Sound::Runs);
+        for services in [[up, down], [down, up], [down, down]] {
+            assert_eq!(Sound::of(services), Sound::Stopped);
+        }
+        for services in [[on_its_way, down], [up, on_its_way]] {
+            assert_eq!(Sound::of(services), Sound::Changing);
+        }
     }
 
     #[test]

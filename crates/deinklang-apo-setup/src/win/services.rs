@@ -20,7 +20,7 @@ use windows::Win32::System::Services::{
 };
 use windows::core::{BOOL, HSTRING, PCWSTR};
 
-use crate::services::{AUDIO, Answer, BUILDER, Manager, Work, console_event};
+use crate::services::{AUDIO, Answer, BUILDER, ConsoleEvent, Manager, Sound, Work, console_event};
 use crate::text;
 use crate::wrap::Wrapped;
 
@@ -42,8 +42,13 @@ impl Drop for Handle {
     }
 }
 
+/// Opens a service to stop and to start it.
 fn open(manager: &Handle, name: &str) -> io::Result<Handle> {
     let access = SERVICE_STOP | SERVICE_START | SERVICE_QUERY_STATUS | SERVICE_ENUMERATE_DEPENDENTS;
+    open_for(manager, name, access)
+}
+
+fn open_for(manager: &Handle, name: &str, access: u32) -> io::Result<Handle> {
     // SAFETY: the name is valid for the duration of the call.
     let service = unsafe { OpenServiceW(manager.0, &HSTRING::from(name), access) }
         .map_err(|error| io::Error::other(format!("service {name}: {error}")))?;
@@ -95,6 +100,19 @@ impl ServiceManager {
         let manager =
             unsafe { OpenSCManagerW(PCWSTR::null(), PCWSTR::null(), SC_MANAGER_CONNECT) }?;
         Ok(Self(Handle(manager)))
+    }
+
+    /// Whether the machine has sound. Every user may ask that.
+    pub fn sound(&self) -> io::Result<Sound> {
+        let look = |name| -> io::Result<Option<bool>> {
+            let service = open_for(&self.0, name, SERVICE_QUERY_STATUS)?;
+            Ok(match state(&service)? {
+                SERVICE_RUNNING => Some(true),
+                SERVICE_STOPPED => Some(false),
+                _ => None,
+            })
+        };
+        Ok(Sound::of([look(BUILDER)?, look(AUDIO)?]))
     }
 }
 
@@ -168,7 +186,7 @@ impl Manager for ServiceManager {
 /// What the handler goes by.
 static WORK: Work = Work::new();
 
-/// Set when the console window is closing: nothing may stop the audio
+/// Set when the console window is closing or the session ends: nothing may stop the audio
 /// services any more.
 static CLOSING: AtomicBool = AtomicBool::new(false);
 
@@ -176,8 +194,8 @@ static CLOSING: AtomicBool = AtomicBool::new(false);
 /// that do not run are not this program's doing, and not its business.
 static STOPPED_SOMETHING: AtomicBool = AtomicBool::new(false);
 
-/// Whether the console window is closing and the program about to be
-/// ended.
+/// Whether the console window is closing, or the session ends, and the
+/// program is about to be ended.
 pub fn closing() -> bool {
     CLOSING.load(Ordering::SeqCst)
 }
@@ -216,21 +234,16 @@ fn start_audio_at_once() {
 ///
 /// Logging off and shutting down do not get here in a program that loads
 /// `user32.dll`, as this one does through the shell (Learn,
-/// "SetConsoleCtrlHandler", remarks). A shutdown starts the services with
-/// the next boot; after a logoff in the middle of the work it takes a
-/// restart or `net start audiosrv`, which is what the setup says before
-/// it begins.
+/// "SetConsoleCtrlHandler", remarks). A setup that works for the window
+/// learns of them all the same (`super::session`). For any other, a shutdown
+/// starts the services with the next boot; after a logoff in the middle of
+/// the work it takes a restart or `net start audiosrv`, which is what the
+/// setup says before it begins.
 unsafe extern "system" fn on_console_event(code: u32) -> BOOL {
     let Some(event) = console_event(code) else {
         return false.into();
     };
-    let answer = WORK.answer(event, || {
-        CLOSING.store(true, Ordering::SeqCst);
-        if STOPPED_SOMETHING.load(Ordering::SeqCst) {
-            start_audio_at_once();
-        }
-    });
-    match answer {
+    match answer(event) {
         Answer::GoOn => {
             // A console that is gone cannot be told.
             let mut errors = io::stderr();
@@ -249,6 +262,28 @@ unsafe extern "system" fn on_console_event(code: u32) -> BOOL {
     }
 }
 
+fn answer(event: ConsoleEvent) -> Answer {
+    WORK.answer(event, || {
+        CLOSING.store(true, Ordering::SeqCst);
+        if STOPPED_SOMETHING.load(Ordering::SeqCst) {
+            start_audio_at_once();
+        }
+    })
+}
+
+/// Whether the user may log off without waiting for this program.
+pub fn may_go() -> bool {
+    WORK.may_go()
+}
+
+/// The user logs off or the machine goes down, now: the same as a console
+/// window that is closed. Windows ends the program when this returns.
+pub fn session_ends() {
+    if let Answer::End(code) = answer(ConsoleEvent::Closing) {
+        std::process::exit(code.into());
+    }
+}
+
 /// From here on Ctrl-C does not end the program, and closing its window
 /// starts the audio services first. Until [`done`] is called: then either
 /// ends it at once.
@@ -262,4 +297,15 @@ pub fn guard_console() -> io::Result<()> {
 /// this exit code.
 pub fn done(code: u8) {
     WORK.done(code);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn whoever_uses_the_machine_may_ask_whether_it_has_sound() {
+        // A server may have the services and not run them.
+        ServiceManager::connect().unwrap().sound().unwrap();
+    }
 }

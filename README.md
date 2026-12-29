@@ -644,7 +644,8 @@ The setup starts with the one Windows applies to every stream and says
 which one it ended up with and which programs that leaves out. `uninstall`
 restores exactly what the backup recorded; a value that something else
 changed in the meantime is left alone and named. Everything either command
-does is written to `%ProgramData%\Deinklang\setup.log`, which stays.
+does is written to `%ProgramData%\Deinklang\setup.log`, which stays. While
+one works, `progress.toml` next to it says how far it is.
 
 **Updating** is `install` with the new setup. The effect stays on its
 microphone; its mode, its settings and the switch for unsigned effects are

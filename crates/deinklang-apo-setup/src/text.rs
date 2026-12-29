@@ -266,6 +266,13 @@ An ordinary recording does not tell whether the effect works in this slot, and \
 the microphone may be to blame. So no further slot is tried, and the first that \
 was good enough is taken if it still is.";
 
+/// Said where nobody looks on, when trying the slots has taken too long
+/// ([`crate::install::LIMIT`]).
+pub const TIME_IS_UP: &str = "\
+This has taken three minutes, with the sound away for much of it. So no \
+further slot is tried, and what follows is about those that were. `install` in \
+a terminal tries them all, however long that takes.";
+
 /// Said when an installation stays, or is in place, although some kinds of
 /// recording do not open. `searched` is whether the other slots were tried
 /// for one in which they do.
@@ -629,6 +636,12 @@ pub fn other_file_stays(what: &str, error: &io::Error) -> String {
 pub const NOT_STOPPING: &str = "\
 Not stopping half-way: the audio services may be down and the registry \
 half-changed. This ends by itself within a minute or two.";
+
+/// What Windows shows somebody who logs off or shuts down while the setup
+/// works for the window.
+pub const SESSION_WAITS: &str = "\
+Deinklang is changing the microphone's effects, and Windows' sound may be \
+stopped. This ends by itself within a few minutes.";
 
 /// Said by the program the user started when the one with administrator
 /// rights is gone without a word.

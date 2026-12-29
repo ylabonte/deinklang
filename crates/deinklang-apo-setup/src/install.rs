@@ -71,6 +71,9 @@
 //!    delivers too little to tell by, that says nothing certain about the
 //!    slot, whatever the others did, and no other one is tried but one that
 //!    was good enough already.
+//!    Where nobody sees what the setup does, because it works for the window,
+//!    no further slot is begun once [`LIMIT`] has passed: the one that was good
+//!    enough is taken, or else step 6 follows.
 //! 5. If the object runs, the installation is whole, and the library and
 //!    the block of the one before go.
 //! 6. If no slot works, or anything fails on the way, take everything
@@ -113,6 +116,7 @@
 use std::collections::VecDeque;
 use std::io;
 use std::path::Path;
+use std::time::Duration;
 
 use deinklang_service::attach::{Outcome, Reach, Stage};
 use deinklang_windows::identity::{
@@ -200,6 +204,10 @@ pub trait System: Registry {
     /// Notes how far the work is.
     fn stage(&mut self, stage: Stage);
 
+    /// Whether the work has taken so long that no further slot is to be
+    /// tried. Never where the user sees what is going on.
+    fn time_is_up(&self) -> bool;
+
     /// Tells the user, and the log file, what is going on.
     fn say(&mut self, line: &str);
 
@@ -207,6 +215,11 @@ pub trait System: Registry {
     /// fails.
     fn keep_log(&mut self);
 }
+
+/// How long a setup that works for the window tries one slot after another. All
+/// four take a minute or two on a machine in order, and the sound is away for
+/// a good part of it.
+pub const LIMIT: Duration = Duration::from_secs(180);
 
 /// What the user asked for.
 #[derive(Clone, Debug)]
@@ -1378,6 +1391,12 @@ fn attach(
         system.stop_audio()?;
         restore_enhancements(system, &fx_key, enhancements)?;
         journal.undo_to(system, mark)?;
+        let untried = slots.len().saturating_sub(usize::from(fallback));
+        if untried > 0 && system.time_is_up() {
+            system.say(text::TIME_IS_UP);
+            slots.drain(..untried);
+            of = n + slots.len() as u32;
+        }
     }
     Ok(Attempt::NotLoaded { locks_out })
 }
@@ -1863,6 +1882,9 @@ pub(crate) mod tests {
         /// Another one that fails.
         pub fail_too: Option<usize>,
         pub end_at: Option<usize>,
+        /// From the end of the self-test of this number (from 1) on, the
+        /// work has taken too long.
+        pub slow_from_test: Option<usize>,
         /// Before this change a directory comes to be at this path, where
         /// the setup wants to write a file.
         pub obstacle: Option<(usize, PathBuf)>,
@@ -2261,6 +2283,10 @@ pub(crate) mod tests {
             // Between two runs of the setup there is time enough.
             self.coming_back &= stage != Stage::Preparing;
             self.stages.push(stage);
+        }
+
+        fn time_is_up(&self) -> bool {
+            self.slow_from_test.is_some_and(|test| self.tests >= test)
         }
 
         fn say(&mut self, line: &str) {
@@ -4135,6 +4161,80 @@ pub(crate) mod tests {
         assert!(matches!(outcome, Outcome::Done { tested: true, .. }));
         assert_eq!(system.tests, 1);
         assert!(system.said(&text::kept_though_shut(CHATS, false)));
+    }
+
+    #[test]
+    fn once_the_time_is_up_no_further_slot_is_begun_and_all_is_put_back() {
+        let scratch = Scratch::new();
+        let mut system = FakeSystem::new(vendor_machine(), &[(Slot::PreMix, EVERY_STREAM)]);
+        let original = system.registry.contents();
+        system.slow_from_test = Some(2);
+        let microphone = microphone();
+        let outcome = install(&mut system, &scratch.file(), &request(&microphone));
+        assert_eq!(outcome, Outcome::NothingLoaded { consent: false });
+        assert_eq!(system.tests, 2);
+        assert!(system.said(text::TIME_IS_UP));
+        assert_eq!(system.registry.contents(), original);
+        assert!(system.audio_running);
+
+        // After the last slot there is nothing left out to speak of.
+        let mut system = FakeSystem::new(vendor_machine(), &[]);
+        system.slow_from_test = Some(4);
+        install(&mut system, &scratch.file(), &request(&microphone));
+        assert_eq!(system.tests, 4);
+        assert!(!system.said(text::TIME_IS_UP));
+    }
+
+    #[test]
+    fn a_first_slot_that_takes_too_long_is_kept_if_it_works() {
+        let scratch = Scratch::new();
+        let mut system = FakeSystem::new(bare_machine(), &[(Slot::Endpoint, EVERY_STREAM)]);
+        system.slow_from_test = Some(0);
+        let microphone = microphone();
+        assert!(installed(
+            &mut system,
+            &scratch.file(),
+            &request(&microphone)
+        ));
+        assert!(!system.said(text::TIME_IS_UP));
+    }
+
+    #[test]
+    fn a_search_whose_time_is_up_takes_the_slot_that_was_good_enough() {
+        let scratch = Scratch::new();
+        let mut system = with_a_broken_driver(no_library());
+        system.slow_from_test = Some(1);
+        let microphone = microphone();
+        let mut asked = request(&microphone);
+        asked.replace = true;
+        let outcome = install(&mut system, &scratch.file(), &asked);
+        assert!(matches!(outcome, Outcome::Done { tested: true, .. }));
+        assert_eq!(system.attached(&microphone.id), [Slot::Endpoint]);
+        assert_eq!(system.tests, 2, "the good one, and that once more");
+        assert!(system.stages.contains(&Stage::Trying { n: 2, of: 2 }));
+        let said = system.said.iter().filter(|line| *line == text::TIME_IS_UP);
+        assert_eq!(said.count(), 1);
+    }
+
+    #[test]
+    fn the_older_installation_comes_back_even_if_the_time_is_up() {
+        let scratch = Scratch::new();
+        let mut system = FakeSystem::new(bare_machine(), &[(Slot::Endpoint, EVERY_STREAM)]);
+        let microphone = microphone();
+        assert!(installed(
+            &mut system,
+            &scratch.file(),
+            &request(&microphone)
+        ));
+        system.fresh();
+        system.carries = BUILD + 1;
+        system.broken = vec![BUILD + 1];
+        system.slow_from_test = Some(1);
+        let outcome = install(&mut system, &scratch.file(), &request(&microphone));
+        assert_eq!(outcome, Outcome::WentBack);
+        assert!(system.said(text::TIME_IS_UP));
+        assert_eq!(system.registered().as_deref(), Some(LIBRARY));
+        assert_eq!(system.attached(&microphone.id), [Slot::Endpoint]);
     }
 
     #[test]

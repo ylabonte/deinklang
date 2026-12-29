@@ -23,6 +23,9 @@ paths:
 - Changed who may open the service's pipe (`Pipe::new` in `host/windows.rs`)?
   Programs of the version before are strangers then, and `SECURITY.md` says
   who is let in.
+- What the window and the setup say to each other is decided in `helper.rs` and
+  `progress.rs` of `deinklang-apo-setup`, and tested on every system. What the
+  window reads there it trusts only after `mapping::verify_file`.
 - After changing a message of the setup, search `docs/windows-trial.md` for the
   old wording.
 - Before touching an exit code, the shared block's layout or the backup:

@@ -299,12 +299,37 @@ it, `--replace` and a repair try the others first. A kind that stayed shut is
 noted in the backup as `still-shut`, so that the next `install` does not repair
 it again. The note never excuses a kind that the same run saw open.
 
+**The setup as a helper of the window.** The window has no administrator
+rights and gets none: it is to start the setup with them, out of sight, and to
+watch it. What the two say to each other fits every platform and is in
+`crates/deinklang-service/src/attach.rs`: a `Job`, the `Stage` it is at, and
+the `Outcome`. An `Attacher` begins a job, on a thread of its own, and never
+keeps the window waiting. For Windows that is `Setup` in
+`crates/deinklang-apo-setup`, which is a library as well for this. The parts:
+
+| File | Has |
+| --- | --- |
+| `helper.rs` | The order of it: the command line, waiting, the stages, what the exit code means, and the last question, which is always whether Windows' sound runs |
+| `exit_code.rs` | The number for each outcome |
+| `progress.rs` | The file `progress.toml`, which a setup at work keeps up to date, at least once a second. A setup in a terminal does that too |
+| `win/helper.rs` | Starting the setup, its process, and the audio services, asked without special rights |
+| `win/session.rs` | The window nobody sees through which Windows tells the setup that the user logs off |
+
+With `--for-window` the setup shows nothing and waits for no key, takes a
+microphone by its GUID only and no library but its own, and begins no further
+slot after three minutes. If the user logs off meanwhile, it asks Windows to
+wait, and starts the sound if the user goes all the same. Nothing in the window
+begins a job yet.
+`crates/deinklang-apo-setup/examples/for_window.rs` does what the window will,
+from a terminal.
+
 ## The platform layers
 
 | What | Where | Linux | Windows | Others |
 | --- | --- | --- | --- | --- |
 | Microphone in, virtual microphone out | `crates/deinklang-engine/src/backend` | PipeWire | none | none |
 | One service per user, the way to it, starting and ending it | `crates/deinklang-service/src/host` | lock file, Unix socket, signals | lock file, named pipe; not told to end yet, and not in use | none |
+| Attaching to a microphone, where that is a step of its own (`Attacher`) | `crates/deinklang-apo-setup` | nothing to attach | the setup, started with administrator rights; not in use yet | none |
 | Console, dialog, window options, graphics adapter, showing the folder with the logs | `crates/deinklang/src/native` | shared `other.rs` | `windows.rs` | shared `other.rs` |
 | Language the user wants | `crates/deinklang-text/src/locale.rs` | variables | Windows' list | variables on Unix, not macOS |
 | Place of the files | `crates/deinklang-service/src/paths.rs` | XDG directories | `%APPDATA%`, `%LOCALAPPDATA%` | macOS its own, else XDG |

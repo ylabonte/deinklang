@@ -141,8 +141,19 @@ The library of the package, which is built on Linux, is loaded and driven the
 same way, and the setup of the package is checked for carrying that very
 file. The setup's decisions are tested everywhere against a machine in
 memory: every single change it makes is let fail once, and the program ended
-before every one. Attaching to a real microphone is not tested automatically;
-that is tried in a virtual machine.
+before every one. How the window is to have the setup work is tested
+everywhere too, against a Windows that plays a script, down to a setup that is
+killed or leaves the machine without sound. Attaching to a real microphone is
+not tested automatically, nor is the question for administrator rights or what
+happens when somebody logs off; that is tried in a virtual machine. For the
+last two there is a program that has the setup work as the window will:
+
+```sh
+cargo build --release --locked -p deinklang-apo-setup --example for_window
+```
+
+It takes the path of the setup and what to do (its head has the forms), and
+prints the stages and the outcome. It changes the machine, as the setup does.
 
 **The sheet for a trial**, `docs/windows-trial.md`, is held against the
 setup's own words by `crates/deinklang-apo-setup/tests/trial_sheet.rs`: the
@@ -321,11 +332,16 @@ With the version of the block change:
 
 The exit codes of the setup
 (`crates/deinklang-apo-setup/src/exit_code.rs`) are read by the setup that
-started itself anew with administrator rights, and later by the window: they
-never change, and new ones are added at the end. A code says what came of the
+started itself anew with administrator rights, and by what is to start it for
+the window (`helper.rs` next to it): they never change, and new ones are added
+at the end. A code says what came of the
 new installation only. Whether an older one is gone or kept, and which kinds
 of recording did not open or told nothing in the test, is in the backup:
 see `in_the_first_terminal` in `report.rs`.
+
+The file in which a setup says how far it is, `progress.toml`
+(`crates/deinklang-apo-setup/src/progress.rs`), has no number either: whoever
+reads it takes what it does not understand for no news.
 
 ## Dependencies and licences
 
