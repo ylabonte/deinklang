@@ -282,10 +282,20 @@ fn in_place(language: Language, state: AudioState) -> App {
     App::preview_in_place(speaks(language), state, microphone, Reach::Every)
 }
 
-/// What the banner says where none is set up.
-const NOT_SET_UP: Message<'_> = Message::NotSetUp {
-    setup: explain::SETUP,
-};
+/// What stands there where none is set up.
+const SET_UP: [Message<'_>; 7] = [
+    Message::SetUpTitle,
+    Message::SetUpAbout { name: NAME },
+    Message::SetUpList { name: NAME },
+    Message::CommandList {
+        setup: explain::SETUP,
+    },
+    Message::SetUpInstall,
+    Message::CommandInstall {
+        setup: explain::SETUP,
+    },
+    Message::SetUpNote,
+];
 
 /// Every view of such a window.
 fn views_in_place(language: Language) -> Vec<(&'static str, App)> {
@@ -2528,6 +2538,10 @@ fn curve(harness: &Harness<'_, App>) -> Rect {
 /// Everything that is wrong with the tone curve in the frame on display.
 fn curve_faults(harness: &Harness<'_, App>) -> Vec<String> {
     let mut faults = Vec::new();
+    if harness.state().status() == Status::NotAttached {
+        // There is a card in its place.
+        return faults;
+    }
     let curve = curve(harness);
     if curve.height() < LEAST_CURVE_HEIGHT {
         faults.push(format!("the tone curve is squashed: {curve}"));
@@ -2969,7 +2983,6 @@ fn every_text_on_display_comes_from_the_message_tables() {
             Message::NotConnected {
                 id: "alsa_input.gone",
             },
-            NOT_SET_UP,
             Message::InPlaceNone,
             Message::InPlaceSetUpOn {
                 name: NAME,
@@ -3001,6 +3014,12 @@ fn every_text_on_display_comes_from_the_message_tables() {
                 seen.iter()
                     .any(|text| *text == expected || text.lines().any(|line| line == expected)),
                 "{language:?}: {expected} never showed"
+            );
+        }
+        for expected in SET_UP.into_iter().chain([Message::Copy]) {
+            assert!(
+                seen.contains(&proof.say(expected)),
+                "{language:?}: {expected:?}"
             );
         }
         for (_, trouble) in explain::processor_troubles() {
@@ -3720,14 +3739,16 @@ fn a_window_without_a_way_to_the_sound_says_so_and_does_not_look_broken() {
 }
 
 #[test]
-fn a_window_without_a_microphone_set_up_says_so_calmly_and_offers_nothing_in_vain() {
+fn a_window_without_a_microphone_set_up_says_calmly_what_to_do_and_offers_nothing_in_vain() {
     for language in Language::ALL {
         let app = in_place(language, AudioState::NotAttached);
         let mut harness = sized_harness(app, false, MIN_WINDOW_SIZE);
         settle(&mut harness);
-        let note = said(&harness, NOT_SET_UP);
-        assert!(shows_whole(&harness, &note), "{language:?}: {note}");
-        assert_eq!(banner_around(&harness, &note), banner_in(theme::TEXT_DIM));
+        let card = SET_UP.map(|message| said(&harness, message));
+        for words in &card {
+            assert!(shows_whole(&harness, words), "{language:?}: {words}");
+        }
+        assert_eq!(layout_faults(&harness), [""; 0], "{language:?}");
         let status = said(&harness, Message::StatusNotSetUp);
         assert_eq!(dot_beside(&harness, &status), theme::TEXT_MUTED);
         for message in [Message::Calibrate, Message::HearOriginal] {
@@ -3738,22 +3759,60 @@ fn a_window_without_a_microphone_set_up_says_so_calmly_and_offers_nothing_in_vai
         }
         settle(&mut harness);
         assert!(harness.state().wizard.is_none() && !harness.state().bypass);
-        // A problem with the settings is more urgent.
+        // Nothing that would work on a voice is there.
+        let switch = said(&harness, Message::Expert);
+        assert!(harness.query_by_label(&switch).is_none());
+        // A problem with the settings is said as well, and the card stays.
         harness.state_mut().left_behind = true;
         settle(&mut harness);
-        assert!(find_painted(&harness, &note).is_none());
         let left_behind = said(&harness, Message::LeftBehind);
         assert_eq!(banner_around(&harness, &left_behind), banner_in(theme::BAD));
+        assert!(card.iter().all(|words| shows_whole(&harness, words)));
+        assert_eq!(layout_faults(&harness), [""; 0], "{language:?}");
         // Set up in the meantime, everything can be used.
         harness.state_mut().left_behind = false;
         harness.state().script().state = AudioState::Ready;
         harness.state().script().processed = Some(scarlett());
         settle(&mut harness);
-        assert!(find_painted(&harness, &note).is_none());
+        assert!(find_painted(&harness, &card[0]).is_none());
         assert!(find_painted(&harness, &scarlett().name).is_some());
+        assert!(harness.query_by_label(&switch).is_some());
         let calibrate = said(&harness, Message::Calibrate);
         let button = harness.get_by_label(&calibrate);
         assert!(!button.accesskit_node().is_disabled());
+    }
+}
+
+#[test]
+fn the_commands_that_set_a_microphone_up_can_be_copied() {
+    for language in Language::ALL {
+        let app = in_place(language, AudioState::NotAttached);
+        let mut harness = sized_harness(app, false, MIN_WINDOW_SIZE);
+        settle(&mut harness);
+        let copy = said(&harness, Message::Copy);
+        let copied = said(&harness, Message::Copied);
+        for (index, command) in [
+            r".\deinklang-apo-setup list",
+            r".\deinklang-apo-setup install --endpoint 1",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            // The one that was copied says so, and only the last one.
+            harness.get_all_by_label(&copy).nth(index).unwrap().click();
+            harness.step();
+            let commands = &harness.output().platform_output.commands;
+            let copies = commands
+                .iter()
+                .any(|it| matches!(it, egui::OutputCommand::CopyText(text) if text == command));
+            assert!(copies, "{commands:?}");
+            settle(&mut harness);
+            assert_eq!(harness.get_all_by_label(&copied).count(), 1);
+            assert_eq!(harness.get_all_by_label(&copy).count(), 1);
+            harness.ctx.data_mut(egui::util::IdTypeMap::clear);
+            settle(&mut harness);
+        }
+        assert_eq!(layout_faults(&harness), [""; 0], "{language:?}");
     }
 }
 

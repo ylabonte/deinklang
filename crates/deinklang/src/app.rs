@@ -1185,6 +1185,12 @@ impl App {
         // to itself.
         place(ui, meters, |ui| panels::meters(self, ui));
 
+        // The controls would work on nothing, and say nothing about why.
+        if self.status() == Status::NotAttached {
+            place(ui, main, |ui| panels::set_up(self, ui));
+            return;
+        }
+
         let controls_height = if self.config.expert {
             let others = CHAIN_HEIGHT + 2.0 * GAP + MIN_TONE_HEIGHT;
             EXPERT_CONTROLS_HEIGHT.min(main.height() - others)
@@ -1257,16 +1263,12 @@ impl App {
                 let words = texts.say(Message::LeftBehind);
                 (theme::BAD, words, Help::PutAway(Read::LeftBehind))
             }
-            (Status::NotAttached, None) => {
-                let words = texts.say(Message::NotSetUp {
-                    setup: explain::SETUP,
-                });
-                (theme::TEXT_DIM, words, Help::Nothing)
-            }
             (Status::Failed(_), None) => {
                 let words = texts.say(Message::NoSoundYet);
                 (theme::TEXT_DIM, words, Help::Nothing)
             }
+            // A card says what there is to do about it.
+            (Status::NotAttached, None) => return None,
             (Status::Running | Status::Ready | Status::Connecting, None) => return None,
         };
         Some(Problem { words, color, help })

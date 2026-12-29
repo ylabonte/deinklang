@@ -586,6 +586,42 @@ pub fn button_width(ui: &Ui, text: &str) -> f32 {
         + 30.0
 }
 
+/// A command to be typed somewhere else, with a button named `copy` at its
+/// end that puts it into the clipboard. Says whether it was pressed.
+pub fn command(ui: &mut Ui, rect: Rect, command: &str, copy: &str) -> bool {
+    ui.painter().rect(
+        rect,
+        10.0,
+        theme::WELL,
+        Stroke::new(1.0, theme::BORDER),
+        StrokeKind::Inside,
+    );
+    let inside = rect.shrink(5.0);
+    let width = button_width(ui, copy).max(96.0);
+    let button_rect = Rect::from_min_max(pos2(inside.right() - width, inside.top()), inside.max);
+    let line = egui::Label::new(
+        egui::RichText::new(command)
+            .font(theme::medium(13.5))
+            .color(theme::TEXT),
+    );
+    let place = Rect::from_min_max(
+        pos2(rect.left() + 14.0, rect.top()),
+        pos2(button_rect.left() - 10.0, rect.bottom()),
+    );
+    let layout = egui::Layout::left_to_right(egui::Align::Center);
+    ui.scope_builder(
+        egui::UiBuilder::new().max_rect(place).layout(layout),
+        |ui| {
+            ui.add(line.truncate());
+        },
+    );
+    let pressed = button(ui, button_rect, copy, ButtonKind::Secondary).clicked();
+    if pressed {
+        ui.ctx().copy_text(command.to_owned());
+    }
+    pressed
+}
+
 pub const SWITCH_SIZE: egui::Vec2 = egui::Vec2::new(32.0, 18.0);
 
 /// An on/off switch; `label` names what it switches for screen readers.

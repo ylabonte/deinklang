@@ -351,18 +351,65 @@ messages! {
         en: "could not describe the audio format",
         de: "das Audioformat ließ sich nicht beschreiben",
     }
-    /// Shown while no microphone has been set up for being processed in
-    /// place. That is how everybody starts, and no fault. `setup` is the
-    /// program that does it.
-    NotSetUp { setup: &'a str } => {
-        en: "No microphone is set up yet; others hear you unprocessed. \
-             “{setup} list” numbers them, “{setup} install --endpoint 1” \
-             sets up the first",
-        de: "Kein Mikrofon eingerichtet; andere hören dich unbearbeitet. \
-             „{setup} list“ zählt sie auf, „{setup} install --endpoint 1“ \
-             nimmt das erste",
+
+    // What the window shows in place of its controls while no microphone has
+    // been set up for being processed in place. That is how everybody starts,
+    // and no fault. `name` is the program's name, and `setup` the program that
+    // sets a microphone up.
+
+    SetUpTitle => {
+        en: "Set up your microphone",
+        de: "Richte dein Mikrofon ein",
     }
-    /// The same as a reason, on a terminal.
+    SetUpAbout { name: &'a str } => {
+        en: "{name} is not on any microphone yet, so others hear you \
+             unprocessed. The setup puts it on the one you choose. You go on \
+             using that microphone as before; what records from it gets the \
+             processed voice.",
+        de: "{name} ist noch auf keinem Mikrofon; andere hören dich \
+             unbearbeitet. Das Setup bringt es auf das Mikrofon, das du \
+             auswählst. Du benutzt es dann weiter wie bisher; was davon \
+             aufnimmt, bekommt die bearbeitete Stimme.",
+    }
+    /// The first of two steps. Its command stands below it.
+    SetUpList { name: &'a str } => {
+        en: "Open a terminal in the folder of {name} and have the microphones \
+             numbered:",
+        de: "Öffne ein Terminal im Ordner von {name} und lass die Mikrofone \
+             nummerieren:",
+    }
+    SetUpInstall => {
+        en: "Set one of them up by its number, here the first:",
+        de: "Richte eines davon mit seiner Nummer ein, hier das erste:",
+    }
+    SetUpNote => {
+        en: "Windows asks for administrator rights, and all sound stops for a \
+             few seconds: better not during a call. This window notices by \
+             itself when it is done.",
+        de: "Windows fragt nach Administratorrechten, und aller Ton setzt für \
+             ein paar Sekunden aus: also besser nicht während eines \
+             Gesprächs. Dieses Fenster merkt von selbst, wenn es so weit ist.",
+    }
+    /// What is typed at a prompt is the same in every language. The prompt of
+    /// PowerShell only finds a program of the folder it is in like this.
+    CommandList { setup: &'a str } => {
+        en: ".\\{setup} list",
+        de: ".\\{setup} list",
+    }
+    CommandInstall { setup: &'a str } => {
+        en: ".\\{setup} install --endpoint 1",
+        de: ".\\{setup} install --endpoint 1",
+    }
+    /// The button next to a command, and what it says once it has done it.
+    Copy => {
+        en: "Copy",
+        de: "Kopieren",
+    }
+    Copied => {
+        en: "Copied",
+        de: "Kopiert",
+    }
+    /// That no microphone is set up, as a reason on a terminal.
     NoMicrophoneSetUp { setup: &'a str } => {
         en: "no microphone is set up yet; \"{setup} install\" does that",
         de: "es ist noch kein Mikrofon eingerichtet; das macht „{setup} \
