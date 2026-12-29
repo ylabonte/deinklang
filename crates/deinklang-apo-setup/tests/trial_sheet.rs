@@ -152,6 +152,10 @@ fn the_sheet_names_what_the_setup_names() {
             "The library of another build stays for now",
             &text::other_file_stays("library", &std::io::Error::other("")),
         ),
+        (
+            "Deinklang is not installed any more, neither the new build nor the one before.",
+            text::NONE_LEFT,
+        ),
         ("Not everything could be put back", text::UNDO_INCOMPLETE),
         (
             "Another setup of Deinklang is at work",

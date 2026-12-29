@@ -261,24 +261,11 @@ pub fn judge(results: &[ModeResult]) -> Judgement {
     }
 }
 
-/// What became of the ordinary stream, which every slot serves.
-fn ordinary(results: &[ModeResult]) -> impl Iterator<Item = &Verdict> {
-    let ordinary = |result: &&ModeResult| result.mode == StreamMode::Default;
-    results
-        .iter()
-        .filter(ordinary)
-        .map(|result| &result.verdict)
-}
-
-/// Whether an ordinary recording was seen to open, whatever arrived from it.
-pub fn opens(results: &[ModeResult]) -> bool {
-    use Verdict::{Busy, DidNotRun, NoAudio, Ran};
-    ordinary(results).any(|verdict| matches!(verdict, Ran | DidNotRun | NoAudio | Busy))
-}
-
 /// Whether an ordinary recording did not open and the error does not tell why.
 pub fn unclear(results: &[ModeResult]) -> bool {
-    ordinary(results).any(|verdict| matches!(verdict, Verdict::Unclear(_)))
+    results.iter().any(|result| {
+        result.mode == StreamMode::Default && matches!(result.verdict, Verdict::Unclear(_))
+    })
 }
 
 /// The first kind of stream that did not open because of an effect, and
@@ -640,33 +627,6 @@ pub(crate) mod tests {
                 .find(|result| matches!(result.verdict, Verdict::Refused(_)))
                 .map(|result| result.mode);
             assert_eq!(refusal(&results).map(|(mode, _)| mode), refused);
-        }
-    }
-
-    #[test]
-    fn a_stream_opens_unless_there_is_an_error() {
-        let opens_with = |verdict: Verdict| {
-            // The other kinds do not count.
-            let mut all = results(&[]);
-            all[0].verdict = verdict;
-            opens(&all)
-        };
-        for verdict in [
-            Verdict::Ran,
-            Verdict::DidNotRun,
-            Verdict::NoAudio,
-            Verdict::Busy,
-        ] {
-            assert!(opens_with(verdict.clone()), "{verdict:?}");
-        }
-        let words = String::new;
-        for verdict in [
-            Verdict::NotOffered,
-            Verdict::Unavailable(words()),
-            Verdict::Refused(words()),
-            Verdict::Unclear(words()),
-        ] {
-            assert!(!opens_with(verdict.clone()), "{verdict:?}");
         }
     }
 

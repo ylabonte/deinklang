@@ -219,6 +219,17 @@ pub struct Backup {
     pub changes: Vec<Change>,
 }
 
+/// Whether an `install` that found the backup `before` and left `now` ended
+/// with the installation that was there gone, and none in its place. Its
+/// exit code says what came of the new one only.
+pub fn none_left(before: &io::Result<Option<Journal>>, now: &io::Result<Option<Journal>>) -> bool {
+    let was_there = matches!(
+        before,
+        Ok(Some(Journal { backup, .. })) if backup.slot.is_some() || backup.previous.is_some()
+    );
+    was_there && matches!(now, Ok(None))
+}
+
 /// The GUID in the identifier of a microphone (see `Endpoint::guid`).
 pub fn guid_of(endpoint: &str) -> &str {
     endpoint.rsplit('.').next().unwrap_or_default()

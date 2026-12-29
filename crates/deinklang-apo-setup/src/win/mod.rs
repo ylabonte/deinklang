@@ -325,6 +325,10 @@ impl System for Machine<'_> {
         endpoints::capture()
     }
 
+    fn wait_for_microphone(&mut self, endpoint: &str) -> Result<(), String> {
+        streams::wait_until_active(&HSTRING::from(endpoint))
+    }
+
     fn try_microphone(&mut self, endpoint: &str) -> Result<(), StreamFault> {
         self.record("trying the microphone");
         streams::deliver(endpoint)
@@ -709,7 +713,7 @@ fn start_sound(out: &mut dyn Write) -> Outcome {
 
 /// Starts the program anew with administrator rights and passes on what
 /// it came to.
-fn elevate(out: &mut dyn Write) -> Outcome {
+fn elevate(command: &Command, out: &mut dyn Write) -> Outcome {
     let program = match std::env::current_exe() {
         Ok(program) => program,
         Err(error) => {
@@ -729,14 +733,17 @@ fn elevate(out: &mut dyn Write) -> Outcome {
                 .to_owned(),
         ],
     );
+    let backup = || Paths::new().and_then(|paths| Journal::load(&paths.backup));
+    let before = backup();
     match elevation::run_elevated(&program, &args::command_line(&arguments)) {
         Ok(code) => {
             // Only passed on as a code, which does not say what is reached.
             let outcome = exit_code::outcome(code, Reach::NotEvery);
-            let unfinished = Paths::new().is_ok_and(|paths| {
-                Installation::of(&Journal::load(&paths.backup)) == Installation::Unfinished
-            });
-            let lines = text::in_the_first_terminal(outcome, unfinished);
+            let now = backup();
+            let unfinished = Installation::of(&now) == Installation::Unfinished;
+            let none_left =
+                matches!(command, Command::Install { .. }) && journal::none_left(&before, &now);
+            let lines = text::in_the_first_terminal(outcome, unfinished, none_left);
             print(out, lines.map(str::to_owned));
             outcome
         }
@@ -768,7 +775,7 @@ fn with_rights(invocation: &Invocation, out: &mut dyn Write) -> Outcome {
             "Windows did not grant administrator rights. Nothing was changed.".to_owned(),
         )
     } else {
-        elevate(out)
+        elevate(&invocation.command, out)
     }
 }
 

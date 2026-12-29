@@ -584,12 +584,15 @@ because installing anew is the repair. Then it
    which says nothing about the slot, or if a plain recording does not
    open and Windows' error does not tell whether the effect or the
    microphone is to blame; then it says so. An older installation is put
-   back in all these cases, unless its test shows that it does not run or
-   that Windows cannot load it. If a plain recording does not open with it
-   and Windows' error does not tell why, it is not put back if that was so
-   at the beginning too and the microphone opened with the new effect in
-   its place; otherwise it is, and the setup says that `uninstall` removes
-   it.
+   back in all these cases and tested in its place. It is taken out again
+   only if that test shows that it does not run, or that Windows could not
+   load or start an effect for a plain recording; the setup then says that
+   Deinklang is not installed any more. If the test does not tell, or the
+   older effect cannot be watched at work, it stays, and the setup says what
+   is not known. If a plain recording does not open then, it also says that
+   `uninstall` removes the effect. An older installation cannot come back
+   if its library or its microphone is gone, or if a step of putting it
+   back fails; the setup says that too.
 
 A microphone has four slots for effects, and none works with every driver.
 The setup starts with the one Windows applies to every stream and says
@@ -603,22 +606,23 @@ microphone; its mode, its settings and the switch for unsigned effects are
 kept, and the slot that worked is tried first. `--endpoint` moves it to
 another microphone. The older library and the older settings are only
 removed once the new effect was seen to run; if it does not run, the older
-one is attached again as it was. With `--no-verify` nothing is tested, so
-they go at once and there is no way back. Settings that this build cannot
-read are not carried over, and `install` says so: the effect then has its
-default settings, in the mode it was in, or in the voice chain if that is
-not known. If the very same build is
-installed and everything is in place, `install` tests it and leaves it as
-it is. It only removes files of an older build that had stayed, because a
-program still had them open or because the setup was ended too early; the
-sound does not stop for that. If anything is not in order, it installs
-anew, which repairs it.
-`--replace` does that in any case. A newer version is only replaced with
-`--downgrade`. An update has to pass the same test as a first
-installation: if one of the four kinds of recording is refused in every
-slot, for instance because of an effect of the driver, no new build stays,
-even if the older one has the same fault. The older one comes back, and
-each `install` tries all slots again, with a pause of the sound for each.
+one is attached again as it was, as described in step 6. With `--no-verify`
+nothing is tested, so they go at once and there is no way back. Settings
+that this build cannot read are not carried over, and `install` says so: the
+effect then has its default settings, in the mode it was in, or in the voice
+chain if that is not known. If the very same build is installed and
+everything is in place, `install` tests it and leaves it as it is. It only
+removes files of an older build that had stayed, because a program still had
+them open or because the setup was ended too early; the sound does not stop
+for that. If the microphone delivers too little to tell whether the effect
+works, it says so and changes nothing. If anything is not in order, it
+installs anew, which repairs it. `--replace` does that in any case. A newer
+version is only replaced with `--downgrade`. An update has to pass the same
+test as a first installation: if one of the four kinds of recording is
+refused in every slot, for instance because of an effect of the driver, no
+new build stays, even if the older one has the same fault. The older one
+comes back, unless a plain recording is refused with it as well, and each
+`install` tries all slots again, with a pause of the sound for each.
 
 If something goes wrong on the way:
 
@@ -665,10 +669,10 @@ If something goes wrong on the way:
   the switch is off and whether the effect was seen to run. If the same
   build is installed and nothing else is to be done, `install` leaves the
   switch alone if its test sees the effect run. Whenever it installs (the
-  first time, an update, a repair, `--replace`, another slot, or with
-  `--no-verify`, which tests nothing), it switches the effects on, and with
-  them the driver's own; `uninstall` puts back what the switch was before
-  the first installation.
+  first time, an update, a repair, `--replace`, another slot, an older
+  effect that is put back, or with `--no-verify`, which tests nothing), it
+  switches the effects on, and with them the driver's own; `uninstall`
+  puts back what the switch was before the first installation.
 * **`%ProgramData%\Deinklang` is refused.** `install` and `uninstall` work
   with administrator rights and follow the backup they find there. So the
   directory and the files in it have to belong to the administrators or

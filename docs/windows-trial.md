@@ -323,9 +323,14 @@ trial, switch it on again.
   `install` notices that and installs it anew. `uninstall` removes it.
 * **An earlier package is still installed.** `install` replaces it, and
   keeps the microphone, the mode and the settings. If the new effect does
-  not run, the setup puts the earlier one back and says so. `The library of
-  another build stays for now` is no harm: some program still had the old
-  file open, and the next `install` or `uninstall` tries again.
+  not run, the setup puts the earlier one back and says so. If that one does
+  not work any more either, or cannot be put back, it goes too, and both
+  windows say `Deinklang is not installed any more, neither the new build
+  nor the one before.` If the second window says that `uninstall` takes the
+  effect away, the earlier one is back, but your microphone did not open
+  with it: try it in another program first. `The library of another build
+  stays for now` is no harm: some program still had the old file open, and
+  the next `install` or `uninstall` tries again.
 * **`The setup ended before it was done`.** The second window was closed too
   early or ended by force. Run `uninstall`, and `start-audio` if there is no
   sound.

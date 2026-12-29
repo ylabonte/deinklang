@@ -35,7 +35,7 @@ const BUFFER: i64 = 1_000_000;
 
 /// Waits until the audio service offers the endpoint as active; otherwise
 /// returns the reason for the user.
-fn wait_until_active(endpoint: &HSTRING) -> Result<(), String> {
+pub fn wait_until_active(endpoint: &HSTRING) -> Result<(), String> {
     let start = Instant::now();
     loop {
         // SAFETY: plain COM calls; the identifier is valid for the call.
@@ -116,7 +116,8 @@ fn record(
 
 /// Whether the endpoint can be recorded from: opens it the way an ordinary
 /// program does and waits until it delivers. Silence counts, as long as
-/// it arrives.
+/// it arrives. Right after the audio services started, [`wait_until_active`]
+/// has to come first.
 pub fn deliver(endpoint: &str) -> Result<(), StreamFault> {
     let endpoint = HSTRING::from(endpoint);
     match record(&endpoint, StreamMode::Default, || {}, waited_enough) {

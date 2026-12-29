@@ -137,7 +137,7 @@ pub const NO_SLOT_RUNS: &str = "The audio engine did not run the effect in any s
 /// The same when --slot named the only one that was to be tried.
 pub const THIS_SLOT_DOES_NOT_RUN: &str = "\
 The audio engine did not run the effect in the slot that --slot names. No \
-other slot was tried; `install` without --slot tries them in turn.";
+other slot was tried; `install --replace` without --slot tries them in turn.";
 
 /// Said when all slots were tried and the audio engine ran the effect in at
 /// least one, but in none without some kind of recording that did not open.
@@ -153,7 +153,7 @@ The audio engine ran the effect in the slot that --slot names, but not every \
 kind of recording works there (Windows' reasons are in the lines above). It is \
 not kept: some programs would be without the microphone. The driver's own \
 effects may be the cause as well as this one. No other slot was tried; \
-`install` without --slot tries them in turn.";
+`install --replace` without --slot tries them in turn.";
 
 /// Why the effect stays in no slot. `ran` is whether it ran in one that
 /// keeps some recordings from opening, `one` whether --slot named the only
@@ -315,24 +315,31 @@ pub const BACK_UNTESTED: &str = "\
 Whether it works could not be told, but it is in place again exactly as it was.";
 
 /// Said when the installation before is put back, an ordinary recording does
-/// not open with it, and neither the error nor anything seen before tells
-/// why.
+/// not open with it, and the error does not tell why.
 pub const BACK_UNCLEAR: &str = "\
 It is in place again exactly as it was, but an ordinary recording does not \
 open now, and Windows' reason does not tell whether that is the effect's \
 fault or the microphone's. If the microphone does not work in other programs \
 either, `uninstall` takes the effect away altogether.";
 
-/// Said when the same happens and it was seen that the effect is to blame.
-pub const SHUT_AGAIN: &str = "\
-Windows' reason does not tell the cause, but an ordinary recording did not \
-open with this effect before the installation either, and did open in \
-between, without it. So it does not stay.";
+/// Said when it cannot be watched, and Windows' error is one of loading or
+/// starting an effect.
+pub const BACK_REFUSED: &str = "\
+It is in place again exactly as it was, but an ordinary recording does not \
+open now, because Windows could not load or start an effect: this one or one \
+of the driver. If the microphone does not work in other programs either, \
+`uninstall` takes Deinklang's effect away altogether.";
 
 /// Said when the installation before is put back and cannot be watched, and
 /// an ordinary recording does not open with it.
 pub fn does_not_open(reason: &str) -> String {
     format!("An ordinary recording does not open with it. Windows' reason: {reason}")
+}
+
+/// Said when it cannot be watched, and the microphone is not there or
+/// delivers nothing.
+pub fn not_recorded(reason: &str) -> String {
+    format!("The microphone cannot be recorded from at the moment: {reason}.")
 }
 
 /// Said when neither the new installation nor the one before is there.
@@ -471,17 +478,22 @@ pub fn came_to(outcome: Outcome) -> &'static str {
 
 /// The same with what else there is to know: `unfinished` is whether the
 /// backup tells of something that did not finish. An outcome that says so by
-/// itself, or that another setup is at work, is enough.
+/// itself, or that another setup is at work, is enough. `none_left` is whether
+/// an installation that was to be replaced is gone too, which no exit code
+/// says ([`crate::journal::none_left`]).
 pub fn in_the_first_terminal(
     outcome: Outcome,
     unfinished: bool,
+    none_left: bool,
 ) -> impl Iterator<Item = &'static str> {
     let told = matches!(
         outcome,
         Outcome::UndoIncomplete | Outcome::Stopped | Outcome::AlreadyWorking
     );
     let more = (unfinished && !told).then_some(UNFINISHED);
-    std::iter::once(came_to(outcome)).chain(more)
+    std::iter::once(came_to(outcome))
+        .chain(none_left.then_some(NONE_LEFT))
+        .chain(more)
 }
 
 pub const ALREADY_WORKING: &str = "\
@@ -666,13 +678,13 @@ mod tests {
         assert!(came_to(Outcome::MicrophoneUnavailable).contains("refused an effect"));
         // The same exit code as for one that is not connected at all.
         assert!(came_to(Outcome::MicrophoneUnavailable).contains("unplugged"));
-        for back in [BACK_UNCLEAR, KEEPS_SHUT, MAY_KEEP_SHUT] {
+        for back in [BACK_UNCLEAR, BACK_REFUSED, KEEPS_SHUT, MAY_KEEP_SHUT] {
             assert!(back.contains("`uninstall`"), "{back}");
         }
         for ran in [false, true] {
             assert!(!no_slot(ran, false).contains("--slot"));
             assert!(no_slot(ran, true).contains("No other slot was tried"));
-            assert!(no_slot(ran, true).contains("`install` without --slot"));
+            assert!(no_slot(ran, true).contains("`install --replace` without --slot"));
         }
         assert!(ENHANCEMENTS_RESTORED.contains("on again"));
     }
@@ -709,7 +721,7 @@ mod tests {
     #[test]
     fn the_first_terminal_hears_of_what_is_unfinished_once() {
         let told = |outcome, unfinished| -> Vec<_> {
-            in_the_first_terminal(outcome, unfinished).collect()
+            in_the_first_terminal(outcome, unfinished, false).collect()
         };
         let newer = Outcome::NewerInstalled;
         assert_eq!(told(newer, false), [came_to(newer)]);
@@ -720,6 +732,16 @@ mod tests {
             Outcome::AlreadyWorking,
         ] {
             assert_eq!(told(enough, true), [came_to(enough)]);
+        }
+        // Whatever the exit code, it is said if the older one is gone too.
+        for outcome in [
+            Outcome::NothingLoaded { consent: true },
+            Outcome::MicrophoneUnavailable,
+            Outcome::Failed,
+            Outcome::SoundNotStarted,
+        ] {
+            let lines: Vec<_> = in_the_first_terminal(outcome, false, true).collect();
+            assert_eq!(lines, [came_to(outcome), NONE_LEFT]);
         }
     }
 
