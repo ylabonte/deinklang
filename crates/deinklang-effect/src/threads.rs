@@ -346,7 +346,7 @@ mod tests {
             Some(slots(&[(OURS, true)], false))
         }
 
-        fn sessions(&mut self, _: &str) -> Option<Vec<Session>> {
+        fn sessions(&mut self, _: &str) -> Option<Vec<Option<Session>>> {
             Some(Vec::new())
         }
     }
@@ -545,6 +545,16 @@ mod tests {
         assert_eq!(shared.read_control().unwrap().1.mode, Mode::Bypass);
         assert!(began.elapsed() < Duration::from_secs(10));
         assert_eq!(world.0.held.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn whoever_waits_for_the_block_sleeps_meanwhile() {
+        // Quitting waits like this for seconds, which would keep a processor
+        // busy.
+        let mut side = start(&Scripted::default(), &Directory::new(), None);
+        let (began, time) = (Instant::now(), Duration::from_millis(30));
+        side.wait(time);
+        assert!(began.elapsed() >= time);
     }
 
     #[test]
