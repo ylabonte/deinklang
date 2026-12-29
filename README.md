@@ -479,8 +479,8 @@ about that: with `"background"` it stays processed, with `"quit"` the microphone
 is given back. The latter can take up to 15 seconds, in which the window stands
 still, if something keeps the program from its file; if that is in the way for
 longer, the voice stays processed and the log says so. It does that at once if
-the installation is damaged, unfinished or of another version, which the window
-has shown before: the program can tell such an effect nothing. Logging off with the
+the installation is damaged, unfinished, of another version or being changed by
+a setup: the program can tell such an effect nothing. Logging off with the
 window open leaves the voice processed in either case.
 
 The settings in the window will offer this choice as soon as there is an
@@ -540,8 +540,9 @@ Linux. Its settings are kept in `%APPDATA%\deinklang\config\config.toml`.
   the microphone in exclusive mode, the window says so.
 * The voice stays processed when the window is closed, with the settings it
   had, and after a restart of the computer. `on_close = "quit"` changes that
-  (see [above](#what-closing-the-window-does)). *Hear original* ends with the
-  window.
+  (see [above](#what-closing-the-window-does)). A window that is closed before
+  it has reached the effect, normally within a second of its start, leaves that
+  as it was before, and the log says so. *Hear original* ends with the window.
 * There can be one for each user. A second start says that Deinklang is
   already open, and `headless` says the same while a window is.
 * While somebody else is in front of the computer (fast user switching), the

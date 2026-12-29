@@ -937,7 +937,7 @@ fn nothing_is_waited_for_at_the_end_that_is_not_ours_to_tell() {
         (|seen| seen.claimed = false, false),
         (|seen| seen.session_active = false, false),
         (|seen| seen.installation = Installation::Nothing, false),
-        (|seen| seen.installation = Installation::Changing, false),
+        (|seen| seen.installation = Installation::Changing, true),
         (|seen| seen.installation = Installation::Unfinished, true),
         (|seen| seen.installation = Installation::Unreadable, true),
         (|seen| seen.installation = of_another_block(), true),
@@ -974,13 +974,25 @@ fn nothing_is_waited_for_at_the_end_that_is_not_ours_to_tell() {
     let begun = bench.world().now;
     bench.effect.leave(Leaving::Asked);
     assert_eq!(bench.world().now, begun);
-    // And the end of the session waits for nothing at all.
-    let mut bench = Bench::new();
-    bench.world().block = None;
-    bench.effect.start(None, &settings(3.0));
-    let begun = bench.world().now;
-    bench.effect.leave(Leaving::SessionEnds);
-    assert_eq!(bench.world().now, begun);
+    // And the end of the session waits for nothing at all. What was set last
+    // may not have reached the block then, which the log says.
+    type Case = (fn(&mut World), bool);
+    let cases: [Case; 4] = [
+        (|_| {}, false),
+        (|world| world.block = None, true),
+        (|world| world.block = Some(Err(ErrorKind::NotFound)), false),
+        (|world| world.seen().claimed = false, false),
+    ];
+    for (change, told) in cases {
+        let mut bench = Bench::new();
+        change(&mut bench.world());
+        bench.effect.start(None, &settings(3.0));
+        let begun = bench.world().now;
+        bench.effect.leave(Leaving::SessionEnds);
+        assert_eq!(bench.world().now, begun);
+        let logged = LOGGED.take();
+        assert_eq!(logged.len(), usize::from(told), "{logged:?}");
+    }
 }
 
 #[test]
