@@ -698,6 +698,14 @@ impl Journal {
         })
     }
 
+    /// Notes what a later test of the installation showed.
+    pub fn note_reaches(&mut self, reaches: Reaches) -> io::Result<()> {
+        self.rewrite(Backup {
+            reaches: Some(reaches),
+            ..self.backup.clone()
+        })
+    }
+
     /// Puts `next` in the place of what the backup says, or leaves it as it
     /// is if that fails.
     fn rewrite(&mut self, next: Backup) -> io::Result<()> {

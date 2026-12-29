@@ -13,7 +13,7 @@ use crate::journal::{self, Journal};
 use crate::names;
 use crate::plan::Slot;
 use crate::registry::Registry;
-use crate::selftest::{self, Judgement, ModeResult};
+use crate::selftest::{self, Baseline, Judgement, ModeResult};
 use crate::shared_block::Installation;
 use crate::text;
 
@@ -57,7 +57,8 @@ pub fn enhancements_note(
 
 /// What `selftest` says after its table: what it means that the microphone's
 /// effects are switched off, if they are, and what to do if recordings do
-/// not open or an ordinary one tells nothing.
+/// not open or an ordinary one tells nothing. Whatever makes it end with a
+/// failure is said here or in the table.
 pub fn after_self_test(
     registry: &dyn Registry,
     guid: &str,
@@ -65,9 +66,10 @@ pub fn after_self_test(
 ) -> io::Result<Vec<&'static str>> {
     let note = enhancements_note(registry, guid, selftest::loaded(results))?;
     let refused = selftest::refusal(results).map(|_| text::KEEPS_SHUT);
-    let not_known = match selftest::judge(results) {
+    let not_known = match selftest::judge(results, &Baseline::default()) {
         Judgement::Unclear => Some(text::MAY_KEEP_SHUT),
         Judgement::Untestable => Some(text::TOO_LITTLE_HEARD),
+        Judgement::GoodEnough => Some(text::MAY_KEEP_ANOTHER_SHUT),
         Judgement::Loaded | Judgement::LocksOut | Judgement::NotLoaded => None,
     };
     Ok([note, refused, not_known].into_iter().flatten().collect())
@@ -82,12 +84,27 @@ pub fn in_the_first_terminal(
     before: &io::Result<Option<Journal>>,
     now: &io::Result<Option<Journal>>,
 ) -> Vec<String> {
-    let none_left = matches!(command, Command::Install { .. }) && journal::none_left(before, now);
+    let installs = matches!(command, Command::Install { .. });
+    let none_left = installs && journal::none_left(before, now);
     // Who wants everything gone is not sent to `install`, even if the
     // removal ended before it could note that down.
     let older_kept = *command != Command::Uninstall
         && matches!(now, Ok(Some(journal)) if journal.backup.keeps_older());
-    text::in_the_first_terminal(outcome, Installation::of(now), older_kept, none_left).collect()
+    // No exit code says that an effect stayed although some recordings do
+    // not open, or may not. The backup does.
+    let reaches = match now {
+        Ok(Some(journal)) if installs => journal.backup.reaches,
+        _ => None,
+    };
+    let (shut, unknown) = match (outcome, reaches) {
+        (Outcome::Done { .. }, Some(reaches)) => (reaches.still_shut(), reaches.unknown()),
+        (Outcome::AlreadyThere, Some(reaches)) => (reaches.still_shut(), Vec::new()),
+        _ => Default::default(),
+    };
+    text::in_the_first_terminal(outcome, Installation::of(now), older_kept, none_left)
+        .chain((!shut.is_empty()).then(|| text::was_shut_before(&shut)))
+        .chain((!unknown.is_empty()).then(|| text::not_told(&unknown)))
+        .collect()
 }
 
 /// The shared block, read twice a moment apart.
@@ -351,7 +368,7 @@ mod tests {
             (with(1, no_library()), true, Some(text::KEEPS_SHUT)),
             (with(0, no_library()), true, Some(text::KEEPS_SHUT)),
             (with(0, unclear()), true, Some(text::MAY_KEEP_SHUT)),
-            (with(1, unclear()), true, None),
+            (with(1, unclear()), true, Some(text::MAY_KEEP_ANOTHER_SHUT)),
             (
                 with(0, Verdict::NoAudio),
                 true,

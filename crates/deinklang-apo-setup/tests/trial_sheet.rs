@@ -5,7 +5,7 @@
 
 use deinklang_apo_setup::args::{self, Command};
 use deinklang_apo_setup::plan::Slot;
-use deinklang_apo_setup::selftest::{ModeResult, StreamMode, Verdict, table};
+use deinklang_apo_setup::selftest::{Earlier, ModeResult, StreamMode, Verdict, table};
 use deinklang_apo_setup::{names, text};
 use deinklang_service::attach::Outcome;
 use deinklang_windows::Mode;
@@ -137,7 +137,32 @@ fn the_sheet_names_what_the_setup_names() {
         ),
         (
             "The effect runs in this slot, but a recording of the kind",
-            &text::locked_out("raw", ""),
+            &text::locked_out("raw", Earlier::Opened, ""),
+        ),
+        (
+            "Nothing was changed yet, and recordings of the kind",
+            &text::shut_from_the_start(&[StreamMode::Raw], false),
+        ),
+        (
+            "Recordings of the kind \"raw\" do not open on this microphone, and did not before \
+             this installation either",
+            &text::kept_though_shut(&[StreamMode::Raw], false),
+        ),
+        (
+            "Recordings of the kind \"raw\" did not open when this installation was tested",
+            &text::was_shut_before(&[StreamMode::Raw]),
+        ),
+        (
+            "Recordings of the kind \"raw\" opened before the first change",
+            &text::maybe_locked_out(&[StreamMode::Raw]),
+        ),
+        (
+            "The test told nothing certain of recordings of the kind \"raw\"",
+            &text::not_told(&[StreamMode::Raw]),
+        ),
+        (
+            "It was not tried first which kinds of recording open without the new effect",
+            text::NOT_MEASURED,
         ),
         (
             "The audio engine ran the effect, but in no slot that leaves every kind of recording \
@@ -213,4 +238,6 @@ fn the_sheet_names_what_the_setup_names() {
     }
     let way_out = "net start audiosrv";
     assert!(sheet.contains(way_out) && text::AUDIO_NOT_STARTED.contains(way_out));
+    let by_hand = "`install --replace --slot";
+    assert!(sheet.contains(by_hand) && text::ANOTHER_SLOT_BY_HAND.contains(by_hand));
 }

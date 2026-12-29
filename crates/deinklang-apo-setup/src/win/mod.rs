@@ -47,7 +47,7 @@ use crate::journal::{self, Journal};
 use crate::library::{self, Library};
 use crate::registry::{Registry, Value};
 use crate::report::{self, BlockReport, Snapshot};
-use crate::selftest::{self, Judgement, ModeResult, StreamFault};
+use crate::selftest::{self, Baseline, Judgement, ModeResult, StreamFault, StreamMode};
 use crate::services::AudioServices;
 use crate::shared_block::{self, Installation, NotPrepared};
 use crate::{exit_code, lock, mode, names, retry, text};
@@ -323,9 +323,19 @@ impl System for Machine<'_> {
         streams::wait_until_active(&HSTRING::from(endpoint))
     }
 
-    fn try_microphone(&mut self, endpoint: &str) -> Result<(), StreamFault> {
-        self.record("trying the microphone");
-        streams::deliver(endpoint)
+    fn try_microphone(&mut self, endpoint: &str, mode: StreamMode) -> Result<(), StreamFault> {
+        // Before, too: a broken effect can keep the recording from returning.
+        self.record(&format!("trying the microphone ({})", mode.label()));
+        let tried = streams::deliver(endpoint, mode);
+        let came_to = match &tried {
+            Ok(()) => "it opens and delivers".to_owned(),
+            Err(fault) => format!("{fault:?}"),
+        };
+        self.record(&format!(
+            "tried the microphone ({}): {came_to}",
+            mode.label()
+        ));
+        tried
     }
 
     fn library(&self) -> Result<u64, String> {
@@ -588,7 +598,8 @@ fn run_self_test(out: &mut dyn Write) -> Looked {
             .map(str::to_owned),
     );
     // Not if it runs but keeps recordings from opening.
-    Ok(selftest::judge(&results) == Judgement::Loaded)
+    let judged = selftest::judge(&results, &Baseline::default());
+    Ok(judged == Judgement::Loaded)
 }
 
 /// Switches on the two privileges that let the registry work get past

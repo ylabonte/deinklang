@@ -6,9 +6,9 @@ use std::time::{Duration, Instant};
 use deinklang_windows::mapping::Pulse;
 use windows::Win32::Foundation::E_ACCESSDENIED;
 use windows::Win32::Media::Audio::{
-    AUDCLNT_E_RAW_MODE_UNSUPPORTED, AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMOPTIONS_NONE,
-    AUDCLNT_STREAMOPTIONS_RAW, AudioCategory_Communications, AudioCategory_Other,
-    AudioClientProperties, DEVICE_STATE_ACTIVE, IAudioCaptureClient, IAudioClient2,
+    AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMOPTIONS_NONE, AUDCLNT_STREAMOPTIONS_RAW,
+    AudioCategory_Communications, AudioCategory_Other, AudioClientProperties, DEVICE_STATE_ACTIVE,
+    IAudioCaptureClient, IAudioClient2,
 };
 use windows::Win32::System::Com::{CLSCTX_ALL, CoTaskMemFree};
 use windows::core::HSTRING;
@@ -114,13 +114,13 @@ fn record(
     }
 }
 
-/// Whether the endpoint can be recorded from: opens it the way an ordinary
+/// Whether the endpoint can be recorded from in this way: opens it as a
 /// program does and waits until it delivers. Silence counts, as long as
 /// it arrives. Right after the audio services started, [`wait_until_active`]
 /// has to come first.
-pub fn deliver(endpoint: &str) -> Result<(), StreamFault> {
+pub fn deliver(endpoint: &str, mode: StreamMode) -> Result<(), StreamFault> {
     let endpoint = HSTRING::from(endpoint);
-    match record(&endpoint, StreamMode::Default, || {}, waited_enough) {
+    match record(&endpoint, mode, || {}, waited_enough) {
         Ok(packets) if delivers(packets) => Ok(()),
         Ok(_) => Err(StreamFault::Unavailable(
             "it opens, but hardly any audio arrives from it, or none".to_owned(),
@@ -171,13 +171,7 @@ pub fn test(endpoint: &str, pulse: &Pulse) -> Vec<ModeResult> {
                 }
                 watch(&endpoint, mode, pulse)
                     .map(|(during, packets)| verdict(idle, during, packets))
-                    .map_err(|error| {
-                        if error.code() == AUDCLNT_E_RAW_MODE_UNSUPPORTED {
-                            Verdict::NotOffered
-                        } else {
-                            not_opened(error.code().0 as u32, reason(&error))
-                        }
-                    })
+                    .map_err(|error| not_opened(error.code().0 as u32, reason(&error)))
             });
             ModeResult {
                 mode,

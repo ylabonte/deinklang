@@ -7,6 +7,27 @@
 //! each of the four combinations that decide which effects Windows
 //! applies, and watches that counter. This module holds the judgement;
 //! opening the streams is `crate::win::streams`.
+//!
+//! A kind of recording that Windows refuses because of an effect speaks
+//! against the slot only if it is worse than before: a broken effect of the
+//! driver may have been refusing it all along, in every slot. So the same
+//! kinds are tried before the first change, and [`judge`] is given what came
+//! of it ([`Baseline`]):
+//!
+//! | Before | With the effect | |
+//! | --- | --- | --- |
+//! | opened | refused | [`Judgement::LocksOut`] |
+//! | not known | refused | the same: nobody knows that it is no worse |
+//! | refused, or no telling why | either of these | [`Judgement::GoodEnough`] |
+//! | opened, or not known | no telling why | the same |
+//! | opened | no audio, not offered, or the microphone is away | the same |
+//! | anything | opened | [`Judgement::Loaded`], if that is so of every kind |
+//!
+//! What opened and now does not, or delivers nothing, with no telling why, is
+//! named all the same ([`maybe_worse`]).
+//!
+//! The ordinary recording is not measured by that. Without it an
+//! installation is of no use, whoever is to blame.
 
 use std::time::Duration;
 
@@ -66,6 +87,9 @@ pub enum StreamFault {
     Refused(String),
     /// The error fits the microphone as well as an effect.
     Unclear(String),
+    /// The microphone does not offer this kind of stream. Only raw mode can
+    /// be missing.
+    NotOffered(String),
 }
 
 /// What the test found for one kind of stream.
@@ -162,7 +186,7 @@ pub fn verdict(calls_before: u32, calls_during: u32, packets: u32) -> Verdict {
 /// or starting an effect, and those of a device that is gone or in use.
 /// Whatever is in neither list is not guessed at.
 pub fn stream_fault(code: u32, reason: String) -> StreamFault {
-    use StreamFault::{Denied, Refused, Unavailable, Unclear};
+    use StreamFault::{Denied, NotOffered, Refused, Unavailable, Unclear};
     match code {
         // E_ACCESSDENIED.
         0x8007_0005 => Denied(reason),
@@ -176,6 +200,8 @@ pub fn stream_fault(code: u32, reason: String) -> StreamFault {
         // AUDCLNT_E_DEVICE_INVALIDATED, _DEVICE_IN_USE,
         // _ENDPOINT_CREATE_FAILED and _RESOURCES_INVALIDATED.
         0x8889_0004 | 0x8889_000A | 0x8889_000F | 0x8889_0026 => Unavailable(reason),
+        // AUDCLNT_E_RAW_MODE_UNSUPPORTED.
+        0x8889_0027 => NotOffered(reason),
         // The errors of Windows itself, as an HRESULT.
         0x8007_0000..=0x8007_FFFF => match code & 0xFFFF {
             // A module or a function in it is missing, the file is no
@@ -196,10 +222,100 @@ pub fn stream_fault(code: u32, reason: String) -> StreamFault {
 /// recorded from before, so that access is denied now can be about an effect
 /// as well.
 pub fn not_opened(code: u32, reason: String) -> Verdict {
-    match stream_fault(code, reason) {
-        StreamFault::Refused(reason) => Verdict::Refused(reason),
-        StreamFault::Unavailable(reason) => Verdict::Unavailable(reason),
-        StreamFault::Denied(reason) | StreamFault::Unclear(reason) => Verdict::Unclear(reason),
+    stream_fault(code, reason).into()
+}
+
+impl From<StreamFault> for Verdict {
+    fn from(fault: StreamFault) -> Self {
+        match fault {
+            StreamFault::Refused(reason) => Self::Refused(reason),
+            StreamFault::Unavailable(reason) => Self::Unavailable(reason),
+            StreamFault::Denied(reason) | StreamFault::Unclear(reason) => Self::Unclear(reason),
+            StreamFault::NotOffered(_) => Self::NotOffered,
+        }
+    }
+}
+
+/// What is known of a kind of recording from before the first change.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Earlier {
+    Opened,
+    /// It did not open, because of an effect or for a reason that may be
+    /// one.
+    Shut,
+    /// Not tried, or the microphone was away or delivered nothing. Also if it
+    /// was not offered: programs then record in another way, and would run
+    /// into it only once it is.
+    #[default]
+    Unknown,
+}
+
+impl Earlier {
+    pub fn of(verdict: &Verdict) -> Self {
+        match verdict {
+            Verdict::Ran | Verdict::DidNotRun | Verdict::Busy => Self::Opened,
+            Verdict::Refused(_) | Verdict::Unclear(_) => Self::Shut,
+            Verdict::NoAudio | Verdict::Unavailable(_) | Verdict::NotOffered => Self::Unknown,
+        }
+    }
+}
+
+/// The same for every kind, in the order of [`StreamMode::ALL`]: what the
+/// results with the effect are measured by.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Baseline([Earlier; 4]);
+
+impl Baseline {
+    /// A self-test of what was there.
+    pub fn of(results: &[ModeResult]) -> Self {
+        let mut baseline = Self::default();
+        for result in results {
+            baseline.note(result.mode, Earlier::of(&result.verdict));
+        }
+        baseline
+    }
+
+    /// The kinds that did not open before an installation that was kept all
+    /// the same.
+    pub fn kept_with(reaches: Option<Reaches>) -> Self {
+        let mut baseline = Self::default();
+        baseline.recall(reaches);
+        baseline
+    }
+
+    /// Adds the kinds that did not open even before the installation that is
+    /// there now, by its note, and returns them. What was seen goes before
+    /// what is remembered: a kind that opened just now is never among them.
+    /// Not even while the microphone's effects are switched off, although the
+    /// installation switches them on and may so bring back what shuts it. The
+    /// programs that ask for it have the microphone now and would lose it, and
+    /// in another slot they may not.
+    pub fn recall(&mut self, noted: Option<Reaches>) -> Vec<StreamMode> {
+        let mut kinds = noted.unwrap_or_default().still_shut();
+        kinds.retain(|mode| self.earlier(*mode) == Earlier::Unknown);
+        for mode in &kinds {
+            self.note(*mode, Earlier::Shut);
+        }
+        kinds
+    }
+
+    /// The kinds that did not open.
+    pub fn shut(&self) -> Vec<StreamMode> {
+        let shut = |mode: &StreamMode| self.earlier(*mode) == Earlier::Shut;
+        StreamMode::ALL.into_iter().filter(shut).collect()
+    }
+
+    pub fn note(&mut self, mode: StreamMode, earlier: Earlier) {
+        self.0[mode as usize] = earlier;
+    }
+
+    pub fn earlier(&self, mode: StreamMode) -> Earlier {
+        self.0[mode as usize]
+    }
+
+    /// Whether it does not count that this kind is refused.
+    fn excuses(&self, mode: StreamMode) -> bool {
+        mode != StreamMode::Default && self.earlier(mode) == Earlier::Shut
     }
 }
 
@@ -210,10 +326,19 @@ pub enum Judgement {
     /// none was kept from opening by an effect. A busy object counts:
     /// something is calling it.
     Loaded,
+    /// The same, but some other kind of stream does not open, and nothing
+    /// proves that this is worse than before: it did not open then either, or
+    /// the error does not tell whether an effect is to blame. Or it opened
+    /// then and delivers nothing now or is not offered any more, or its error
+    /// is one of the microphone, from which an ordinary recording was heard
+    /// all the same. A slot to keep, unless one is looked for in which every
+    /// kind opens.
+    GoodEnough,
     /// The engine loaded it, but because of an effect some kind of stream
-    /// does not open: the one that every slot serves, or another while that
-    /// one was heard. The programs that ask for that kind would have no
-    /// microphone, which is worse than one without this effect.
+    /// does not open that was not seen shut before: the one that every slot
+    /// serves, or another while that one was heard. The programs that ask for
+    /// that kind would have no microphone, which is worse than one without
+    /// this effect.
     LocksOut,
     /// A stream that every slot serves went past it or did not open because
     /// of an effect, or all streams there are did, and none went through it.
@@ -231,15 +356,9 @@ pub enum Judgement {
     Unclear,
 }
 
-pub fn judge(results: &[ModeResult]) -> Judgement {
+pub fn judge(results: &[ModeResult], before: &Baseline) -> Judgement {
     let missed =
         |result: &&ModeResult| matches!(result.verdict, Verdict::DidNotRun | Verdict::Refused(_));
-    let unheard = |result: &ModeResult| {
-        matches!(
-            result.verdict,
-            Verdict::NoAudio | Verdict::Unavailable(_) | Verdict::Unclear(_)
-        )
-    };
     if loaded(results) {
         let plain_unheard = results
             .iter()
@@ -250,8 +369,12 @@ pub fn judge(results: &[ModeResult]) -> Judgement {
             Judgement::Unclear
         } else if plain_unheard {
             Judgement::Untestable
-        } else if refusal(results).is_some() {
+        } else if worse(results, before).is_some() {
             Judgement::LocksOut
+        } else if !Baseline::of(results).shut().is_empty()
+            || !maybe_worse(results, before).is_empty()
+        {
+            Judgement::GoodEnough
         } else {
             Judgement::Loaded
         };
@@ -273,6 +396,15 @@ pub fn judge(results: &[ModeResult]) -> Judgement {
     }
 }
 
+/// Whether nothing certain came of a stream: it delivered nothing, or did not
+/// open for a reason other than an effect.
+fn unheard(result: &ModeResult) -> bool {
+    matches!(
+        result.verdict,
+        Verdict::NoAudio | Verdict::Unavailable(_) | Verdict::Unclear(_)
+    )
+}
+
 /// Whether an ordinary recording did not open and the error does not tell why.
 pub fn unclear(results: &[ModeResult]) -> bool {
     results.iter().any(|result| {
@@ -283,12 +415,30 @@ pub fn unclear(results: &[ModeResult]) -> bool {
 /// The first kind of stream that did not open because of an effect, and
 /// Windows' reason. The ordinary one, which every slot serves, comes first.
 pub fn refusal(results: &[ModeResult]) -> Option<(StreamMode, &str)> {
-    StreamMode::ALL.into_iter().find_map(|mode| {
+    worse(results, &Baseline::default())
+}
+
+/// The same without the kinds that did not open before either.
+pub fn worse<'a>(results: &'a [ModeResult], before: &Baseline) -> Option<(StreamMode, &'a str)> {
+    let counts = |mode: &StreamMode| !before.excuses(*mode);
+    StreamMode::ALL.into_iter().filter(counts).find_map(|mode| {
         results.iter().find_map(|result| match &result.verdict {
             Verdict::Refused(reason) if result.mode == mode => Some((mode, reason.as_str())),
             _ => None,
         })
     })
+}
+
+/// The kinds of stream that opened before and do not now, or deliver nothing,
+/// for a reason that does not tell whether an effect is to blame. Raw mode that
+/// is not offered any more is one: it may be the effect that has cost it.
+pub fn maybe_worse(results: &[ModeResult], before: &Baseline) -> Vec<StreamMode> {
+    results
+        .iter()
+        .filter(|result| unheard(result) || result.verdict == Verdict::NotOffered)
+        .map(|result| result.mode)
+        .filter(|mode| before.earlier(*mode) == Earlier::Opened)
+        .collect()
 }
 
 /// Whether the results prove that the audio engine loaded the object at
@@ -307,8 +457,14 @@ pub enum Reached {
     DidNotRun,
     /// There is no such stream on this microphone.
     NotOffered,
+    /// It does not open, because of an effect or for a reason that may be
+    /// one, and did not before the installation either. Kept so that the next
+    /// `install` does not take it for something to repair. A setup from
+    /// before there was this reads it as unknown.
+    StillShut,
     /// The kind of stream could not be tested, delivered nothing to tell
-    /// by, or another program kept the object busy. Also what anything a later version writes is read as.
+    /// by, is not offered any more, or another program kept the object busy.
+    /// Also what anything a later version writes is read as.
     #[default]
     #[serde(other)]
     Unknown,
@@ -325,15 +481,21 @@ pub struct Reaches {
 }
 
 impl Reaches {
-    pub fn of(results: &[ModeResult]) -> Self {
+    pub fn of(results: &[ModeResult], before: &Baseline) -> Self {
         let reached = |mode: StreamMode| {
             let result = results.iter().find(|result| result.mode == mode);
             match result.map(|result| &result.verdict) {
                 Some(Verdict::Ran) => Reached::Ran,
+                Some(Verdict::Refused(_) | Verdict::Unclear(_)) if before.excuses(mode) => {
+                    Reached::StillShut
+                }
                 Some(Verdict::DidNotRun | Verdict::Refused(_)) => Reached::DidNotRun,
-                Some(Verdict::NotOffered) => Reached::NotOffered,
+                Some(Verdict::NotOffered) if before.earlier(mode) != Earlier::Opened => {
+                    Reached::NotOffered
+                }
                 Some(
                     Verdict::Busy
+                    | Verdict::NotOffered
                     | Verdict::NoAudio
                     | Verdict::Unavailable(_)
                     | Verdict::Unclear(_),
@@ -341,6 +503,10 @@ impl Reaches {
                 | None => Reached::Unknown,
             }
         };
+        Self::each(reached)
+    }
+
+    fn each(reached: impl Fn(StreamMode) -> Reached) -> Self {
         Self {
             default: reached(StreamMode::Default),
             communications: reached(StreamMode::Communications),
@@ -349,16 +515,50 @@ impl Reaches {
         }
     }
 
-    /// Only what was seen counts: a kind that could not be tested may leave
-    /// a program out. One the microphone does not offer leaves out nobody:
-    /// no program can ask for it.
-    pub fn reach(&self) -> Reach {
-        let all = [
+    /// The kinds that did not open, neither before the installation nor
+    /// with it.
+    pub fn still_shut(&self) -> Vec<StreamMode> {
+        self.noted_as(Reached::StillShut)
+    }
+
+    /// The kinds of which the test told nothing certain.
+    pub fn unknown(&self) -> Vec<StreamMode> {
+        self.noted_as(Reached::Unknown)
+    }
+
+    fn noted_as(&self, reached: Reached) -> Vec<StreamMode> {
+        let is = |mode: &StreamMode| self.all()[*mode as usize] == reached;
+        StreamMode::ALL.into_iter().filter(is).collect()
+    }
+
+    /// The same note after a later test: what did not open then and does now
+    /// is no longer called shut.
+    pub fn updated(&self, results: &[ModeResult]) -> Self {
+        let seen = Baseline::of(results);
+        let now = Self::of(results, &seen);
+        let still = self.still_shut();
+        Self::each(|mode| {
+            let opens = still.contains(&mode) && seen.earlier(mode) == Earlier::Opened;
+            let from = if opens { &now } else { self };
+            from.all()[mode as usize]
+        })
+    }
+
+    /// By kind, in the order of [`StreamMode::ALL`].
+    fn all(&self) -> [Reached; 4] {
+        [
             self.default,
             self.communications,
             self.raw,
             self.communications_raw,
-        ];
+        ]
+    }
+
+    /// Only what was seen counts: a kind that could not be tested may leave
+    /// a program out. One the microphone does not offer leaves out nobody:
+    /// no program can ask for it.
+    pub fn reach(&self) -> Reach {
+        let all = self.all();
         let missed = |reached| !matches!(reached, Reached::Ran | Reached::NotOffered);
         if all.contains(&Reached::Ran) && !all.into_iter().any(missed) {
             Reach::Every
@@ -477,22 +677,22 @@ pub(crate) mod tests {
     #[test]
     fn a_microphone_that_does_not_open_says_nothing_about_the_object() {
         let mut all = results(&[]);
-        assert_eq!(judge(&all), Judgement::NotLoaded);
+        assert_eq!(judge(&all, &Baseline::default()), Judgement::NotLoaded);
         // One stream that got past the object is enough to know.
         for result in &mut all[1..] {
             result.verdict = Verdict::Unavailable("in use".to_owned());
         }
-        assert_eq!(judge(&all), Judgement::NotLoaded);
+        assert_eq!(judge(&all, &Baseline::default()), Judgement::NotLoaded);
         all[0].verdict = Verdict::Unavailable("in use".to_owned());
-        assert_eq!(judge(&all), Judgement::Untestable);
+        assert_eq!(judge(&all, &Baseline::default()), Judgement::Untestable);
         all[3].verdict = Verdict::NotOffered;
-        assert_eq!(judge(&all), Judgement::Untestable);
+        assert_eq!(judge(&all, &Baseline::default()), Judgement::Untestable);
         // Another program keeps the object busy, but an ordinary recording
         // is what the installation is for.
         all[2].verdict = Verdict::Busy;
-        assert_eq!(judge(&all), Judgement::Untestable);
+        assert_eq!(judge(&all, &Baseline::default()), Judgement::Untestable);
         all[0].verdict = Verdict::Busy;
-        assert_eq!(judge(&all), Judgement::Loaded);
+        assert_eq!(judge(&all, &Baseline::default()), Judgement::Loaded);
     }
 
     #[test]
@@ -503,7 +703,7 @@ pub(crate) mod tests {
                 .zip(verdicts)
                 .map(|(mode, verdict)| ModeResult { mode, verdict })
                 .collect();
-            judge(&results)
+            judge(&results, &Baseline::default())
         };
         let gone = || Verdict::Unavailable("in use".to_owned());
         use Verdict::{DidNotRun, NoAudio, NotOffered, Ran};
@@ -577,6 +777,8 @@ pub(crate) mod tests {
             let fault = stream_fault(microphone, words());
             assert_eq!(fault, StreamFault::Unavailable(words()), "{microphone:#X}");
         }
+        // Raw mode is not supported.
+        assert_eq!(says(0x8889_0027), Verdict::NotOffered);
         // Access denied, file not found, unspecified, the audio service is
         // not running, out of memory.
         for either in [
@@ -625,7 +827,8 @@ pub(crate) mod tests {
             ([no_library(), no_library(), Ran, Ran], Judgement::LocksOut),
             ([Ran, no_library(), Ran, Ran], Judgement::LocksOut),
             ([Ran, Ran, Ran, no_library()], Judgement::LocksOut),
-            ([Ran, gone(), NoAudio, unclear()], Judgement::Loaded),
+            ([Ran, gone(), NoAudio, DidNotRun], Judgement::Loaded),
+            ([Ran, gone(), NoAudio, unclear()], Judgement::GoodEnough),
             ([gone(), Ran, Ran, Ran], Judgement::Untestable),
             ([gone(), gone(), Ran, Ran], Judgement::Untestable),
             (
@@ -645,7 +848,7 @@ pub(crate) mod tests {
                 .zip(verdicts)
                 .map(|(mode, verdict)| ModeResult { mode, verdict })
                 .collect();
-            assert_eq!(judge(&results), wanted, "{results:?}");
+            assert_eq!(judge(&results, &Baseline::default()), wanted, "{results:?}");
             let refused = results
                 .iter()
                 .find(|result| matches!(result.verdict, Verdict::Refused(_)))
@@ -655,8 +858,113 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_kind_that_did_not_open_before_does_not_count_unless_it_is_the_ordinary_one() {
+        let results = |verdicts: [Verdict; 4]| -> Vec<ModeResult> {
+            StreamMode::ALL
+                .into_iter()
+                .zip(verdicts)
+                .map(|(mode, verdict)| ModeResult { mode, verdict })
+                .collect()
+        };
+        use Judgement::{GoodEnough, Loaded, LocksOut, NotLoaded, Unclear, Untestable};
+        use Verdict::{Busy, DidNotRun, NoAudio, NotOffered, Ran};
+        let gone = || Verdict::Unavailable("gone".to_owned());
+        let unclear = || Verdict::Unclear("access denied".to_owned());
+        for (before, earlier, refused_now) in [
+            (Ran, Earlier::Opened, LocksOut),
+            (DidNotRun, Earlier::Opened, LocksOut),
+            (Busy, Earlier::Opened, LocksOut),
+            (no_library(), Earlier::Shut, GoodEnough),
+            (unclear(), Earlier::Shut, GoodEnough),
+            (NoAudio, Earlier::Unknown, LocksOut),
+            (gone(), Earlier::Unknown, LocksOut),
+            (NotOffered, Earlier::Unknown, LocksOut),
+        ] {
+            let baseline = Baseline::of(&results([Ran, Ran, before, Ran]));
+            assert_eq!(baseline.earlier(StreamMode::Raw), earlier);
+            let shut = baseline.shut() == [StreamMode::Raw];
+            let opened = earlier == Earlier::Opened;
+            // It is taken away without a word on why, though the ordinary
+            // recording shows that the microphone is there.
+            let silent_now = if opened { GoodEnough } else { Loaded };
+            assert_eq!(shut, earlier == Earlier::Shut);
+            for (now, wanted) in [
+                ([Ran, Ran, no_library(), Ran], refused_now),
+                // Better, or nothing certain.
+                ([Ran, Ran, Ran, Ran], Loaded),
+                ([Ran, Ran, DidNotRun, Ran], Loaded),
+                ([Ran, Ran, unclear(), Ran], GoodEnough),
+                ([Ran, Ran, NoAudio, Ran], silent_now),
+                ([Ran, Ran, gone(), Ran], silent_now),
+                ([Ran, Ran, NotOffered, Ran], silent_now),
+                // Another kind is worse, or the ordinary one is.
+                ([Ran, no_library(), no_library(), Ran], LocksOut),
+                ([no_library(), Ran, no_library(), Ran], LocksOut),
+                // What says more comes first.
+                ([gone(), Ran, no_library(), Ran], Untestable),
+                ([unclear(), Ran, no_library(), Ran], Unclear),
+                ([DidNotRun, DidNotRun, no_library(), DidNotRun], NotLoaded),
+            ] {
+                let now = results(now);
+                assert_eq!(judge(&now, &baseline), wanted, "{earlier:?}, {now:?}");
+                let kept = Reaches::of(&now, &baseline);
+                let unclear = matches!(now[2].verdict, Verdict::Unclear(_));
+                let still = (unclear || matches!(now[2].verdict, Verdict::Refused(_))) && shut;
+                assert_eq!(kept.raw == Reached::StillShut, still);
+                let maybe = maybe_worse(&now, &baseline).contains(&StreamMode::Raw);
+                let not_offered = now[2].verdict == NotOffered;
+                assert_eq!(maybe, (unheard(&now[2]) || not_offered) && opened);
+                // What was there before is not called missing.
+                assert_eq!(kept.raw == Reached::NotOffered, not_offered && !opened);
+                assert_eq!(Baseline::kept_with(Some(kept)).shut().len(), still as usize);
+            }
+        }
+        // Whatever was before, without ordinary recordings it is of no use.
+        let shut = results([no_library(), no_library(), Ran, Ran]);
+        let baseline = Baseline::of(&shut);
+        assert_eq!(judge(&shut, &baseline), LocksOut);
+        assert_eq!(worse(&shut, &baseline).unwrap().0, StreamMode::Default);
+        let kept = Reaches::of(&shut, &baseline);
+        assert_eq!(kept.default, Reached::DidNotRun);
+        assert_eq!(kept.reach(), Reach::NotEvery);
+        let text = toml::to_string(&kept).unwrap();
+        assert!(text.contains("communications = \"still-shut\""), "{text}");
+        assert_eq!(toml::from_str::<Reaches>(&text).unwrap(), kept);
+        assert_eq!(Baseline::kept_with(None), Baseline::default());
+    }
+
+    #[test]
+    fn a_noted_kind_is_taken_for_shut_only_if_it_was_not_seen_to_open() {
+        let noted = Reaches {
+            default: Reached::Ran,
+            communications: Reached::StillShut,
+            ..Reaches::default()
+        };
+        let chats = StreamMode::Communications;
+        for (verdict, adds, later) in [
+            (Verdict::Ran, false, Reached::Ran),
+            (Verdict::DidNotRun, false, Reached::DidNotRun),
+            (Verdict::NoAudio, true, Reached::StillShut),
+            (no_library(), false, Reached::StillShut),
+        ] {
+            let mut results = results(&[]);
+            results[1].verdict = verdict;
+            let mut baseline = Baseline::of(&results);
+            let added = baseline.recall(Some(noted));
+            assert_eq!(added == [chats], adds, "{results:?}");
+            assert_eq!(baseline.excuses(chats), later == Reached::StillShut);
+            // Of the others the note says what it did.
+            let updated = Reaches {
+                communications: later,
+                ..noted
+            };
+            assert_eq!(noted.updated(&results), updated, "{results:?}");
+        }
+    }
+
+    #[test]
     fn every_program_is_reached_only_if_every_kind_of_stream_was_seen_to_be() {
-        let all = Reaches::of(&results(&StreamMode::ALL));
+        let all = Reaches::of(&results(&StreamMode::ALL), &Baseline::default());
         assert_eq!(all.reach(), Reach::Every);
         assert_eq!(Reaches::default().reach(), Reach::NotEvery);
         for (at, mode) in StreamMode::ALL.into_iter().enumerate() {
@@ -670,7 +978,7 @@ pub(crate) mod tests {
                 (Verdict::Refused(String::new()), Reached::DidNotRun),
             ] {
                 results[at].verdict = verdict;
-                let reaches = Reaches::of(&results);
+                let reaches = Reaches::of(&results, &Baseline::default());
                 assert_eq!(reaches.reach(), Reach::NotEvery);
                 let kept = match mode {
                     StreamMode::Default => reaches.default,
@@ -691,7 +999,7 @@ pub(crate) mod tests {
                 result.verdict = Verdict::NotOffered;
             }
         }
-        let reaches = Reaches::of(&results);
+        let reaches = Reaches::of(&results, &Baseline::default());
         assert_eq!(reaches.reach(), Reach::Every);
         // Kept, and read back as what it is.
         let text = toml::to_string(&reaches).unwrap();
@@ -699,11 +1007,17 @@ pub(crate) mod tests {
         assert_eq!(toml::from_str::<Reaches>(&text).unwrap(), reaches);
         // What there is still has to be reached, and be there at all.
         results[1].verdict = Verdict::DidNotRun;
-        assert_eq!(Reaches::of(&results).reach(), Reach::NotEvery);
+        assert_eq!(
+            Reaches::of(&results, &Baseline::default()).reach(),
+            Reach::NotEvery
+        );
         for result in &mut results {
             result.verdict = Verdict::NotOffered;
         }
-        assert_eq!(Reaches::of(&results).reach(), Reach::NotEvery);
+        assert_eq!(
+            Reaches::of(&results, &Baseline::default()).reach(),
+            Reach::NotEvery
+        );
     }
 
     #[test]

@@ -600,7 +600,12 @@ because installing anew is the repair. If an update did not finish and what it
 installed is still on the microphone, `install` goes on whatever the recording
 fails with, because that may be the cause and the older installation can come
 back; only a microphone that Windows does not offer at all still ends it.
-Then it
+It also tries which of the other three kinds of recording of step 5 open
+before the installation, and names those that do not: the new effect cannot be
+blamed for that, and it does not keep it out. Not in the two cases in which it
+goes on although an ordinary recording fails, nor where an interruption left
+Deinklang's effect on the microphone: that may keep a kind shut that opens
+without it. Then it
 
 1. stops the Windows audio services (all sound pauses for a few seconds),
 2. takes back what an older installation changed, if there is one,
@@ -614,7 +619,8 @@ Then it
    really runs the effect,
 6. tries the next slot if not, or if one of the four does not open because
    Windows could not load or start an effect (even if the effect ran for
-   the others: some programs would be without the microphone), and takes
+   the others: some programs would lose the microphone; a kind other than the
+   plain one does not count if it did not open before either), and takes
    everything back if no slot works. It also does that, without trying
    another slot, if a plain recording does not open or hardly delivers any
    audio, whatever the other three showed: because the microphone is
@@ -659,12 +665,35 @@ for that. If the microphone delivers too little to tell whether the effect
 works, it says so and changes nothing. If anything is not in order, it
 installs anew, which repairs it. `--replace` does that in any case. A newer
 version is only replaced with `--downgrade`. An update has to pass the same
-test as a first installation: if one of the four kinds of recording is
-refused in every slot, for instance because of an effect of the driver, no
-new build stays, even if the older one has the same fault. The older one
-comes back, unless it is a plain recording that is refused with it as well
-(step 6), and each `install` tries all slots again, with a pause of the
-sound for each.
+test as a first installation, and is measured by what opened with the older
+build: if a kind of recording that did is refused with the new one in every
+slot, the new one does not stay and the older one comes back, unless it is a
+plain recording that is refused with it as well (step 6). A kind that opens
+right before the update counts in any case, also if it did not when the older
+build was installed, and if it opens only because audio enhancements are
+switched off.
+
+**If a kind of recording does not open anyway**, voice chats for instance,
+because an effect of the driver is broken, the setup says so before its first
+change and once more at the end, and the effect stays in the first slot that
+makes nothing worse. Deinklang may itself be the cause if it was on the
+microphone before, which `uninstall` shows, or another slot the
+cure: `install --replace` tries all slots for one in which every kind opens,
+with a pause of the sound for each, and if there is none takes the one it would
+have taken without `--replace`. It also does if a plain recording in one of them
+does not tell whether the slot works (step 6), and tries no more then. The next
+`install` of the same build knows what did not open and leaves the installation
+alone. If another kind is refused since, it looks for a better slot by itself,
+once. It forgets that a kind did not open once its test sees it open with audio
+enhancements switched on.
+
+**If a kind that opened before is lost without a telling reason**, because it
+fails with an error that does not say whether an effect is to blame, delivers
+hardly any audio or is not offered any more, the effect stays and the setup names
+the kind in its window. Another slot can then be tried by hand:
+`install --replace --slot` with `efx`, `lfx`, `sfx` or `mfx` tries that one and
+no other, with the mode and the settings there are, and its test shows what opens
+there. The effect stays in that slot if it runs there. `setup.log` has the result for each kind.
 
 If something goes wrong on the way:
 
@@ -792,6 +821,42 @@ was; `uninstall` puts that back.
   of Windows, this one included.
 * Smart App Control (Windows 11) blocks unsigned libraries and has to be
   off.
+* A kind of recording that does not open cannot be tested. If it did not
+  open before the installation, the effect stays, but nobody knows whether
+  programs that record this way will get it once they can; `selftest` tells
+  then. Until then `selftest` goes on to report the kind and ends with a
+  failure. It ends with one, and says what to try, whenever a kind does not
+  open because of an effect, whosever it is, or for a reason that does not tell
+  whether an effect is to blame, also where `install` leaves the installation
+  as it is. It does as well if the effect runs for no kind, or if a plain
+  recording tells too little.
+* An `install` without `--replace` does not try another slot because a kind of
+  recording that opened before now fails for a reason that does not tell whether
+  an effect is to blame, delivers hardly any audio or is not offered any more,
+  unless a test of the effect that was there showed that it does not run or
+  that recordings do not open with it, although audio enhancements are on. The
+  effect stays in that slot, and the setup names the kind ("Installing
+  and removing" says what can be tried).
+  If no slot opens every kind, `--replace` returns to the first that was good
+  enough, even if a later one lost fewer kinds.
+* What was so before the installation is not known in every case. If a broken
+  effect of the driver does no harm because audio enhancements are switched
+  off, everything opens before, and the installation has to switch them on:
+  what is refused then counts against it, and if that is so in every slot,
+  Deinklang does not stay, however often it is tried. Switch "Audio
+  enhancements" on in the microphone's Windows sound settings and run `install`
+  again: it then sees that the kind does not open anyway. An update goes back to
+  the older build and leaves enhancements switched on, so the next `install`
+  sees that by itself; until then a program may be without the microphone that
+  had it before the update, and has it again once they are switched off. Where
+  an interruption left Deinklang's effect on the microphone, and where not even
+  a plain recording opens with it there, nothing is compared either, except with
+  what the installation before had noted; if that `install` ends without the
+  effect, the next one compares again. Such a
+  note can be out of date, because a newer driver has cured the kind since, and
+  then excuses a new effect that shuts it. The setup tries the noted kinds first
+  and excuses none that opens, but it cannot tell if the effect that is on the
+  microphone at that moment shuts them.
 * A driver update or a larger Windows update can rewrite the microphone's
   effects; then run `install` again.
 * There are no meters and no calibration for the effect yet, although it
