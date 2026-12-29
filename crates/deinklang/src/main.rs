@@ -649,13 +649,10 @@ mod tests {
         };
         let (claim, config) = claimed_then_read(ends, read).unwrap();
         assert_eq!((claim, config.input.as_deref()), ("claim", Some("theirs")));
-        // Without the claim nothing is read, and a broken file ends it there.
-        let refused = claimed_then_read(
-            || Err::<(), _>("taken".to_owned()),
-            || -> Result<(), _> { panic!("the file is another's") },
-        );
-        assert_eq!(refused, Err("taken".to_owned()));
+        // A broken file ends it there. Without the claim it is not even read.
         std::fs::write(&file, "input = 3").unwrap();
+        let refused = claimed_then_read(|| Err::<(), _>("taken".to_owned()), read).unwrap_err();
+        assert_eq!(refused, "taken");
         let broken = claimed_then_read(|| Ok(()), read).unwrap_err();
         assert_eq!(broken, file.display().to_string());
         // Without a file there are the defaults.

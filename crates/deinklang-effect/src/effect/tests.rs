@@ -503,6 +503,15 @@ fn sound_that_begins_is_noticed_only_while_our_own_recording_brings_something() 
 }
 
 #[test]
+fn what_wakes_the_window_is_handed_to_our_own_recording() {
+    let mut bench = Bench::new();
+    let wake: Notify = Arc::new(|| ());
+    bench.effect.wake_with(wake.clone());
+    let handed_on = bench.world().wake.take();
+    assert!(handed_on.is_some_and(|handed_on| Arc::ptr_eq(&handed_on, &wake)));
+}
+
+#[test]
 fn the_spectrum_is_made_of_the_newest_two_seconds_at_most() {
     let mut bench = Bench::started();
     bench.effect.listen(true);
@@ -1031,14 +1040,17 @@ fn nothing_is_waited_for_at_the_end_that_is_not_ours_to_tell() {
         (|world| world.seen().claimed = false, false),
     ];
     for (change, told) in cases {
-        let mut bench = Bench::new();
-        change(&mut bench.world());
-        bench.effect.start(None, &settings(3.0));
-        let begun = bench.world().now;
-        bench.effect.leave(Leaving::SessionEnds);
-        assert_eq!(bench.world().now, begun);
-        let logged = LOGGED.take();
-        assert_eq!(logged.len(), usize::from(told), "{logged:?}");
+        for original in [false, true] {
+            let mut bench = Bench::new();
+            change(&mut bench.world());
+            bench.effect.start(None, &settings(3.0));
+            bench.effect.set_bypass(original);
+            let begun = bench.world().now;
+            bench.effect.leave(Leaving::SessionEnds);
+            assert_eq!(bench.world().now, begun);
+            let logged = LOGGED.take();
+            assert_eq!(logged.len(), usize::from(told), "{logged:?}");
+        }
     }
 }
 

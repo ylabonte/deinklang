@@ -141,6 +141,8 @@ pub struct World {
     /// Everything that was wanted of the recording.
     pub recorded: Vec<Option<Recording>>,
     pub samples: Vec<f32>,
+    /// What it was given to say that sound has begun.
+    pub wake: Option<Notify>,
     /// What happens while somebody waits, each time.
     pub meanwhile: Option<fn(&mut World)>,
 }
@@ -172,6 +174,7 @@ impl Scripted {
             mapped: Vec::new(),
             recorded: Vec::new(),
             samples: Vec::new(),
+            wake: None,
             meanwhile: None,
         })))
     }
@@ -192,7 +195,9 @@ impl Senses for Scripted {
         into.append(&mut self.0.borrow_mut().samples);
     }
 
-    fn wake_with(&mut self, _wake: Notify) {}
+    fn wake_with(&mut self, wake: Notify) {
+        self.0.borrow_mut().wake = Some(wake);
+    }
 
     fn map_block(&mut self, installation: u32, control: &Control) -> Poll<io::Result<Open>> {
         let world = &mut *self.0.borrow_mut();
