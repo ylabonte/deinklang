@@ -868,8 +868,8 @@ fn quitting_comes_to_an_end_if_the_block_never_opens() {
         let begun = bench.world().now;
         bench.effect.leave(Leaving::Asked);
         let waited = bench.world().now - begun;
-        assert!(waited >= LAST_PATIENCE, "{waited:?}");
-        assert!(waited < LAST_PATIENCE + AGAIN, "{waited:?}");
+        // As the README has it: the window stands still for that long.
+        assert_eq!(waited.as_secs(), 15, "{waited:?}");
         assert_eq!(bench.last_recording(), None);
         assert_eq!(
             bench.world().recorded.len(),
