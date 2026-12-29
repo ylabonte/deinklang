@@ -239,7 +239,9 @@ pub fn service<H: Host, A: Audio>(
     let file = start.path.as_ref().map(|path| path.display().to_string());
     // The service before this one may have gone a moment ago, and the
     // sound system not have noticed yet.
-    let core = Core::new(audio(), start.config, start.path).expecting_a_predecessor();
+    let core = Core::new(audio(), start.config, start.path)
+        .saving_with(host.saving(&claim))
+        .expecting_a_predecessor();
     let hub = Hub::new(core, file, start.lifetime);
     let mut note = |note: Note| {
         let line = match note {
@@ -546,11 +548,6 @@ pub mod testing {
                 audio,
                 thread: Some(thread),
             }
-        }
-
-        /// Whether it has ended by itself.
-        pub fn has_ended(&self) -> bool {
-            self.thread.as_ref().is_none_or(JoinHandle::is_finished)
         }
 
         /// Waits for the service to end by itself: how it ended, and

@@ -3,7 +3,7 @@
 //! what time it is, and [`crate::hub`] knows who is connected.
 
 use std::collections::VecDeque;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use deinklang_dsp::Settings;
 use deinklang_dsp::calibration::{Error as CalibrationError, Frame};
@@ -11,7 +11,7 @@ use deinklang_engine::{Error as AudioError, InputDevice};
 
 use crate::analysis::Analyzer;
 use crate::audio::{Audio, Leaving};
-use crate::config::Config;
+use crate::config::{Config, Error};
 use crate::proto::{AudioState, Delivery, Live, Notice, Status, Trouble};
 use crate::wizard::{Phase, Wizard};
 
@@ -44,11 +44,15 @@ pub enum Report {
     },
 }
 
+/// Writes a configuration to its file, as [`Config::save`] does.
+pub type Save = Box<dyn Fn(&Config, &Path) -> Result<(), Error> + Send>;
+
 pub struct Core<A: Audio> {
     audio: A,
     config: Config,
     /// Where the configuration is kept; nowhere means it is never written.
     path: Option<PathBuf>,
+    write: Save,
     /// What is on disk, to notice changes.
     saved: Config,
     changed_at: Option<f64>,
@@ -91,6 +95,7 @@ impl<A: Audio> Core<A> {
             applied: config.effective_settings(),
             config,
             path,
+            write: Box::new(Config::save),
             changed_at: None,
             notice: None,
             bypass: false,
@@ -124,6 +129,14 @@ impl<A: Audio> Core<A> {
     pub fn expecting_a_predecessor(mut self) -> Self {
         self.patient = true;
         self.reported_status = Some(self.status());
+        self
+    }
+
+    /// Has `write` do the writing: what the host of a service has for it
+    /// ([`crate::host::Host::saving`]).
+    #[must_use]
+    pub fn saving_with(mut self, write: Save) -> Self {
+        self.write = write;
         self
     }
 
@@ -330,7 +343,7 @@ impl<A: Audio> Core<A> {
         }
         self.saved = self.config.clone();
         if let Some(path) = &self.path {
-            let notice = self.config.save(path).err().map(Notice::NotSaved);
+            let notice = (self.write)(&self.config, path).err().map(Notice::NotSaved);
             // Every failure is reported, also one like the last: whoever
             // put the message away has to learn that it still holds.
             if notice.is_some() || self.notice.is_some() {

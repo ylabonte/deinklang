@@ -4068,7 +4068,8 @@ mod with_a_service {
         frames_until(&mut window, "the service", |app| {
             (app.status() == Status::Running).then_some(())
         });
-        // Something the service is told and has not written yet.
+        // Something the service is told and has not written when it dies.
+        host.lose_what_is_written();
         window.state_mut().config.macros.air = 0.7;
         let wanted = window.state().config.clone();
         frames_until(&mut window, "the service to hear of it", |_| {
@@ -4342,6 +4343,7 @@ mod with_a_service {
         };
         // Something is set that the service has not written yet when it
         // dies.
+        host.lose_what_is_written();
         shown.state_mut().config.macros.air = 0.7;
         let mut wanted = shown.state().config.clone();
         both_until(&mut shown, &mut hidden, &wanted);
@@ -4356,12 +4358,6 @@ mod with_a_service {
             unseen(hidden.state_mut(), &ctx, covered());
             (windows_of(&host) == "Windows: 2" && hidden.state().status() == Status::Running)
                 .then_some(())
-        });
-
-        // What died here is a thread, which still writes what it knew. A
-        // process would not, and never after what is set from here on.
-        eventually("the service that died to be gone", || {
-            first.has_ended().then_some(())
         });
 
         // Later something else is set in the window that can be seen.
