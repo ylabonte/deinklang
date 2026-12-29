@@ -523,7 +523,8 @@ kept in `%APPDATA%\deinklang\config\config.toml`.
   `%LOCALAPPDATA%\deinklang\window.log`: the version, Windows' build, the
   graphics adapter, warnings, and where the program crashed if it did. The
   log of the run before is next to it as `window.old.log`. The settings
-  behind the gear have an entry that opens this folder. A window that
+  behind the gear have an entry that opens this folder, also while nothing
+  can be set for want of a service. A window that
   cannot open says why in a dialog, and one that crashes says so in a
   dialog that names the log.
 * It is drawn through Direct3D 12, or OpenGL where there is no adapter for

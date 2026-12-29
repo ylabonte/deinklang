@@ -1350,6 +1350,7 @@ mod tests {
         busy.delivery = Delivery::Direct;
         busy.status.processed = Some(scarlett());
         busy.status.reach = Reach::NotEvery;
+        busy.status.tray = true;
         all.push(Event::Welcome(Box::new(busy)));
         all.push(Event::Config {
             config: Box::new(Config::default()),
@@ -1382,7 +1383,7 @@ mod tests {
                 rate: 48_000,
                 processed: None,
                 reach: Reach::Every,
-                tray: false,
+                tray: true,
             }));
         }
 

@@ -32,7 +32,9 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::SystemInformation::OSVERSIONINFOW;
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi};
-use windows::Win32::UI::Shell::ShellExecuteW;
+use windows::Win32::UI::Shell::{
+    SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SHELLEXECUTEINFOW, ShellExecuteExW,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     CallWindowProcW, DefWindowProcW, GCLP_HICON, GCLP_HICONSM, GUI_INMOVESIZE, GUITHREADINFO,
     GWLP_WNDPROC, GetGUIThreadInfo, GetWindowLongPtrW, GetWindowPlacement, GetWindowRect, ICON_BIG,
@@ -449,31 +451,44 @@ pub fn folders() -> Option<ShowFolder> {
 fn show_folder(folder: &Path) {
     let folder = HSTRING::from(folder);
     // Dropped, the thread goes on by itself.
-    let started = std::thread::Builder::new().spawn(move || explore(&folder));
+    let started = std::thread::Builder::new().spawn(move || {
+        if let Err(error) = explore(&folder) {
+            logbook::note(&format!("The log folder was not shown: {error}"));
+        }
+    });
     if let Err(error) = started {
         logbook::note(&format!("The log folder was not shown: {error}"));
     }
 }
 
 /// Has the file manager show `folder`, and returns once it has been told.
-fn explore(folder: &HSTRING) {
+fn explore(folder: &HSTRING) -> windows::core::Result<()> {
     // What the file manager is made of may ask for this.
     // SAFETY: The thread is ours, and nothing on it has asked for another
     // kind before. It is given back below if it was granted.
     let ready = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) };
-    // "explore" is something only folders can do. With "open", Windows could
-    // take the name for that of a program next to the folder.
-    // SAFETY: Both texts end in a zero and outlive the call.
-    let answer = unsafe { ShellExecuteW(None, w!("explore"), folder, None, None, SW_SHOWNORMAL) };
-    // Not a handle but a number, and up to 32 it is an error.
-    let answer = answer.0 as isize;
-    if answer <= 32 {
-        logbook::note(&format!("The log folder was not shown: error {answer}"));
-    }
+    let mut order = SHELLEXECUTEINFOW {
+        cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
+        // The thread ends right after the call and hands out no messages,
+        // so nothing may be left to be done behind its back. And what goes
+        // wrong is for the log: a box of Windows' own would come up beside
+        // the window, from a thread that knows nothing of it.
+        fMask: SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI,
+        // Something only folders can do. With "open", Windows could take
+        // the name for that of a program next to the folder.
+        lpVerb: w!("explore"),
+        lpFile: PCWSTR(folder.as_ptr()),
+        nShow: SW_SHOWNORMAL.0,
+        ..Default::default()
+    };
+    // SAFETY: The structure says how long it is, and both texts in it end in
+    // a zero and outlive the call.
+    let told = unsafe { ShellExecuteExW(&mut order) };
     if ready.is_ok() {
         // SAFETY: The counterpart of the call above, on the same thread.
         unsafe { CoUninitialize() };
     }
+    told
 }
 
 /// Windows and its build. The first number is 10 on Windows 11 as well:
@@ -512,6 +527,14 @@ mod tests {
         for size in [16, 20, 24, 32, 40, 48, 64, 96, 256] {
             assert!(icon(size).is_some(), "{size}");
         }
+    }
+
+    #[test]
+    fn a_folder_that_is_gone_is_not_taken_for_shown() {
+        let name = format!("deinklang-no-such-folder-{}", std::process::id());
+        let folder = HSTRING::from(std::env::temp_dir().join(name).as_path());
+        let answer = std::thread::spawn(move || explore(&folder));
+        assert!(answer.join().unwrap().is_err());
     }
 
     /// A window that is never shown, `width` and `height` pixels large, of a

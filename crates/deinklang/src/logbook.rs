@@ -368,6 +368,9 @@ mod tests {
         let line = local(|_| audio, &config, None, &[]);
         let furnished = furnished(&context, |_| Box::new(line));
         let mut window = furnished.window(config, None, None, Vec::new());
+        // The settings lead to the folder where the system can show it.
+        let folder = window.logs.as_ref().map(|logs| logs.folder.clone());
+        assert_eq!(folder, cfg!(windows).then(|| sandbox.0.clone()));
         window.left_behind = true;
         eframe::App::on_exit(&mut window);
         log::logger().flush();

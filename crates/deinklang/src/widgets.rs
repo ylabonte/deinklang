@@ -71,12 +71,9 @@ pub fn gear(ui: &mut Ui, name: &str) -> Response {
             Stroke::new(2.6, color),
         );
     }
-    if open {
-        // What was opened says what it is, and lies where the name would.
-        response
-    } else {
-        response.on_hover_text(name)
-    }
+    // While the menu is open the toolkit does not show this: what was opened
+    // says what it is, and lies where the name would.
+    response.on_hover_text(name)
 }
 
 /// Room between the edge of an entry of a menu and what is in it.

@@ -967,11 +967,13 @@ impl App {
     fn tick(&mut self, ctx: &egui::Context) {
         let seen = self.can_be_seen(ctx.input(|i| i.viewport().visible()));
         self.pace.pass();
+        let offered = self.offer == Offer::Usable;
         self.pass(seen, (self.clock)());
         // A list that was open when the controls stopped being offered
         // goes with them: an entry in it is a control like any other,
-        // and would set what nobody takes.
-        if self.offer != Offer::Usable {
+        // and would set what nobody takes. Only the settings can be opened
+        // again before that is over, and they withhold such entries.
+        if offered && self.offer != Offer::Usable {
             egui::Popup::close_all(ctx);
         }
         ctx.request_repaint_after(self.due_in(seen));
@@ -1272,8 +1274,15 @@ impl App {
 
                 // What sets something, apart from what only shows.
                 ui.scope(|ui| {
-                    self.withhold(ui);
-                    menu::settings(self, ui);
+                    // The way to the logs needs no service, and is wanted
+                    // most when there is none.
+                    if self.logs.is_some() {
+                        menu::settings(self, ui);
+                        self.withhold(ui);
+                    } else {
+                        self.withhold(ui);
+                        menu::settings(self, ui);
+                    }
                     // There may be no microphone to choose or to measure.
                     if self.without_microphone() {
                         ui.disable();

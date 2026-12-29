@@ -4,6 +4,9 @@
 //! The menu stays open while something is chosen in it, so that the mark is
 //! seen to move and a second setting takes no second way there. Escape, a
 //! click anywhere else and the gear itself close it.
+//!
+//! Without a service nothing can be set. Where there are logs the menu opens
+//! all the same, for the way to them, and what sets something is dimmed.
 
 use deinklang_service::config::OnClose;
 use deinklang_service::proto::Delivery;
@@ -30,7 +33,12 @@ pub fn settings(app: &mut App, ui: &mut Ui) {
         .style(egui::style::StyleModifier::default())
         .show(|ui| {
             ui.spacing_mut().item_spacing.y = 2.0;
-            languages(app, ui, texts);
+            // A menu is a surface of its own: that the gear can be used says
+            // nothing about what is in here.
+            ui.scope(|ui| {
+                app.withhold(ui);
+                languages(app, ui, texts);
+            });
             // Without an icon in the tray, what a window started ends with
             // it, whatever is set. The choice would then only be about a
             // service that somebody started to stay, and "keep running"
@@ -39,7 +47,10 @@ pub fn settings(app: &mut App, ui: &mut Ui) {
             // closing the window does").
             if app.tray {
                 rule(ui);
-                closing(app, ui, texts);
+                ui.scope(|ui| {
+                    app.withhold(ui);
+                    closing(app, ui, texts);
+                });
             }
             if let Some(logs) = &app.logs {
                 rule(ui);

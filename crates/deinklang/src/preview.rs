@@ -506,10 +506,15 @@ fn views(language: Language) -> Vec<(&'static str, App)> {
 }
 
 /// A window on a program with an icon in the tray, on a system that keeps
-/// logs: with everything there is to set. Nothing shows the folder.
+/// logs: with everything there is to set.
 fn with_everything_to_set(language: Language, delivery: Delivery) -> App {
-    let mut app = App::preview_with_tray(speaks(language), delivery);
+    let app = App::preview_with_tray(speaks(language), delivery);
     app.script().processed = Some(scarlett());
+    with_logs(app)
+}
+
+/// `app` on a system that keeps logs. Nothing shows the folder.
+fn with_logs(mut app: App) -> App {
     app.logs = Some(Logs {
         folder: "/home/anna/logs/deinklang".into(),
         show: |_| {},
@@ -518,8 +523,9 @@ fn with_everything_to_set(language: Language, delivery: Delivery) -> App {
 }
 
 /// What opens from the top bar, by name, with what opens it: the list of
-/// microphones, and the settings as they are now, with a tray, and with all
-/// there is to them where the real microphone is processed.
+/// microphones, and the settings as they are now, with a tray, with all
+/// there is to them where the real microphone is processed, and without a
+/// service on a system that keeps logs.
 fn lists(language: Language) -> Vec<(&'static str, Message<'static>, App)> {
     let window = || speaking(speaks(language));
     let microphone = Delivery::Virtual {
@@ -540,6 +546,15 @@ fn lists(language: Language) -> Vec<(&'static str, Message<'static>, App)> {
             "settings-in-place",
             Message::Settings,
             with_everything_to_set(language, Delivery::Direct),
+        ),
+        (
+            // Nothing can be set, but the logs can be looked at.
+            "settings-offline",
+            Message::Settings,
+            with_logs(App::preview(
+                speaks(language),
+                Status::Offline(Outage::Ended),
+            )),
         ),
     ]
 }
@@ -3244,6 +3259,126 @@ fn quitting_says_what_others_get_to_hear_then() {
     }
 }
 
+/// Makes the explanations under the pointer come up at once.
+fn explain_at_once(harness: &Harness<'_, App>) {
+    harness.ctx.all_styles_mut(|style| {
+        style.interaction.tooltip_delay = 0.0;
+        style.interaction.show_tooltips_only_when_still = false;
+    });
+}
+
+/// The entries of the menu on display that stand on the ground of the one
+/// that a click or Enter would choose.
+fn entries_in_focus(harness: &Harness<'_, App>) -> Vec<String> {
+    let shapes = shapes(harness);
+    let grounds: Vec<Rect> = shapes
+        .into_iter()
+        .filter_map(|shape| match shape {
+            Shape::Rect(ground) if ground.fill == theme::RAISED => Some(ground.rect),
+            _ => None,
+        })
+        .collect();
+    controls(harness)
+        .into_iter()
+        .filter(|control| control.on_top && grounds.contains(&control.place))
+        .map(|control| control.name.unwrap())
+        .collect()
+}
+
+#[test]
+fn the_entry_under_the_pointer_or_the_keyboard_is_seen_to_be_the_one() {
+    let app = with_everything_to_set(Language::En, Delivery::Direct);
+    let mut harness = with_settings_open(app);
+    harness.remove_cursor();
+    settle(&mut harness);
+    assert_eq!(entries_in_focus(&harness), [""; 0]);
+
+    let quit = said(&harness, Message::OnCloseQuit);
+    let place = harness.get_by_label(&quit).rect().center();
+    harness.hover_at(place);
+    settle(&mut harness);
+    assert_eq!(entries_in_focus(&harness), [quit.as_str()]);
+    harness.remove_cursor();
+    settle(&mut harness);
+    assert_eq!(entries_in_focus(&harness), [""; 0]);
+
+    // The Tab key gets to every entry, and each says when it is there.
+    let mut reached = Vec::new();
+    for _ in 0..60 {
+        harness.key_press(egui::Key::Tab);
+        settle(&mut harness);
+        let seen = entries_in_focus(&harness);
+        assert!(seen.len() <= 1, "{seen:?}");
+        reached.extend(seen);
+        if reached.last() == Some(&quit) {
+            break;
+        }
+    }
+    for name in [
+        Message::English,
+        Message::German,
+        Message::OnCloseBackground,
+        Message::OnCloseQuit,
+    ] {
+        assert!(reached.contains(&said(&harness, name)), "{reached:?}");
+    }
+    // And it is the one that Enter chooses.
+    assert_eq!(harness.state().config.on_close, OnClose::Background);
+    harness.key_press(egui::Key::Enter);
+    settle(&mut harness);
+    assert_eq!(harness.state().config.on_close, OnClose::Quit);
+}
+
+#[test]
+fn the_gear_is_bright_while_the_settings_are_open_and_says_its_name_only_before() {
+    /// The colour of the ring of the gear around `center`.
+    #[track_caller]
+    fn ring(harness: &Harness<'_, App>, center: Pos2) -> Color32 {
+        let rings: Vec<Color32> = shapes(harness)
+            .into_iter()
+            .filter_map(|shape| match shape {
+                Shape::Circle(ring) if ring.center.distance(center) < 1.0 => {
+                    Some(ring.stroke.color)
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(rings.len(), 1, "{rings:?}");
+        rings[0]
+    }
+
+    let mut harness = started();
+    explain_at_once(&harness);
+    let name = said(&harness, Message::Settings);
+    let gear = harness.get_by_label(&name).rect().center();
+    assert_eq!(ring(&harness, gear), theme::TEXT_DIM);
+    assert!(!shows_whole(&harness, &name));
+    harness.hover_at(gear);
+    settle(&mut harness);
+    assert_eq!(ring(&harness, gear), theme::TEXT);
+    assert!(shows_whole(&harness, &name));
+
+    // The name on display is a text of its own by now.
+    harness
+        .get_by_role_and_label(egui::accesskit::Role::Button, &name)
+        .click();
+    settle(&mut harness);
+    // The pointer is still there. The name would lie on the settings.
+    harness.hover_at(gear);
+    settle(&mut harness);
+    assert!(egui::Popup::is_any_open(&harness.ctx));
+    assert!(!shows_whole(&harness, &name));
+    harness.remove_cursor();
+    settle(&mut harness);
+    assert!(egui::Popup::is_any_open(&harness.ctx));
+    assert_eq!(ring(&harness, gear), theme::TEXT);
+
+    harness.key_press(egui::Key::Escape);
+    settle(&mut harness);
+    assert!(!egui::Popup::is_any_open(&harness.ctx));
+    assert_eq!(ring(&harness, gear), theme::TEXT_DIM);
+}
+
 #[test]
 fn the_folder_with_the_logs_is_shown_on_a_click_where_there_is_one() {
     thread_local! {
@@ -3262,10 +3397,7 @@ fn the_folder_with_the_logs_is_shown_on_a_click_where_there_is_one() {
     // Should nothing come of the click, the place is there to be read.
     let folder = "/home/anna/logs/deinklang";
     assert!(!shows_whole(&harness, folder));
-    harness.ctx.all_styles_mut(|style| {
-        style.interaction.tooltip_delay = 0.0;
-        style.interaction.show_tooltips_only_when_still = false;
-    });
+    explain_at_once(&harness);
     let place = harness.get_by_label(&entry).rect().center();
     harness.hover_at(place);
     harness.run_steps(2);
@@ -4697,6 +4829,61 @@ mod with_a_service {
         assert!(!egui::Popup::is_any_open(&window.ctx));
         assert!(window.query_by_label(&german).is_none());
         assert_eq!(window.state().config.language, Preference::System);
+        assert_eq!(closed(&mut window), "");
+    }
+
+    #[test]
+    fn without_a_service_the_settings_still_lead_to_the_logs_and_set_nothing() {
+        thread_local! {
+            static SHOWN: Cell<usize> = const { Cell::new(0) };
+        }
+        let host = Memory::new();
+        let _service = Serving::start(&host, english(), Lifetime::Stays);
+        let mut window = window_on(&host, None, Config::default());
+        window.state_mut().logs = Some(Logs {
+            folder: "/home/anna/logs/deinklang".into(),
+            show: |_| SHOWN.set(SHOWN.get() + 1),
+        });
+        frames_until(&mut window, "the service", |app| {
+            (app.status() == Status::Running).then_some(())
+        });
+        let settings = said(&window, Message::Settings);
+        window.get_by_label(&settings).click();
+        window.run_steps(3);
+        assert!(egui::Popup::is_any_open(&window.ctx));
+        end_the_service(&host, &mut window);
+        // As if an icon had stood in the tray when it was last heard of.
+        window.state_mut().tray = true;
+        window.run_steps(3);
+        // The settings close like every list, but can be opened again.
+        assert!(!egui::Popup::is_any_open(&window.ctx));
+        window.get_by_label(&settings).click();
+        window.run_steps(3);
+        assert!(egui::Popup::is_any_open(&window.ctx));
+        // What would set something is there to be read and no more.
+        let before = set_in(&window);
+        for name in [Message::German, Message::OnCloseQuit] {
+            let entry = said(&window, name);
+            assert!(window.get_by_label(&entry).accesskit_node().is_disabled());
+            window.get_by_label(&entry).click();
+            window.run_steps(3);
+            assert!(egui::Popup::is_any_open(&window.ctx));
+        }
+        assert_eq!(set_in(&window), before);
+        // The other controls of the bar are as out of reach as ever.
+        let calibrate = said(&window, Message::Calibrate);
+        assert!(
+            window
+                .get_by_label(&calibrate)
+                .accesskit_node()
+                .is_disabled()
+        );
+
+        let logs = said(&window, Message::OpenLogFolder);
+        window.get_by_label(&logs).click();
+        window.run_steps(3);
+        assert_eq!(SHOWN.get(), 1);
+        assert!(!egui::Popup::is_any_open(&window.ctx));
         assert_eq!(closed(&mut window), "");
     }
 
