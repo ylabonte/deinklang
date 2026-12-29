@@ -82,7 +82,9 @@ const USUAL_RATE: u32 = 48_000;
 pub const OUTPUT_LIMIT: f32 = deinklang_dsp::chain::INPUT_LIMIT;
 
 /// Time over which the stream fades between the chain and the untouched
-/// audio: as long as the chain takes for its own bypass.
+/// audio, in a straight line. The chain's own bypass, which "hear the
+/// original" goes through, has the same number as the time constant of a
+/// curve and so takes about three times as long.
 const FADE_S: f32 = 0.02;
 
 /// A format of uncompressed audio, as the audio engine describes it.
