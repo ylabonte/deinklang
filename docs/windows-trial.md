@@ -281,7 +281,7 @@ What the installation changes, and what `uninstall` does with it:
 | What | Afterwards |
 | --- | --- |
 | `%ProgramFiles%\Deinklang\deinklang_apo-….dll` (the effect; the name says which build) | removed |
-| `%ProgramData%\Deinklang\shared-2.bin` (mode, settings, levels) | removed |
+| `%ProgramData%\Deinklang\shared-3.bin` (mode, settings, levels) | removed |
 | `%ProgramData%\Deinklang\backup.toml`, `backup.toml.old` (the values before, and a copy of them) | removed |
 | `%ProgramData%\Deinklang\setup.log` | **stays**, see below |
 | `%ProgramData%\Deinklang\setup.lock` (empty) | **stays** |

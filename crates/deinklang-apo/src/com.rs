@@ -78,13 +78,13 @@ pub const CLASS: GUID = GUID::from_u128(CLSID);
 
 /// The shared block of this process, mapped when the first object is
 /// created and kept for good. `None` while it cannot be opened; the next
-/// object tries again.
-fn shared_block() -> Option<Block> {
-    static BLOCK: OnceLock<Block> = OnceLock::new();
+/// object tries again, and so does the next stream.
+fn shared_block() -> Option<Block<'static>> {
+    static BLOCK: OnceLock<Block<'static>> = OnceLock::new();
     if let Some(block) = BLOCK.get() {
         return Some(*block);
     }
-    let block = mapping::open(&mapping::block_path()?).ok()?;
+    let block = mapping::open(&mapping::block_path()?).ok()?.keep();
     Some(*BLOCK.get_or_init(|| block))
 }
 
@@ -110,7 +110,9 @@ struct Object {
     /// the object stands alone. Not counted, as aggregation demands (the
     /// outer object outlives this one by owning it).
     outer: *mut c_void,
-    block: Option<Block>,
+    /// Empty while there is none to be had. Anybody may look in here, but
+    /// only creating the object and starting a stream try to fill it.
+    block: OnceLock<Block<'static>>,
     initialized: AtomicBool,
     /// Format of the running stream; all 0 outside one.
     rate: AtomicU32,
@@ -118,7 +120,13 @@ struct Object {
     max_frames: AtomicU32,
     /// Only touched by lock, unlock and process, which the engine never
     /// runs at the same time.
-    core: UnsafeCell<Core>,
+    core: UnsafeCell<Core<'static>>,
+}
+
+impl Object {
+    fn block(&self) -> Option<Block<'static>> {
+        self.block.get().copied()
+    }
 }
 
 const AT_APO: usize = offset_of!(Object, apo);
@@ -271,7 +279,7 @@ unsafe extern "system" fn get_latency(this: *mut c_void, time: *mut i64) -> HRES
         // checked.
         unsafe {
             let object = object::<AT_APO>(this);
-            *time = processing::latency(object.block, object.rate.load(Ordering::Relaxed));
+            *time = processing::latency(object.block(), object.rate.load(Ordering::Relaxed));
         }
         S_OK
     })
@@ -343,7 +351,7 @@ unsafe extern "system" fn initialize(this: *mut c_void, _size: u32, _data: *cons
         if object.initialized.swap(true, Ordering::Relaxed) {
             return APOERR_ALREADY_INITIALIZED;
         }
-        if let Some(block) = object.block {
+        if let Some(block) = object.block() {
             block.count(Counter::Initialized);
         }
         S_OK
@@ -508,7 +516,7 @@ unsafe extern "system" fn is_format_supported(
                 other_format.as_ref().map(Option::as_ref),
             );
             if answer != FormatAnswer::Accepted
-                && let Some(block) = object::<AT_APO>(this).block
+                && let Some(block) = object::<AT_APO>(this).block()
             {
                 block.count(Counter::Rejected);
             }
@@ -617,7 +625,17 @@ unsafe extern "system" fn lock_for_process(
                 return APOERR_INVALID_OUTPUT_MAXFRAMECOUNT;
             }
             let max_frames = input.u32MaxFrameCount;
-            match (*object.core.get()).lock(&format, max_frames, GetCurrentProcessId()) {
+            let core = &mut *object.core.get();
+            if core.needs_block()
+                && let Some(block) = shared_block()
+            {
+                // It was missing or damaged when the object was made, and
+                // this is the last moment at which a file may be opened. Not
+                // for a stream that runs: it goes on without, and the delay
+                // reported for it goes by this block.
+                core.connect(*object.block.get_or_init(|| block));
+            }
+            match core.lock(&format, max_frames, GetCurrentProcessId()) {
                 Ok(()) => {
                     object.channels.store(format.channels, Ordering::Relaxed);
                     object.max_frames.store(max_frames, Ordering::Relaxed);
@@ -633,7 +651,7 @@ unsafe extern "system" fn lock_for_process(
     });
     if result.is_err() {
         // SAFETY: `this` is the object's interface pointer.
-        if let Some(block) = unsafe { object::<AT_CONFIGURATION>(this) }.block {
+        if let Some(block) = unsafe { object::<AT_CONFIGURATION>(this) }.block() {
             block.set_error(result.0 as u32);
         }
     }
@@ -830,7 +848,7 @@ unsafe fn create_instance(outer: *mut c_void, iid: *const GUID, out: *mut *mut c
             inner: &INNER,
             references: AtomicU32::new(1),
             outer: ptr::null_mut(),
-            block,
+            block: block.map_or_else(OnceLock::new, OnceLock::from),
             initialized: AtomicBool::new(false),
             rate: AtomicU32::new(0),
             channels: AtomicU32::new(0),

@@ -15,7 +15,7 @@
 //! slot = "efx"        # only while the installation is whole
 //! build = "85944171f73967e8"
 //! program = "0.1.0"   # the version of the setup
-//! block = "shared-2.bin"
+//! block = "shared-3.bin"
 //!
 //! [reaches]           # what the self-test saw
 //! default = "ran"

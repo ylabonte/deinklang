@@ -10,7 +10,7 @@ use std::cell::Cell;
 
 use deinklang_apo::processing::{Core, Format};
 use deinklang_dsp::{Calibration, Macros};
-use deinklang_windows::{Block, Control, Mode};
+use deinklang_windows::{Block, Control, Mode, State};
 
 thread_local! {
     /// Allocations and reallocations made by this thread.
@@ -58,6 +58,7 @@ fn chain(denoise: bool) -> Control {
     settings.denoise.enabled = denoise;
     Control {
         mode: Mode::Chain,
+        original: false,
         settings,
     }
 }
@@ -97,7 +98,7 @@ fn a_running_stream_does_not_allocate() {
         allocations_while_processing(&mut core, &mut buffer, 1);
         assert_eq!(allocations_while_processing(&mut core, &mut buffer, 500), 0);
         // The chain did run: this is not the count of doing nothing.
-        assert_eq!(block.status().state, deinklang_windows::State::Chain);
+        assert_eq!(block.status().state, State::Chain);
     })
     .join()
     .unwrap();
@@ -125,16 +126,16 @@ fn a_running_stream_at_another_rate_does_not_allocate() {
                 0,
                 "{rate} Hz"
             );
-            assert_eq!(block.status().state, deinklang_windows::State::Chain);
+            assert_eq!(block.status().state, State::Chain);
 
             // Switching the noise suppression off and on again, in blocks
             // that line up with nothing.
             let mut odd = vec![0.0_f32; 333 * 2];
-            block.write_control(&chain(false));
+            assert!(block.write_control(&chain(false)));
             assert_eq!(allocations_while_processing(&mut core, &mut odd, 200), 0);
-            block.write_control(&chain(true));
+            assert!(block.write_control(&chain(true)));
             assert_eq!(allocations_while_processing(&mut core, &mut odd, 200), 0);
-            assert_eq!(block.status().state, deinklang_windows::State::Chain);
+            assert_eq!(block.status().state, State::Chain);
         })
         .join()
         .unwrap();
@@ -157,11 +158,11 @@ fn switching_the_noise_suppression_on_in_a_running_stream_does_not_allocate() {
 
         // Blocks that do not line up with the network's frames of 480.
         let mut odd = vec![0.0_f32; 441 * 2];
-        block.write_control(&chain(false));
+        assert!(block.write_control(&chain(false)));
         assert_eq!(allocations_while_processing(&mut core, &mut odd, 50), 0);
-        block.write_control(&chain(true));
+        assert!(block.write_control(&chain(true)));
         assert_eq!(allocations_while_processing(&mut core, &mut odd, 200), 0);
-        block.write_control(&chain(false));
+        assert!(block.write_control(&chain(false)));
         assert_eq!(allocations_while_processing(&mut core, &mut odd, 200), 0);
     })
     .join()
@@ -192,20 +193,20 @@ fn switching_the_noise_suppression_on_at_another_rate_does_not_allocate() {
             );
 
             let mut odd = vec![0.0_f32; 333 * 2];
-            block.write_control(&chain(false));
+            assert!(block.write_control(&chain(false)));
             assert_eq!(
                 allocations_while_processing(&mut core, &mut odd, 50),
                 0,
                 "{rate} Hz"
             );
-            block.write_control(&chain(true));
+            assert!(block.write_control(&chain(true)));
             assert_eq!(
                 allocations_while_processing(&mut core, &mut odd, 200),
                 0,
                 "{rate} Hz"
             );
-            assert_eq!(block.status().state, deinklang_windows::State::Chain);
-            block.write_control(&chain(false));
+            assert_eq!(block.status().state, State::Chain);
+            assert!(block.write_control(&chain(false)));
             assert_eq!(
                 allocations_while_processing(&mut core, &mut odd, 200),
                 0,
@@ -236,7 +237,7 @@ fn a_running_stream_with_the_leveller_does_not_allocate() {
                     0,
                     "{rate} Hz, noise suppression {denoise}"
                 );
-                assert_eq!(block.status().state, deinklang_windows::State::Chain);
+                assert_eq!(block.status().state, State::Chain);
             })
             .join()
             .unwrap();
@@ -282,13 +283,13 @@ fn switching_the_leveller_on_in_a_running_stream_does_not_allocate() {
             .iter()
             .enumerate()
             {
-                block.write_control(control);
+                assert!(block.write_control(control));
                 assert_eq!(
                     allocations_while_processing(&mut core, &mut odd, 200),
                     0,
                     "{rate} Hz, step {step}"
                 );
-                assert_eq!(block.status().state, deinklang_windows::State::Chain);
+                assert_eq!(block.status().state, State::Chain);
             }
         })
         .join()
@@ -348,6 +349,55 @@ fn without_the_warm_up_the_first_frame_would_allocate() {
         assert_eq!(ALLOCATIONS.get() - before, 0);
         denoiser.process(0.1);
         assert!(ALLOCATIONS.get() - before > 0);
+    })
+    .join()
+    .unwrap();
+}
+
+/// What the instances settle among themselves in the block: who reports, that
+/// one follows when the reporter stops, and what happens when somebody has
+/// filled the whole block with something else.
+#[test]
+fn whatever_becomes_of_the_block_and_the_other_streams_nothing_is_allocated() {
+    std::thread::spawn(|| {
+        let words = deinklang_windows::block::zeroed();
+        let block = Block::format(&words, &chain(false));
+        let mut buffer = vec![0.0_f32; BLOCK];
+        let mut cores = [(); 18].map(|()| Core::new(Some(block)));
+        for core in &mut cores {
+            // Two more than there are entries for.
+            core.lock(&STEREO_48K, 480, 1).unwrap();
+        }
+        allocations_while_processing(&mut cores[0], &mut buffer, 1);
+        for core in &mut cores {
+            // Each stops in its turn, the first one as the reporter.
+            assert_eq!(allocations_while_processing(core, &mut buffer, 30), 0);
+        }
+        assert!(block.status().entries.iter().all(Option::is_some));
+
+        let mut seed = 7_u32;
+        for round in 0..200 {
+            for word in words.iter() {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                word.store(seed, std::sync::atomic::Ordering::Relaxed);
+            }
+            let core = &mut cores[round % 18];
+            assert_eq!(allocations_while_processing(core, &mut buffer, 3), 0);
+            assert!(buffer.iter().all(|sample| sample.is_finite()));
+
+            // As good as never do these make settings that count, or a mode
+            // there is. So the same nonsense once more, handed over the way
+            // it is done: for the chain (2) and the probe (1).
+            for (mode, state) in [(2, State::Chain), (1, State::Probe)] {
+                let settings = std::array::from_fn(|at| {
+                    words[at + round].load(std::sync::atomic::Ordering::Relaxed)
+                });
+                assert!(block.write_words(mode, seed, &settings));
+                assert_eq!(allocations_while_processing(core, &mut buffer, 3), 0);
+                assert!(buffer.iter().all(|sample| sample.is_finite()));
+                assert_eq!(core.process(&mut buffer), Some(state), "round {round}");
+            }
+        }
     })
     .join()
     .unwrap();

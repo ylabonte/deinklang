@@ -184,6 +184,7 @@ mod tests {
             );
             let used = Control {
                 mode: Mode::Chain,
+                original: false,
                 settings: settings(),
             };
             let (file, holds) = match block {
@@ -362,6 +363,7 @@ mod tests {
             let (mut system, scratch) = older.another();
             let stale = Control {
                 mode: Mode::Bypass,
+                original: false,
                 settings: Settings::default(),
             };
             system.blocks.insert(BLOCK_FILE.to_owned(), Some(stale));
@@ -1485,6 +1487,49 @@ mod tests {
         assert!(system.said("The installation failed: install library went wrong"));
         assert_no_verdict(&system);
         assert_installed(&system, &scratch.file(), OLDER, "back");
+    }
+
+    #[test]
+    fn settings_that_do_not_get_into_the_block_do_not_cost_the_installation() {
+        let kept_out = text::settings_not_put_back(&io::Error::other("prepare block went wrong"));
+        for block in BLOCKS {
+            let when = format!("{block:?}");
+            let (mut system, scratch) = Older::new(block).another();
+            let there = system.registry.contents();
+            let blocks = system.blocks.clone();
+            // The new one stops at that, and the way back meets it again.
+            system.failing.push("prepare block");
+            let outcome = install(&mut system, &scratch.file(), &plain());
+            assert_eq!(outcome, Outcome::WentBack, "{when}");
+            assert!(system.said("The installation failed: prepare block went wrong"));
+            assert_no_verdict(&system);
+            assert_installed(&system, &scratch.file(), OLDER, &when);
+            assert_eq!(system.registry.contents(), there, "{when}");
+            assert_eq!(system.blocks, blocks, "{when}");
+            assert!(system.audio_running, "{when}");
+            // Only where the two share a block is there something to put back.
+            assert_eq!(system.said(&kept_out), block == BlockOf::This, "{when}");
+
+            system.failing.clear();
+            assert!(removed(&mut system, &scratch.file()), "{when}");
+            assert_original(&system, &when);
+        }
+    }
+
+    #[test]
+    fn settings_that_are_back_but_not_on_the_disk_are_not_called_lost() {
+        let (mut system, scratch) = Older::new(BlockOf::This).another();
+        let blocks = system.blocks.clone();
+        // The new one stops at that, and the way back meets it again.
+        system.failing.push("save block");
+        let outcome = install(&mut system, &scratch.file(), &plain());
+        assert_eq!(outcome, Outcome::WentBack);
+        assert!(system.said("The installation failed: save block went wrong"));
+        assert_installed(&system, &scratch.file(), OLDER, "back");
+        assert_eq!(system.blocks, blocks, "they are in force");
+        let full = io::Error::other("save block went wrong");
+        assert!(system.said(&text::settings_not_on_the_disk(&full)));
+        assert!(!system.said(&text::settings_not_put_back(&full)));
     }
 
     #[test]

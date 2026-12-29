@@ -93,7 +93,7 @@ pub fn in_the_first_terminal(
 /// The shared block, read twice a moment apart.
 #[derive(Clone, Copy, Debug)]
 pub struct BlockReport {
-    /// What the tools last asked for; none while somebody is writing.
+    /// What the tools last asked for; none if the settings are not whole.
     pub control: Option<Control>,
     pub earlier: Status,
     pub now: Status,
@@ -212,16 +212,23 @@ pub fn status(registry: &dyn Registry, snapshot: &Snapshot) -> io::Result<Vec<St
     Ok(lines)
 }
 
+/// Said of a block that is in order but for its settings.
+const NOT_WHOLE: &str = "\
+THE SETTINGS IN IT ARE NOT WHOLE. A recording that begins now gets the \
+microphone unprocessed; one that is running keeps the settings it has. \
+`deinklang-apo-setup mode chain` writes new ones: the default settings, or \
+those of a file with `--config FILE`.";
+
 fn block(report: &BlockReport, lines: &mut Vec<String>) {
     let BlockReport {
         control,
+        earlier,
         now,
         levels,
-        ..
     } = report;
     lines.push(match control {
         Some(control) => format!("Shared block: mode {}", control.mode.name()),
-        None => "Shared block: somebody is writing the settings".to_owned(),
+        None => format!("Shared block: {NOT_WHOLE}"),
     });
 
     if report.calls() == 0 {
@@ -250,6 +257,18 @@ fn block(report: &BlockReport, lines: &mut Vec<String>) {
         lines.push(format!(
             "  The effect is processing audio right now: {doing}"
         ));
+        let running: Vec<_> = now.running_since(earlier).collect();
+        if running.len() > 1 {
+            // The line above is about one of them.
+            let failed = |state| running.iter().filter(|entry| entry.state == state).count();
+            lines.push(format!(
+                "  Streams at this moment: {}, of which {} after a failure and {} at a rate the \
+                 chain does not work at",
+                running.len(),
+                failed(State::Faulted),
+                failed(State::WrongRate),
+            ));
+        }
         lines.push(format!(
             "  Highest levels since the recording began: input peak {:.1} dBFS, output peak {:.1} dBFS; reduction by gate {:.1}, \
              compressor {:.1}, de-esser {:.1}, limiter {:.1} dB; gain by leveller {:.1} dB",
@@ -271,9 +290,10 @@ fn block(report: &BlockReport, lines: &mut Vec<String>) {
     if now.counter(Counter::Locked) == 0 {
         lines.push("  No stream has been started since the block was created.".to_owned());
     } else {
+        let last = &now.last_stream;
         lines.push(format!(
             "  Last stream: {} Hz, {} channel(s), up to {} frames a block, in process {}",
-            now.rate, now.channels, now.max_frames, now.process
+            last.rate, last.channels, last.max_frames, last.process
         ));
     }
     lines.push(format!(
@@ -309,7 +329,8 @@ mod tests {
     use crate::selftest::tests::{no_library, results};
     use crate::selftest::{StreamMode, Verdict, not_opened};
     use deinklang_dsp::{Meters, Settings};
-    use deinklang_windows::{Block, Mode};
+    use deinklang_windows::instance::Stream;
+    use deinklang_windows::{Block, Instance, Mode};
 
     #[test]
     fn after_a_self_test_nothing_contradicts_its_table() {
@@ -395,6 +416,7 @@ mod tests {
     fn idle_block() -> BlockReport {
         let block = Block::in_memory(&Control {
             mode: Mode::Probe,
+            original: false,
             settings: Settings::default(),
         });
         BlockReport {
@@ -409,11 +431,19 @@ mod tests {
     fn busy_block() -> BlockReport {
         let block = Block::in_memory(&Control {
             mode: Mode::Probe,
+            original: false,
             settings: Settings::default(),
         });
         let earlier = block.status();
-        block.stream_started(4242, 48_000, 2, 480);
-        block.beat(480, State::Probe);
+        let stream = Stream {
+            process: 4242,
+            rate: 48_000,
+            channels: 2,
+            max_frames: 480,
+        };
+        let mut instance = Instance::join(block, stream);
+        instance.begin(480);
+        instance.finish(480, State::Probe);
         BlockReport {
             control: block.read_control().map(|(_, control)| control),
             earlier,
@@ -544,15 +574,36 @@ mod tests {
         let registry = bare_machine();
         let block = Block::in_memory(&Control {
             mode: Mode::Chain,
+            original: false,
             settings: Settings::default(),
         });
         let earlier = block.status();
         for counter in [Counter::Created, Counter::Aggregated, Counter::Initialized] {
             block.count(counter);
         }
-        block.stream_started(4242, 48_000, 2, 480);
-        block.beat(480, State::Chain);
-        block.publish(&Meters {
+        let stream = Stream {
+            process: 4242,
+            rate: 48_000,
+            channels: 2,
+            max_frames: 480,
+        };
+        let mut instance = Instance::join(block, stream);
+        // Windows started a stream, and no audio has come through it.
+        let waiting = BlockReport {
+            control: None,
+            earlier,
+            now: block.status(),
+            levels: block.peek_levels(),
+        };
+        let mut lines = Vec::new();
+        super::block(&waiting, &mut lines);
+        assert!(lines[1].contains("not processing audio right now"));
+        assert_eq!(
+            lines[2],
+            "  Last stream: 48000 Hz, 2 channel(s), up to 480 frames a block, in process 4242"
+        );
+        instance.begin(480);
+        instance.publish(&Meters {
             input_peak: 0.5,
             output_peak: 0.25,
             compressor_db: 3.0,
@@ -560,6 +611,7 @@ mod tests {
             voice: 0.9,
             ..Meters::default()
         });
+        instance.finish(480, State::Chain);
         let mut report = BlockReport {
             control: block.read_control().map(|(_, control)| control),
             earlier,
@@ -596,15 +648,46 @@ mod tests {
             (State::Probe, "12 dB quieter"),
             (State::Faulted, "after a failure"),
         ] {
-            block.beat(480, state);
+            instance.finish(480, state);
             report.now = block.status();
             assert!(lines(&report)[1].contains(says), "{state:?}");
         }
 
+        // The stream of another program, of which the lines say nothing else.
+        let mut second = Instance::join(block, stream);
+        for (state, says) in [
+            (
+                State::Chain,
+                "2, of which 0 after a failure and 0 at a rate",
+            ),
+            (
+                State::Faulted,
+                "2, of which 1 after a failure and 0 at a rate",
+            ),
+            (
+                State::WrongRate,
+                "2, of which 0 after a failure and 1 at a rate",
+            ),
+        ] {
+            instance.finish(480, State::Chain);
+            second.finish(480, state);
+            report.now = block.status();
+            let lines = lines(&report);
+            assert!(lines[1].ends_with("the voice chain"));
+            assert!(lines[2].contains(says), "{}", lines[2]);
+        }
+        drop((instance, second));
+
         // A microphone at a rate the chain does not work at: the line
         // says which it is and which would do.
-        block.stream_started(4242, 50_000, 2, 500);
-        block.beat(500, State::WrongRate);
+        let odd = Stream {
+            rate: 50_000,
+            max_frames: 500,
+            ..stream
+        };
+        let mut instance = Instance::join(block, odd);
+        instance.begin(500);
+        instance.finish(500, State::WrongRate);
         report.now = block.status();
         assert_eq!(
             lines(&report)[1],
@@ -618,7 +701,7 @@ mod tests {
         report.now = block.status();
         report.control = None;
         let lines = lines(&report);
-        assert_eq!(lines[0], "Shared block: somebody is writing the settings");
+        assert_eq!(lines[0], format!("Shared block: {NOT_WHOLE}"));
         assert_eq!(lines.last().unwrap(), "  Last error: 0x887D0003");
     }
 

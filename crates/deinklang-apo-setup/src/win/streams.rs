@@ -3,7 +3,7 @@
 
 use std::time::{Duration, Instant};
 
-use deinklang_windows::Block;
+use deinklang_windows::mapping::Pulse;
 use windows::Win32::Foundation::E_ACCESSDENIED;
 use windows::Win32::Media::Audio::{
     AUDCLNT_E_RAW_MODE_UNSUPPORTED, AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMOPTIONS_NONE,
@@ -131,10 +131,10 @@ pub fn deliver(endpoint: &str) -> Result<(), StreamFault> {
 
 /// Records for a moment and returns how many blocks the object processed in
 /// that time, and how many packets arrived.
-fn watch(endpoint: &HSTRING, mode: StreamMode, block: Block) -> windows::core::Result<(u32, u32)> {
-    let mut before = block.status();
-    let packets = record(endpoint, mode, || before = block.status(), ran_enough)?;
-    Ok((block.status().calls_since(&before), packets))
+fn watch(endpoint: &HSTRING, mode: StreamMode, pulse: &Pulse) -> windows::core::Result<(u32, u32)> {
+    let mut before = pulse.calls();
+    let packets = record(endpoint, mode, || before = pulse.calls(), ran_enough)?;
+    Ok((pulse.calls().wrapping_sub(before), packets))
 }
 
 fn reason(error: &windows::core::Error) -> String {
@@ -150,7 +150,7 @@ fn reason(error: &windows::core::Error) -> String {
 }
 
 /// Opens the endpoint in each of the four ways and judges each.
-pub fn test(endpoint: &str, block: Block) -> Vec<ModeResult> {
+pub fn test(endpoint: &str, pulse: &Pulse) -> Vec<ModeResult> {
     let endpoint = HSTRING::from(endpoint);
     let ready = wait_until_active(&endpoint).map_err(Verdict::Unavailable);
     StreamMode::ALL
@@ -162,14 +162,14 @@ pub fn test(endpoint: &str, block: Block) -> Vec<ModeResult> {
                 // other program's.
                 let mut idle = u32::MAX;
                 for _ in 0..SETTLE {
-                    let earlier = block.status();
+                    let earlier = pulse.calls();
                     std::thread::sleep(QUIET);
-                    idle = block.status().calls_since(&earlier);
+                    idle = pulse.calls().wrapping_sub(earlier);
                     if idle == 0 {
                         break;
                     }
                 }
-                watch(&endpoint, mode, block)
+                watch(&endpoint, mode, pulse)
                     .map(|(during, packets)| verdict(idle, during, packets))
                     .map_err(|error| {
                         if error.code() == AUDCLNT_E_RAW_MODE_UNSUPPORTED {
