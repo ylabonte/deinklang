@@ -1,0 +1,331 @@
+# Architecture
+
+How the parts of Deinklang fit together, for somebody who is new to the
+code. What the program does for its user is in the [README](../README.md);
+how to build, test and change it is in [development.md](development.md).
+The details of a part are in the text at the head of its source file, and
+this document names the file instead of repeating it.
+
+## The crates
+
+| Crate | Contents |
+| --- | --- |
+| `deinklang-dsp` | The signal processing: plain arithmetic on samples, no devices, no threads, no operating system |
+| `deinklang-engine` | Runs the chain on the audio thread and talks to the audio system |
+| `deinklang-service` | What needs no window: the stored settings, the spectrum analysis, the calibration sequence, and the service that windows connect to, with both ends of the line between them |
+| `deinklang-text` | Everything the program says, in every language it speaks, and the choice of that language; knows nothing of a window |
+| `deinklang` | The window and the command line |
+| `deinklang-windows` | What the Windows effect and its setup share: names, and the block of memory through which settings go in and meters and measured frames come out |
+| `deinklang-apo` | The Windows effect: the chain as a library for the Windows audio engine |
+| `deinklang-apo-setup` | Attaches the effect to a microphone and removes it again |
+
+Two ideas run through all of them:
+
+* **Decide in plain code, touch the system behind a small interface.** What
+  is the same everywhere is written once, and tested on a stand-in in
+  memory. The Windows crates build on every platform, to next to nothing
+  where there is no Windows, so that their logic is tested everywhere.
+* **Reasons, not sentences.** The service and the engine report enums. Only
+  the window and the command line put them into words.
+
+## What runs where
+
+**Linux.** One background service per user runs the chain and offers the
+result as a virtual microphone. The window and the commands are its clients.
+
+```
+microphone -> PipeWire -> deinklang-engine -> PipeWire -> voice chat
+                          (VoiceChain, 48 kHz)
+                                 |
+                          deinklang-service -- config.toml
+                                 |
+                     Unix socket, one JSON object per line
+                                 |
+                  window / status / quit  (crate deinklang)
+```
+
+`deinklang headless` runs the same core in its own process, without the
+service. `deinklang process` only puts a file through the chain.
+
+**Windows.** The chain runs as an audio effect (an "audio processing
+object", APO) on the real microphone, inside the process of the Windows
+audio engine. There is no virtual microphone.
+
+```
+microphone -> Windows audio engine (audiodg.exe) -> voice chat
+                 deinklang-apo (VoiceChain, the microphone's rate)
+                                 |
+              %ProgramData%\Deinklang\shared-N.bin, mapped memory
+                                 |
+                        deinklang-apo-setup
+```
+
+The window opens on Windows as well, but has neither a service nor sound
+there yet, and does not talk to the effect. The steps to that are the
+checklist in
+[a comment on issue 9](https://github.com/ylabonte/deinklang/issues/9#issuecomment-8139740682).
+
+**The two ways of delivery.** A virtual microphone does not need a driver
+on Linux: a PipeWire node of the class `Audio/Source` is a microphone.
+Windows and macOS do need a virtual audio device (a signed driver,
+respectively an Audio Server plug-in), or an existing virtual cable to play
+into. The Windows crates go another way that needs neither: they put the
+chain on the real microphone instead of offering a second one. The service
+and the window know both ways: the audio side says which one it goes
+(`Delivery` in `crates/deinklang-service/src/proto.rs`), and with it changes
+what the window asks the user to select. The second one, `Direct`, runs only
+in the tests so far, because the service has no audio side for Windows yet.
+
+## The voice chain
+
+`VoiceChain` in `crates/deinklang-dsp/src/chain.rs` has three callers: the
+engine on Linux, the Windows effect, and `deinklang process`. A change to
+the signal processing reaches all three. The order in which the signal
+passes the stages:
+
+```
+input gain > low cut > noise suppression > leveller > gate
+  > EQ (mud) > compressor > EQ (warmth, presence, air) > de-esser
+  > output gain > limiter > crossfade with the original
+```
+
+What is not obvious from that list:
+
+* The equaliser is one stage for the user and stands on both sides of the
+  compressor.
+* The gate goes by the signal in front of the leveller, so that it opens
+  and closes as it would without that stage.
+* The leveller goes by the voice probability of the noise suppression's
+  network. With the leveller on and the noise suppression off, the network
+  runs on unheard.
+* Only the noise suppression and the limiter delay the signal.
+  `Settings::latency_samples` is the one place that says by how much.
+* Only the noise suppression is tied to 48 kHz, and converts for itself.
+  Everything else works out its coefficients at the rate of the stream.
+  Whoever has audio at a rate of its own asks `supports()` first.
+
+**On the audio path** (everything that `VoiceChain::process` and
+`set_settings`, the engine's `AudioCallback` and the effect's
+`Core::process` reach) nothing may allocate, take a lock, wait, call the
+system or panic, nor go on for as long as another program likes.
+`VoiceChain::new` allocates all the chain will ever need.
+The noise suppression library is the exception to work around: it allocates
+on the first frame it runs on a thread. So engine and effect put a frame
+through a denoiser nobody hears in their first block (`WARM` in
+`crates/deinklang-engine/src/engine.rs` and
+`crates/deinklang-apo/src/processing.rs`). Tests with an allocator that
+counts hold this, in both crates; `deinklang-dsp` has none of its own.
+Whoever calls `process` hands over two buffers of the same length: it
+asserts that, and a failed assertion is a panic.
+
+## How settings reach the chain
+
+`Config` (`crates/deinklang-service/src/config.rs`) is what the file holds:
+the calibration, the simple controls (`macros`), the switches of the stages
+and the expert parameters (`settings`).
+
+```
+simple view:  macros + calibration -> Settings, then the switches
+expert view:  the stored settings as they are
+both:         -> within_limits() -> the chain
+```
+
+`Config::effective_settings()` does all of this and is the only thing to ask
+for what the chain is to run with. The file and the protocol keep the number
+that was set; the limits (`limits` in
+`crates/deinklang-dsp/src/settings.rs`) apply on the way to the chain.
+`VoiceChain` does not bring its settings within them.
+
+From there, on Linux, the settings go to the audio thread by value through a
+queue without locks, and the newest is applied at the start of the next
+block. For the Windows effect the setup (`install` and `mode`) writes them
+into the [shared block](#the-windows-effect-and-its-setup), always the whole
+set together with the mode, and the effect takes them over at its next block
+of audio.
+
+**The way back.** The engine publishes its meters in atomics
+(`crates/deinklang-engine/src/shared.rs`), and copies the raw and the
+processed signal into two queues that drop what nobody reads. The service
+makes the spectrum from the processed signal. The calibration measures the
+raw one, before the input gain it is to find, in frames
+(`crates/deinklang-dsp/src/calibration.rs`). The service reads the meters
+and works out the spectrum only while a client has said that it shows them.
+The engine goes on collecting the extremes meanwhile, which is why the core
+throws away what has piled up when somebody begins to look.
+
+The Windows effect measures meters and frames as well and leaves them in the
+shared block, the frames from in front of the chain and in every mode. The
+setup's `status` shows the meters. Only tests read the frames so far
+(`FrameReader` in `crates/deinklang-windows/src/block.rs`).
+
+## The service
+
+The service is written once for every operating system, and tested without
+any. From the inside out, all in `crates/deinklang-service/src`:
+
+| File | Knows |
+| --- | --- |
+| `audio.rs` | The audio side as an interface: the real engine, or one that plays a script for the tests |
+| `core.rs` | The state and what can be done to it. No threads, no sockets, no clock |
+| `hub.rs` | Who is connected, who is told what, when a service that a window started ends. No threads, sockets or clock either |
+| `server.rs` | The loop that serves the connections |
+| `client.rs` | The client's side of the line: finds, starts and replaces services |
+| `proto.rs` | The requests and reports, as types |
+| `wire.rs` | Their form on the line, and every check of what arrives |
+| `host/` | What differs between systems |
+
+**The protocol** is one JSON document per line of at most 64 KiB, with the
+version of the protocol in the first line of each side. The versions have to
+be equal. When the number has to be raised is said in `wire.rs` under
+"Growing"; see also
+[development.md](development.md#versions-of-formats).
+
+**The window does not know whether there is a service.** It talks to a
+`Link` (`link.rs`), and `crates/deinklang/src/line.rs` decides which: the
+line to a service, or, where there is no place for one, the same hub and
+core inside the window's process. So what is added in `core.rs` or `hub.rs`
+works both ways, and what is added in `server.rs` or `client.rs` only with a
+service.
+
+**Whose settings count** when a window comes to a service is one rule in
+several places: `App::arrive` (`crates/deinklang/src/app.rs`) explains it,
+`Hub::take_over` and `Config::with_changes` carry it out. What a user sees
+of it is in the README under
+[Building and running](../README.md#building-and-running).
+
+## The window and its words
+
+`crates/deinklang/src/app.rs` holds the state. Its `pass` takes in what the
+service reports and sends what was changed; it runs also while the window
+cannot be seen. Drawing (`draw`, `panels.rs`, `widgets.rs`) runs only when
+there is a picture to make, and never changes the configuration by itself.
+Controls change the window's copy of the configuration, and the next `pass`
+notices the difference and sends it.
+
+Every text of the window and the command line is in one table,
+`crates/deinklang-text/src/messages.rs`, with its wording in every language
+side by side and what it is filled in with as typed arguments. Numbers and
+units are written there too (`numbers.rs`).
+`crates/deinklang/src/explain.rs` turns the reasons of service and engine
+into messages. Which languages the user wants is the one question that is
+asked differently on every system (`locale.rs`); Linux, other Unix systems
+and Windows are asked, macOS not yet, where the program speaks English
+unless told otherwise. The Windows setup tool speaks English only and keeps
+its own texts.
+
+The icon is drawn by the program itself (`icon.rs`), in the window as in the
+file Windows needs, `crates/deinklang/assets/deinklang.ico`.
+
+## The Windows effect and its setup
+
+**The effect** (`crates/deinklang-apo`) is split in two.
+`processing.rs` has the work on the audio and is free of COM, so it is
+tested everywhere. `com.rs`, on Windows only, is the object the audio engine
+talks to; its head explains why the tables of functions are written by hand.
+No panic may leave a function the engine calls: it would end the process all
+sound runs through.
+
+**The shared block** (`crates/deinklang-windows`) is a small file of 32-bit
+words that all sides map into memory. The number in its name,
+`shared-N.bin`, is the version of its layout (`BLOCK_FILE` in `identity.rs`).
+
+* Settings and mode go in as one whole set with a checksum, without a lock.
+  Several programs may write at the same time. The one that ends last is in
+  force, and one that the others keep from ending gives up and says so. The
+  effect takes only a set that is whole. Without one, a running stream keeps
+  the settings it has, and a new one passes the audio on as it came.
+* Reports come out. Windows may make one object of the effect for each
+  stream. Each has an entry of its own for its state, as long as there is
+  room, and all add to the same counters. Meters and measured frames come
+  from only one of them, the reporter.
+* Every user of the machine may write the file, so nothing read from it is
+  trusted, and the checksum protects from nobody: the effect brings the
+  settings within the limits again and bounds what it puts out.
+* There are places in it for a service that looks after the settings, and for
+  hearing the microphone as it is. Nothing uses them yet.
+
+| File | Has |
+| --- | --- |
+| `block.rs` | The layout, and how settings are written and read |
+| `wire.rs` | The order of the settings within a set |
+| `instance.rs` | What the effect does with the block while a stream runs |
+| `older.rs` | What the blocks of earlier versions hold, so that the setup can carry mode and settings over and see an older effect run |
+| `mapping.rs` | The file: who may do what with it, opening and mending it. On Windows only |
+
+**The setup** (`crates/deinklang-apo-setup`) writes the registry entries
+that attach the effect. The rules, in the heads of `lib.rs` and
+`install.rs`: every change is in the backup file before it is made; the
+audio engine is shown to run the effect by a self-test, and the registry is
+never taken as proof; whatever fails is taken back. In an update the
+installation that was there then comes back, also if the self-test does not
+see it run. It is given up only if its library, its microphone or its slot
+is not to be had, or if Windows cannot load or start an effect for an
+ordinary recording with it. If putting it back fails twice, it stays on
+record for the next `install`. All decisions are made
+against the interfaces `Registry`, `System`, `Manager` and `Files`, and only
+`src/win` calls Windows. What to do in what order is therefore tested
+everywhere, against a machine in memory. The backup and the effect's library
+are written by plain code outside `src/win`, which the tests run on
+directories of their own.
+
+## The platform layers
+
+| What | Where | Linux | Windows | Others |
+| --- | --- | --- | --- | --- |
+| Microphone in, virtual microphone out | `crates/deinklang-engine/src/backend` | PipeWire | none | none |
+| One service per user, the way to it, starting and ending it | `crates/deinklang-service/src/host` | lock file, Unix socket, signals | none yet | none |
+| Console, dialog, window options, graphics adapter | `crates/deinklang/src/native` | shared `other.rs` | `windows.rs` | shared `other.rs` |
+| Language the user wants | `crates/deinklang-text/src/locale.rs` | variables | Windows' list | variables on Unix, not macOS |
+| Place of the files | `crates/deinklang-service/src/paths.rs` | XDG directories | `%APPDATA%`, `%LOCALAPPDATA%` | macOS its own, else XDG |
+
+Outside these places (and the Windows crates) no code should ask which
+system it is on. What a new platform has to provide is in the texts at the
+head of `backend/mod.rs` and `host/mod.rs`, under "Porting", and of
+`native/mod.rs`. A platform without a layer still builds: `unsupported.rs`
+takes its place, and the window says that there is no sound.
+
+## Where a change belongs
+
+So that every platform gets it, put it as far inside as it will go:
+
+| Change | Place |
+| --- | --- |
+| How the voice sounds | `deinklang-dsp`, never in a caller of the chain |
+| What is remembered, or how a control works on the parameters | `Config` in `deinklang-service`, `Macros` in `deinklang-dsp` |
+| What the program does without being asked, or for several windows | `core.rs`, or `hub.rs` if it depends on who is connected |
+| What is shown | `deinklang`, with its words in `deinklang-text` |
+| Something only one system does | Behind the interface of the layer above, with the same question answered for every system |
+
+**A new parameter of the chain** touches the most places. The compiler
+finds some of them, because the structs are taken apart by name; the others
+are listed here:
+
+1. The settings struct of the stage in `deinklang-dsp`, with a default, so
+   that older files load, and its range in `within_limits`.
+2. The configuration has a new key: raise `PROTOCOL` in
+   `crates/deinklang-service/src/wire.rs`. A test there fails until it is
+   done, and says what else to bring up to date.
+3. The words for the Windows effect: `crates/deinklang-windows/src/wire.rs`
+   (at the end, so that the words before keep their places). The sets in
+   `block.rs` have room for exactly these words, so `SET` grows with them,
+   which the compiler asks for. The block gets a new version, and
+   `older.rs` has to give the parameter its default where an older block
+   lacks it. What else belongs to that is in
+   [development.md](development.md#versions-of-formats).
+4. The control in `crates/deinklang/src/panels.rs`, with its texts. If its
+   range is new, the test
+   `the_extremes_of_the_program_s_controls_cross_unchanged` in
+   `crates/deinklang-windows/src/wire.rs` has to know it.
+
+**A new meter** goes through `Meters` (`chain.rs`), `merge` in the engine,
+`shared.rs`, the service's `proto.rs` and `wire.rs` (with a new `PROTOCOL`,
+unless the field may be missing there), `both` in `app.rs` and, for the
+effect, `Levels` in `block.rs` and `Instance::publish` in `instance.rs`, with
+a new [version](development.md#versions-of-formats) of the block. Every user
+of the machine can read it there: the README under
+[Known limits](../README.md#known-limits) and `SECURITY.md` say what they
+learn.
+
+**A new request** goes through `proto.rs`, `wire.rs` (with a new `PROTOCOL`)
+and `Hub::handle`; a new report through `proto.rs`, `wire.rs`, `mailbox.rs`
+and `App::pass`.
