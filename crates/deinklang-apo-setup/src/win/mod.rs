@@ -46,7 +46,7 @@ use crate::journal::{self, Journal};
 use crate::library::{self, Library};
 use crate::registry::{Registry, Value};
 use crate::report::{self, BlockReport, Snapshot};
-use crate::selftest::{self, ModeResult, StreamFault};
+use crate::selftest::{self, Judgement, ModeResult, StreamFault};
 use crate::services::AudioServices;
 use crate::shared_block::{self, Installation, NotPrepared};
 use crate::{exit_code, lock, mode, names, retry, text};
@@ -318,6 +318,10 @@ impl System for Machine<'_> {
         endpoints::capture()
     }
 
+    fn wait_for_microphone(&mut self, endpoint: &str) -> Result<(), String> {
+        streams::wait_until_active(&HSTRING::from(endpoint))
+    }
+
     fn try_microphone(&mut self, endpoint: &str) -> Result<(), StreamFault> {
         self.record("trying the microphone");
         streams::deliver(endpoint)
@@ -343,12 +347,9 @@ impl System for Machine<'_> {
         stored.map(|path| path.display().to_string())
     }
 
-    fn has_library(&self, path: &str) -> bool {
-        let path = Path::new(path);
-        library_directory().is_ok_and(|directory| {
-            library::files(&directory, is_library_name)
-                .is_ok_and(|files| files.iter().any(|file| file == path))
-        })
+    fn has_library(&self, path: &str) -> io::Result<bool> {
+        let files = library::files(&library_directory()?, is_library_name)?;
+        Ok(files.iter().any(|file| file == Path::new(path)))
     }
 
     fn remove_libraries(&mut self, keep: Option<&str>) -> io::Result<()> {
@@ -567,13 +568,16 @@ fn run_self_test(out: &mut dyn Write) -> Looked {
         }),
     )?;
     print(out, selftest::table(&results));
-    let note =
-        report::enhancements_note(&WindowsRegistry::machine(), journal.backup.endpoint_guid());
+    let guid = journal.backup.endpoint_guid();
+    let notes = report::after_self_test(&WindowsRegistry::machine(), guid, &results);
     print(
         out,
-        explained("Reading the registry", note)?.map(str::to_owned),
+        explained("Reading the registry", notes)?
+            .into_iter()
+            .map(str::to_owned),
     );
-    Ok(selftest::loaded(&results))
+    // Not if it runs but keeps recordings from opening.
+    Ok(selftest::judge(&results) == Judgement::Loaded)
 }
 
 /// Switches on the two privileges that let the registry work get past
@@ -691,7 +695,7 @@ fn start_sound(out: &mut dyn Write) -> Outcome {
 
 /// Starts the program anew with administrator rights and passes on what
 /// it came to.
-fn elevate(out: &mut dyn Write) -> Outcome {
+fn elevate(command: &Command, out: &mut dyn Write) -> Outcome {
     let program = match std::env::current_exe() {
         Ok(program) => program,
         Err(error) => {
@@ -711,15 +715,16 @@ fn elevate(out: &mut dyn Write) -> Outcome {
                 .to_owned(),
         ],
     );
+    let backup = || Paths::new().and_then(|paths| Journal::load(&paths.backup));
+    let before = backup();
     match elevation::run_elevated(&program, &args::command_line(&arguments)) {
         Ok(code) => {
             // Only passed on as a code, which does not say what is reached.
             let outcome = exit_code::outcome(code, Reach::NotEvery);
-            let unfinished = Paths::new().is_ok_and(|paths| {
-                Installation::of(&Journal::load(&paths.backup)) == Installation::Unfinished
-            });
-            let lines = text::in_the_first_terminal(outcome, unfinished);
-            print(out, lines.map(str::to_owned));
+            print(
+                out,
+                report::in_the_first_terminal(command, outcome, &before, &backup()),
+            );
             outcome
         }
         Err(error) if error.raw_os_error() == Some(ERROR_CANCELLED.0 as i32) => refuse(
@@ -750,7 +755,7 @@ fn with_rights(invocation: &Invocation, out: &mut dyn Write) -> Outcome {
             "Windows did not grant administrator rights. Nothing was changed.".to_owned(),
         )
     } else {
-        elevate(out)
+        elevate(&invocation.command, out)
     }
 }
 

@@ -151,8 +151,11 @@ that is tried in a virtual machine.
 
 **The sheet for a trial**, `docs/windows-trial.md`, is held against the
 setup's own words by `crates/deinklang-apo-setup/tests/trial_sheet.rs`: the
-commands, the self-test's output and the names of slots, registry values and
-directories. Most of the other messages it quotes are not.
+commands, the self-test's output, the names of slots, registry values and
+directories, and how most of the messages it quotes begin. A test in
+`install.rs` holds what the sheet says follows when an ordinary recording
+fails the self-test. No test holds what it quotes of `status`, nor the
+advice it gives with a message.
 
 **The language.** Windows has no variables for the language as Linux has.
 So that a test, or you, can run the program in another one than the
@@ -324,7 +327,9 @@ With the version of the block change:
 The exit codes of the setup
 (`crates/deinklang-apo-setup/src/exit_code.rs`) are read by the setup that
 started itself anew with administrator rights, and later by the window: they
-never change, and new ones are added at the end.
+never change, and new ones are added at the end. A code says what came of the
+new installation only. Whether an older one is gone or kept is in the backup:
+see `in_the_first_terminal` in `report.rs`.
 
 ## Dependencies and licences
 

@@ -6,7 +6,7 @@ use std::io;
 use deinklang_windows::Control;
 use deinklang_windows::identity::BLOCK_FILE;
 
-use crate::endpoint::{Endpoint, FxState};
+use crate::endpoint::Endpoint;
 use crate::install::{Request, System, registration, switch_is_set};
 use crate::journal::Backup;
 use crate::plan::Slot;
@@ -46,7 +46,9 @@ pub fn described(program: Option<&str>, build: Option<&str>) -> String {
 }
 
 /// Why the installation that is there does not do for what was asked; none
-/// if everything about it that can be seen without a test is in place.
+/// if everything about it that can be seen without a test is in place. That
+/// the microphone's effects are switched off is not among the reasons: only
+/// a test can tell whether this one runs all the same.
 /// `block` is what its shared block holds, if it can be read.
 pub fn why_replace(
     system: &dyn System,
@@ -75,7 +77,7 @@ pub fn why_replace(
         Some("it is in another slot than --slot names")
     } else if request.allow_unsigned && !switch_is_set(system) {
         Some("the switch for unsigned effects is not set")
-    } else if !system.has_library(library) {
+    } else if !system.has_library(library)? {
         Some("its library is missing")
     } else {
         match block {
@@ -94,11 +96,6 @@ pub fn why_replace(
             return Ok(Some("its registration is not complete".to_owned()));
         }
     }
-    if FxState::read(system, endpoint.guid())?.effects_disabled() {
-        return Ok(Some(
-            "audio enhancements are switched off for the microphone".to_owned(),
-        ));
-    }
     Ok(there
         .changed_since(system)?
         .map(|value| format!("something else has changed {value}")))
@@ -107,8 +104,9 @@ pub fn why_replace(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::endpoint::Presence;
+    use crate::args::Command;
     use crate::endpoint::tests::{GUID, endpoint};
+    use crate::endpoint::{FxState, Presence};
     use crate::install::tests::{
         BUILD, EVERY_STREAM, FakeSystem, OURS, bare_machine, ended, library_of, microphone,
         removed, request, vendor_machine,
@@ -117,7 +115,10 @@ mod tests {
     use crate::journal::{self, Journal, tests::Scratch};
     use crate::names;
     use crate::registry::{Registry, Value};
-    use crate::selftest::{StreamFault, Verdict};
+    use crate::report::{Snapshot, in_the_first_terminal, status};
+    use crate::selftest::tests::no_library;
+    use crate::selftest::{StreamFault, StreamMode, Verdict, not_opened, stream_fault};
+    use crate::shared_block::Installation;
     use crate::text;
     use deinklang_dsp::Settings;
     use deinklang_service::attach::{Outcome, Reach, Stage};
@@ -253,7 +254,7 @@ mod tests {
         assert_eq!(journal.backup.build, Some(build_name(build)), "{when}");
         assert_eq!(journal.backup.changed_since(system).unwrap(), None);
         assert_eq!(system.registered(), Some(library_of(build)), "{when}");
-        assert!(system.has_library(&library_of(build)), "{when}");
+        assert!(system.libraries.contains(&library_of(build)), "{when}");
         assert!(system.blocks.contains_key(journal.backup.block_file()));
         assert_eq!(system.attached(&journal.backup.endpoint), [Slot::Stream]);
         assert!(switch_is_set(system), "{when}");
@@ -443,15 +444,12 @@ mod tests {
                 install(&mut system, &scratch.file(), &asked),
                 Outcome::AlreadyThere
             );
-            assert_eq!(system.steps, ["self-test"]);
+            // The sound does not stop.
+            let steps = ["self-test", "remove libraries", "remove blocks"];
+            assert_eq!(system.steps, steps);
             assert_eq!(system.stages, [Stage::Preparing, Stage::Testing]);
-            assert!(
-                system
-                    .said
-                    .last()
-                    .unwrap()
-                    .ends_with("Nothing was changed.")
-            );
+            let last = system.said.last().unwrap();
+            assert!(last.ends_with(text::INSTALLATION_KEPT), "{last}");
         }
         let untested = Request {
             verify: false,
@@ -462,10 +460,121 @@ mod tests {
             install(&mut system, &scratch.file(), &untested),
             Outcome::AlreadyThere
         );
-        assert!(system.steps.is_empty());
-        assert_eq!(system.changes, 0);
+        assert_eq!(system.steps, ["remove libraries", "remove blocks"]);
         assert_eq!(system.registry.contents(), there);
         assert_installed(&system, &scratch.file(), BUILD, "once more");
+    }
+
+    /// Nothing but the library and the block of the build that is installed.
+    fn assert_tidy(system: &FakeSystem, build: u64, when: &str) {
+        assert_eq!(system.libraries, [library_of(build)].into(), "{when}");
+        assert_eq!(system.blocks.len(), 1, "{when}");
+    }
+
+    #[test]
+    fn what_an_older_build_left_behind_goes_with_the_next_run_and_the_sound_stays() {
+        for verify in [true, false] {
+            // Another program has the older library open meanwhile.
+            let (mut system, scratch) = Older::new(BlockOf::Before).another();
+            system.failing = vec!["remove libraries", "remove blocks"];
+            assert_eq!(
+                install(&mut system, &scratch.file(), &plain()),
+                Outcome::FINISHED
+            );
+            assert!(system.said("The library of another build stays for now"));
+            assert!(system.said("The shared block of another build stays for now"));
+            assert_eq!((system.libraries.len(), system.blocks.len()), (2, 2));
+
+            let asked = Request { verify, ..plain() };
+            let there = system.registry.contents();
+            system.fresh();
+            // Still open: said again, and no reason to install anew.
+            assert_eq!(
+                install(&mut system, &scratch.file(), &asked),
+                Outcome::AlreadyThere
+            );
+            assert!(system.said("The library of another build stays for now"));
+
+            system.failing.clear();
+            system.fresh();
+            assert_eq!(
+                install(&mut system, &scratch.file(), &asked),
+                Outcome::AlreadyThere
+            );
+            assert_tidy(&system, BUILD, "tidied");
+            assert!(!system.steps.contains(&"stop audio".to_owned()));
+            assert!(!system.said("stays for now"));
+            assert!(!system.said("Nothing was changed"));
+            assert_eq!(system.registry.contents(), there);
+            assert_installed(&system, &scratch.file(), BUILD, "tidied");
+        }
+    }
+
+    #[test]
+    fn an_effect_that_runs_though_effects_are_switched_off_is_left_alone() {
+        for obeys in [false, true] {
+            // Once with a driver whose effects were off before, so that the
+            // backup has the switch among what was changed.
+            for machine in [bare_machine(), vendor_machine()] {
+                let scratch = Scratch::new();
+                let mut system = FakeSystem::new(machine, &[(Slot::Endpoint, EVERY_STREAM)]);
+                let microphone = microphone();
+                let asked = request(&microphone);
+                assert_eq!(
+                    install(&mut system, &scratch.file(), &asked),
+                    Outcome::FINISHED
+                );
+                let off = Value::dword(1);
+                let effects = names::fx_key(GUID);
+                system
+                    .registry
+                    .set(&effects, names::DISABLE_EFFECTS, &off)
+                    .unwrap();
+                system.endpoint_obeys = obeys;
+                system.fresh();
+                let outcome = install(&mut system, &scratch.file(), &plain());
+                let stopped = system.steps.contains(&"stop audio".to_owned());
+                let state = FxState::read(&system, GUID).unwrap();
+                assert!(system.said(text::testing(true)));
+                assert_eq!(system.said(text::ENHANCEMENTS_OFF_BUT_RUNS), !obeys);
+                assert_eq!(stopped, obeys);
+                assert_eq!(state.effects_disabled(), !obeys);
+                if obeys {
+                    assert_eq!(outcome, Outcome::FINISHED);
+                    assert!(system.said("because audio enhancements are switched off"));
+                } else {
+                    assert_eq!(outcome, Outcome::AlreadyThere);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn whatever_is_installed_anew_switches_the_effects_on_without_a_test_before() {
+        let replace = Request {
+            replace: true,
+            ..plain()
+        };
+        for (asked, carries) in [(replace, BUILD), (plain(), BUILD + 1)] {
+            let scratch = Scratch::new();
+            let mut system = FakeSystem::new(bare_machine(), &[(Slot::Endpoint, EVERY_STREAM)]);
+            let microphone = microphone();
+            let first = request(&microphone);
+            let _ = install(&mut system, &scratch.file(), &first);
+            let off = Value::dword(1);
+            let effects = names::fx_key(GUID);
+            system
+                .registry
+                .set(&effects, names::DISABLE_EFFECTS, &off)
+                .unwrap();
+            system.carries = carries;
+            system.fresh();
+            let outcome = install(&mut system, &scratch.file(), &asked);
+            assert_eq!(outcome, Outcome::FINISHED);
+            assert!(!system.said(text::testing(true)));
+            assert_eq!(system.tests, 1, "only the new one");
+            assert!(!FxState::read(&system, GUID).unwrap().effects_disabled());
+        }
     }
 
     #[test]
@@ -508,16 +617,14 @@ mod tests {
             }
             let outcome = install(&mut system, &scratch.file(), &plain());
             assert!(system.said(reason), "{reason}: {:?}", system.said);
-            let runs = !system.working.is_empty();
-            let wanted = if runs {
-                Outcome::FINISHED
+            // One that runs in no slot is no worse than before.
+            let wanted = if system.working.is_empty() {
+                Outcome::WentBack
             } else {
-                Outcome::NothingLoaded { consent: true }
+                Outcome::FINISHED
             };
             assert_eq!(outcome, wanted, "{reason}");
-            if runs {
-                assert_installed(&system, &scratch.file(), BUILD, reason);
-            }
+            assert_installed(&system, &scratch.file(), BUILD, reason);
         }
     }
 
@@ -619,7 +726,7 @@ mod tests {
             Outcome::MicrophoneUnavailable
         );
         assert_eq!(system.steps, ["self-test"]);
-        assert!(system.said("not known whether the effect runs. Nothing was changed."));
+        assert!(system.said("not known whether the effect works. Nothing was changed."));
     }
 
     #[test]
@@ -696,6 +803,7 @@ mod tests {
                 };
                 let outcome = install(&mut system, &scratch.file(), &asked);
                 assert_eq!(outcome, Outcome::WentBack, "{when}");
+                assert!(system.said(&text::keep_open(true)), "{when}");
                 assert_eq!(system.registry.contents(), there, "{when}");
                 assert_eq!(system.blocks, blocks, "{when}");
                 assert_eq!(system.libraries, [library_of(OLDER)].into(), "{when}");
@@ -716,28 +824,631 @@ mod tests {
     }
 
     #[test]
-    fn if_neither_runs_the_microphone_is_as_without_either() {
-        for gone in [false, true] {
+    fn a_new_library_that_cannot_be_loaded_brings_the_one_before_back() {
+        let some: &[StreamMode] = &[StreamMode::Default, StreamMode::Communications];
+        // As it was seen: in the last slot only, and in the first.
+        for (slot, streams) in [(Slot::PreMix, some), (Slot::Stream, EVERY_STREAM)] {
             let (mut system, scratch) = Older::new(BlockOf::This).another();
             system.broken.push(BUILD);
+            system.refused.push((slot, streams, no_library()));
+            assert_eq!(
+                install(&mut system, &scratch.file(), &plain()),
+                Outcome::WentBack
+            );
+            assert_eq!(system.tests, 5, "every slot, and the one before");
+            assert!(system.said("Its reason: %1 is not a valid Win32 application."));
+            assert!(!system.said(text::UNTESTABLE));
+            assert_installed(&system, &scratch.file(), OLDER, "back");
+            assert_tidy(&system, OLDER, "back");
+        }
+    }
+
+    #[test]
+    fn an_error_that_fits_effect_and_microphone_brings_the_one_before_back_and_blames_neither() {
+        let (mut system, scratch) = Older::new(BlockOf::This).another();
+        system.broken.push(BUILD);
+        let denied = not_opened(0x8007_0005, "Access is denied.".to_owned());
+        system.refused.push((Slot::Stream, EVERY_STREAM, denied));
+        assert_eq!(
+            install(&mut system, &scratch.file(), &plain()),
+            Outcome::MicrophoneUnavailable
+        );
+        assert!(system.said(&text::unclear(true, true)));
+        assert!(!system.said(text::UNTESTABLE));
+        assert_installed(&system, &scratch.file(), OLDER, "back");
+        assert_no_verdict(&system);
+    }
+
+    /// The error of a library that cannot be loaded, and one that tells
+    /// nothing.
+    const SHUT: [(u32, bool); 2] = [(0x8007_00C1, true), (0x8000_4005, false)];
+
+    #[test]
+    fn an_effect_that_keeps_the_microphone_from_opening_is_repaired() {
+        for (code, certain) in SHUT {
+            let fault = || Some(stream_fault(code, "Windows' words".to_owned()));
+            let said = text::shut_before(&microphone().name, certain, "Windows' words");
+            let replace = Request {
+                replace: true,
+                ..plain()
+            };
+            let unsigned = Request {
+                allow_unsigned: true,
+                ..plain()
+            };
+            for (asked, reason) in [
+                (plain(), "an ordinary recording does not open with it"),
+                (unsigned, "an ordinary recording does not open with it"),
+                (replace, "with --replace"),
+            ] {
+                let (mut system, scratch) = up_to_date();
+                system.microphone_fault = fault();
+                let outcome = install(&mut system, &scratch.file(), &asked);
+                assert_eq!(outcome, Outcome::FINISHED, "{reason}");
+                assert!(system.said(&said), "{:?}", system.said);
+                assert!(system.said(reason), "{reason}");
+                assert_eq!(system.tests, 1, "only the new one");
+                assert_installed(&system, &scratch.file(), BUILD, reason);
+            }
+            // The same for a new build.
+            let (mut system, scratch) = Older::new(BlockOf::This).another();
+            system.microphone_fault = fault();
+            let outcome = install(&mut system, &scratch.file(), &plain());
+            assert_eq!(outcome, Outcome::FINISHED);
+            assert!(system.said("because it is another build"));
+            assert_installed(&system, &scratch.file(), BUILD, "updated");
+
+            // On another microphone Deinklang's effect is not to blame.
+            let (mut system, scratch) = up_to_date();
+            system.microphone_fault = fault();
+            let second = second_microphone();
+            let outcome = install(&mut system, &scratch.file(), &request(&second));
+            assert_eq!(outcome, Outcome::MicrophoneUnavailable);
+            assert_eq!(system.changes, 0);
+        }
+    }
+
+    #[test]
+    fn an_effect_that_kept_the_microphone_from_opening_does_not_come_back() {
+        let (mut system, scratch) = Older::new(BlockOf::This).another();
+        system.broken = vec![OLDER, BUILD];
+        for slot in Slot::ALL {
+            system.refused.push((slot, EVERY_STREAM, no_library()));
+        }
+        let words = "no library".to_owned();
+        system.microphone_fault = Some(stream_fault(0x8007_00C1, words));
+        assert_eq!(
+            install(&mut system, &scratch.file(), &plain()),
+            Outcome::NothingLoaded { consent: true }
+        );
+        assert!(system.said(text::NONE_LEFT));
+        assert_original(&system, "neither");
+    }
+
+    #[test]
+    fn if_the_error_tells_nothing_the_one_before_is_back_and_its_removal_is_named() {
+        let (mut system, scratch) = Older::new(BlockOf::This).another();
+        let (code, _) = SHUT[1];
+        system.microphone_fault = Some(stream_fault(code, "unspecified".to_owned()));
+        let unspecified = not_opened(code, "unspecified".to_owned());
+        system.unheard_from_test = Some((1, unspecified));
+        assert_eq!(
+            install(&mut system, &scratch.file(), &plain()),
+            Outcome::MicrophoneUnavailable
+        );
+        assert!(system.said(&text::unclear(true, false)));
+        assert!(!system.said("opened before the installation"));
+        assert!(system.said(text::BACK_UNCLEAR));
+        assert!(!system.said(text::BACK_UNTESTED));
+        assert_installed(&system, &scratch.file(), OLDER, "back");
+    }
+
+    #[test]
+    fn an_error_that_tells_nothing_never_costs_the_one_before() {
+        let (code, _) = SHUT[1];
+        let unspecified = || not_opened(code, "unspecified".to_owned());
+        // The new one runs in no slot, but the microphone opens with it.
+        // With the older one it does not, now and perhaps at the beginning.
+        for shut_at_first in [false, true] {
+            for (n, (mut system, scratch)) in [up_to_date(), Older::new(BlockOf::This).another()]
+                .into_iter()
+                .enumerate()
+            {
+                let when = format!("{n}, shut at first: {shut_at_first}");
+                let there = Journal::load(&scratch.file())
+                    .unwrap()
+                    .unwrap()
+                    .backup
+                    .build;
+                let fault = stream_fault(code, "unspecified".to_owned());
+                system.microphone_fault = shut_at_first.then_some(fault);
+                system.unheard_from_test = Some((5, unspecified()));
+                system.broken.push(BUILD);
+                let asked = Request {
+                    replace: true,
+                    ..plain()
+                };
+                let outcome = install(&mut system, &scratch.file(), &asked);
+                assert_eq!(outcome, Outcome::WentBack, "{when}");
+                assert!(system.said(text::BACK_UNCLEAR), "{when}");
+                assert!(!system.said(text::NONE_LEFT), "{when}");
+                let journal = Journal::load(&scratch.file()).unwrap().unwrap();
+                assert_eq!(journal.backup.build, there, "{when}");
+                assert_eq!(system.attached(&microphone().id), [Slot::Stream], "{when}");
+            }
+        }
+    }
+
+    #[test]
+    fn what_was_seen_with_a_build_that_was_interrupted_is_not_held_against_the_one_before() {
+        let (code, _) = SHUT[1];
+        for block in [BlockOf::This, BlockOf::Another] {
+            let older = Older::new(block);
+            let mut attached = 0;
+            for at in 1.. {
+                let (mut system, scratch) = older.another();
+                let was_ended = ended(&mut system, at, |system| {
+                    install(system, &scratch.file(), &plain());
+                });
+                if !was_ended {
+                    break;
+                }
+                system.end_at = None;
+                let new = system.registered() == Some(library_of(BUILD));
+                let journal = Journal::load(&scratch.file()).unwrap().unwrap();
+                if !new
+                    || system.attached(&microphone().id).is_empty()
+                    || journal.backup.previous.is_none()
+                {
+                    continue;
+                }
+                attached += 1;
+                // The new build is on the microphone and keeps it shut. In
+                // the end the older one gives an error that tells nothing.
+                system.fresh();
+                let fault = stream_fault(code, "unspecified".to_owned());
+                system.microphone_fault = Some(fault);
+                let unspecified = not_opened(code, "unspecified".to_owned());
+                system.unheard_from_test = Some((5, unspecified));
+                system.broken.push(BUILD);
+                let outcome = install(&mut system, &scratch.file(), &plain());
+                let when = format!("{block:?}, change {at}");
+                assert_eq!(outcome, Outcome::WentBack, "{when}");
+                assert!(system.said(text::BACK_UNCLEAR), "{when}");
+                assert!(!system.said(text::NONE_LEFT), "{when}");
+                assert_installed(&system, &scratch.file(), OLDER, &when);
+            }
+            assert!(attached > 0, "{block:?}");
+        }
+    }
+
+    #[test]
+    fn an_effect_that_cannot_be_watched_comes_back_unless_windows_refuses_it() {
+        let fault = |code| stream_fault(code, "Windows' words".to_owned());
+        let does_not_open = text::does_not_open("Windows' words");
+        let not_recorded = text::not_recorded("Windows' words");
+        for (fault, reason, back) in [
+            (None, None, text::BACK_UNTESTED),
+            (
+                Some(fault(0x8007_00C1)),
+                Some(&does_not_open),
+                text::BACK_SHUT,
+            ),
+            (
+                Some(fault(0x8000_4005)),
+                Some(&does_not_open),
+                text::BACK_UNCLEAR,
+            ),
+            (
+                Some(fault(0x8007_0005)),
+                Some(&does_not_open),
+                text::BACK_UNCLEAR,
+            ),
+            (
+                Some(fault(0x8889_0004)),
+                Some(&not_recorded),
+                text::BACK_UNTESTED,
+            ),
+        ] {
+            let (mut system, scratch) = Older::new(BlockOf::Another).another();
+            system.broken.push(BUILD);
+            // It opened at the beginning.
+            system.recordings_that_open = 1;
+            system.microphone_fault = fault.clone();
+            let outcome = install(&mut system, &scratch.file(), &plain());
+            for text in [text::BACK_UNTESTED, text::BACK_SHUT, text::BACK_UNCLEAR] {
+                assert_eq!(system.said(text), text == back, "{fault:?}: {text}");
+            }
+            assert!(reason.is_none_or(|reason| system.said(reason)), "{fault:?}");
+            // The same as for one that can be watched.
+            if back == text::BACK_SHUT {
+                assert_eq!(outcome, Outcome::NothingLoaded { consent: true });
+                assert!(system.said(text::NONE_LEFT));
+                assert_original(&system, "shut");
+            } else {
+                assert_eq!(outcome, Outcome::WentBack, "{fault:?}");
+                assert_installed(&system, &scratch.file(), OLDER, "back");
+            }
+        }
+    }
+
+    #[test]
+    fn a_microphone_that_is_still_coming_back_is_waited_for() {
+        // Right after the way back started the audio services.
+        for stays_away in [false, true] {
+            let (mut system, scratch) = Older::new(BlockOf::Another).another();
+            system.broken.push(BUILD);
+            system.away_after = stays_away.then_some(1);
+            let outcome = install(&mut system, &scratch.file(), &plain());
+            let away = text::not_recorded("the microphone is not active");
+            assert_eq!(system.said(&away), stays_away);
+            assert!(system.said(text::BACK_UNTESTED));
+            assert!(!system.said(text::BACK_UNCLEAR));
+            // The new one could not be tested without it either.
+            let ended = if stays_away {
+                Outcome::MicrophoneUnavailable
+            } else {
+                Outcome::WentBack
+            };
+            assert_eq!(outcome, ended);
+            assert_installed(&system, &scratch.file(), OLDER, "back");
+        }
+
+        // And after an interruption, before one is chosen.
+        for named in [None, Some("Scarlett"), Some("1")] {
+            let (mut system, scratch) = Older::new(BlockOf::This).another();
+            let mut journal = Journal::load(&scratch.file()).unwrap().unwrap();
+            journal.supersede(None).unwrap();
+            system.audio_running = false;
+            let asked = Request {
+                microphone: named,
+                ..plain()
+            };
+            let outcome = install(&mut system, &scratch.file(), &asked);
+            assert_eq!(outcome, Outcome::FINISHED, "{:?}", system.said);
+            assert!(!system.said("does not open"), "{:?}", system.said);
+        }
+    }
+
+    #[test]
+    fn that_others_run_does_not_hide_that_ordinary_recordings_do_not_open() {
+        // Voice chats are refused in every slot, which alone would not keep
+        // the older one from coming back.
+        let (mut system, scratch) = Older::new(BlockOf::This).another();
+        system.broken.push(BUILD);
+        for slot in Slot::ALL {
+            let chats = &[StreamMode::Communications];
+            system.shut.push((slot, chats, no_library()));
+        }
+        let unspecified = not_opened(SHUT[1].0, "unspecified".to_owned());
+        let ordinary = &[StreamMode::Default];
+        system.shut.push((Slot::Stream, ordinary, unspecified));
+        let outcome = install(&mut system, &scratch.file(), &plain());
+        assert_eq!(outcome, Outcome::MicrophoneUnavailable);
+        assert!(system.said(text::BACK_UNCLEAR));
+        assert_installed(&system, &scratch.file(), OLDER, "back");
+    }
+
+    #[test]
+    fn a_replacement_that_locks_recordings_out_brings_the_one_before_back() {
+        // Voice chats could not open the microphone with the older one
+        // either; ordinary recordings could.
+        for (streams, stays) in [
+            (&[StreamMode::Communications] as &[StreamMode], true),
+            (&[StreamMode::Default], false),
+        ] {
+            let (mut system, scratch) = Older::new(BlockOf::This).another();
+            for slot in Slot::ALL {
+                system.shut.push((slot, streams, no_library()));
+            }
+            let outcome = install(&mut system, &scratch.file(), &plain());
+            assert!(system.said(text::ONLY_LOCKS_OUT));
+            assert_eq!(system.tests, 5, "every slot, and the one before");
+            if stays {
+                assert_eq!(outcome, Outcome::WentBack);
+                assert!(!system.said(text::BACK_UNTESTED));
+                assert_installed(&system, &scratch.file(), OLDER, "back");
+            } else {
+                assert_eq!(outcome, Outcome::NothingLoaded { consent: true });
+                assert_original(&system, "locked out");
+            }
+        }
+    }
+
+    #[test]
+    fn the_effects_are_switched_on_for_the_one_before_too() {
+        // Switched off since; nobody has to guess why it does not run.
+        let (mut system, scratch) = Older::new(BlockOf::This).another();
+        let effects = names::fx_key(GUID);
+        let off = Value::dword(1);
+        system
+            .registry
+            .set(&effects, names::DISABLE_EFFECTS, &off)
+            .unwrap();
+        system.broken.push(BUILD);
+        let outcome = install(&mut system, &scratch.file(), &plain());
+        assert_eq!(outcome, Outcome::WentBack);
+        let now = system.get(&effects, names::DISABLE_EFFECTS).unwrap();
+        assert_ne!(now, Some(off));
+        assert_installed(&system, &scratch.file(), OLDER, "back");
+    }
+
+    #[test]
+    fn what_is_suggested_after_a_slot_that_does_not_work_tries_the_others() {
+        // This very build runs in another slot, and comes back there. Then a
+        // plain `install` has nothing to do; what is suggested has.
+        let (mut system, scratch) = up_to_date();
+        let endpoint = Request {
+            slot: Some(Slot::Endpoint),
+            ..plain()
+        };
+        let outcome = install(&mut system, &scratch.file(), &endpoint);
+        assert_eq!(outcome, Outcome::WentBack);
+        assert!(system.said("`install --replace` without --slot tries them in turn"));
+        // The slot that was in use does not do any more, the next one does.
+        system.working.retain(|(slot, _)| *slot == Slot::Mode);
+        system.fresh();
+        let suggested = Request {
+            replace: true,
+            ..plain()
+        };
+        let outcome = install(&mut system, &scratch.file(), &suggested);
+        assert_eq!(outcome, Outcome::FINISHED);
+        assert!(system.tests > 1);
+        assert_eq!(system.attached(&microphone().id), [Slot::Mode]);
+    }
+
+    #[test]
+    fn an_installation_with_which_recordings_do_not_open_is_not_called_in_place() {
+        let (mut system, scratch) = up_to_date();
+        let streams = &[StreamMode::Communications];
+        system.shut.push((Slot::Stream, streams, no_library()));
+        assert!(matches!(
+            install(&mut system, &scratch.file(), &plain()),
+            Outcome::Done { tested: true, .. }
+        ));
+        assert!(system.said("because with it some recordings do not open"));
+        assert_eq!(system.attached(&microphone().id), [Slot::Mode]);
+    }
+
+    #[test]
+    fn an_older_effect_that_is_not_seen_to_run_is_back_all_the_same() {
+        // Some machines pick it up after a reboot only, and it may have
+        // worked until a moment ago.
+        for signed_only in [false, true] {
+            let (mut system, scratch) = Older::new(BlockOf::This).another();
+            if signed_only {
+                // As if it had been installed without the switch.
+                assert!(removed(&mut system, &scratch.file()));
+                system.carries = OLDER;
+                let microphone = microphone();
+                let outcome = install(&mut system, &scratch.file(), &request(&microphone));
+                assert_eq!(outcome, Outcome::FINISHED);
+                system.carries = BUILD;
+                system.fresh();
+            }
+            system.broken = vec![OLDER, BUILD];
+            let outcome = install(&mut system, &scratch.file(), &plain());
+            assert_eq!(outcome, Outcome::WentBack);
+            assert!(system.said(&text::back_not_run(!signed_only)));
+            assert!(!system.said(text::NONE_LEFT));
+            assert!(!system.said(text::BACK_SHUT));
+            assert!(system.audio_running);
+            let journal = Journal::load(&scratch.file()).unwrap().unwrap();
+            assert_eq!(journal.backup.build, Some(build_name(OLDER)));
+            assert_eq!(journal.backup.slot.as_deref(), Some("sfx"));
+            assert_eq!(system.attached(&microphone().id), [Slot::Stream]);
+            // Nobody is told that it reaches every program.
+            assert_eq!(journal.backup.reaches.unwrap().reach(), Reach::NotEvery);
+        }
+    }
+
+    #[test]
+    fn a_step_that_fails_once_or_twice_on_the_way_back_does_not_cost_the_one_before() {
+        let older = Older::new(BlockOf::This);
+        let run = |fail_at, fail_too| {
+            let (mut system, scratch) = older.another();
+            system.broken.push(BUILD);
+            (system.fail_at, system.fail_too) = (fail_at, fail_too);
+            let outcome = install(&mut system, &scratch.file(), &plain());
+            (system, scratch, outcome)
+        };
+        let (whole, _, _) = run(None, None);
+        let (mut unfinished, mut second_try) = (0, 0);
+        // The way back is the last third.
+        for first in whole.changes * 2 / 3..=whole.changes {
+            let (once, scratch, outcome) = run(Some(first), None);
+            let when = format!("change {first}: {outcome:?}");
+            assert!(!once.said(text::NONE_LEFT), "{when}");
+            assert!(!once.said(text::NOT_PUT_BACK), "{when}");
+            if outcome == Outcome::WentBack {
+                assert_installed(&once, &scratch.file(), OLDER, &when);
+            } else {
+                assert_eq!(outcome, Outcome::UndoIncomplete, "{when}");
+            }
+            second_try += usize::from(once.said("This is tried once more."));
+            for second in first + 1..=once.changes {
+                let (mut system, scratch, outcome) = run(Some(first), Some(second));
+                let when = format!("changes {first} and {second}: {outcome:?}");
+                assert!(!system.said(text::NONE_LEFT), "{when}");
+                system.assert_no_dangling_effect(&when);
+                if system.said(text::NOT_PUT_BACK) {
+                    unfinished += 1;
+                    assert_eq!(outcome, Outcome::Failed, "{when}");
+                    assert!(system.audio_running, "{when}");
+                    assert!(system.attached(&microphone().id).is_empty(), "{when}");
+                    let now = Journal::load(&scratch.file());
+                    assert_eq!(Installation::of(&now), Installation::Unfinished);
+                    assert!(now.unwrap().unwrap().backup.previous.is_some(), "{when}");
+                }
+                // Whatever is left, the next run brings the older one back.
+                (system.fail_at, system.fail_too) = (None, None);
+                system.fresh();
+                let outcome = install(&mut system, &scratch.file(), &plain());
+                assert_eq!(outcome, Outcome::WentBack, "{when}");
+                assert_installed(&system, &scratch.file(), OLDER, &when);
+                assert_tidy(&system, OLDER, &when);
+                assert!(removed(&mut system, &scratch.file()), "{when}");
+                assert_original(&system, &when);
+            }
+        }
+        assert!(
+            second_try > 20 && unfinished > 20,
+            "{second_try}, {unfinished}"
+        );
+    }
+
+    #[test]
+    fn that_the_one_before_cannot_be_looked_for_does_not_mean_that_it_is_gone() {
+        let (mut system, scratch) = Older::new(BlockOf::This).another();
+        system.broken.push(BUILD);
+        system.failing.push("look for the library");
+        let outcome = install(&mut system, &scratch.file(), &plain());
+        assert_eq!(outcome, Outcome::Failed);
+        assert!(system.said("cannot list the libraries"));
+        assert!(system.said(text::NOT_PUT_BACK));
+        assert!(!system.said(text::NO_WAY_BACK));
+        assert!(system.libraries.contains(&library_of(OLDER)));
+        system.failing.clear();
+        let outcome = install(&mut system, &scratch.file(), &plain());
+        assert_eq!(outcome, Outcome::WentBack);
+        assert_installed(&system, &scratch.file(), OLDER, "back");
+    }
+
+    #[test]
+    fn if_the_new_one_cannot_be_taken_off_either_everything_stays_for_later() {
+        let (mut system, scratch) = Older::new(BlockOf::This).another();
+        system.broken.push(BUILD);
+        // Only one slot is tried, whose undoing fails, and so does the way back.
+        system.locks_after_test = true;
+        system.failing.push("look for the library");
+        let outcome = install(&mut system, &scratch.file(), &plain());
+        assert_eq!(outcome, Outcome::UndoIncomplete);
+        assert!(system.said(&text::undo_incomplete(true)));
+        assert!(!system.said(text::NOT_PUT_BACK));
+        system.assert_no_dangling_effect("locked");
+        system.registry.refuse.clear();
+        system.locks_after_test = false;
+        system.failing.clear();
+        let outcome = install(&mut system, &scratch.file(), &plain());
+        assert_eq!(outcome, Outcome::WentBack);
+        assert_installed(&system, &scratch.file(), OLDER, "back");
+    }
+
+    #[test]
+    fn an_older_effect_in_a_slot_nobody_knows_cannot_be_put_back() {
+        let (mut system, scratch) = Older::new(BlockOf::This).another();
+        let mut journal = Journal::load(&scratch.file()).unwrap().unwrap();
+        journal.backup.slot = Some("of a later version".to_owned());
+        journal.save().unwrap();
+        system.broken.push(BUILD);
+        let outcome = install(&mut system, &scratch.file(), &plain());
+        assert_eq!(outcome, Outcome::NothingLoaded { consent: true });
+        assert!(system.said(text::NO_WAY_BACK));
+        assert!(system.said(text::NONE_LEFT));
+        assert_original(&system, "unknown slot");
+    }
+
+    #[test]
+    fn without_sound_the_one_before_is_not_given_up_either() {
+        let (mut system, scratch) = Older::new(BlockOf::This).another();
+        system.failing.push("start audio");
+        let outcome = install(&mut system, &scratch.file(), &plain());
+        assert_eq!(outcome, Outcome::SoundNotStarted);
+        assert!(system.said(text::NOT_PUT_BACK));
+        system.failing.clear();
+        system.broken.push(BUILD);
+        let outcome = install(&mut system, &scratch.file(), &plain());
+        assert_eq!(outcome, Outcome::WentBack);
+        assert_installed(&system, &scratch.file(), OLDER, "back");
+    }
+
+    /// Windows refuses an ordinary recording with either build.
+    fn refuse_both(system: &mut FakeSystem) {
+        system.broken = vec![OLDER, BUILD];
+        for slot in Slot::ALL {
+            system.refused.push((slot, EVERY_STREAM, no_library()));
+        }
+    }
+
+    #[test]
+    fn if_neither_lets_recordings_open_the_microphone_is_as_without_either() {
+        for gone in [false, true] {
+            let (mut system, scratch) = Older::new(BlockOf::This).another();
             if gone {
                 // Nothing to go back to: somebody has removed the file.
+                system.broken.push(BUILD);
                 system.libraries.clear();
             } else {
-                system.broken.push(OLDER);
+                refuse_both(&mut system);
             }
             assert_eq!(
                 install(&mut system, &scratch.file(), &plain()),
                 Outcome::NothingLoaded { consent: true }
             );
             assert_eq!(system.said(text::NO_WAY_BACK), gone);
-            assert_eq!(system.said("does not run any more either"), !gone);
+            assert_eq!(system.said(text::BACK_SHUT), !gone);
             assert!(system.said(text::NONE_LEFT));
             assert_original(&system, "neither");
             assert!(system.audio_running);
             assert!(system.libraries.is_empty() && system.blocks.is_empty());
             assert!(!scratch.file().exists());
         }
+    }
+
+    #[test]
+    fn that_the_one_before_is_gone_too_is_known_whatever_the_new_one_came_to() {
+        // Ended with, by the new one: no slot runs it, the microphone
+        // delivers nothing, a step fails. The older one is refused or gone.
+        type Spoil = fn(&mut FakeSystem);
+        let ends: [(Spoil, Outcome); 3] = [
+            (|_| {}, Outcome::NothingLoaded { consent: true }),
+            (
+                |system| {
+                    system.refused = vec![(Slot::Stream, EVERY_STREAM, Verdict::NoAudio)];
+                    system.libraries.clear();
+                },
+                Outcome::MicrophoneUnavailable,
+            ),
+            (
+                |system| system.failing.push("install library"),
+                Outcome::Failed,
+            ),
+        ];
+        for interrupted in [false, true] {
+            for (spoil, ended) in ends {
+                let (mut system, scratch) = Older::new(BlockOf::This).another();
+                if interrupted {
+                    let mut journal = Journal::load(&scratch.file()).unwrap().unwrap();
+                    journal.supersede(None).unwrap();
+                }
+                refuse_both(&mut system);
+                spoil(&mut system);
+                let before = Journal::load(&scratch.file());
+                let outcome = install(&mut system, &scratch.file(), &plain());
+                assert_eq!(outcome, ended);
+                assert!(system.said(text::NONE_LEFT), "{ended:?}");
+                let now = Journal::load(&scratch.file());
+                assert!(journal::none_left(&before, &now), "{ended:?}");
+            }
+        }
+
+        // Not if there was none, only the rest of a first installation that
+        // was interrupted, or if one is there.
+        let scratch = Scratch::new();
+        let none = || Ok(None);
+        assert!(!journal::none_left(&none(), &none()));
+        let microphone = microphone();
+        let mut journal =
+            Journal::create(&scratch.file(), &microphone.id, &microphone.name, None).unwrap();
+        let load = || Journal::load(&scratch.file());
+        assert!(!journal::none_left(&load(), &none()));
+        journal.finish(&mut bare_machine(), "efx").unwrap();
+        assert!(!journal::none_left(&load(), &load()));
+        assert!(journal::none_left(&load(), &none()));
+        // Another program has it open: that says nothing of the kind.
+        let in_use = Err(std::io::ErrorKind::ResourceBusy.into());
+        assert!(!journal::none_left(&load(), &in_use));
     }
 
     #[test]
@@ -821,6 +1532,189 @@ mod tests {
         assert!(!system.said(&text::settings_not_put_back(&full)));
     }
 
+    /// The beginning of what is said of an older effect that is back without
+    /// its settings, and of one whose settings are only not on the disk.
+    const NOT_BACK: &str =
+        "The mode and the settings that the effect had before could not be put back";
+    const NOT_SAFE: &str = "The mode and the settings that the effect had before are back, but";
+
+    /// A replacement that is asked for another mode, and gets as far as a
+    /// test: from there on these steps fail.
+    fn failing_after_test(steps: &[&'static str]) -> (FakeSystem, Scratch) {
+        let (mut system, scratch) = Older::new(BlockOf::This).another();
+        system.broken.push(BUILD);
+        system.failing_after_test = steps.to_vec();
+        (system, scratch)
+    }
+
+    fn in_another_mode() -> Request<'static> {
+        Request {
+            mode: Some(Mode::Bypass),
+            ..plain()
+        }
+    }
+
+    #[test]
+    fn whatever_the_test_of_the_one_before_shows_its_lost_settings_are_said_once() {
+        type Spoil = fn(&mut FakeSystem);
+        let shows: [(Spoil, Option<String>); 4] = [
+            (|_| {}, None),
+            (
+                |system| system.broken.push(OLDER),
+                Some(text::back_not_run(true)),
+            ),
+            (
+                |system| system.unheard_from_test = Some((5, Verdict::NoAudio)),
+                Some(text::BACK_UNTESTED.to_owned()),
+            ),
+            (
+                |system| {
+                    let unspecified = not_opened(SHUT[1].0, "unspecified".to_owned());
+                    system.unheard_from_test = Some((5, unspecified));
+                },
+                Some(text::BACK_UNCLEAR.to_owned()),
+            ),
+        ];
+        for (spoil, shown) in shows {
+            // What the new one had set is still there, or not.
+            for (step, says, not, mode) in [
+                ("prepare block", NOT_BACK, NOT_SAFE, Mode::Bypass),
+                ("save block", NOT_SAFE, NOT_BACK, Mode::Chain),
+            ] {
+                let when = format!("{step}, {shown:?}");
+                let (mut system, scratch) = failing_after_test(&[step]);
+                spoil(&mut system);
+                let outcome = install(&mut system, &scratch.file(), &in_another_mode());
+                assert_eq!(outcome, Outcome::WentBack, "{when}");
+                assert_installed(&system, &scratch.file(), OLDER, &when);
+                assert_eq!(system.mode(), Some(mode), "{when}");
+                // Not a step that is tried once more with a pause of the sound.
+                assert!(!system.said("This is tried once more."), "{when}");
+                assert!(!system.said(not), "{when}");
+                assert!(!system.said("exactly as it was"), "{when}");
+                // After what the test showed, and before the last word.
+                let place = |part: &str| {
+                    let mut lines = system.said.iter();
+                    lines.position(|line| line.starts_with(part))
+                };
+                let said = system.said.iter().filter(|line| line.starts_with(says));
+                assert_eq!(said.count(), 1, "{when}");
+                assert_eq!(place(says), Some(system.said.len() - 2), "{when}");
+                if let Some(shown) = &shown {
+                    assert!(place(shown).unwrap() < place(says).unwrap(), "{when}");
+                }
+                assert_eq!(
+                    system.said.last().unwrap(),
+                    text::came_to(Outcome::WentBack)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn of_one_that_does_not_come_back_nothing_is_said_about_its_settings() {
+        type Spoil = fn(&mut FakeSystem);
+        let ends: [(Spoil, Outcome, &str); 3] = [
+            (
+                refuse_both,
+                Outcome::NothingLoaded { consent: true },
+                text::BACK_SHUT,
+            ),
+            (
+                |system| system.libraries.clear(),
+                Outcome::NothingLoaded { consent: true },
+                text::NO_WAY_BACK,
+            ),
+            (
+                |system| system.locks_after_test = true,
+                Outcome::UndoIncomplete,
+                "Not everything could be put back",
+            ),
+        ];
+        for step in ["prepare block", "save block"] {
+            for (spoil, came_to, why) in &ends {
+                let when = format!("{step}, {why}");
+                let (mut system, scratch) = failing_after_test(&[step]);
+                spoil(&mut system);
+                let outcome = install(&mut system, &scratch.file(), &in_another_mode());
+                assert_eq!(outcome, *came_to, "{when}");
+                assert!(system.said(why), "{when}");
+                assert!(!system.said(NOT_BACK) && !system.said(NOT_SAFE), "{when}");
+                let gone = *came_to != Outcome::UndoIncomplete;
+                assert_eq!(system.said(text::NONE_LEFT), gone, "{when}");
+                if gone {
+                    assert_original(&system, &when);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn one_that_is_kept_for_later_gets_its_mode_and_settings_back_then() {
+        for still_kept_out in [false, true] {
+            let when = format!("still kept out: {still_kept_out}");
+            let (mut system, scratch) = failing_after_test(&["prepare block", "start audio"]);
+            let outcome = install(&mut system, &scratch.file(), &in_another_mode());
+            assert_eq!(outcome, Outcome::SoundNotStarted, "{when}");
+            assert!(system.said("This is tried once more."), "{when}");
+            assert!(system.said(text::NOT_PUT_BACK), "{when}");
+            assert!(!system.said(NOT_BACK), "{when}");
+            assert_eq!(system.mode(), Some(Mode::Bypass), "{when}");
+
+            system.failing.clear();
+            system.fresh();
+            if still_kept_out {
+                system.failing_after_test.push("prepare block");
+            }
+            let outcome = install(&mut system, &scratch.file(), &plain());
+            assert_eq!(outcome, Outcome::WentBack, "{when}");
+            assert_installed(&system, &scratch.file(), OLDER, &when);
+            assert_eq!(system.said(NOT_BACK), still_kept_out, "{when}");
+            // The mode it had is noted down, and not what the block holds.
+            let mode = if still_kept_out {
+                Mode::Bypass
+            } else {
+                Mode::Chain
+            };
+            let holds = system.read_block(BLOCK_FILE).unwrap();
+            assert_eq!((holds.mode, holds.settings), (mode, settings()), "{when}");
+        }
+    }
+
+    #[test]
+    fn settings_that_the_second_try_puts_back_are_not_called_lost() {
+        let older = Older::new(BlockOf::This);
+        let run = |fail_at, fail_too| {
+            let (mut system, scratch) = older.another();
+            system.broken.push(BUILD);
+            (system.fail_at, system.fail_too) = (fail_at, fail_too);
+            let outcome = install(&mut system, &scratch.file(), &in_another_mode());
+            (system, outcome)
+        };
+        // The change that puts the settings back.
+        let (whole, _) = run(None, None);
+        let first = (1..=whole.changes)
+            .find(|at| run(Some(*at), None).0.said(NOT_BACK))
+            .unwrap();
+        let (once, outcome) = run(Some(first), None);
+        assert_eq!(outcome, Outcome::WentBack);
+        assert_eq!(once.mode(), Some(Mode::Bypass));
+
+        let mut second_try = 0;
+        for second in first + 1..=once.changes {
+            let (system, outcome) = run(Some(first), Some(second));
+            let when = format!("changes {first} and {second}: {outcome:?}");
+            let lost = outcome == Outcome::WentBack && system.mode() == Some(Mode::Bypass);
+            assert_eq!(system.said(NOT_BACK), lost, "{when}");
+            if system.said("This is tried once more.") {
+                second_try += 1;
+                assert_eq!(outcome, Outcome::WentBack, "{when}");
+                assert_eq!(system.mode(), Some(Mode::Chain), "{when}");
+            }
+        }
+        assert!(second_try > 10, "{second_try}");
+    }
+
     #[test]
     fn an_effect_value_that_stays_on_another_microphone_does_not_cost_the_installation() {
         let second = second_microphone();
@@ -833,7 +1727,7 @@ mod tests {
             system.registry.set(&stray, &slot, &ours).unwrap();
             system.registry.refuse.push(stray.clone());
             if !older_runs {
-                system.broken.push(OLDER);
+                refuse_both(&mut system);
             }
             let outcome = install(&mut system, &scratch.file(), &plain());
             assert!(system.said("Looking for leftovers failed"));
@@ -846,7 +1740,7 @@ mod tests {
                 assert_installed(&system, &scratch.file(), OLDER, "back");
             } else {
                 assert_eq!(outcome, Outcome::UndoIncomplete);
-                assert!(system.said(text::UNDO_INCOMPLETE));
+                assert!(system.said(&text::undo_incomplete(true)));
                 assert!(!system.said("as it was before"));
                 system.registry.refuse.clear();
                 assert!(removed(&mut system, &scratch.file()));
@@ -944,6 +1838,7 @@ mod tests {
         ];
         let older = Older::new(BlockOf::Before);
         let mut unfinished = 0;
+        let older_is_on = std::cell::Cell::new(0);
         for at in 1.. {
             let (mut system, scratch) = older.another();
             let mut journal = Journal::load(&scratch.file()).unwrap().unwrap();
@@ -966,10 +1861,19 @@ mod tests {
                 continue;
             }
             unfinished += 1;
+            let attached = !system.attached(&microphone().id).is_empty();
             for (spoil, microphone, wanted) in refusals {
                 let mut system = system.clone();
                 system.fresh();
                 spoil(&mut system);
+                let new_is_on = attached && system.registered() == Some(library_of(BUILD));
+                if new_is_on && system.microphone_fault.is_some() {
+                    // Then it goes on: see the next test.
+                    continue;
+                }
+                if attached && system.microphone_fault.is_some() {
+                    older_is_on.set(older_is_on.get() + 1);
+                }
                 let registry = system.registry.contents();
                 let asked = Request {
                     microphone,
@@ -981,7 +1885,7 @@ mod tests {
                 assert_eq!(outcome, wanted, "{when}");
                 assert_eq!(system.said[0], text::GOING_ON, "{when}");
                 let last = system.said.last().unwrap();
-                assert!(last.ends_with(text::STILL_UNFINISHED), "{when}");
+                assert!(last.ends_with(&text::still_unfinished(true)), "{when}");
                 assert!(!system.said("Nothing was changed"), "{when}");
                 assert!(!system.said("Deinklang is installed"), "{when}");
                 let silent = wanted == Outcome::SoundNotStarted;
@@ -992,6 +1896,506 @@ mod tests {
             }
         }
         assert!(unfinished > 20, "{unfinished}");
+        // A silent microphone and a denied one, with the older one on it.
+        assert!(older_is_on.get() >= 2, "{}", older_is_on.get());
+    }
+
+    #[test]
+    fn the_same_build_in_another_place_is_not_taken_for_the_one_before() {
+        let silent = StreamFault::Unavailable("it is silent".to_owned());
+        let (mut system, scratch) = up_to_date();
+        let moved = Request {
+            slot: Some(Slot::Mode),
+            ..plain()
+        };
+        let other = second_microphone();
+        let to_another = Request {
+            microphone: Some(other.guid()),
+            ..plain()
+        };
+        // Up to the self-test in the new place, which is not judged any more.
+        for (asked, on, slot) in [
+            (&moved, microphone(), Slot::Mode),
+            (&to_another, other.clone(), Slot::Stream),
+        ] {
+            for at in 1.. {
+                let (mut system, scratch) = (system.clone(), copied(&scratch));
+                let was_ended = ended(&mut system, at, |system| {
+                    install(system, &scratch.file(), asked);
+                });
+                assert!(was_ended, "never seen in the new place");
+                let there = Journal::load(&scratch.file()).unwrap().unwrap().backup;
+                if system.attached(&on.id) != [slot] || !there.keeps_older() {
+                    continue;
+                }
+                system.end_at = None;
+                system.fresh();
+                system.microphone_fault = Some(silent.clone());
+                install(&mut system, &scratch.file(), &plain());
+                let why = text::blocked_by_the_unfinished(&on.name, "it is silent");
+                assert!(system.said(&why), "{:?}", system.said);
+                break;
+            }
+        }
+        // In its own slot it is the one before, and nothing is touched.
+        let mut journal = Journal::load(&scratch.file()).unwrap().unwrap();
+        journal.supersede(None).unwrap();
+        system.fresh();
+        system.microphone_fault = Some(silent);
+        let outcome = install(&mut system, &scratch.file(), &moved);
+        assert_eq!(outcome, Outcome::MicrophoneUnavailable);
+        assert!(!system.said("may be the cause"), "{:?}", system.said);
+        assert!(!system.steps.contains(&"stop audio".to_owned()));
+    }
+
+    /// The backup of another machine, for a copy of that.
+    fn copied(from: &Scratch) -> Scratch {
+        let to = Scratch::new();
+        for (from, to) in journal::files(&from.file())
+            .iter()
+            .zip(journal::files(&to.file()))
+        {
+            if from.exists() {
+                std::fs::copy(from, to).unwrap();
+            }
+        }
+        to
+    }
+
+    /// What the user reads once the setup's own window is closed: the first
+    /// terminal, and the first line of `status`.
+    fn read_later(
+        system: &FakeSystem,
+        backup: &std::path::Path,
+        command: &Command,
+        outcome: Outcome,
+        before: &std::io::Result<Option<Journal>>,
+    ) -> (String, String) {
+        let now = Journal::load(backup);
+        let terminal = in_the_first_terminal(command, outcome, before, &now).join("\n");
+        let snapshot = Snapshot {
+            backup: Ok(now.as_ref().unwrap().as_ref()),
+            carried: None,
+            library_present: false,
+            block: Err(String::new()),
+        };
+        let status = status(system, &snapshot).unwrap().remove(0);
+        (terminal, status)
+    }
+
+    #[test]
+    fn who_removes_everything_is_never_sent_to_install_the_one_before() {
+        let later = |system: &FakeSystem,
+                     backup: &std::path::Path,
+                     outcome,
+                     before: &std::io::Result<Option<Journal>>,
+                     when: &str| {
+            let (terminal, status) =
+                read_later(system, backup, &Command::Uninstall, outcome, before);
+            let window = system.said.join("\n");
+            for said in [&terminal, &status, &window] {
+                assert!(!said.contains(text::OLDER_KEPT), "{when}: {said}");
+            }
+            assert!(!terminal.contains(text::NONE_LEFT), "{when}: {terminal}");
+            let left = Journal::load(backup).unwrap();
+            if left.is_some() {
+                assert!(terminal.contains(text::PUT_BACK), "{when}: {terminal}");
+                assert!(status.contains(text::PUT_BACK), "{when}: {status}");
+            }
+        };
+        for (system, scratch) in interrupted_with_the_new_one_attached() {
+            for ends in [false, true] {
+                for at in 1.. {
+                    let (mut system, scratch) = (system.clone(), copied(&scratch));
+                    let next = system.changes + at;
+                    let before = Journal::load(&scratch.file());
+                    let outcome = if ends {
+                        ended(&mut system, at, |system| {
+                            uninstall(system, &scratch.file());
+                        });
+                        Outcome::Stopped
+                    } else {
+                        system.fail_at = Some(next);
+                        uninstall(&mut system, &scratch.file())
+                    };
+                    if system.changes < next {
+                        assert!(at > 8, "{at}");
+                        break;
+                    }
+                    (system.end_at, system.fail_at) = (None, None);
+                    let when = format!("ends: {ends}, change {at}: {outcome:?}");
+                    later(&system, &scratch.file(), outcome, &before, &when);
+                    assert!(removed(&mut system, &scratch.file()), "{when}");
+                    assert_original(&system, &when);
+                }
+            }
+
+            // Ended before it could note anything down: the older one is
+            // still kept, but `uninstall` is what was asked for.
+            let load = || Journal::load(&scratch.file());
+            assert!(load().unwrap().unwrap().backup.keeps_older());
+            for outcome in [Outcome::Failed, Outcome::Stopped] {
+                let command = &Command::Uninstall;
+                let (terminal, _) = read_later(&system, &scratch.file(), command, outcome, &load());
+                assert!(terminal.contains(text::PUT_BACK), "{terminal}");
+                assert!(!terminal.contains(text::OLDER_KEPT), "{terminal}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_backup_that_cannot_be_written_does_not_stop_the_removal_of_what_is_unfinished() {
+        let older = Older::new(BlockOf::This);
+        let (mut silent_before, mut silent_after) = (0, 0);
+        for at in 1.. {
+            let (mut system, scratch) = older.another();
+            let was_ended = ended(&mut system, at, |system| {
+                install(system, &scratch.file(), &plain());
+            });
+            if !was_ended {
+                break;
+            }
+            system.end_at = None;
+            system.fresh();
+            let there = Journal::load(&scratch.file()).unwrap().unwrap().backup;
+            if !there.keeps_older() {
+                continue;
+            }
+            silent_before += usize::from(!system.audio_running);
+            // Nothing else goes wrong, or one step after the other does.
+            for fails in 0.. {
+                let (mut system, scratch) = (system.clone(), copied(&scratch));
+                let in_the_way = journal::files(&scratch.file())[2].clone();
+                std::fs::create_dir(&in_the_way).unwrap();
+                let next = system.changes + fails;
+                system.fail_at = (fails > 0).then_some(next);
+                let before = Journal::load(&scratch.file());
+                let outcome = uninstall(&mut system, &scratch.file());
+                if system.changes < next {
+                    assert!(fails > 5, "{fails}");
+                    break;
+                }
+                let when = format!("ended before {at}, failed at {fails}: {outcome:?}");
+                if fails == 0 {
+                    assert_eq!(outcome, Outcome::FINISHED, "{when}");
+                    assert_original(&system, &when);
+                    assert!(system.libraries.is_empty(), "{when}");
+                    assert!(!scratch.file().exists(), "{when}");
+                }
+                let silent = outcome == Outcome::SoundNotStarted;
+                assert_eq!(system.audio_running, !silent, "{when}");
+                let command = &Command::Uninstall;
+                let (terminal, _) = read_later(&system, &scratch.file(), command, outcome, &before);
+                for said in [&terminal, &system.said.join("\n")] {
+                    assert_eq!(said.contains(text::AUDIO_NOT_STARTED), silent, "{when}");
+                    assert!(!said.contains(text::OLDER_KEPT), "{when}: {said}");
+                }
+                silent_after += usize::from(silent);
+                system.fail_at = None;
+                std::fs::remove_dir(in_the_way).unwrap();
+                assert!(removed(&mut system, &scratch.file()), "{when}");
+                assert_original(&system, &when);
+            }
+        }
+        assert!(silent_before > 20, "{silent_before}");
+        assert!(silent_after > 20, "{silent_after}");
+    }
+
+    #[test]
+    fn the_one_before_is_only_called_kept_while_its_library_is() {
+        type Disturb = fn(&mut FakeSystem, &std::path::Path, usize);
+        let disturbances: [Disturb; 3] = [
+            |system, _, at| system.fail_at = Some(at),
+            |system, _, at| system.end_at = Some(at),
+            // From this change on the backup cannot be written.
+            |system, backup, at| {
+                system.obstacle = Some((at, journal::files(backup)[2].clone()));
+            },
+        ];
+        let command = Command::Install {
+            endpoint: None,
+            allow_unsigned: false,
+            mode: None,
+            slot: None,
+            verify: true,
+            replace: false,
+            downgrade: false,
+            library: None,
+        };
+        let older = Older::new(BlockOf::This);
+        let (mut kept, mut gone, mut files_stay) = (0, 0, 0);
+        for disturb in disturbances {
+            for at in 1.. {
+                let (mut system, scratch) = older.another();
+                let backup = scratch.file();
+                refuse_both(&mut system);
+                disturb(&mut system, &backup, at);
+                let before = Journal::load(&backup);
+                let mut outcome = Outcome::Stopped;
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    outcome = install(&mut system, &backup, &plain());
+                }));
+                if system.changes < at {
+                    assert!(at > 30, "{at}");
+                    break;
+                }
+                (system.end_at, system.fail_at) = (None, None);
+                let when = format!("change {at}: {outcome:?}");
+                system.assert_no_dangling_effect(&when);
+                let (terminal, status) = read_later(&system, &backup, &command, outcome, &before);
+                let there = system.libraries.contains(&library_of(OLDER));
+                for said in [&terminal, &status, &system.said.join("\n")] {
+                    let first = said.contains(text::OLDER_KEPT);
+                    assert!(!first || there, "{when}: {said}");
+                    kept += usize::from(first);
+                }
+                if system.said(text::NONE_LEFT) {
+                    assert!(terminal.contains(text::NONE_LEFT), "{when}: {terminal}");
+                    assert!(!there || system.said("Removing the library failed"));
+                    gone += 1;
+                }
+                if system.said("The backup cannot be updated") && there {
+                    assert_eq!(outcome, Outcome::Failed, "{when}");
+                    assert!(system.audio_running, "{when}");
+                    assert!(system.attached(&microphone().id).is_empty(), "{when}");
+                    assert!(terminal.contains(text::OLDER_KEPT), "{when}: {terminal}");
+                    files_stay += 1;
+                }
+
+                let _ = std::fs::remove_dir(&journal::files(&backup)[2]);
+                assert!(removed(&mut system, &backup), "{when}");
+                assert_original(&system, &when);
+            }
+        }
+        assert!(kept > 50 && gone > 50, "{kept} {gone}");
+        assert!(files_stay > 0);
+
+        // The same without sound.
+        let (mut system, scratch) = older.another();
+        refuse_both(&mut system);
+        for at in 1.. {
+            let (mut system, scratch) = (system.clone(), copied(&scratch));
+            let in_the_way = journal::files(&scratch.file())[2].clone();
+            system.obstacle = Some((at, in_the_way));
+            system.fail_too = Some(at + 1);
+            let outcome = install(&mut system, &scratch.file(), &plain());
+            assert!(system.changes >= at, "never without sound");
+            if system.said("The backup cannot be updated") && outcome == Outcome::SoundNotStarted {
+                assert!(system.said(text::AUDIO_NOT_STARTED));
+                assert!(system.said(&text::unfinished(true)));
+                break;
+            }
+        }
+    }
+
+    #[test]
+    fn an_end_with_nothing_open_sends_nobody_to_uninstall() {
+        let older = Older::new(BlockOf::This);
+        let whole = older.another();
+        let done = up_to_date();
+        for (system, scratch) in [whole, done] {
+            let before = Journal::load(&scratch.file());
+            let command = Command::Uninstall;
+            for command in [&command, &Command::StartAudio] {
+                let (terminal, _) =
+                    read_later(&system, &scratch.file(), command, Outcome::Stopped, &before);
+                assert!(terminal.ends_with(text::NOTHING_OPEN), "{terminal}");
+                assert!(!terminal.contains("`uninstall`"), "{terminal}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_silent_microphone_is_not_held_against_the_slot_because_another_kind_is_refused() {
+        for (unheard, said) in [
+            (Verdict::NoAudio, text::UNTESTABLE.to_owned()),
+            (
+                not_opened(0x8889_0004, "gone".to_owned()),
+                text::UNTESTABLE.to_owned(),
+            ),
+            (
+                not_opened(0x8000_4005, "unspecified".to_owned()),
+                text::unclear(true, true),
+            ),
+        ] {
+            let (mut system, scratch) = Older::new(BlockOf::This).another();
+            for slot in Slot::ALL {
+                system.working.retain(|(working, _)| *working != slot);
+                system.working.push((slot, EVERY_STREAM.to_vec()));
+                system
+                    .shut
+                    .push((slot, &EVERY_STREAM[..1], unheard.clone()));
+                system.shut.push((slot, &EVERY_STREAM[2..3], no_library()));
+            }
+            let outcome = install(&mut system, &scratch.file(), &plain());
+            assert_eq!(outcome, Outcome::MicrophoneUnavailable, "{said}");
+            assert!(system.said(&said), "{:?}", system.said);
+            assert_eq!(system.tests, 2, "one slot, and the one before");
+            assert_installed(&system, &scratch.file(), OLDER, "back");
+        }
+    }
+
+    /// The machines and backups at every point of an update at which the new
+    /// build is on the microphone and the older one is noted.
+    fn interrupted_with_the_new_one_attached() -> Vec<(FakeSystem, Scratch)> {
+        let older = Older::new(BlockOf::This);
+        let mut found = Vec::new();
+        for at in 1.. {
+            let (mut system, scratch) = older.another();
+            let was_ended = ended(&mut system, at, |system| {
+                install(system, &scratch.file(), &plain());
+            });
+            if !was_ended {
+                break;
+            }
+            system.end_at = None;
+            system.fresh();
+            let journal = Journal::load(&scratch.file()).unwrap().unwrap();
+            if system.registered() == Some(library_of(BUILD))
+                && !system.attached(&microphone().id).is_empty()
+                && journal.backup.keeps_older()
+            {
+                found.push((system, scratch));
+            }
+        }
+        assert!(found.len() > 2, "{}", found.len());
+        found
+    }
+
+    #[test]
+    fn whatever_an_unfinished_new_build_does_to_the_microphone_the_one_before_comes_back() {
+        let gone = |code| stream_fault(code, "Windows' words".to_owned());
+        for (fault, verdict) in [
+            (
+                gone(0x8007_0005),
+                not_opened(0x8007_0005, "Windows' words".to_owned()),
+            ),
+            (
+                gone(0x8889_000F),
+                not_opened(0x8889_000F, "Windows' words".to_owned()),
+            ),
+            (
+                StreamFault::Unavailable("Windows' words".to_owned()),
+                Verdict::NoAudio,
+            ),
+        ] {
+            for replace in [false, true] {
+                for (mut system, scratch) in interrupted_with_the_new_one_attached() {
+                    let when = format!("{fault:?}, replace: {replace}");
+                    system.microphone_fault = Some(fault.clone());
+                    system.broken.push(BUILD);
+                    for slot in Slot::ALL {
+                        system.refused.push((slot, EVERY_STREAM, verdict.clone()));
+                    }
+                    let asked = Request { replace, ..plain() };
+                    let outcome = install(&mut system, &scratch.file(), &asked);
+                    assert_eq!(outcome, Outcome::MicrophoneUnavailable, "{when}");
+                    let name = microphone().name;
+                    let why = text::blocked_by_the_unfinished(&name, "Windows' words");
+                    assert!(system.said(&why), "{when}: {:?}", system.said);
+                    assert!(system.audio_running, "{when}");
+                    assert_installed(&system, &scratch.file(), OLDER, &when);
+                    assert_no_verdict(&system);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_microphone_that_is_really_away_leaves_the_unfinished_as_it_is() {
+        type Spoil = fn(&mut FakeSystem);
+        let unplugged: Spoil = |system| system.endpoints[0].presence = Presence::Unplugged;
+        let in_vain: Spoil = |system| system.away_after = Some(0);
+        for (mut system, scratch) in interrupted_with_the_new_one_attached() {
+            let there = Journal::load(&scratch.file()).unwrap().unwrap().backup;
+            let registry = system.registry.contents();
+            let files = system.libraries.clone();
+            for spoil in [unplugged, in_vain] {
+                let mut system = system.clone();
+                spoil(&mut system);
+                let outcome = install(&mut system, &scratch.file(), &plain());
+                assert_eq!(outcome, Outcome::MicrophoneUnavailable);
+                let last = system.said.last().unwrap();
+                assert!(last.contains("active") && !last.contains("may be the cause"));
+                assert!(last.ends_with(&text::still_unfinished(true)), "{last}");
+                assert!(!last.contains(text::SILENT_SINCE), "{last}");
+                assert_eq!(system.registry.contents(), registry);
+                assert_eq!(system.libraries, files);
+                let now = Journal::load(&scratch.file()).unwrap().unwrap();
+                assert_eq!(now.backup, there);
+            }
+            // Plugged in again.
+            system.broken.push(BUILD);
+            let outcome = install(&mut system, &scratch.file(), &plain());
+            assert_eq!(outcome, Outcome::WentBack);
+            assert_installed(&system, &scratch.file(), OLDER, "back");
+        }
+    }
+
+    #[test]
+    fn without_one_to_go_back_to_a_silent_microphone_is_a_refusal_all_the_same() {
+        let (mut system, scratch) = up_to_date();
+        let mut journal = Journal::load(&scratch.file()).unwrap().unwrap();
+        journal.abandon().unwrap();
+        system.microphone_fault = Some(StreamFault::Unavailable("it is silent".to_owned()));
+        let outcome = install(&mut system, &scratch.file(), &plain());
+        assert_eq!(outcome, Outcome::MicrophoneUnavailable);
+        let last = system.said.last().unwrap();
+        assert!(last.contains(text::SILENT_SINCE), "{last}");
+        assert!(last.ends_with(&text::still_unfinished(false)), "{last}");
+        assert!(!system.steps.contains(&"stop audio".to_owned()));
+    }
+
+    #[test]
+    fn a_new_build_without_ordinary_recordings_is_not_kept_though_others_run() {
+        let others = &EVERY_STREAM[1..];
+        for (unheard, said) in [
+            (
+                not_opened(0x8889_000F, "gone".to_owned()),
+                text::UNTESTABLE.to_owned(),
+            ),
+            (
+                not_opened(0x8889_000A, "in use".to_owned()),
+                text::UNTESTABLE.to_owned(),
+            ),
+            (Verdict::NoAudio, text::UNTESTABLE.to_owned()),
+            (
+                not_opened(0x8000_4005, "unspecified".to_owned()),
+                text::unclear(true, true),
+            ),
+        ] {
+            let (mut system, scratch) = Older::new(BlockOf::This).another();
+            system.broken.push(BUILD);
+            system.refused = vec![
+                (Slot::Stream, &EVERY_STREAM[..1], unheard),
+                (Slot::Stream, others, Verdict::Ran),
+            ];
+            let outcome = install(&mut system, &scratch.file(), &plain());
+            assert_eq!(outcome, Outcome::MicrophoneUnavailable, "{said}");
+            assert!(system.said(&said), "{said}");
+            assert_eq!(system.tests, 2, "the new one, and the one before");
+            assert_installed(&system, &scratch.file(), OLDER, "back");
+            assert_tidy(&system, OLDER, "back");
+        }
+    }
+
+    #[test]
+    fn nothing_loaded_is_not_said_if_the_one_before_was_seen_to_run() {
+        for some_run in [false, true] {
+            let (mut system, scratch) = Older::new(BlockOf::This).another();
+            if some_run {
+                system.broken.push(BUILD);
+                let ordinary = &EVERY_STREAM[..1];
+                system.shut.push((Slot::Stream, ordinary, no_library()));
+            } else {
+                refuse_both(&mut system);
+            }
+            let outcome = install(&mut system, &scratch.file(), &plain());
+            assert_eq!(outcome, Outcome::NothingLoaded { consent: true });
+            assert!(system.said(text::BACK_SHUT) && system.said(text::NONE_LEFT));
+            assert_eq!(system.said(text::nothing_loaded(true)), !some_run);
+            assert_original(&system, "neither");
+        }
     }
 
     #[test]
@@ -1085,7 +2489,7 @@ mod tests {
             install(&mut system, &scratch.file(), &plain()),
             Outcome::Failed
         );
-        assert!(system.said(text::UNFINISHED));
+        assert!(system.said(&text::unfinished(true)));
         let journal = Journal::load(&scratch.file()).unwrap().unwrap();
         assert_eq!(journal.backup.slot, None);
         // Without sound no microphone can be tried.
@@ -1174,6 +2578,7 @@ mod tests {
                     assert!(fine, "{when}: {outcome:?}");
                     let build = if runs { BUILD } else { OLDER };
                     assert_installed(&system, backup, build, when);
+                    assert_tidy(&system, build, when);
                     if runs && settings_known {
                         let control = system.read_block(BLOCK_FILE).unwrap();
                         assert_eq!(control.settings, settings(), "{when}");
@@ -1221,10 +2626,15 @@ mod tests {
             Outcome::Done { .. } => assert_installed(system, backup, BUILD, when),
             Outcome::WentBack => assert_installed(system, backup, OLDER, when),
             Outcome::UndoIncomplete => {
-                assert!(system.said(text::UNDO_INCOMPLETE), "{when}");
+                assert!(system.said(&text::undo_incomplete(true)), "{when}");
                 assert_eq!(Journal::load(backup).unwrap().unwrap().backup.slot, None);
             }
-            _ if system.said(text::NONE_LEFT) => assert_original(system, when),
+            _ if system.said(text::NOT_PUT_BACK) => {
+                assert!(system.attached(&microphone().id).is_empty(), "{when}");
+                let backup = Journal::load(backup).unwrap().unwrap().backup;
+                assert!(backup.previous.is_some(), "{when}");
+                assert!(system.libraries.contains(&library_of(OLDER)), "{when}");
+            }
             _ => {
                 assert!(system.said("Nothing was changed."), "{when}");
                 assert_installed(system, backup, OLDER, when);
@@ -1238,6 +2648,9 @@ mod tests {
             |system, _, at| system.fail_at = Some(at),
             |mut system, backup, outcome, when| {
                 assert_told(&system, backup, outcome.unwrap(), when);
+                // One failure costs nobody the installation.
+                assert!(!system.said(text::NONE_LEFT), "{when}");
+                assert!(!system.said(text::NOT_PUT_BACK), "{when}");
                 assert!(removed(&mut system, backup), "{when}");
                 assert_original(&system, when);
             },

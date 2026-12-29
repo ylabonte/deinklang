@@ -46,7 +46,7 @@ impl Installation {
             Self::Whole | Self::Nothing => None,
             Self::Unfinished => Some((
                 "the installation is not whole",
-                "Run `uninstall`: it puts back what was changed.",
+                "The first line of `status` says what helps.",
             )),
             Self::InUse => Some((
                 "whether Deinklang is installed is not known, because another program has the \
@@ -392,7 +392,7 @@ mod tests {
         journal.finish(&mut bare_machine(), "efx").unwrap();
         assert_eq!(load(), Installation::Whole);
         // As at the beginning of a removal.
-        journal.reopen().unwrap();
+        journal.abandon().unwrap();
         assert_eq!(load(), Installation::Unfinished);
         for file in journal::files(&scratch.file()) {
             std::fs::write(file, "not a backup").unwrap();
@@ -419,7 +419,15 @@ mod tests {
                 assert!(!said.contains("mode chain"), "{said}");
                 let busy = installation == Installation::InUse;
                 assert_eq!(said.contains("Close that program"), busy, "{said}");
-                assert_eq!(said.contains("Run `uninstall`"), !busy, "{said}");
+                // There it may cost an older installation that is kept.
+                let unfinished = installation == Installation::Unfinished;
+                let uninstall = said.contains("Run `uninstall`");
+                assert_eq!(uninstall, !busy && !unfinished, "{said}");
+                assert_eq!(
+                    said.contains("first line of `status`"),
+                    unfinished,
+                    "{said}"
+                );
             }
         }
     }

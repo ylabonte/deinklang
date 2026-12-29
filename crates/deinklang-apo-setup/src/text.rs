@@ -6,6 +6,7 @@ use deinklang_service::attach::Outcome;
 use deinklang_windows::Mode;
 
 use crate::retry::in_use;
+use crate::shared_block::Installation;
 
 pub const USAGE: &str = "\
 Attaches Deinklang's voice processing to a microphone as an effect of Windows.
@@ -81,32 +82,189 @@ pub const SWITCH_RESTORED: &str = "\
 DisableProtectedAudioDG was put back to what it was before the installation. \
 Another unsigned audio effect that was installed since may need it.";
 
-pub const UNDO_INCOMPLETE: &str = "\
-Not everything could be put back, so nothing else was removed: the effect \
-stays registered and its library stays where it is, because a microphone \
-that still names an effect Windows cannot find loses all its effects. The \
-backup was kept: it lists what is left. Run `uninstall` to try again.";
+pub fn undo_incomplete(older_kept: bool) -> String {
+    format!(
+        "Not everything could be put back, so nothing else was removed: the effect stays \
+         registered and its library stays where it is, because a microphone that still names an \
+         effect Windows cannot find loses all its effects. The backup was kept: it lists what is \
+         left. {}",
+        way_on(older_kept)
+    )
+}
+
+/// What to do about a backup of something that did not finish.
+pub const PUT_BACK: &str = "Run `uninstall`: it puts back what was changed.";
+
+/// The same if the backup names an installation that was to be replaced
+/// ([`crate::journal::Backup::keeps_older`]): `uninstall` would cost it.
+pub const OLDER_KEPT: &str = "\
+The installation that was there before is kept. Run `install`: it tries the \
+new build once more and, if that does not stay, brings the one before back if \
+it still can. `uninstall` removes that one too.";
+
+/// What to do if the setup ended before it was done, and the backup tells of
+/// nothing unfinished: it had changed nothing yet, or was done but for the
+/// last words. Not `uninstall`, which would remove what is installed.
+pub const NOTHING_OPEN: &str = "\
+Nothing is known that would have to be put back. `status` says what is \
+installed now; if that is not what you asked for, run the same command again.";
+
+/// The same if the backup cannot be read, so that it tells nothing.
+pub const OPEN_UNKNOWN: &str = "\
+Whether anything has to be put back cannot be told, because the backup cannot \
+be read. `status` says more.";
+
+fn way_on(older_kept: bool) -> &'static str {
+    if older_kept { OLDER_KEPT } else { PUT_BACK }
+}
 
 /// Said before the audio services stop for the first time.
-pub const KEEP_OPEN: &str = "\
-The Windows audio services are stopped and started while this runs: sound \
-pauses for a moment, more than once. Keep this window open until it says \
-what came of it. If it is closed before that, `uninstall` puts everything \
-back, and a restart of the computer brings the sound back in any case.";
+pub fn keep_open(older_kept: bool) -> String {
+    let closed = if older_kept {
+        "run `install` again: until this is done the installation that was there before is kept, \
+         and `uninstall` would remove it too. A"
+    } else {
+        "`uninstall` puts everything back, and a"
+    };
+    format!(
+        "The Windows audio services are stopped and started while this runs: sound pauses for a \
+         moment, more than once. Keep this window open until it says what came of it. If it is \
+         closed before that, {closed} restart of the computer brings the sound back in any case."
+    )
+}
 
 /// Said where the setup ends without having touched the audio services,
 /// which an earlier run may have left stopped.
 pub const WITHOUT_SOUND: &str = "\
 If this computer has no sound, `start-audio` starts the audio services.";
 
-/// Said when the microphone delivered before the installation and now does
-/// not open or not deliver enough to tell by.
+/// Said when an ordinary recording does not open or not deliver enough to
+/// tell by, whatever came of the other kinds.
 pub const UNTESTABLE: &str = "\
-Not enough audio arrived from the microphone, so nothing can be said about \
-the effect: the microphone may have been unplugged, may start slowly or \
-stall, or another program keeps it to itself. No other slot is tried, and \
-the installation does not stay without a test. Check that the microphone \
-works in another program, and run `install` again.";
+Not enough audio arrived from the microphone in an ordinary recording, so \
+the effect cannot be judged: the microphone may have been unplugged, may start \
+slowly or stall, or another program keeps it to itself. No other slot is \
+tried, and the installation does not stay without this test. Check that the \
+microphone works in another program, and run `install` again. If it works \
+there and this ends the same way again, the effect may be the cause.";
+
+/// Said when Windows could not load or start an effect for an ordinary
+/// recording, which the microphone delivered without this one. It need not
+/// be Deinklang's: where enhancements were switched off, the driver's own
+/// come back with it.
+pub fn refused(reason: &str) -> String {
+    format!(
+        "With the effect in this slot an ordinary recording does not open: Windows could not \
+         load or start an effect. Its reason: {reason}"
+    )
+}
+
+/// The same for a kind of recording that was not tried before the
+/// installation, in a slot in which the effect ran for others.
+pub fn locked_out(kind: &str, reason: &str) -> String {
+    format!(
+        "The effect runs in this slot, but a recording of the kind \"{kind}\" does not open: \
+         Windows could not load or start an effect. Whether it opened before is not known; only \
+         an ordinary one was tried. Programs that ask for this kind get no sound from the \
+         microphone. Windows' reason: {reason}"
+    )
+}
+
+/// Said when all slots were tried and the audio engine ran the effect in
+/// none.
+pub const NO_SLOT_RUNS: &str = "The audio engine did not run the effect in any slot.";
+
+/// The same when --slot named the only one that was to be tried.
+pub const THIS_SLOT_DOES_NOT_RUN: &str = "\
+The audio engine did not run the effect in the slot that --slot names. No \
+other slot was tried; `install --replace` without --slot tries them in turn.";
+
+/// Said when all slots were tried and the audio engine ran the effect in at
+/// least one, but in none without some kind of recording that did not open.
+pub const ONLY_LOCKS_OUT: &str = "\
+The audio engine ran the effect, but in no slot that leaves every kind of \
+recording working (Windows' reasons are in the lines above). It is not kept: \
+some programs would be without the microphone. The driver's own effects may be \
+the cause as well as this one.";
+
+/// The same when --slot named the only one that was to be tried.
+pub const THIS_SLOT_LOCKS_OUT: &str = "\
+The audio engine ran the effect in the slot that --slot names, but not every \
+kind of recording works there (Windows' reasons are in the lines above). It is \
+not kept: some programs would be without the microphone. The driver's own \
+effects may be the cause as well as this one. No other slot was tried; \
+`install --replace` without --slot tries them in turn.";
+
+/// Why the effect stays in no slot. `ran` is whether it ran in one that
+/// keeps some recordings from opening, `one` whether --slot named the only
+/// one to try.
+pub fn no_slot(ran: bool, one: bool) -> &'static str {
+    match (ran, one) {
+        (false, false) => NO_SLOT_RUNS,
+        (false, true) => THIS_SLOT_DOES_NOT_RUN,
+        (true, false) => ONLY_LOCKS_OUT,
+        (true, true) => THIS_SLOT_LOCKS_OUT,
+    }
+}
+
+/// Said when an ordinary recording does not open before the first change,
+/// and Deinklang's effect is on the microphone. `certain` is whether the
+/// error is one of loading or starting an effect.
+pub fn shut_before(name: &str, certain: bool, reason: &str) -> String {
+    let why = if certain {
+        "Windows could not load or start an effect on it, and Deinklang's is on it"
+    } else {
+        "Deinklang's effect is on it, and the reason Windows gives does not tell whether that is \
+         to blame or the microphone"
+    };
+    format!(
+        "{name} does not open for an ordinary recording: {why}. Installing the effect anew may \
+         put that right, so this goes on. Windows' reason: {reason}"
+    )
+}
+
+/// Said when the microphone cannot be recorded from for any other reason,
+/// and what is on it is left of a replacement that did not finish.
+pub fn blocked_by_the_unfinished(name: &str, reason: &str) -> String {
+    format!(
+        "{name} cannot be recorded from: {reason}. Deinklang's effect is still on it from the \
+         installation that did not finish, and may be the cause. So this goes on: it takes that \
+         one off and, if the new build does not stay, brings the installation that was there \
+         before back if it can."
+    )
+}
+
+/// Added when the same happens without Deinklang's effect on it.
+pub const SHUT_BY_ANOTHER: &str = " \
+Windows could not load or start an effect that is on it, and Deinklang's is \
+not. It may open with \"Audio enhancements\" switched off in its Windows sound \
+settings; then run `install` again.";
+
+/// Said when an ordinary recording does not open with the effect, and the
+/// error does not tell why. `switch_set` is whether unsigned effects can
+/// load, `opened_before` whether it opened before the installation.
+pub fn unclear(switch_set: bool, opened_before: bool) -> String {
+    let likely = if switch_set {
+        "Smart App Control, for one, blocks unsigned libraries and has to be off."
+    } else {
+        "Windows may refuse it because it is not signed. Then run `install` again with \
+         --allow-unsigned (read above what that means)."
+    };
+    let before = if opened_before {
+        "An ordinary recording opened before the installation and does not open with the effect \
+         in this slot."
+    } else {
+        "An ordinary recording does not open with the effect in this slot, and did not before \
+         with the one that was there."
+    };
+    format!(
+        "{before} The reason Windows gives, in the lines above, does not tell whether that \
+         is the effect's fault or the microphone's. No other slot is tried, and the \
+         installation does not stay without a test. Check whether the microphone works in \
+         another program once this is done. If it does not, it is the microphone. If it does, \
+         it is probably the effect: {likely}"
+    )
+}
 
 /// Said when the copy of the backup is followed.
 pub const BACKUP_RECOVERED: &str = "\
@@ -116,12 +274,19 @@ are written before every change.";
 /// Said by `install` and `status` where a backup does not name an
 /// installation that is whole. `status` cannot tell whether another setup
 /// is at work: that takes administrator rights.
-pub const UNFINISHED: &str = "\
-An installation or a removal of Deinklang did not finish: it was interrupted, \
-or something could not be put back, or another window of the setup is still \
-at work. Run `uninstall`: it puts back what was changed. Or run `install`: it \
-does the same and then installs anew. If this computer has no sound, \
-`start-audio` starts the audio services.";
+pub fn unfinished(older_kept: bool) -> String {
+    let or_install = if older_kept {
+        ""
+    } else {
+        " Or run `install`: it does the same and then installs anew."
+    };
+    format!(
+        "An installation or a removal of Deinklang did not finish: it was interrupted, or \
+         something could not be put back, or another window of the setup is still at work. \
+         {}{or_install} {WITHOUT_SOUND}",
+        way_on(older_kept)
+    )
+}
 
 /// Said by `install` in that case, before it goes on.
 pub const GOING_ON: &str = "\
@@ -131,16 +296,38 @@ then puts back what was changed and installs anew.";
 
 /// Said by `install` in that case when it does not go ahead, after the
 /// reason.
-pub const STILL_UNFINISHED: &str = "\
-Nothing was installed and nothing put back, so what did not finish is still \
-unfinished. `uninstall` puts back what was changed. `install` does the same \
-and then installs, once nothing is in its way. If this computer has no \
-sound, `start-audio` starts the audio services.";
+pub fn still_unfinished(older_kept: bool) -> String {
+    let or_install = if older_kept {
+        ""
+    } else {
+        " `install` does the same and then installs, once nothing is in its way."
+    };
+    format!(
+        "So nothing was installed and nothing put back, and what did not finish is still \
+         unfinished. \
+         {}{or_install} {WITHOUT_SOUND}",
+        way_on(older_kept)
+    )
+}
 
 /// Said when there is nothing to do.
 pub const ALREADY_THERE: &str = "\
 Deinklang is installed already, this very build, and everything is in place \
 (`install --replace` installs it anew, `uninstall` removes it).";
+
+/// Added to that. Not "nothing": files that an older build left are removed.
+pub const INSTALLATION_KEPT: &str = "The installation was not changed.";
+
+/// Said by `install` before it tests an installation that is in place, with
+/// the microphone's effects on or off.
+pub fn testing(enhancements_off: bool) -> &'static str {
+    if enhancements_off {
+        "Audio enhancements are switched off for this microphone; all else is in place. Testing \
+         whether the effect runs in spite of that."
+    } else {
+        "Everything is in place. Testing whether it runs."
+    }
+}
 
 pub const NO_MICROPHONE_NAMED: &str = "\
 Deinklang is not installed yet, so `install` needs --endpoint: the number, \
@@ -186,18 +373,71 @@ Its mode is not known either, so the new one starts with the voice chain.";
 
 pub const NO_WAY_BACK: &str = "\
 The effect that was there before cannot be put back: its library, or the \
-microphone it was on, is not there any more.";
+microphone it was on, is not there any more, or another version of the setup \
+put it in a slot that this one does not know.";
 
 /// Said when the installation before is put back and the self-test cannot
 /// tell whether it runs.
 pub const BACK_UNTESTED: &str = "\
-Whether it runs could not be seen, but it is attached again exactly as it was.";
+Whether it works could not be told, but it is in place again. If it does not \
+work, `uninstall` takes it away altogether.";
+
+/// Said when the installation before is put back, an ordinary recording does
+/// not open with it, and the error does not tell why.
+pub const BACK_UNCLEAR: &str = "\
+It is in place again, but an ordinary recording does not open now, and \
+Windows' reason does not tell whether that is the effect's fault or the \
+microphone's. If the microphone does not work in other programs either, \
+`uninstall` takes the effect away altogether.";
+
+/// Said when the installation before is put back, an ordinary recording
+/// opens, and the effect was not seen to run. `switch_set` is whether
+/// unsigned effects can load.
+pub fn back_not_run(switch_set: bool) -> String {
+    let unsigned = if switch_set {
+        ""
+    } else {
+        " Windows may also refuse it because it is not signed; then run `install` again with \
+         --allow-unsigned (read above what that means)."
+    };
+    format!(
+        "It is in place again, but the test did not see it run, although an ordinary recording \
+         opens. Some machines only pick up an effect after a reboot: restart the computer and \
+         run `selftest`.{unsigned} `uninstall` takes the effect away altogether."
+    )
+}
+
+/// Said when the installation before is taken out again.
+pub const BACK_SHUT: &str = "\
+The effect that was there before does not stay either: with it on the \
+microphone Windows could not load or start an effect for an ordinary \
+recording, so programs would be without the microphone. An effect of the \
+driver may be the cause as well as this one.";
+
+/// Said when a step of putting the installation before back failed twice.
+pub const NOT_PUT_BACK: &str = "\
+The effect that was there before could not be put back, so Deinklang is on no \
+microphone now. It is not lost: its library and the note of what it was are \
+kept. Run `install` again: it tries the new build once more and, if that does \
+not stay, puts the one before back. `uninstall` takes everything away instead.";
+
+/// Said when the installation before is put back and cannot be watched, and
+/// an ordinary recording does not open with it.
+pub fn does_not_open(reason: &str) -> String {
+    format!("An ordinary recording does not open with it. Windows' reason: {reason}")
+}
+
+/// Said when it cannot be watched, and the microphone is not there or
+/// delivers nothing.
+pub fn not_recorded(reason: &str) -> String {
+    format!("The microphone cannot be recorded from at the moment: {reason}.")
+}
 
 /// Said when the installation before is put back and its settings are not.
 pub fn settings_not_put_back(error: &io::Error) -> String {
     format!(
-        "The mode and the settings it had could not be put back ({error}). It goes by what is in \
-         the shared block now: `status` shows the mode, and `mode` sets it."
+        "The mode and the settings that the effect had before could not be put back ({error}). It \
+         goes by what is in the shared block now: `status` shows the mode, and `mode` sets it."
     )
 }
 
@@ -205,8 +445,8 @@ pub fn settings_not_put_back(error: &io::Error) -> String {
 /// may not outlive a power failure.
 pub fn settings_not_on_the_disk(error: &io::Error) -> String {
     format!(
-        "The mode and the settings it had are back, but Windows could not write them to the disk \
-         ({error}): after a power failure they may be gone."
+        "The mode and the settings that the effect had before are back, but Windows could not \
+         write them to the disk ({error}): after a power failure they may be gone."
     )
 }
 
@@ -218,8 +458,8 @@ Deinklang is not installed any more, neither the new build nor the one before.";
 /// one before, or the new one after a way back.
 pub fn other_file_stays(what: &str, error: &io::Error) -> String {
     format!(
-        "The {what} of another build stays for now: {error}. That is no harm; a later `install` \
-         or `uninstall` removes it."
+        "The {what} of another build stays for now: {error}. That is no harm; the next \
+         `install` or `uninstall` that goes through tries again to remove it."
     )
 }
 
@@ -230,9 +470,10 @@ half-changed. This ends by itself within a minute or two.";
 
 /// Said by the program the user started when the one with administrator
 /// rights is gone without a word.
+/// What to do about it follows ([`in_the_first_terminal`]).
 pub const STOPPED: &str = "\
-The setup ended before it was done. `uninstall` puts back what was changed. \
-If there is no sound: `start-audio`, or a restart of the computer.";
+The setup ended before it was done. If there is no sound: `start-audio`, or a \
+restart of the computer.";
 
 /// Said in a window that closes with the program.
 pub const PRESS_ENTER: &str = "Press Enter to close this window.";
@@ -294,21 +535,28 @@ pub fn came_to(outcome: Outcome) -> &'static str {
             "Installed, but not tested. `selftest` tells whether the effect runs."
         }
         Outcome::AlreadyThere => {
-            "Deinklang is installed already, and everything is in place. Nothing was changed."
+            "Deinklang is installed already, and everything is in place. The installation was \
+             not changed."
         }
         Outcome::Declined => "Administrator rights were not granted. Nothing was changed.",
         Outcome::NothingLoaded { consent: false } => {
-            "The audio engine did not run the effect, and it was taken back. The likely reason \
-             is that Windows refuses unsigned effects (--allow-unsigned)."
+            "The audio engine did not run the effect, or some recordings did not open with it, \
+             so it was taken back. Unless Windows named another reason (it is in setup.log \
+             then), the likely one is that it refuses unsigned effects (--allow-unsigned)."
         }
         Outcome::NothingLoaded { consent: true } => {
-            "The audio engine did not run the effect, although unsigned effects can load. It \
-             was taken back."
+            "The audio engine did not run the effect although unsigned effects can load, or some \
+             recordings did not open with it. It was taken back. The end of \
+             %ProgramData%\\Deinklang\\setup.log says more."
         }
-        Outcome::WentBack => "The new effect is not installed. The one before it is back in place.",
+        Outcome::WentBack => {
+            "The new effect is not installed. The one before it is back in place. The end of \
+             %ProgramData%\\Deinklang\\setup.log says what its test showed, and if its mode and \
+             settings could not be put back."
+        }
         Outcome::UndoIncomplete => {
-            "Not everything could be put back. The effect stays registered. Run `uninstall` to \
-             try again."
+            // What to do follows, see `in_the_first_terminal`.
+            "Not everything could be put back. The effect stays registered."
         }
         Outcome::SoundNotStarted => AUDIO_NOT_STARTED,
         Outcome::NoSuchMicrophone => {
@@ -318,7 +566,10 @@ pub fn came_to(outcome: Outcome) -> &'static str {
             "Windows does not let this program use the microphone. Nothing was changed."
         }
         Outcome::MicrophoneUnavailable => {
-            "The microphone cannot be tested, so nothing new stays installed on it."
+            "The microphone could not be tested, so nothing new stays installed on it. It may be \
+             unplugged, switched off or in use, or Windows may have refused an effect that was \
+             on it. The end of %ProgramData%\\Deinklang\\setup.log says what is known and what \
+             to try."
         }
         Outcome::PlaceRefused => "The directory of the setup cannot be used. Nothing was changed.",
         Outcome::NewerInstalled => {
@@ -338,19 +589,35 @@ pub fn came_to(outcome: Outcome) -> &'static str {
     }
 }
 
-/// The same with what else there is to know: `unfinished` is whether the
-/// backup tells of something that did not finish. An outcome that says so by
-/// itself, or that another setup is at work, is enough.
+/// The same with what else there is to know: `installation` is what the
+/// backup says, and `older_kept` whether it
+/// names an installation that was to be replaced. An outcome that says so by
+/// itself only needs what to do about it, and nothing is to be done while
+/// another setup is at work. `none_left` is whether
+/// an installation that was to be replaced is gone too, which no exit code
+/// says ([`crate::journal::none_left`]).
 pub fn in_the_first_terminal(
     outcome: Outcome,
-    unfinished: bool,
-) -> impl Iterator<Item = &'static str> {
-    let told = matches!(
-        outcome,
-        Outcome::UndoIncomplete | Outcome::Stopped | Outcome::AlreadyWorking
-    );
-    let more = (unfinished && !told).then_some(UNFINISHED);
-    std::iter::once(came_to(outcome)).chain(more)
+    installation: Installation,
+    older_kept: bool,
+    none_left: bool,
+) -> impl Iterator<Item = String> {
+    let unfinished = installation == Installation::Unfinished;
+    let more = match outcome {
+        Outcome::AlreadyWorking => None,
+        Outcome::Stopped if !unfinished => Some(
+            match installation {
+                Installation::InUse | Installation::Unreadable => OPEN_UNKNOWN,
+                _ => NOTHING_OPEN,
+            }
+            .to_owned(),
+        ),
+        Outcome::UndoIncomplete | Outcome::Stopped => Some(way_on(older_kept).to_owned()),
+        _ => unfinished.then(|| self::unfinished(older_kept)),
+    };
+    std::iter::once(came_to(outcome).to_owned())
+        .chain(none_left.then(|| NONE_LEFT.to_owned()))
+        .chain(more)
 }
 
 pub const ALREADY_WORKING: &str = "\
@@ -377,15 +644,51 @@ were not before the installation: Windows does that by itself when an \
 effect failed to start ten times (and a user can, in the sound settings). \
 They are on again, as they were.";
 
-/// Said by `status` and `selftest` when a microphone's effects are off.
+/// Said by `status` and `selftest` when a microphone's effects are switched
+/// off and Deinklang's was not seen to run.
 pub const ENHANCEMENTS_OFF: &str = "\
 Audio enhancements are switched off for this microphone (the registry \
-value Disable_SysFx): Windows runs no effect on it, Deinklang's included. \
+value Disable_SysFx): in most slots Windows then runs no effect, \
+Deinklang's included. Only the endpoint slot (EFX) was seen to run all the \
+same, on Windows 11 26H2. \
 Windows sets this by itself when an effect failed to start ten times. \
-`install` switches them on again; `uninstall` puts back what was there \
-before the installation; the switch \
+If the effect does not run, `install` switches them on again; `uninstall` \
+puts back what was there before the installation; the switch \
 \"Audio enhancements\" in the microphone's Windows sound settings does it \
 by hand.";
+
+/// Said by `status`, `selftest` and `install` when they are switched off
+/// and Deinklang's effect was seen to run in spite of it.
+pub const ENHANCEMENTS_OFF_BUT_RUNS: &str = "\
+Audio enhancements are switched off for this microphone (the registry \
+value Disable_SysFx), but Deinklang's effect runs all the same. The \
+endpoint slot (EFX) was seen to do so on Windows 11 26H2. The switch alone \
+is nothing to repair. Should the effect stop running after an update of \
+Windows, the switch may be why; it is \"Audio enhancements\" in the \
+microphone's Windows sound settings.";
+
+/// Said by `selftest` when some kind of recording did not open because of an
+/// effect.
+pub const KEEPS_SHUT: &str = "\
+Programs whose recordings do not open are without the microphone. `install` \
+looks for a slot in which all of them open; `uninstall` takes Deinklang's \
+effect away.";
+
+/// Said by `selftest` when an ordinary recording did not open and the error
+/// does not tell why.
+pub const MAY_KEEP_SHUT: &str = "\
+Windows' reason does not tell whether it is the effect's fault or the \
+microphone's that an ordinary recording does not open. If the microphone does \
+not work in other programs either, `uninstall` takes Deinklang's effect away.";
+
+/// Said by `selftest` when an ordinary recording did not open for a reason
+/// that is the microphone's, or hardly delivered, whatever the others did.
+pub const TOO_LITTLE_HEARD: &str = "\
+Too little arrived from the microphone in an ordinary recording to tell \
+whether programs get the effect: it may have been unplugged, may start slowly, \
+or another program keeps it to itself. Check that it works in another program, \
+close that one, and run `selftest` again. If it works there and this ends the \
+same way again, the effect may be the cause; `uninstall` takes it away.";
 
 /// What to do after an installation in which no slot loaded.
 pub fn nothing_loaded(switch_set: bool) -> &'static str {
@@ -399,10 +702,11 @@ and has to be off; some machines only pick up a new effect after a reboot \
 microphone must be allowed for desktop apps in the privacy settings."
     } else {
         "\
-Nothing loaded. The likely reason is that Windows refuses unsigned effects: \
-run `install` again with --allow-unsigned (read above what that means). If \
-that does not help either: Smart App Control has to be off, and some \
-machines only pick up a new effect after a reboot."
+Nothing loaded. Unless Windows named another reason above, the likely one is \
+that it refuses unsigned effects: run `install` again with --allow-unsigned \
+(read above what that means). If that does not help either: Smart App \
+Control has to be off, and some machines only pick up a new effect after a \
+reboot."
     }
 }
 
@@ -461,30 +765,69 @@ mod tests {
 
     #[test]
     fn what_goes_wrong_comes_with_a_way_out() {
-        assert!(UNDO_INCOMPLETE.contains("backup was kept"));
-        assert!(UNDO_INCOMPLETE.contains("`uninstall`"));
-        for way_out in ["Keep this window open", "`uninstall`", "restart"] {
-            assert!(KEEP_OPEN.contains(way_out), "{way_out}");
+        for older_kept in [false, true] {
+            assert!(undo_incomplete(older_kept).contains("backup was kept"));
+            for way_out in ["Keep this window open", "`uninstall`", "restart"] {
+                assert!(keep_open(older_kept).contains(way_out), "{way_out}");
+            }
+            for text in [unfinished(older_kept), still_unfinished(older_kept)] {
+                assert!(text.contains("start-audio"), "{text}");
+                assert!(text.contains("`uninstall`") && text.contains("`install`"));
+            }
         }
         assert!(AUDIO_NOT_STARTED.contains("net start audiosrv"));
-        for without_sound in [
-            AUDIO_NOT_STARTED,
-            WITHOUT_SOUND,
-            STOPPED,
-            UNFINISHED,
-            STILL_UNFINISHED,
-        ] {
+        for without_sound in [AUDIO_NOT_STARTED, WITHOUT_SOUND, STOPPED] {
             assert!(without_sound.contains("start-audio"), "{without_sound}");
-        }
-        assert!(STOPPED.contains("`uninstall`"));
-        for unfinished in [UNFINISHED, STILL_UNFINISHED] {
-            assert!(unfinished.contains("`uninstall`") && unfinished.contains("`install`"));
         }
         assert!(backup_stays(&io::Error::other("in use")).contains("removed: in use."));
         assert!(BACKUP_RECOVERED.contains("backup.toml.old"));
         assert!(NO_LIBRARY.contains("--library"));
         assert!(ENHANCEMENTS_OFF.contains("Disable_SysFx"));
         assert!(ENHANCEMENTS_OFF.contains("`uninstall`"));
+        assert!(ENHANCEMENTS_OFF_BUT_RUNS.contains("nothing to repair"));
+        for switch_set in [false, true] {
+            for opened_before in [false, true] {
+                let unclear = unclear(switch_set, opened_before);
+                assert!(unclear.contains("does not tell whether"), "{unclear}");
+                assert_eq!(unclear.contains("--allow-unsigned"), !switch_set);
+                assert_eq!(unclear.contains("recording opened before"), opened_before);
+            }
+        }
+        // All that is left to read when the window with the reason is closed.
+        for outcome in [
+            Outcome::MicrophoneUnavailable,
+            Outcome::NothingLoaded { consent: false },
+            Outcome::NothingLoaded { consent: true },
+            Outcome::WentBack,
+            Outcome::Failed,
+        ] {
+            assert!(came_to(outcome).contains("setup.log"), "{outcome:?}");
+        }
+        assert!(came_to(Outcome::MicrophoneUnavailable).contains("refused an effect"));
+        // The same exit code as for one that is not connected at all.
+        assert!(came_to(Outcome::MicrophoneUnavailable).contains("unplugged"));
+        for back in [
+            BACK_UNTESTED,
+            BACK_UNCLEAR,
+            &back_not_run(false),
+            &back_not_run(true),
+            NOT_PUT_BACK,
+            KEEPS_SHUT,
+            MAY_KEEP_SHUT,
+        ] {
+            assert!(back.contains("`uninstall`"), "{back}");
+        }
+        for switch_set in [false, true] {
+            let not_run = back_not_run(switch_set);
+            assert!(not_run.contains("reboot") && not_run.contains("`selftest`"));
+            assert_eq!(not_run.contains("--allow-unsigned"), !switch_set);
+        }
+        assert!(NOT_PUT_BACK.contains("Run `install` again"));
+        for ran in [false, true] {
+            assert!(!no_slot(ran, false).contains("--slot"));
+            assert!(no_slot(ran, true).contains("No other slot was tried"));
+            assert!(no_slot(ran, true).contains("`install --replace` without --slot"));
+        }
         assert!(ENHANCEMENTS_RESTORED.contains("on again"));
     }
 
@@ -519,19 +862,65 @@ mod tests {
 
     #[test]
     fn the_first_terminal_hears_of_what_is_unfinished_once() {
-        let told = |outcome, unfinished| -> Vec<_> {
-            in_the_first_terminal(outcome, unfinished).collect()
+        let told = |outcome, installation| -> Vec<_> {
+            in_the_first_terminal(outcome, installation, false, false).collect()
         };
+        let (whole, open) = (Installation::Whole, Installation::Unfinished);
         let newer = Outcome::NewerInstalled;
-        assert_eq!(told(newer, false), [came_to(newer)]);
-        assert_eq!(told(newer, true), [came_to(newer), UNFINISHED]);
-        for enough in [
+        assert_eq!(told(newer, whole), [came_to(newer)]);
+        assert_eq!(told(newer, open), [came_to(newer), &unfinished(false)]);
+        for enough in [Outcome::UndoIncomplete, Outcome::Stopped] {
+            assert_eq!(told(enough, open), [came_to(enough), PUT_BACK]);
+        }
+        let stopped = Outcome::Stopped;
+        for certain in [whole, Installation::Nothing] {
+            assert_eq!(told(stopped, certain), [came_to(stopped), NOTHING_OPEN]);
+        }
+        for unknown in [Installation::InUse, Installation::Unreadable] {
+            assert_eq!(told(stopped, unknown), [came_to(stopped), OPEN_UNKNOWN]);
+        }
+        let working = Outcome::AlreadyWorking;
+        assert_eq!(told(working, open), [came_to(working)]);
+        // Whatever the exit code, it is said if the older one is gone too.
+        for outcome in [
+            Outcome::NothingLoaded { consent: true },
+            Outcome::MicrophoneUnavailable,
+            Outcome::Failed,
+            Outcome::SoundNotStarted,
+        ] {
+            let lines: Vec<_> = in_the_first_terminal(outcome, whole, false, true).collect();
+            assert_eq!(lines, [came_to(outcome), NONE_LEFT]);
+        }
+    }
+
+    #[test]
+    fn nobody_is_sent_to_remove_an_installation_that_is_kept() {
+        for outcome in [
+            Outcome::Failed,
+            Outcome::SoundNotStarted,
             Outcome::UndoIncomplete,
             Outcome::Stopped,
-            Outcome::AlreadyWorking,
+            Outcome::MicrophoneUnavailable,
         ] {
-            assert_eq!(told(enough, true), [came_to(enough)]);
+            let lines: Vec<_> =
+                in_the_first_terminal(outcome, Installation::Unfinished, true, false).collect();
+            let said = lines.join("\n");
+            assert!(said.contains(OLDER_KEPT), "{said}");
+            assert!(!said.contains(PUT_BACK), "{said}");
+            // Only as what it costs.
+            assert_eq!(said.matches("`uninstall`").count(), 1, "{said}");
         }
+        for text in [
+            unfinished(true),
+            still_unfinished(true),
+            undo_incomplete(true),
+        ] {
+            assert!(text.contains(OLDER_KEPT), "{text}");
+            assert_eq!(text.matches("`uninstall`").count(), 1, "{text}");
+        }
+        assert!(keep_open(true).contains("run `install` again"));
+        assert!(!keep_open(true).contains("puts everything back"));
+        assert!(OLDER_KEPT.contains("is kept") && OLDER_KEPT.contains("Run `install`"));
     }
 
     #[test]

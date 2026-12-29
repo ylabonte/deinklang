@@ -61,7 +61,8 @@ pub enum Outcome {
     AlreadyThere,
     /// The user or the system did not grant the rights; nothing changed.
     Declined,
-    /// The system did not run the processing; everything was put back.
+    /// The system did not run the processing, or only in ways that keep some
+    /// programs from recording; everything was put back.
     /// `consent` is whether it was allowed to go without a signature.
     NothingLoaded {
         consent: bool,
@@ -77,8 +78,8 @@ pub enum Outcome {
     NoSuchMicrophone,
     /// The system does not let the helper record.
     MicrophoneDenied,
-    /// The microphone is unplugged, switched off or delivers nothing, so
-    /// that nothing can be tested on it.
+    /// Nothing can be tested on the microphone: it is unplugged, switched off,
+    /// delivers nothing, or does not open and the system does not say why.
     MicrophoneUnavailable,
     /// The directory the helper keeps its records in is not its own.
     PlaceRefused,

@@ -4,14 +4,18 @@ use std::io;
 use std::time::Duration;
 
 use deinklang_dsp::util::lin_to_db;
+use deinklang_service::attach::Outcome;
 use deinklang_windows::block::{Counter, Levels, SERVICE_PATIENCE_S};
 use deinklang_windows::{Block, Control, Mode, State, Status};
 
+use crate::args::Command;
 use crate::endpoint::{Endpoint, FxState};
-use crate::journal::Journal;
+use crate::journal::{self, Journal};
 use crate::names;
 use crate::plan::Slot;
 use crate::registry::Registry;
+use crate::selftest::{self, Judgement, ModeResult};
+use crate::shared_block::Installation;
 use crate::text;
 
 /// The microphones, numbered the way `install --endpoint` counts them.
@@ -35,13 +39,56 @@ pub fn list(registry: &dyn Registry, endpoints: &[Endpoint]) -> io::Result<Vec<S
     Ok(lines)
 }
 
-/// What to tell about a microphone whose effects are switched off
-/// altogether, if they are: nothing the setup registers runs then, and
-/// neither `status` nor a self-test that finds nothing says why.
-pub fn enhancements_note(registry: &dyn Registry, guid: &str) -> io::Result<Option<&'static str>> {
+/// What to tell about a microphone whose effects are switched off, if they
+/// are. `runs` is whether Deinklang's was seen to run all the same; if not,
+/// this may be why, which neither `status` nor a self-test says by itself.
+pub fn enhancements_note(
+    registry: &dyn Registry,
+    guid: &str,
+    runs: bool,
+) -> io::Result<Option<&'static str>> {
     Ok(FxState::read(registry, guid)?
         .effects_disabled()
-        .then_some(text::ENHANCEMENTS_OFF))
+        .then_some(if runs {
+            text::ENHANCEMENTS_OFF_BUT_RUNS
+        } else {
+            text::ENHANCEMENTS_OFF
+        }))
+}
+
+/// What `selftest` says after its table: what it means that the microphone's
+/// effects are switched off, if they are, and what to do if recordings do
+/// not open or an ordinary one tells nothing.
+pub fn after_self_test(
+    registry: &dyn Registry,
+    guid: &str,
+    results: &[ModeResult],
+) -> io::Result<Vec<&'static str>> {
+    let note = enhancements_note(registry, guid, selftest::loaded(results))?;
+    let refused = selftest::refusal(results).map(|_| text::KEEPS_SHUT);
+    let not_known = match selftest::judge(results) {
+        Judgement::Unclear => Some(text::MAY_KEEP_SHUT),
+        Judgement::Untestable => Some(text::TOO_LITTLE_HEARD),
+        Judgement::Loaded | Judgement::LocksOut | Judgement::NotLoaded => None,
+    };
+    Ok([note, refused, not_known].into_iter().flatten().collect())
+}
+
+/// What the terminal a command was given in says once the setup with
+/// administrator rights came to `outcome`. `before` and `now` are what
+/// loading the backup came to before and after.
+pub fn in_the_first_terminal(
+    command: &Command,
+    outcome: Outcome,
+    before: &io::Result<Option<Journal>>,
+    now: &io::Result<Option<Journal>>,
+) -> Vec<String> {
+    let none_left = matches!(command, Command::Install { .. }) && journal::none_left(before, now);
+    // Who wants everything gone is not sent to `install`, even if the
+    // removal ended before it could note that down.
+    let older_kept = *command != Command::Uninstall
+        && matches!(now, Ok(Some(journal)) if journal.backup.keeps_older());
+    text::in_the_first_terminal(outcome, Installation::of(now), older_kept, none_left).collect()
 }
 
 /// The time between the two readings of the block.
@@ -101,6 +148,13 @@ impl BlockReport {
     }
 }
 
+impl BlockReport {
+    /// How many blocks of audio the effect processed between the two.
+    fn calls(&self) -> u32 {
+        self.now.calls_since(&self.earlier)
+    }
+}
+
 /// Everything `status` shows that is not in the registry.
 pub struct Snapshot<'a> {
     /// The backup of the installation; an error is the reason it cannot be
@@ -134,7 +188,7 @@ pub fn status(registry: &dyn Registry, snapshot: &Snapshot) -> io::Result<Vec<St
                 None => format!(
                     "NOT properly installed on {}. {}",
                     backup.endpoint_name,
-                    text::UNFINISHED
+                    text::unfinished(backup.keeps_older())
                 ),
             });
             if journal.recovered {
@@ -155,7 +209,9 @@ pub fn status(registry: &dyn Registry, snapshot: &Snapshot) -> io::Result<Vec<St
             for line in FxState::read(registry, guid)?.describe() {
                 lines.push(format!("  {line}"));
             }
-            lines.extend(enhancements_note(registry, guid)?.map(|note| format!("  {note}")));
+            let runs = matches!(&snapshot.block, Ok(report) if report.calls() > 0);
+            let note = enhancements_note(registry, guid, runs)?;
+            lines.extend(note.map(|note| format!("  {note}")));
         }
         Ok(None) => lines.push("Not installed (there is no backup).".to_owned()),
         Err(reason) => lines.push(format!("The backup cannot be read: {reason}")),
@@ -238,8 +294,7 @@ fn block(report: &BlockReport, lines: &mut Vec<String>) {
         });
     }
 
-    let calls = now.calls_since(earlier);
-    if calls == 0 {
+    if report.calls() == 0 {
         lines.push(
             "  The effect is not processing audio right now: no program is recording from the \
              microphone, or Windows did not load the effect (`selftest` tells which)."
@@ -334,10 +389,65 @@ mod tests {
     use crate::names::pid;
     use crate::registry::Value;
     use crate::registry::memory::MemoryRegistry;
-    use crate::selftest::StreamMode;
+    use crate::selftest::tests::{no_library, results};
+    use crate::selftest::{StreamMode, Verdict, not_opened};
     use deinklang_dsp::{Meters, Settings};
     use deinklang_windows::Instance;
     use deinklang_windows::instance::Stream;
+
+    #[test]
+    fn after_a_self_test_nothing_contradicts_its_table() {
+        let effects = names::fx_key(GUID);
+        let on = MemoryRegistry::default().with(&effects, &[]);
+        let off =
+            MemoryRegistry::default().with(&effects, &[(names::DISABLE_EFFECTS, Value::dword(1))]);
+        let with = |mode: usize, verdict: Verdict| {
+            let mut results = results(&StreamMode::ALL);
+            results[mode].verdict = verdict;
+            results
+        };
+        let unclear = || not_opened(0x8000_4005, "Unspecified error".to_owned());
+        let gone = || not_opened(0x8889_0004, "it is gone".to_owned());
+        for (results, runs, advice) in [
+            (results(&StreamMode::ALL), true, None),
+            (results(&[]), false, None),
+            (with(1, no_library()), true, Some(text::KEEPS_SHUT)),
+            (with(0, no_library()), true, Some(text::KEEPS_SHUT)),
+            (with(0, unclear()), true, Some(text::MAY_KEEP_SHUT)),
+            (with(1, unclear()), true, None),
+            (
+                with(0, Verdict::NoAudio),
+                true,
+                Some(text::TOO_LITTLE_HEARD),
+            ),
+            (with(0, gone()), true, Some(text::TOO_LITTLE_HEARD)),
+            (with(1, Verdict::NoAudio), true, None),
+        ] {
+            let says = |registry| after_self_test(registry, GUID, &results).unwrap();
+            assert_eq!(says(&on), Vec::from_iter(advice), "{results:?}");
+            let note = if runs {
+                text::ENHANCEMENTS_OFF_BUT_RUNS
+            } else {
+                text::ENHANCEMENTS_OFF
+            };
+            let both: Vec<_> = std::iter::once(note).chain(advice).collect();
+            assert_eq!(says(&off), both, "{results:?}");
+        }
+        // One kind is refused, and of the ordinary one nothing is known.
+        for (plain, advice) in [
+            (unclear(), text::MAY_KEEP_SHUT),
+            (gone(), text::TOO_LITTLE_HEARD),
+        ] {
+            let mut results = with(2, no_library());
+            results[0].verdict = plain;
+            assert_eq!(
+                after_self_test(&on, GUID, &results).unwrap(),
+                [text::KEEPS_SHUT, advice]
+            );
+        }
+        // It speaks of the switch, and not of recordings that do not open.
+        assert!(!text::ENHANCEMENTS_OFF_BUT_RUNS.contains("There is nothing to repair"));
+    }
 
     #[test]
     fn microphones_are_listed_with_their_effects() {
@@ -378,6 +488,31 @@ mod tests {
             now: block.status(),
             levels: block.peek_levels(),
             service: false,
+        }
+    }
+
+    /// The effect at work between the two readings.
+    fn busy_block() -> BlockReport {
+        let block = Block::in_memory(&Control {
+            mode: Mode::Probe,
+            original: false,
+            settings: Settings::default(),
+        });
+        let earlier = block.status();
+        let stream = Stream {
+            process: 4242,
+            rate: 48_000,
+            channels: 2,
+            max_frames: 480,
+        };
+        let mut instance = Instance::join(block, stream);
+        instance.begin(480);
+        instance.finish(480, State::Probe);
+        BlockReport {
+            control: block.read_control().map(|(_, control)| control),
+            earlier,
+            now: block.status(),
+            levels: block.peek_levels(),
         }
     }
 
@@ -457,8 +592,10 @@ mod tests {
         }
 
         // Windows gave up on the microphone's effects: the installation is
-        // there and runs nothing, and the status says why.
-        assert_eq!(enhancements_note(&system, GUID).unwrap(), None);
+        // there and is not seen to run, and the status says why that may be.
+        for runs in [false, true] {
+            assert_eq!(enhancements_note(&system, GUID, runs).unwrap(), None);
+        }
         system
             .registry
             .set(
@@ -468,16 +605,25 @@ mod tests {
             )
             .unwrap();
         assert_eq!(
-            enhancements_note(&system, GUID).unwrap(),
+            enhancements_note(&system, GUID, false).unwrap(),
             Some(text::ENHANCEMENTS_OFF)
         );
         let lines = status(&system, &snapshot).unwrap();
         assert_eq!(lines.len(), 13);
-        assert_eq!(
-            lines[4],
-            "  audio enhancements are switched off: no effect runs"
-        );
+        assert_eq!(lines[4], "  audio enhancements are switched off");
         assert_eq!(lines[5], format!("  {}", text::ENHANCEMENTS_OFF));
+
+        // On some versions of Windows the endpoint effect runs all the same.
+        // Then nothing says that it does not.
+        let idle = std::mem::replace(&mut snapshot.block, Ok(busy_block()));
+        let lines = status(&system, &snapshot).unwrap();
+        assert_eq!(lines[4], "  audio enhancements are switched off");
+        assert_eq!(lines[5], format!("  {}", text::ENHANCEMENTS_OFF_BUT_RUNS));
+        assert!(lines[10].contains("The effect is processing audio right now"));
+        let all = lines.join("\n");
+        assert!(!all.contains(text::ENHANCEMENTS_OFF), "{all}");
+        assert!(!all.contains("no effect runs"), "{all}");
+        snapshot.block = idle;
 
         // The copy, in place of a damaged backup.
         std::fs::write(scratch.file(), "").unwrap();
@@ -738,8 +884,20 @@ mod tests {
         let lines = status(&registry, &snapshot).unwrap();
         assert_eq!(
             lines[0],
-            format!("NOT properly installed on Mic. {}", text::UNFINISHED)
+            format!("NOT properly installed on Mic. {}", text::unfinished(false))
         );
+        // The same with one that was to be replaced.
+        let mut replaced = Journal::load(&scratch.file()).unwrap().unwrap();
+        replaced.backup.slot = Some("efx".to_owned());
+        replaced.supersede(None).unwrap();
+        let of_replaced = Snapshot {
+            backup: Ok(Some(&replaced)),
+            block: Err(String::new()),
+            ..snapshot
+        };
+        let first = &status(&registry, &of_replaced).unwrap()[0];
+        assert!(first.contains(text::OLDER_KEPT), "{first}");
+        assert!(!first.contains(text::PUT_BACK), "{first}");
         // A slot of some later version.
         let mut later = Journal::load(&scratch.file()).unwrap().unwrap();
         later.backup.slot = Some("xfx".to_owned());
@@ -763,6 +921,8 @@ mod tests {
         };
         let lines = status(&registry, &snapshot).unwrap();
         assert_eq!(lines[0], "The backup cannot be read: backup.toml: broken");
+        let sheet = include_str!("../../../docs/windows-trial.md");
+        assert!(sheet.contains("`The backup cannot be read`"));
         assert!(lines.contains(
             &"DisableProtectedAudioDG: set to something that is not a number".to_owned()
         ));
