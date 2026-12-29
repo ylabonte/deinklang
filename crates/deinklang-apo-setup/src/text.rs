@@ -241,7 +241,8 @@ pub const ANOTHER_SLOT_BY_HAND: &str = "\
 If programs are without the microphone from now on, another slot can be tried \
 by hand: `install --replace --slot SLOT` (efx, lfx, sfx or mfx) tries that one \
 and no other, with the mode and the settings there are, and its test shows \
-what opens there. %ProgramData%\\Deinklang\\setup.log has the result for each \
+what opens there. The effect stays in that slot if it runs there. \
+%ProgramData%\\Deinklang\\setup.log has the result for each \
 kind of recording.";
 
 /// Said in a slot in which the effect runs and some kinds stay as shut as
