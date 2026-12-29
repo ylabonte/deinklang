@@ -585,14 +585,16 @@ because installing anew is the repair. Then it
    open and Windows' error does not tell whether the effect or the
    microphone is to blame; then it says so. An older installation is put
    back in all these cases and tested in its place. It is taken out again
-   only if that test shows that it does not run, or that Windows could not
-   load or start an effect for a plain recording; the setup then says that
-   Deinklang is not installed any more. If the test does not tell, or the
-   older effect cannot be watched at work, it stays, and the setup says what
-   is not known. If a plain recording does not open then, it also says that
-   `uninstall` removes the effect. An older installation cannot come back
-   if its library or its microphone is gone, or if a step of putting it
-   back fails; the setup says that too.
+   only if a plain recording does not open with it and Windows says that it
+   could not load or start an effect, be it this one or one of the driver.
+   The setup then says that Deinklang is not installed any more. Whatever
+   else the test shows, the older effect stays: also if it was not seen to
+   run, which on some machines takes a reboot, if the test does not tell,
+   or if the effect cannot be watched at work. The setup says what is not
+   known then, and that `uninstall` removes the effect. An older
+   installation cannot come back if its library or its microphone is gone;
+   the setup says that too. If a step of putting it back fails, that is
+   tried once more.
 
 A microphone has four slots for effects, and none works with every driver.
 The setup starts with the one Windows applies to every stream and says
@@ -606,7 +608,7 @@ microphone; its mode, its settings and the switch for unsigned effects are
 kept, and the slot that worked is tried first. `--endpoint` moves it to
 another microphone. The older library and the older settings are only
 removed once the new effect was seen to run; if it does not run, the older
-one is attached again as it was, as described in step 6. With `--no-verify`
+one is attached again, as described in step 6. With `--no-verify`
 nothing is tested, so they go at once and there is no way back. Settings
 that this build cannot read are not carried over, and `install` says so: the
 effect then has its default settings, in the mode it was in, or in the voice
@@ -621,8 +623,9 @@ version is only replaced with `--downgrade`. An update has to pass the same
 test as a first installation: if one of the four kinds of recording is
 refused in every slot, for instance because of an effect of the driver, no
 new build stays, even if the older one has the same fault. The older one
-comes back, unless a plain recording is refused with it as well, and each
-`install` tries all slots again, with a pause of the sound for each.
+comes back, unless it is a plain recording that is refused with it as well
+(step 6), and each `install` tries all slots again, with a pause of the
+sound for each.
 
 If something goes wrong on the way:
 
@@ -659,6 +662,12 @@ If something goes wrong on the way:
   the effect stays registered and its library stays in place, because a
   microphone that names an effect Windows cannot find loses all its
   effects. The backup is kept, and `uninstall` can be run again.
+* **The older effect cannot be put back.** If that fails twice, because a
+  file is in use or the sound does not start, the microphone is left
+  without Deinklang, but the older library and the note of what was
+  installed are kept. The setup says so, `status` calls the installation
+  unfinished, and the next `install` tries the new build and then the older
+  one again. `uninstall` takes everything away instead.
 * **Windows switched the microphone's effects off.** It does that by
   itself when an effect failed to start ten times (the registry value
   `Disable_SysFx`, the switch "Audio enhancements" in the sound settings).

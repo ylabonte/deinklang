@@ -354,12 +354,9 @@ impl System for Machine<'_> {
         stored.map(|path| path.display().to_string())
     }
 
-    fn has_library(&self, path: &str) -> bool {
-        let path = Path::new(path);
-        library_directory().is_ok_and(|directory| {
-            library::files(&directory, is_library_name)
-                .is_ok_and(|files| files.iter().any(|file| file == path))
-        })
+    fn has_library(&self, path: &str) -> io::Result<bool> {
+        let files = library::files(&library_directory()?, is_library_name)?;
+        Ok(files.iter().any(|file| file == Path::new(path)))
     }
 
     fn remove_libraries(&mut self, keep: Option<&str>) -> io::Result<()> {

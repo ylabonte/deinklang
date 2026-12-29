@@ -156,6 +156,19 @@ fn the_sheet_names_what_the_setup_names() {
             "Deinklang is not installed any more, neither the new build nor the one before.",
             text::NONE_LEFT,
         ),
+        (
+            "It is in place again, but the test did not see it run",
+            &text::back_not_run(true),
+        ),
+        (
+            "It is in place again, but an ordinary recording does not open now",
+            text::BACK_UNCLEAR,
+        ),
+        ("Whether it works could not be told", text::BACK_UNTESTED),
+        (
+            "The effect that was there before could not be put back",
+            text::NOT_PUT_BACK,
+        ),
         ("Not everything could be put back", text::UNDO_INCOMPLETE),
         (
             "Another setup of Deinklang is at work",

@@ -307,28 +307,53 @@ Its mode is not known either, so the new one starts with the voice chain.";
 
 pub const NO_WAY_BACK: &str = "\
 The effect that was there before cannot be put back: its library, or the \
-microphone it was on, is not there any more.";
+microphone it was on, is not there any more, or another version of the setup \
+put it in a slot that this one does not know.";
 
 /// Said when the installation before is put back and the self-test cannot
 /// tell whether it runs.
 pub const BACK_UNTESTED: &str = "\
-Whether it works could not be told, but it is in place again exactly as it was.";
+Whether it works could not be told, but it is in place again. If it does not \
+work, `uninstall` takes it away altogether.";
 
 /// Said when the installation before is put back, an ordinary recording does
 /// not open with it, and the error does not tell why.
 pub const BACK_UNCLEAR: &str = "\
-It is in place again exactly as it was, but an ordinary recording does not \
-open now, and Windows' reason does not tell whether that is the effect's \
-fault or the microphone's. If the microphone does not work in other programs \
-either, `uninstall` takes the effect away altogether.";
+It is in place again, but an ordinary recording does not open now, and \
+Windows' reason does not tell whether that is the effect's fault or the \
+microphone's. If the microphone does not work in other programs either, \
+`uninstall` takes the effect away altogether.";
 
-/// Said when it cannot be watched, and Windows' error is one of loading or
-/// starting an effect.
-pub const BACK_REFUSED: &str = "\
-It is in place again exactly as it was, but an ordinary recording does not \
-open now, because Windows could not load or start an effect: this one or one \
-of the driver. If the microphone does not work in other programs either, \
-`uninstall` takes Deinklang's effect away altogether.";
+/// Said when the installation before is put back, an ordinary recording
+/// opens, and the effect was not seen to run. `switch_set` is whether
+/// unsigned effects can load.
+pub fn back_not_run(switch_set: bool) -> String {
+    let unsigned = if switch_set {
+        ""
+    } else {
+        " Windows may also refuse it because it is not signed; then run `install` again with \
+         --allow-unsigned (read above what that means)."
+    };
+    format!(
+        "It is in place again, but the test did not see it run, although an ordinary recording \
+         opens. Some machines only pick up an effect after a reboot: restart the computer and \
+         run `selftest`.{unsigned} `uninstall` takes the effect away altogether."
+    )
+}
+
+/// Said when the installation before is taken out again.
+pub const BACK_SHUT: &str = "\
+The effect that was there before does not stay either: with it on the \
+microphone Windows could not load or start an effect for an ordinary \
+recording, so programs would be without the microphone. An effect of the \
+driver may be the cause as well as this one.";
+
+/// Said when a step of putting the installation before back failed twice.
+pub const NOT_PUT_BACK: &str = "\
+The effect that was there before could not be put back, so Deinklang is on no \
+microphone now. It is not lost: its library and the note of what it was are \
+kept. Run `install` again: it tries the new build once more and, if that does \
+not stay, puts the one before back. `uninstall` takes everything away instead.";
 
 /// Said when the installation before is put back and cannot be watched, and
 /// an ordinary recording does not open with it.
@@ -440,7 +465,10 @@ pub fn came_to(outcome: Outcome) -> &'static str {
              recordings did not open with it. It was taken back. The end of \
              %ProgramData%\\Deinklang\\setup.log says more."
         }
-        Outcome::WentBack => "The new effect is not installed. The one before it is back in place.",
+        Outcome::WentBack => {
+            "The new effect is not installed. The one before it is back in place. The end of \
+             %ProgramData%\\Deinklang\\setup.log says what its test showed."
+        }
         Outcome::UndoIncomplete => {
             "Not everything could be put back. The effect stays registered. Run `uninstall` to \
              try again."
@@ -671,6 +699,7 @@ mod tests {
             Outcome::MicrophoneUnavailable,
             Outcome::NothingLoaded { consent: false },
             Outcome::NothingLoaded { consent: true },
+            Outcome::WentBack,
             Outcome::Failed,
         ] {
             assert!(came_to(outcome).contains("setup.log"), "{outcome:?}");
@@ -678,9 +707,23 @@ mod tests {
         assert!(came_to(Outcome::MicrophoneUnavailable).contains("refused an effect"));
         // The same exit code as for one that is not connected at all.
         assert!(came_to(Outcome::MicrophoneUnavailable).contains("unplugged"));
-        for back in [BACK_UNCLEAR, BACK_REFUSED, KEEPS_SHUT, MAY_KEEP_SHUT] {
+        for back in [
+            BACK_UNTESTED,
+            BACK_UNCLEAR,
+            &back_not_run(false),
+            &back_not_run(true),
+            NOT_PUT_BACK,
+            KEEPS_SHUT,
+            MAY_KEEP_SHUT,
+        ] {
             assert!(back.contains("`uninstall`"), "{back}");
         }
+        for switch_set in [false, true] {
+            let not_run = back_not_run(switch_set);
+            assert!(not_run.contains("reboot") && not_run.contains("`selftest`"));
+            assert_eq!(not_run.contains("--allow-unsigned"), !switch_set);
+        }
+        assert!(NOT_PUT_BACK.contains("Run `install` again"));
         for ran in [false, true] {
             assert!(!no_slot(ran, false).contains("--slot"));
             assert!(no_slot(ran, true).contains("No other slot was tried"));

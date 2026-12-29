@@ -323,14 +323,26 @@ trial, switch it on again.
   `install` notices that and installs it anew. `uninstall` removes it.
 * **An earlier package is still installed.** `install` replaces it, and
   keeps the microphone, the mode and the settings. If the new effect does
-  not run, the setup puts the earlier one back and says so. If that one does
-  not work any more either, or cannot be put back, it goes too, and both
-  windows say `Deinklang is not installed any more, neither the new build
-  nor the one before.` If the second window says that `uninstall` takes the
-  effect away, the earlier one is back, but your microphone did not open
-  with it: try it in another program first. `The library of another build
-  stays for now` is no harm: some program still had the old file open, and
-  the next `install` or `uninstall` tries again.
+  not run, the setup puts the earlier one back and says so. It then stays,
+  even if its test did not show that it works; the second window says what
+  was seen:
+  * `It is in place again, but the test did not see it run`: restart the PC
+    and run `selftest`.
+  * `It is in place again, but an ordinary recording does not open now`: try
+    the microphone in another program. If it does not work there either, run
+    `uninstall`.
+  * `Whether it works could not be told`: listen for yourself.
+
+  Only if Windows says that it could not load or start an effect for an
+  ordinary recording with the earlier one too, or if its library or its
+  microphone is gone, it goes as well. Both windows then say `Deinklang is
+  not installed any more, neither the new build nor the one before.` If the
+  second window says `The effect that was there before could not be put back`,
+  nothing is on the microphone, but the earlier one is not lost: run
+  `install` again.
+* **`The library of another build stays for now`.** That is no harm: some
+  program still had the old file open, and the next `install` or `uninstall`
+  tries again.
 * **`The setup ended before it was done`.** The second window was closed too
   early or ended by force. Run `uninstall`, and `start-audio` if there is no
   sound.
