@@ -156,7 +156,9 @@ Installed? Go on with section 6.
 ## 5. If nothing loaded
 
 Then it says `The audio engine did not run the effect in any slot.` and
-`Everything is as it was before.` You can stop here; that is a result.
+`Everything is as it was before.` You can stop here; that is a result. If it
+says `What the installation changed is taken back` in place of the second line,
+the microphone does not open; send `setup.log` (section 9).
 
 If it says `The audio engine ran the effect, but in no slot that leaves every
 kind of recording working` instead, everything was taken back as well, but the
@@ -273,8 +275,12 @@ Close what uses the microphone. All sound stops once more for a few seconds.
 Windows asks for administrator rights again, and the work goes on in a
 second window. There the line `Deinklang's effect is removed.` should
 appear. Then run `list` and `status` again and compare them with section 3.
-If it says `Not everything could be put back`, run `uninstall` again; the
-record of what is left is kept.
+If it says `Not everything could be put back`, or that what Windows keeps of
+the microphone's formats could not be put back, run `uninstall` again; the
+record of what is left is kept. While it works, it records from the microphone
+for a moment, to see whether it opens. If it says `What the installation
+changed is taken back`, it did not: that line has the reason. Send `setup.log`
+(section 9).
 
 What the installation changes, and what `uninstall` does with it:
 
@@ -286,6 +292,7 @@ What the installation changes, and what `uninstall` does with it:
 | `%ProgramData%\Deinklang\setup.log` | **stays**, see below |
 | `%ProgramData%\Deinklang\setup.lock` (empty) | **stays** |
 | Registry: the effects of this one microphone (`FxProperties`) | as before |
+| Registry: what Windows keeps of the microphone's formats (`Properties`) | not changed by the setup, but Windows can drop it; what is missing is written back |
 | Registry: two keys that make the effect known to Windows | removed |
 | Registry: `DisableProtectedAudioDG`, with `--allow-unsigned` only | as before |
 

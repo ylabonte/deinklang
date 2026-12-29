@@ -463,6 +463,66 @@ pub fn other_file_stays(what: &str, error: &io::Error) -> String {
     )
 }
 
+/// Said when values Windows keeps of the microphone's formats were missing
+/// and are back ([`crate::formats`]).
+pub fn formats_put_back(count: usize) -> String {
+    format!(
+        "Windows had dropped {count} of the values it keeps of the microphone's formats. They \
+         are written back."
+    )
+}
+
+/// Said when that fails.
+pub fn formats_not_put_back(error: &io::Error) -> String {
+    format!("Could not put back what Windows keeps of the microphone's formats: {error}.")
+}
+
+/// Said when some are missing and are not written, because others changed.
+pub fn formats_left(changed: &[String]) -> String {
+    format!(
+        "Left what Windows keeps of the microphone's formats as it is: {} changed since it was \
+         noted down, and recordings open.",
+        changed.join(", ")
+    )
+}
+
+/// Said when Windows does not keep what was written back.
+pub const FORMATS_DROPPED_AGAIN: &str = "\
+Windows dropped values it keeps of the microphone's formats again after they \
+were written back. An effect of the driver may be the cause. If programs are \
+without the microphone, switch \"Audio enhancements\" off in its Windows sound \
+settings; a newer driver may help for good.";
+
+/// Said of the microphone the effect is not on any more.
+pub fn other_microphone_shut(reason: &str) -> String {
+    format!(
+        "The microphone the effect was on or tried on before does not open for an ordinary \
+         recording now: {reason}. {AFTER_SHUT}"
+    )
+}
+
+/// Said when the effect is off the microphone and it does not open.
+pub fn shut_without_us(reason: &str) -> String {
+    format!(
+        "What the installation changed is taken back, and so is what Windows keeps of the \
+         microphone's formats, but an ordinary recording from the microphone does not open: \
+         {reason}. {AFTER_SHUT}"
+    )
+}
+
+const AFTER_SHUT: &str = "\
+Another program may be using it alone, or an effect of the driver may be the \
+cause: a newer driver may help, or \"Audio enhancements\" switched off in the \
+microphone's Windows sound settings.";
+
+/// Said when the effect is gone, but not every format could be written back.
+/// The backup stays for them.
+pub const FORMATS_STILL_MISSING: &str = "\
+Deinklang's effect is off the microphone, but what Windows keeps of the \
+microphone's formats could not be put back, and without it programs may be \
+without the microphone. The backup was kept: it has the values. Run \
+`uninstall` to try again.";
+
 /// Said when Ctrl-C is pressed in the middle of the work.
 pub const NOT_STOPPING: &str = "\
 Not stopping half-way: the audio services may be down and the registry \

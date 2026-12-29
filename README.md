@@ -607,7 +607,8 @@ Then it
 3. stores the library in `%ProgramFiles%\Deinklang`, under a name that
    tells its build, and registers it,
 4. writes the effect into one slot of the chosen microphone, after
-   recording every registry value it is about to change in
+   recording every registry value it is about to change, and those Windows
+   keeps of the microphone's formats, in
    `%ProgramData%\Deinklang\backup.toml`,
 5. starts the services and opens the microphone in four ways (plain, as a
    voice chat does, "raw", and both) to see whether the audio engine
@@ -734,6 +735,20 @@ If something goes wrong on the way:
   effect that is put back, or with `--no-verify`, which tests nothing), it
   switches the effects on, and with them the driver's own; `uninstall`
   puts back what the switch was before the first installation.
+* **Windows dropped what it keeps of the microphone's formats.** It does
+  that when effects change, and works the formats out anew at the next
+  recording. With an effect of the driver that fails, it cannot, and then
+  no program gets the microphone any more, whatever is put back otherwise.
+  So the setup notes these values down before its first change. When it takes
+  a slot or the installation back, puts an older effect back, or goes on after
+  an interruption, it writes back those that are missing, opens the microphone
+  in the four ways of step 5, and looks once more. For that `uninstall`, too,
+  records for a moment; nothing of it is kept. A value that is there is never
+  written over: if you chose another format in the meantime, that one stays,
+  and what is missing is only added if the microphone does not open. If a value
+  cannot be written back, the backup is kept, and `uninstall` tries again. That
+  the microphone is as it was before is only said if it opens; otherwise the
+  setup names the reason.
 * **`%ProgramData%\Deinklang` is refused.** `install` and `uninstall` work
   with administrator rights and follow the backup they find there. So the
   directory and the files in it have to belong to the administrators or
@@ -794,6 +809,15 @@ was; `uninstall` puts that back.
   of Windows, this one included.
 * Smart App Control (Windows 11) blocks unsigned libraries and has to be
   off.
+* A microphone that an earlier version of this setup left without the formats
+  Windows keeps of it (no program can open it, not even after `uninstall` and a
+  restart) cannot be repaired by this one, because that version did not note
+  them down. With "Audio enhancements" switched off in the microphone's Windows
+  sound settings it was seen to open, and for good once the driver's effect
+  worked again, for instance with another driver.
+* The repair of these formats was worked out from trials in which the values
+  were written back by hand. The setup's own way of doing it is tested against
+  a machine in memory and not on Windows yet.
 * A driver update or a larger Windows update can rewrite the microphone's
   effects; then run `install` again.
 * There are no meters, no calibration and no switch for hearing the original

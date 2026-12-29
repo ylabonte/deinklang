@@ -31,6 +31,13 @@
 //! [changes.after]     # no "before": the value did not exist
 //! kind = 1
 //! data = "7b0030003000..."
+//!
+//! [[formats]]         # what Windows keeps of the microphone's formats
+//! endpoint = "{0.0.1.00000000}.{6b4e9d1c-...}"
+//! name = "{3d6e1656-2e50-4c4c-8d85-d0acae3c6c68},3"
+//! [formats.value]
+//! kind = 3
+//! data = "4100000001000000..."
 //! # end of the backup
 //! ```
 //!
@@ -53,7 +60,12 @@
 //! past access lists with them. So a file is only followed if all it names
 //! is what an installation changes ([`Backup::in_scope`]): the effect
 //! values of the one microphone, the switch for unsigned effects, and the
-//! processing object's own two keys.
+//! processing object's own two keys. The formats ([`crate::formats`]) name no
+//! key, only a microphone and a value of the sets Windows keeps formats in,
+//! and what they hold is handed back to Windows as it is. The directory
+//! belongs to the administrators and is refused if it does not
+//! (`crate::win`), so whoever could write here could write to the registry as
+//! well.
 
 use std::fs::File;
 #[cfg(not(windows))]
@@ -68,6 +80,7 @@ use deinklang_windows::identity::{
 use serde::{Deserialize, Serialize};
 
 use crate::endpoint::is_guid;
+use crate::formats::is_kept;
 use crate::names;
 use crate::registry::{Registry, Value, same_name};
 use crate::retry::{patiently, pause};
@@ -135,6 +148,36 @@ pub struct Change {
     before: Option<Stored>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     after: Option<Stored>,
+}
+
+/// A value Windows keeps of a microphone's formats ([`crate::formats`]), as
+/// it was when the microphone was last seen untouched or in use.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Format {
+    /// The microphone, as the audio API names it: while an effect moves from
+    /// one to another, there are two.
+    pub endpoint: String,
+    pub name: String,
+    value: Stored,
+}
+
+impl Format {
+    pub fn new(endpoint: &str, name: &str, value: &Value) -> Self {
+        Self {
+            endpoint: endpoint.to_owned(),
+            name: name.to_owned(),
+            value: Stored::from(value),
+        }
+    }
+
+    pub fn value(&self) -> io::Result<Value> {
+        self.value.value()
+    }
+
+    /// Whether both are the same value of the same microphone.
+    fn same_place(&self, other: &Self) -> bool {
+        same_name(&self.endpoint, &other.endpoint) && same_name(&self.name, &other.name)
+    }
 }
 
 /// A key that was created.
@@ -217,6 +260,12 @@ pub struct Backup {
     pub keys: Vec<CreatedKey>,
     #[serde(default)]
     pub changes: Vec<Change>,
+    /// What Windows keeps of the formats. Not changes: the setup never writes
+    /// them but to give them back. A setup that does not know them leaves
+    /// them out and does what it always did, so they are no reason for
+    /// another [`VERSION`], which would keep it from removing the effect.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    formats: Vec<Format>,
 }
 
 /// Whether an `install` that found the backup `before` and left `now` ended
@@ -356,6 +405,17 @@ impl Backup {
                 return Err(format!(
                     r"it names the value {}\{}, which no installation changes",
                     change.key, change.name
+                ));
+            }
+        }
+        for format in &self.formats {
+            let sound = format
+                .value()
+                .is_ok_and(|value| is_kept(&format.name, &value));
+            if !is_guid(guid_of(&format.endpoint)) || !sound {
+                return Err(format!(
+                    "\"{}\" of \"{}\" is no format Windows keeps of a microphone",
+                    format.name, format.endpoint
                 ));
             }
         }
@@ -731,6 +791,7 @@ impl Journal {
         }
         let fresh = Backup {
             previous: self.backup.previous.clone(),
+            formats: self.backup.formats.clone(),
             ..Backup::begin(endpoint, endpoint_name, enhancements)
         };
         if self.backup != fresh {
@@ -738,6 +799,55 @@ impl Journal {
             self.save()?;
         }
         Ok(())
+    }
+
+    /// Notes what Windows keeps of a microphone's formats now, before
+    /// anything is done that could cost them. What is on record and missing
+    /// now stays there. What differs is noted anew only if the microphone is
+    /// as its user has it (`in_use`): while the setup is at work, it is what
+    /// Windows made of an effect that is being tried. If this fails, nothing
+    /// may be changed.
+    pub fn keep_formats(&mut self, now: Vec<Format>, in_use: bool) -> io::Result<()> {
+        let mut formats = self.backup.formats.clone();
+        for format in now {
+            match formats.iter_mut().find(|known| known.same_place(&format)) {
+                Some(known) if in_use => *known = format,
+                Some(_) => {}
+                None => formats.push(format),
+            }
+        }
+        self.rewrite(Backup {
+            formats,
+            ..self.backup.clone()
+        })
+    }
+
+    /// The microphones there are such values of.
+    pub fn microphones_with_formats(&self) -> Vec<String> {
+        let mut found: Vec<String> = Vec::new();
+        for format in &self.backup.formats {
+            if !found.iter().any(|known| same_name(known, &format.endpoint)) {
+                found.push(format.endpoint.clone());
+            }
+        }
+        found
+    }
+
+    /// Those of one microphone.
+    pub fn formats_of(&self, endpoint: &str) -> Vec<Format> {
+        let formats = self.backup.formats.iter();
+        formats
+            .filter(|format| same_name(&format.endpoint, endpoint))
+            .cloned()
+            .collect()
+    }
+
+    /// Drops those of a microphone that has them back; in the file with the
+    /// next [`Journal::save`].
+    pub fn forget_formats_of(&mut self, endpoint: &str) {
+        self.backup
+            .formats
+            .retain(|format| !same_name(&format.endpoint, endpoint));
     }
 
     /// Notes that all of Deinklang is about to go: the installation is not
@@ -1747,6 +1857,81 @@ pub(crate) mod tests {
         std::fs::remove_file(scratch.file()).unwrap();
         std::fs::create_dir(scratch.file()).unwrap();
         assert!(Journal::load(&scratch.file()).is_err());
+    }
+
+    #[test]
+    fn a_format_that_is_none_of_those_windows_keeps_is_not_followed() {
+        let scratch = Scratch::new();
+        let good = format!("version = 1\nendpoint = '{ENDPOINT}'\nendpoint_name = \"Mic\"\n");
+        let format = |endpoint: &str, name: &str, kind: u32, data: &str| {
+            format!(
+                "{good}[[formats]]\nendpoint = '{endpoint}'\nname = '{name}'\n\
+                 [formats.value]\nkind = {kind}\ndata = '{data}'\n"
+            )
+        };
+        let name = "{3d6e1656-2e50-4c4c-8d85-d0acae3c6c68},3";
+        std::fs::write(scratch.file(), format(ENDPOINT, name, 3, "4100")).unwrap();
+        let journal = Journal::load(&scratch.file()).unwrap().unwrap();
+        let formats = journal.formats_of(ENDPOINT);
+        assert_eq!(formats[0].value().unwrap().data, [0x41, 0]);
+        assert_eq!(journal.microphones_with_formats(), [ENDPOINT]);
+
+        let long = "00".repeat(crate::formats::LONGEST + 1);
+        for bad in [
+            // Another key, in place of a microphone.
+            format(r"x.{0}\..\Run", name, 3, "4100"),
+            format("", name, 3, "4100"),
+            // Any other value of the microphone.
+            format(
+                ENDPOINT,
+                "{a45c254e-df1c-4efd-8020-67d146a850e0},2",
+                3,
+                "41",
+            ),
+            // What Windows would not take for a format.
+            format(ENDPOINT, name, 1, "4100"),
+            format(ENDPOINT, name, 3, &long),
+            format(ENDPOINT, name, 3, "0g"),
+        ] {
+            std::fs::write(scratch.file(), &bad).unwrap();
+            let error = Journal::load(&scratch.file()).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidData, "{bad}");
+            assert!(error.to_string().contains("no format Windows"), "{error}");
+        }
+    }
+
+    #[test]
+    fn formats_are_noted_anew_only_while_the_microphone_is_in_use() {
+        let scratch = Scratch::new();
+        let name = "{3d6e1656-2e50-4c4c-8d85-d0acae3c6c68},";
+        let format = |id: u32, byte: u8| {
+            let value = Value {
+                kind: crate::registry::REG_BINARY,
+                data: vec![byte],
+            };
+            Format::new(ENDPOINT, &format!("{name}{id}"), &value)
+        };
+        let mut journal = Journal::create(&scratch.file(), ENDPOINT, "Mic", None).unwrap();
+        journal
+            .keep_formats(vec![format(1, 1), format(2, 1)], false)
+            .unwrap();
+        // A slot is being tried: what Windows made of that is no original.
+        journal
+            .keep_formats(vec![format(1, 2), format(3, 2)], false)
+            .unwrap();
+        let on_disk = || Journal::load(&scratch.file()).unwrap().unwrap();
+        assert_eq!(
+            on_disk().formats_of(ENDPOINT),
+            [format(1, 1), format(2, 1), format(3, 2)]
+        );
+        // In use since; the one that is missing now stays on record, also
+        // over the beginning of another installation.
+        journal.keep_formats(vec![format(1, 3)], true).unwrap();
+        journal.renew(ENDPOINT, "Mic", None).unwrap();
+        assert_eq!(
+            on_disk().formats_of(ENDPOINT),
+            [format(1, 3), format(2, 1), format(3, 2)]
+        );
     }
 
     /// The table a replacement keeps, with these three filled in.

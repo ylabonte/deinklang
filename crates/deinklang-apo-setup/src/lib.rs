@@ -22,6 +22,7 @@ pub mod args;
 pub mod endpoint;
 pub mod exit_code;
 mod fnv;
+pub mod formats;
 pub mod install;
 pub mod journal;
 pub mod library;

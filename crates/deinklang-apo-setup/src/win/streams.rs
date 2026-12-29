@@ -114,13 +114,13 @@ fn record(
     }
 }
 
-/// Whether the endpoint can be recorded from: opens it the way an ordinary
+/// Whether the endpoint can be recorded from in this way: opens it as a
 /// program does and waits until it delivers. Silence counts, as long as
 /// it arrives. Right after the audio services started, [`wait_until_active`]
 /// has to come first.
-pub fn deliver(endpoint: &str) -> Result<(), StreamFault> {
+pub fn deliver(endpoint: &str, mode: StreamMode) -> Result<(), StreamFault> {
     let endpoint = HSTRING::from(endpoint);
-    match record(&endpoint, StreamMode::Default, || {}, waited_enough) {
+    match record(&endpoint, mode, || {}, waited_enough) {
         Ok(packets) if delivers(packets) => Ok(()),
         Ok(_) => Err(StreamFault::Unavailable(
             "it opens, but hardly any audio arrives from it, or none".to_owned(),

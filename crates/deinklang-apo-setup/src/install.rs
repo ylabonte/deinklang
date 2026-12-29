@@ -47,6 +47,11 @@
 //! two there is none: the originals are read when the older one is taken
 //! back, and never mistaken for its values.
 //!
+//! What Windows keeps of the microphone's formats is lost through some of
+//! these steps, although none of them writes it. It is in the backup before
+//! the first change too, and every way back gives it back where it is
+//! missing: [`crate::formats`].
+//!
 //! Every registry change goes through the [`Journal`], which writes it to
 //! the backup file first. The file is there before the sound stops for the
 //! first time and goes after everything else is done; one that is there
@@ -79,6 +84,7 @@ use deinklang_windows::{Control, Mode};
 
 use crate::chain_settings;
 use crate::endpoint::{self, Endpoint, FxState, Presence, Unselected, is_ours, is_registered};
+use crate::formats::{self, Revived};
 use crate::journal::{self, Backup, Change, Journal, Previous, Undo, Undone};
 use crate::names;
 use crate::plan::{self, Slot};
@@ -108,10 +114,10 @@ pub trait System: Registry {
     /// the user.
     fn wait_for_microphone(&mut self, endpoint: &str) -> Result<(), String>;
 
-    /// Records from the microphone for a moment, the way an ordinary
-    /// program does, to see whether it can be tested on at all. It has to
-    /// be there already ([`System::wait_for_microphone`]).
-    fn try_microphone(&mut self, endpoint: &str) -> Result<(), StreamFault>;
+    /// Records from the microphone for a moment, the way a program does that
+    /// asks for this kind of stream, to see whether it opens and delivers. It
+    /// has to be there already ([`System::wait_for_microphone`]).
+    fn try_microphone(&mut self, endpoint: &str, mode: StreamMode) -> Result<(), StreamFault>;
 
     /// The build of the library there is to install, or why there is none.
     fn library(&self) -> Result<u64, String>;
@@ -397,7 +403,7 @@ fn try_recording(system: &mut dyn System, endpoint: &str) -> Result<(), StreamFa
     system
         .wait_for_microphone(endpoint)
         .map_err(StreamFault::Unavailable)?;
-    system.try_microphone(endpoint)
+    system.try_microphone(endpoint, StreamMode::Default)
 }
 
 /// Refuses if the microphone cannot be recorded from: then nothing could be
@@ -417,7 +423,7 @@ fn can_be_tested(
     let away = offered.is_err();
     let tried = offered
         .map_err(StreamFault::Unavailable)
-        .and_then(|()| system.try_microphone(&endpoint.id));
+        .and_then(|()| system.try_microphone(&endpoint.id, StreamMode::Default));
     let Err(fault) = tried else {
         return Ok(true);
     };
@@ -546,10 +552,13 @@ fn replacing(
 
 /// Says that an earlier run was interrupted, and starts the sound, which
 /// that may have left stopped: without it no microphone can be found or
-/// tried, and whatever the checks come to, the user needs it.
-fn after_an_interruption(system: &mut dyn System) -> Result<(), Refusal> {
+/// tried, and whatever the checks come to, the user needs it. If the values
+/// are gone that Windows keeps of the microphone's formats, they come back
+/// before the checks, or a microphone that does not open for want of them
+/// would end the installation that is to put things right.
+fn after_an_interruption(system: &mut dyn System, journal: &Journal) -> Result<(), Refusal> {
     system.say(text::GOING_ON);
-    if start_audio(system) {
+    if start_audio_and_revive(system, journal) {
         Ok(())
     } else {
         Err((
@@ -622,8 +631,13 @@ fn prepare(
             opened,
         )?;
         job.unsigned |= journal.backup.sets_switch();
+        // Only an installation that is whole shows what is normal here.
+        let there = journal.backup.endpoint.clone();
+        let formats = formats::read(system, &there).map_err(unreadable)?;
+        let in_use = journal.backup.slot.is_some();
         journal
-            .supersede(known.map(Mode::name))
+            .keep_formats(formats, in_use)
+            .and_then(|()| journal.supersede(known.map(Mode::name)))
             .map_err(|error| failed(text::not_updated(&error)))?;
         if let Some(previous) = &journal.backup.previous {
             system.say(&format!(
@@ -723,10 +737,9 @@ pub fn install(system: &mut dyn System, backup: &Path, request: &Request) -> Out
     let older_kept = there
         .as_ref()
         .is_some_and(|journal| journal.backup.keeps_older());
-    let begun = if unfinished {
-        after_an_interruption(system)
-    } else {
-        Ok(())
+    let begun = match &there {
+        Some(journal) if unfinished => after_an_interruption(system, journal),
+        _ => Ok(()),
     };
     let Ready {
         mut journal,
@@ -951,7 +964,7 @@ fn leave_unfinished(system: &mut dyn System, journal: &mut Journal) -> Outcome {
     if !detach(system, journal) {
         return left_incomplete(system, journal);
     }
-    let started = start_audio(system);
+    let started = start_audio_and_revive(system, journal);
     system.say(text::NOT_PUT_BACK);
     if started {
         Outcome::Failed
@@ -1109,6 +1122,7 @@ fn attach(
         settings => settings,
     };
     journal.renew(&job.endpoint, &job.endpoint_name, enhancements)?;
+    journal.keep_formats(formats::read(system, &job.endpoint)?, false)?;
 
     let library = match &job.previous {
         Some(previous) => {
@@ -1161,9 +1175,14 @@ fn attach(
             journal.set(system, &fx_key, &edit.name, edit.value.as_ref())?;
         }
         system.start_audio()?;
+        if job.previous.is_some() {
+            // Its test is about to say whether it stays.
+            formats::revive(system, journal, &job.endpoint);
+        }
 
         match test(system, journal, job)? {
             Judgement::Loaded => {
+                formats::revive_others(system, journal);
                 journal.finish(system, slot.name())?;
                 return Ok(Attempt::Installed { slot, settings });
             }
@@ -1175,6 +1194,8 @@ fn attach(
         system.stop_audio()?;
         restore_enhancements(system, &fx_key, enhancements)?;
         journal.undo_to(system, mark)?;
+        // Or the next slot is judged by what this one cost.
+        formats::put_back(system, journal);
     }
     Ok(Attempt::NotLoaded { locks_out })
 }
@@ -1282,7 +1303,35 @@ fn take_back(system: &mut dyn System, journal: &mut Journal, how: Undo) -> bool 
         return false;
     }
     let undone = journal.undo(system, how);
-    tell(system, &undone)
+    let complete = tell(system, &undone);
+    if complete {
+        formats::put_back(system, journal);
+    }
+    complete
+}
+
+/// The second step of giving back the formats ([`formats::revive`]), for all
+/// microphones on record; returns what it came to for the one of the
+/// installation. `there` is whether that one is worth waiting for.
+fn revive_all(system: &mut dyn System, journal: &Journal, there: bool) -> Revived {
+    let current = &journal.backup.endpoint;
+    let mut came_to = if there {
+        formats::revive(system, journal, current)
+    } else {
+        Revived::NotTried
+    };
+    for other in journal.microphones_with_formats() {
+        if same_name(&other, current) || !formats::is_there(system, &other) {
+            continue;
+        }
+        match formats::revive(system, journal, &other) {
+            // The backup has to stay for this one as well.
+            failed @ Revived::NotWritten(_) => came_to = failed,
+            Revived::Shut(reason) => system.say(&text::other_microphone_shut(&reason)),
+            Revived::Opens { .. } | Revived::NotTried => {}
+        }
+    }
+    came_to
 }
 
 /// The registry's part of step 6, with the audio services stopped if they
@@ -1322,7 +1371,7 @@ fn roll_back(
     // cannot be noted down, they stay.
     if let Err(error) = journal.abandon() {
         system.say(&text::not_updated(&error));
-        let started = start_audio(system);
+        let started = start_audio_and_revive(system, &journal);
         system.say(&text::unfinished(journal.backup.keeps_older()));
         return Some(if started {
             Outcome::Failed
@@ -1335,17 +1384,40 @@ fn roll_back(
     let block = system.remove_blocks(None);
     report(system, "Removing the shared block", block);
     let started = start_audio(system);
+    let revived = if started {
+        revive_all(system, &journal, true)
+    } else {
+        Revived::NotTried
+    };
 
     let guid = journal.backup.endpoint_guid().to_owned();
+    if replaced {
+        system.say(text::NONE_LEFT);
+    }
+    if matches!(revived, Revived::NotWritten(_)) {
+        system.say(text::FORMATS_STILL_MISSING);
+        return Some(Outcome::Failed);
+    }
+    // On a microphone that could not be tried, only the registry was seen.
+    let seen =
+        matches!(revived, Revived::Opens { .. }) || journal.microphones_with_formats().is_empty();
     discard(system, journal);
     // Windows may have written to the key while the effect was tried.
-    let differences = match (original, FxState::read(system, &guid)) {
+    let mut differences = match (original, FxState::read(system, &guid)) {
         (None, _) => Vec::new(),
         (Some(original), Ok(now)) => original.differences(&now),
         (Some(_), Err(error)) => vec![format!("it cannot be read: {error}")],
     };
-    if replaced {
-        system.say(text::NONE_LEFT);
+    let shut = match revived {
+        Revived::Opens { differences: found } => {
+            differences.extend(found);
+            None
+        }
+        Revived::Shut(reason) => Some(reason),
+        _ => None,
+    };
+    if let Some(reason) = &shut {
+        system.say(&text::shut_without_us(reason));
     }
     if !differences.is_empty() {
         system.say(&format!(
@@ -1353,8 +1425,8 @@ fn roll_back(
              settings are not what they were before: {}.",
             differences.join("; ")
         ));
-    } else {
-        let what = if started {
+    } else if shut.is_none() {
+        let what = if started && seen {
             "Everything"
         } else {
             "The registry"
@@ -1372,7 +1444,7 @@ fn roll_back(
 /// What is left if a value could not be put back: the effect stays whole,
 /// and the sound comes back.
 fn left_incomplete(system: &mut dyn System, journal: &Journal) -> Outcome {
-    let started = start_audio(system);
+    let started = start_audio_and_revive(system, journal);
     system.say(&text::undo_incomplete(journal.backup.keeps_older()));
     if started {
         Outcome::UndoIncomplete
@@ -1406,6 +1478,16 @@ fn start_audio(system: &mut dyn System) -> bool {
             false
         }
     }
+}
+
+/// The same where the backup stays, with the formats in it: whatever they
+/// come to, the next run has them.
+fn start_audio_and_revive(system: &mut dyn System, journal: &Journal) -> bool {
+    let started = start_audio(system);
+    if started {
+        revive_all(system, journal, true);
+    }
+    started
 }
 
 /// Passes on what undoing came to; returns whether nothing is left to undo.
@@ -1449,6 +1531,14 @@ pub fn uninstall(system: &mut dyn System, backup: &Path) -> Outcome {
             ));
             return Outcome::Unreadable;
         }
+    };
+    // Asked while the list can tell: nobody is to wait for a microphone that
+    // was pulled out long ago. After an interruption the sound may be down.
+    let there = match &journal {
+        Some(journal) if journal.backup.slot.is_some() => {
+            formats::is_there(system, &journal.backup.endpoint)
+        }
+        _ => true,
     };
     // Whoever removes everything does not want an older one back either.
     if let Some(journal) = &mut journal
@@ -1519,6 +1609,18 @@ pub fn uninstall(system: &mut dyn System, backup: &Path) -> Outcome {
     };
     let started = start_audio(system);
     if complete {
+        let revived = match &journal {
+            Some(journal) if started => revive_all(system, journal, there),
+            _ => Revived::NotTried,
+        };
+        match revived {
+            Revived::NotWritten(_) => {
+                system.say(text::FORMATS_STILL_MISSING);
+                return Outcome::Failed;
+            }
+            Revived::Shut(reason) => system.say(&text::shut_without_us(&reason)),
+            Revived::Opens { .. } | Revived::NotTried => {}
+        }
         match journal {
             Some(journal) => discard(system, journal),
             None => {
@@ -1573,6 +1675,10 @@ pub(crate) mod tests {
         pub away_after: Option<usize>,
         /// How many of them were tried so far.
         pub recordings: usize,
+        /// Microphones that no recording opens, whatever else there is.
+        pub shut_whatever: Vec<String>,
+        /// How often the microphone was waited for.
+        pub waits: usize,
         /// The first ones open whatever there is to run into.
         pub recordings_that_open: usize,
         /// What an ordinary recording runs into.
@@ -1614,6 +1720,10 @@ pub(crate) mod tests {
         /// What Windows itself writes into the microphone's effects key
         /// while the self-test of the given number (from 1) runs.
         pub windows_writes: Vec<(usize, &'static str, Value)>,
+        /// The same for the formats it keeps.
+        pub windows_writes_formats: Vec<(usize, &'static str, Value)>,
+        /// What Windows does with the formats it keeps, if that is played.
+        pub formats: Option<KeptFormats>,
         /// Steps that fail from the end of the first self-test on, by the
         /// names of `failing`.
         pub failing_after_test: Vec<&'static str>,
@@ -1633,6 +1743,66 @@ pub(crate) mod tests {
         pub obstacle: Option<(usize, PathBuf)>,
     }
 
+    /// Plays what Windows does with the values it keeps of a microphone's
+    /// formats, as it was seen to: with Deinklang's effect in some slots it
+    /// drops them, and works them out anew only when a recording opens with
+    /// every effect in order. Without them no recording opens.
+    #[derive(Clone, Default)]
+    pub struct KeptFormats {
+        /// The slots in which the object costs them.
+        pub lost_in: Vec<Slot>,
+        /// Whether what was written while the audio services were stopped is
+        /// dropped as well.
+        pub again: LostAgain,
+        /// Whether an effect of the driver, in the mode slot, fails. It is
+        /// not in the way while the object has its place or the legacy one.
+        pub driver_fails: bool,
+        /// What a recording runs into without the values.
+        pub fault: Option<StreamFault>,
+        /// The microphones whose values are gone since the last start.
+        pub cost: BTreeSet<String>,
+    }
+
+    /// When Windows, started with other effects than the ones that cost the
+    /// formats, drops them once more. The first three fit what was seen.
+    #[derive(Clone, Copy, Debug, Default, PartialEq)]
+    pub enum LostAgain {
+        #[default]
+        Never,
+        AtTheStart,
+        /// When a recording of the kind fails that the driver's effect fails
+        /// for. Ordinary ones open until then.
+        WithTheRecordingThatFails,
+        /// The same every time. This was not seen.
+        WithEveryRecordingThatFails,
+    }
+
+    /// The values Windows keeps of the microphone's formats, as in the dumps
+    /// of a Windows 11, and the one it writes anew at every start.
+    pub fn kept_values() -> Vec<(&'static str, Value)> {
+        let binary = |byte: u8, length: usize| Value {
+            kind: crate::registry::REG_BINARY,
+            data: vec![byte; length],
+        };
+        vec![
+            ("{3d6e1656-2e50-4c4c-8d85-d0acae3c6c68},3", binary(1, 48)),
+            ("{e4870e26-3cc5-4cd2-ba46-ca0a9a70ed04},0", binary(2, 48)),
+            ("{624f56de-fd24-473e-814a-de40aacaed16},3", binary(3, 48)),
+            ("{33b83365-ab41-4b3b-8f32-ab8d96168070},5", binary(4, 26)),
+            (names::PERIOD, binary(5, 16)),
+        ]
+    }
+
+    /// Something else in the same key, which is nobody's business here.
+    const NAME_OF_THE_MICROPHONE: &str = "{a45c254e-df1c-4efd-8020-67d146a850e0},2";
+
+    /// Gives a microphone those values.
+    pub fn with_formats(machine: MemoryRegistry, guid: &str) -> MemoryRegistry {
+        let mut values = kept_values();
+        values.push((NAME_OF_THE_MICROPHONE, Value::string("Microphone")));
+        machine.with(&names::properties_key(guid), &values)
+    }
+
     /// What a program that was ended leaves in place of an outcome.
     #[derive(Debug, PartialEq)]
     struct Ended;
@@ -1650,6 +1820,85 @@ pub(crate) mod tests {
                 carries: BUILD,
                 ..Self::default()
             }
+        }
+
+        /// Whether the values Windows keeps of the formats are all there. The
+        /// one it writes at every start tells nothing.
+        pub fn has_formats(&self, endpoint: &str) -> bool {
+            let key = names::properties_key(journal::guid_of(endpoint));
+            kept_values()
+                .iter()
+                .filter(|(name, _)| *name != names::PERIOD)
+                .all(|(name, _)| self.registry.get(&key, name).unwrap().is_some())
+        }
+
+        pub fn drop_formats(&mut self, endpoint: &str) {
+            let key = names::properties_key(journal::guid_of(endpoint));
+            // What the setup is refused, Windows is not.
+            let refuse = std::mem::take(&mut self.registry.refuse);
+            for (name, _) in kept_values() {
+                if name != names::PERIOD {
+                    self.registry.delete_value(&key, name).unwrap();
+                }
+            }
+            self.registry.refuse = refuse;
+        }
+
+        /// The audio services start: Windows looks at the effects.
+        fn windows_starts(&mut self) {
+            let Some(mut formats) = self.formats.take() else {
+                return;
+            };
+            for microphone in self.endpoints.clone() {
+                let attached = self.attached(&microphone.id);
+                if attached.iter().any(|slot| formats.lost_in.contains(slot)) {
+                    self.drop_formats(&microphone.id);
+                    formats.cost.insert(microphone.id);
+                } else if formats.again == LostAgain::AtTheStart
+                    && formats.cost.remove(&microphone.id)
+                {
+                    self.drop_formats(&microphone.id);
+                }
+            }
+            self.formats = Some(formats);
+        }
+
+        /// A recording asks for the formats: what it runs into if they are
+        /// gone and Windows cannot work them out.
+        fn without_formats(&mut self, endpoint: &str, mode: StreamMode) -> Option<StreamFault> {
+            let formats = self.formats.as_mut()?;
+            let fails = mode == StreamMode::Communications && formats.cost.contains(endpoint);
+            let drops = match formats.again {
+                LostAgain::Never | LostAgain::AtTheStart => false,
+                LostAgain::WithTheRecordingThatFails => fails && formats.cost.remove(endpoint),
+                LostAgain::WithEveryRecordingThatFails => fails,
+            };
+            if drops {
+                self.drop_formats(endpoint);
+            }
+            let formats = self.formats.clone()?;
+            if self.has_formats(endpoint) {
+                return None;
+            }
+            let attached = self.attached(endpoint);
+            let aside = [Slot::Mode, Slot::PreMix];
+            let in_force = !attached.iter().any(|slot| aside.contains(slot));
+            let costs = attached.iter().any(|slot| formats.lost_in.contains(slot));
+            if costs || (formats.driver_fails && in_force) {
+                return formats.fault;
+            }
+            let key = names::properties_key(journal::guid_of(endpoint));
+            for (name, value) in kept_values() {
+                self.registry.set(&key, name, &value).unwrap();
+            }
+            None
+        }
+
+        /// Whether recordings open now, and go on to.
+        pub fn opens(&mut self, endpoint: &str) -> bool {
+            StreamMode::ALL
+                .into_iter()
+                .all(|mode| self.without_formats(endpoint, mode).is_none())
         }
 
         /// Counts a change to the machine, and lets it fail or ends the
@@ -1773,8 +2022,10 @@ pub(crate) mod tests {
         }
 
         fn set(&mut self, key: &str, name: &str, value: &Value) -> io::Result<()> {
+            // What Windows keeps in the other key is its own, and only takes
+            // effect with the audio services running.
             assert!(
-                !self.audio_running || self.fail_at.is_some(),
+                !self.audio_running || self.fail_at.is_some() || names::is_format(name),
                 "the engine may see half a change"
             );
             self.change()?;
@@ -1814,7 +2065,10 @@ pub(crate) mod tests {
 
         fn start_audio(&mut self) -> io::Result<()> {
             self.step("start audio")?;
-            self.coming_back |= !self.audio_running;
+            if !self.audio_running {
+                self.coming_back = true;
+                self.windows_starts();
+            }
             self.audio_running = true;
             Ok(())
         }
@@ -1833,6 +2087,7 @@ pub(crate) mod tests {
         }
 
         fn wait_for_microphone(&mut self, endpoint: &str) -> Result<(), String> {
+            self.waits += 1;
             let known = self.endpoints.iter().find(|known| known.id == endpoint);
             let gone = known.unwrap().presence != Presence::Active;
             let away = |after| self.recordings >= after;
@@ -1843,11 +2098,20 @@ pub(crate) mod tests {
             Ok(())
         }
 
-        fn try_microphone(&mut self, endpoint: &str) -> Result<(), StreamFault> {
+        fn try_microphone(&mut self, endpoint: &str, mode: StreamMode) -> Result<(), StreamFault> {
             assert!(self.audio_running, "nothing to record without audio");
             assert!(self.endpoints.iter().any(|known| known.id == endpoint));
             // The answer would be that the audio service does not run.
             assert!(!self.coming_back, "nobody waited for the microphone");
+            if self.shut_whatever.iter().any(|shut| shut == endpoint) {
+                return Err(StreamFault::Unclear("shut".to_owned()));
+            }
+            if let Some(fault) = self.without_formats(endpoint, mode) {
+                return Err(fault);
+            }
+            if mode != StreamMode::Default {
+                return Ok(());
+            }
             self.recordings += 1;
             if self.recordings <= self.recordings_that_open {
                 return Ok(());
@@ -1968,12 +2232,28 @@ pub(crate) mod tests {
                     result.verdict = Verdict::Unavailable(reason.clone());
                 }
             }
+            for result in &mut results {
+                if let Some(fault) = self.without_formats(endpoint, result.mode) {
+                    result.verdict = match fault {
+                        StreamFault::Refused(reason) => Verdict::Refused(reason),
+                        StreamFault::Denied(reason)
+                        | StreamFault::Unavailable(reason)
+                        | StreamFault::Unclear(reason) => Verdict::Unclear(reason),
+                    };
+                }
+            }
             for (test, name, value) in self.windows_writes.clone() {
                 if test == self.tests {
                     let guid = endpoint.rsplit('.').next().unwrap();
                     self.registry
                         .set(&names::fx_key(guid), name, &value)
                         .unwrap();
+                }
+            }
+            for (test, name, value) in self.windows_writes_formats.clone() {
+                if test == self.tests {
+                    let key = names::properties_key(journal::guid_of(endpoint));
+                    self.registry.set(&key, name, &value).unwrap();
                 }
             }
             self.failing.append(&mut self.failing_after_test);

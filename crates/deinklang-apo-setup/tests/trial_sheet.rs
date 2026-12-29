@@ -157,6 +157,10 @@ fn the_sheet_names_what_the_setup_names() {
             text::NONE_LEFT,
         ),
         (
+            "What the installation changed is taken back",
+            &text::shut_without_us(""),
+        ),
+        (
             "It is in place again, but the test did not see it run",
             &text::back_not_run(true),
         ),
