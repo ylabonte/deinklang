@@ -149,6 +149,13 @@ memory: every single change it makes is let fail once, and the program ended
 before every one. Attaching to a real microphone is not tested automatically;
 that is tried in a virtual machine.
 
+**The audio side for Windows** (`crates/deinklang-effect`) is tested everywhere
+as well, on a machine the tests make up and a shared block in memory: every row
+of the table that says how it is doing, everything the setup's backup can say,
+who may write, and what is written at the end. The backups are written by the
+setup's own code. Nothing of it has met a real Windows, for which it has no
+implementation yet.
+
 **The sheet for a trial**, `docs/windows-trial.md`, is held against the
 setup's own words by `crates/deinklang-apo-setup/tests/trial_sheet.rs`: the
 commands, the self-test's output, the names of slots, registry values and
@@ -291,7 +298,7 @@ its own, apart from the version of the program:
 | --- | --- | --- |
 | The line between window and service | `PROTOCOL` in `crates/deinklang-service/src/wire.rs` | Said there under "Growing"; among others with every new key of the configuration |
 | The shared block of the Windows effect | `VERSION` in `crates/deinklang-windows/src/block.rs` | With every change of the layout: the order or number of the settings' words, a new meter or counter, a word that comes to mean something else |
-| The backup of the Windows setup | `VERSION` in `crates/deinklang-apo-setup/src/journal.rs` | When an older setup would follow the file wrongly; it refuses a higher number, and then cannot remove the effect either. So not for a key it can ignore and still do what it always did, as with `formats` |
+| The backup of the Windows setup | `VERSION` in `crates/deinklang-apo-setup/src/journal.rs` | When an older setup would follow the file wrongly; it refuses a higher number, and then cannot remove the effect either, and so does the service's audio side, which reads the file too (`crates/deinklang-effect/src/installation.rs`). So not for a key both can ignore and still do what they always did, as with `formats` |
 
 The service's pipe on Windows has no number, but who may open it has to be
 exactly the same for both ends (`Pipe::new` in

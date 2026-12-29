@@ -354,16 +354,21 @@ impl Reaches {
         }
     }
 
+    /// What was found for one kind.
+    pub fn reached(&self, mode: StreamMode) -> Reached {
+        match mode {
+            StreamMode::Default => self.default,
+            StreamMode::Communications => self.communications,
+            StreamMode::Raw => self.raw,
+            StreamMode::CommunicationsRaw => self.communications_raw,
+        }
+    }
+
     /// Only what was seen counts: a kind that could not be tested may leave
     /// a program out. One the microphone does not offer leaves out nobody:
     /// no program can ask for it.
     pub fn reach(&self) -> Reach {
-        let all = [
-            self.default,
-            self.communications,
-            self.raw,
-            self.communications_raw,
-        ];
+        let all = StreamMode::ALL.map(|mode| self.reached(mode));
         let missed = |reached| !matches!(reached, Reached::Ran | Reached::NotOffered);
         if all.contains(&Reached::Ran) && !all.into_iter().any(missed) {
             Reach::Every

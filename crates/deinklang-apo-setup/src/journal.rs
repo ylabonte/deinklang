@@ -71,7 +71,7 @@
 use std::fs::File;
 #[cfg(not(windows))]
 use std::fs::rename;
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -84,14 +84,27 @@ use crate::endpoint::is_guid;
 use crate::formats::is_kept;
 use crate::names;
 use crate::registry::{Registry, Value, same_name};
-use crate::retry::{patiently, pause};
+use crate::retry::{in_use, patiently, pause};
 use crate::selftest::Reaches;
 use crate::text;
 #[cfg(windows)]
 use crate::win::rename_through as rename;
 
+/// What the file is called, in the directory below `%ProgramData%`.
+pub const BACKUP_FILE: &str = "backup.toml";
+
+/// A file next to it that a setup at work renews once a second, so that
+/// whoever finds an installation that is not whole can tell one that is being
+/// changed from one that was left behind. Nothing writes it yet: it comes with
+/// the setup as a helper of the window.
+pub const PROGRESS_FILE: &str = "progress.toml";
+
 /// Version of the file format.
 const VERSION: u32 = 1;
+
+/// No backup is longer than this. The service of any user reads the file too,
+/// and before the first installation every account can put one there.
+const LIMIT: u64 = 16 << 20;
 
 /// The last line. A file that was cut off can still be good TOML, only with
 /// a change missing or, worse, without the value a change replaced.
@@ -649,7 +662,8 @@ impl Journal {
     }
 
     /// Reads the backup of the current installation, if there is one. In
-    /// place of a damaged file its copy is read, if that is whole. A file
+    /// place of a damaged file its copy is read, if that is whole; if the copy
+    /// cannot be read, that is the error, because it may soon be over. A file
     /// that names anything an installation does not change is refused
     /// ([`Backup::in_scope`]), and one of a newer version too
     /// ([`io::ErrorKind::Unsupported`]).
@@ -659,8 +673,30 @@ impl Journal {
             Ok(Some(journal)) => journal.checked(path).map(Some),
             Err(damage) if damage.kind() == io::ErrorKind::InvalidData => {
                 let copy = copy(path);
-                let Ok(Some(journal)) = Self::read(&copy) else {
-                    return Err(damage);
+                let journal = match Self::read(&copy) {
+                    Ok(Some(journal)) => journal,
+                    Err(error)
+                        if !matches!(
+                            error.kind(),
+                            io::ErrorKind::InvalidData | io::ErrorKind::Unsupported
+                        ) =>
+                    {
+                        // The copy is named next to what was wrong with the
+                        // backup, which names its own file except where its
+                        // bytes are no text. Otherwise the user looks for the
+                        // other program at the wrong one. The system's number
+                        // for a file in use does not survive that, so the
+                        // kind has to say it.
+                        let kind = if in_use(&error) {
+                            io::ErrorKind::ResourceBusy
+                        } else {
+                            error.kind()
+                        };
+                        let copy = copy.display();
+                        let reason = format!("{damage}; its copy {copy}: {error}");
+                        return Err(io::Error::new(kind, reason));
+                    }
+                    _ => return Err(damage),
                 };
                 let journal = journal.checked(&copy)?;
                 Ok(Some(Self {
@@ -686,11 +722,20 @@ impl Journal {
 
     /// Reads a backup file as far as its format goes.
     fn read(path: &Path) -> io::Result<Option<Self>> {
-        let text = match std::fs::read_to_string(path) {
-            Ok(text) => text,
+        let mut text = String::new();
+        let read = File::open(path)
+            .and_then(|file| file.take(LIMIT + 1).read_to_string(&mut text))
+            .and_then(|length| {
+                if length as u64 > LIMIT {
+                    let reason = format!("{}: it is too long for a backup", path.display());
+                    return Err(io::Error::new(io::ErrorKind::InvalidData, reason));
+                }
+                Ok(())
+            });
+        match read {
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(error),
-        };
+            read => read?,
+        }
         let backup = parse(&text).map_err(|error| {
             io::Error::new(error.kind(), format!("{}: {error}", path.display()))
         })?;
@@ -1095,7 +1140,7 @@ pub(crate) mod tests {
         }
 
         pub fn file(&self) -> PathBuf {
-            self.0.join("backup.toml")
+            self.0.join(BACKUP_FILE)
         }
     }
 
@@ -1323,7 +1368,44 @@ pub(crate) mod tests {
             assert_eq!(error.kind(), io::ErrorKind::InvalidData, "{other}");
         }
         std::fs::remove_file(copy(&scratch.file())).unwrap();
-        assert!(Journal::load(&scratch.file()).is_err());
+        let error = Journal::load(&scratch.file()).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        // One that cannot be read may be whole. A directory never can.
+        std::fs::create_dir(copy(&scratch.file())).unwrap();
+        let error = Journal::load(&scratch.file()).unwrap_err();
+        assert_ne!(error.kind(), io::ErrorKind::InvalidData);
+        for file in [scratch.file(), copy(&scratch.file())] {
+            let named = format!("{}: ", file.display());
+            assert!(error.to_string().contains(&named), "{error}");
+        }
+    }
+
+    /// Only Windows keeps others from reading a file one has open.
+    #[cfg(windows)]
+    #[test]
+    fn a_copy_that_somebody_has_open_is_said_to_be_in_use() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let scratch = Scratch::new();
+        finished(&scratch);
+        let copy = copy(&scratch.file());
+        std::fs::copy(scratch.file(), &copy).unwrap();
+        std::fs::write(scratch.file(), "").unwrap();
+        let alone = File::options().read(true).share_mode(0).open(&copy);
+        let error = Journal::load(&scratch.file()).unwrap_err();
+        assert!(in_use(&error), "{error}");
+        drop(alone.unwrap());
+        assert!(Journal::load(&scratch.file()).unwrap().unwrap().recovered);
+    }
+
+    #[test]
+    fn a_backup_that_is_far_too_long_is_not_read_to_its_end() {
+        let scratch = Scratch::new();
+        let file = File::create(scratch.file()).unwrap();
+        file.set_len(LIMIT + 1).unwrap();
+        let error = Journal::load(&scratch.file()).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert!(error.to_string().contains("too long"), "{error}");
     }
 
     #[test]

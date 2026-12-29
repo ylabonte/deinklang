@@ -2,6 +2,7 @@
 paths:
   - "crates/deinklang-apo/**"
   - "crates/deinklang-apo-setup/**"
+  - "crates/deinklang-effect/**"
   - "crates/deinklang-windows/**"
   - "crates/deinklang-service/src/host/**"
   - "crates/deinklang/src/native/**"
@@ -17,6 +18,11 @@ paths:
 - What to do in what order is decided outside `src/win`, behind the interfaces
   the tests have a stand-in for:
   [The Windows effect and its setup](../../docs/architecture.md#the-windows-effect-and-its-setup).
+- The service's audio side for Windows decides in plain code and asks Windows
+  only through `Senses`, which may not wait: the window is drawn on the thread
+  that asks. A new state goes into the table in `state.rs`, with its row in the
+  tests:
+  [The audio side for Windows](../../docs/architecture.md#the-audio-side-for-windows).
 - What a host of the service has to do on every system is tested in
   `host/contract.rs`, once for all of them. Only what one system has is
   tested in its own file.

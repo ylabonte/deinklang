@@ -867,6 +867,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "deinklang-effect"
+version = "0.1.0"
+dependencies = [
+ "deinklang-apo-setup",
+ "deinklang-dsp",
+ "deinklang-engine",
+ "deinklang-service",
+ "deinklang-windows",
+]
+
+[[package]]
 name = "deinklang-engine"
 version = "0.1.0"
 dependencies = [
