@@ -339,9 +339,9 @@ trial, switch it on again.
   If its first line says `did not finish`, run `install`; the window says the
   same. It puts back what was changed up to then and installs anew. If an
   earlier package was being replaced, it brings that back should the new one
-  not stay; `uninstall` would remove both. If it says `The backup cannot be
-  read`, it cannot be told whether anything has to be put back; it names the
-  reason.
+  not stay; `uninstall` would remove both. If it says
+  `The backup cannot be read`, it cannot be told whether anything has to be
+  put back; it names the reason.
   If it says neither, nothing has to be put back.
 * **The microphone is silent or sounds wrong.** `mode bypass` takes the
   processing out at once, `uninstall` the whole effect.
