@@ -62,9 +62,12 @@ const FX: &str = "{d04e05a6-594b-4fb6-a80d-01af5eed7d1d}";
 /// stream, mode and endpoint effect.
 const MODES: &str = "{d3993a3f-99c2-4402-b5ec-a92a0367664b}";
 
-/// `PKEY_AudioEndpoint_Disable_SysFx`: anything but 0 switches all effects
+/// `PKEY_AudioEndpoint_Disable_SysFx`: anything but 0 switches the effects
 /// of the endpoint off ("audio enhancements"). Windows sets it by itself
-/// after ten failures to start an effect. Source: `mmdeviceapi.h` as the
+/// after ten failures to start an effect. Not every slot obeys: on Windows
+/// 11 26H2 the endpoint effect was seen to run all the same, and the other
+/// three were not. So it says what was asked for, and only the self-test
+/// or the shared block what runs. Source: `mmdeviceapi.h` as the
 /// `windows` crate carries it (`1da5d803-d492-4edd-8c23-e0c0ffee7f0e`, 5);
 /// the same name in EqualizerAPO-XT (`DeviceAPOInfoKeys.h`) and Somike
 /// (`fx_config.h`).

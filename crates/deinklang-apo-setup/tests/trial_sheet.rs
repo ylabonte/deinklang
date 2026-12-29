@@ -85,6 +85,7 @@ fn the_sheet_quotes_the_self_test_as_it_is_printed() {
         Verdict::Busy,
         Verdict::NotOffered,
         Verdict::Unavailable(String::new()),
+        Verdict::Refused(String::new()),
     ] {
         let lines = table(&[ModeResult {
             mode: StreamMode::Default,
@@ -118,14 +119,83 @@ fn the_sheet_names_what_the_setup_names() {
             "Not enough audio arrived from the microphone",
             text::UNTESTABLE,
         ),
-        ("Not everything could be put back", text::UNDO_INCOMPLETE),
+        (
+            "An ordinary recording opened before the installation and does not open",
+            &text::unclear(false, true),
+        ),
+        (
+            "Audio enhancements are switched off for this microphone",
+            text::ENHANCEMENTS_OFF,
+        ),
+        (
+            "Audio enhancements are switched off for this microphone",
+            text::ENHANCEMENTS_OFF_BUT_RUNS,
+        ),
+        (
+            "With the effect in this slot an ordinary recording does not open",
+            &text::refused(""),
+        ),
+        (
+            "The effect runs in this slot, but a recording of the kind",
+            &text::locked_out("raw", ""),
+        ),
+        (
+            "The audio engine ran the effect, but in no slot that leaves every kind of recording \
+             working",
+            text::ONLY_LOCKS_OUT,
+        ),
+        (
+            "The audio engine did not run the effect in any slot.",
+            text::NO_SLOT_RUNS,
+        ),
+        (
+            "The library of another build stays for now",
+            &text::other_file_stays("library", &std::io::Error::other("")),
+        ),
+        (
+            "Deinklang is not installed any more, neither the new build nor the one before.",
+            text::NONE_LEFT,
+        ),
+        (
+            "It is in place again, but the test did not see it run",
+            &text::back_not_run(true),
+        ),
+        (
+            "It is in place again, but an ordinary recording does not open now",
+            text::BACK_UNCLEAR,
+        ),
+        ("Whether it works could not be told", text::BACK_UNTESTED),
+        (
+            "The mode and the settings that the effect had before could not be put back",
+            &text::settings_not_put_back(&std::io::Error::other("")),
+        ),
+        (
+            "The effect that was there before could not be put back",
+            text::NOT_PUT_BACK,
+        ),
+        (
+            "Not everything could be put back",
+            &text::undo_incomplete(false),
+        ),
         (
             "Another setup of Deinklang is at work",
             text::ALREADY_WORKING,
         ),
         (
             "An installation or a removal of Deinklang did not finish",
-            text::UNFINISHED,
+            &text::unfinished(false),
+        ),
+        (
+            "The installation that was there before is kept",
+            text::OLDER_KEPT,
+        ),
+        (
+            "Nothing is known that would have to be put back",
+            text::NOTHING_OPEN,
+        ),
+        (
+            "Whether anything has to be put back cannot be told",
+            text::OPEN_UNKNOWN,
         ),
         (
             "The setup ended before it was done",

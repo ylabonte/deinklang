@@ -15,7 +15,8 @@ use windows::core::HSTRING;
 
 use super::endpoints::enumerator;
 use crate::selftest::{
-    ModeResult, StreamFault, StreamMode, Verdict, delivers, ran_enough, verdict, waited_enough,
+    ModeResult, StreamFault, StreamMode, Verdict, delivers, not_opened, ran_enough, stream_fault,
+    verdict, waited_enough,
 };
 
 /// How long the object is watched before a stream is opened, to see
@@ -34,7 +35,7 @@ const BUFFER: i64 = 1_000_000;
 
 /// Waits until the audio service offers the endpoint as active; otherwise
 /// returns the reason for the user.
-fn wait_until_active(endpoint: &HSTRING) -> Result<(), String> {
+pub fn wait_until_active(endpoint: &HSTRING) -> Result<(), String> {
     let start = Instant::now();
     loop {
         // SAFETY: plain COM calls; the identifier is valid for the call.
@@ -115,7 +116,8 @@ fn record(
 
 /// Whether the endpoint can be recorded from: opens it the way an ordinary
 /// program does and waits until it delivers. Silence counts, as long as
-/// it arrives.
+/// it arrives. Right after the audio services started, [`wait_until_active`]
+/// has to come first.
 pub fn deliver(endpoint: &str) -> Result<(), StreamFault> {
     let endpoint = HSTRING::from(endpoint);
     match record(&endpoint, StreamMode::Default, || {}, waited_enough) {
@@ -123,8 +125,7 @@ pub fn deliver(endpoint: &str) -> Result<(), StreamFault> {
         Ok(_) => Err(StreamFault::Unavailable(
             "it opens, but hardly any audio arrives from it, or none".to_owned(),
         )),
-        Err(error) if error.code() == E_ACCESSDENIED => Err(StreamFault::Denied(reason(&error))),
-        Err(error) => Err(StreamFault::Unavailable(reason(&error))),
+        Err(error) => Err(stream_fault(error.code().0 as u32, reason(&error))),
     }
 }
 
@@ -139,7 +140,7 @@ fn watch(endpoint: &HSTRING, mode: StreamMode, pulse: &Pulse) -> windows::core::
 fn reason(error: &windows::core::Error) -> String {
     if error.code() == E_ACCESSDENIED {
         format!(
-            "Windows denies access to the microphone ({}); see Settings > Privacy & security > \
+            "Windows denies access ({}); see Settings > Privacy & security > \
              Microphone > Let desktop apps access your microphone",
             error.message()
         )
@@ -174,7 +175,7 @@ pub fn test(endpoint: &str, pulse: &Pulse) -> Vec<ModeResult> {
                         if error.code() == AUDCLNT_E_RAW_MODE_UNSUPPORTED {
                             Verdict::NotOffered
                         } else {
-                            Verdict::Unavailable(reason(&error))
+                            not_opened(error.code().0 as u32, reason(&error))
                         }
                     })
             });

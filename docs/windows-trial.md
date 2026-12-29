@@ -127,12 +127,29 @@ Other answers for a kind of stream:
 * `nothing to test: the microphone does not offer it`. Many microphones
   offer no raw mode; that is no fault, and no program misses the effect
   because of it.
+* `did NOT open, Windows could not load or start an effect`, with Windows'
+  reason. The microphone is not to blame. If the first kind, `default`,
+  says so, the setup adds `With the effect in this slot an ordinary
+  recording does not open`. If it is another kind and the effect ran for
+  the rest, it adds `The effect runs in this slot, but a recording of the
+  kind` and names it. Either way it tries the next place: no place is kept
+  in which programs may be left without the microphone. Note the reason.
 * `could not be tested`, with the reason.
 
-If too little was heard to say whether the effect runs, the setup says `Not
-enough audio arrived from the microphone`. No further place is tried then,
-and everything is taken back. Check that the microphone works in another
-program, for instance the Windows sound settings, and install again.
+The first kind, `default`, is how an ordinary program records. If hardly any
+audio arrived there, or it could not be tested, no further place is tried,
+whatever the other kinds showed, and everything is taken back. The setup then
+says one of these:
+
+* `Not enough audio arrived from the microphone`. This comes after `hardly any
+  audio arrived from the microphone`, and after `could not be tested` if
+  Windows' reason is that the microphone is gone or in use. Check that it
+  works in another program, for instance the Windows sound settings, and
+  install again.
+* `An ordinary recording opened before the installation and does not open`.
+  This comes after `could not be tested` with any other reason, for instance
+  that access is denied. Such a reason fits the effect as well as the
+  microphone, and the setup says how to find out which it is.
 
 Installed? Go on with section 6.
 
@@ -141,9 +158,15 @@ Installed? Go on with section 6.
 Then it says `The audio engine did not run the effect in any slot.` and
 `Everything is as it was before.` You can stop here; that is a result.
 
-The likely reason is that Windows refuses effects that are not signed by
-Microsoft. There is a switch for that, `DisableProtectedAudioDG`. It is
-never set unless you ask for it. **What it costs:**
+If it says `The audio engine ran the effect, but in no slot that leaves every
+kind of recording working` instead, everything was taken back as well, but the
+rest of this section does not help: the effect did load. The driver's own
+effects may be the cause. Send `setup.log` (section 9).
+
+Unless Windows named another reason in the lines above, the likely one is
+that it refuses effects that are not signed by Microsoft. There is a switch
+for that, `DisableProtectedAudioDG`. It is never set unless you ask for it.
+**What it costs:**
 
 * It counts for the whole PC, not only for this microphone.
 * Films, music or programs with copy protection may refuse to play while it
@@ -287,22 +310,67 @@ trial, switch it on again.
 .\deinklang-apo-setup start-audio
 ```
 
-* **The window was closed in the middle, or the PC went down.** Run
-  `uninstall`: it puts back what was changed up to then.
+* **The window was closed in the middle, or the PC went down.** Run `status`.
+  If its first line says `did not finish`, it also says what to run:
+  `uninstall` puts back what was changed up to then, and `install` if an
+  earlier package was being replaced. If it says `The backup cannot be read`,
+  it cannot be told whether anything has to be put back; it names the reason.
+  If it says neither, nothing has to be put back.
 * **The microphone is silent or sounds wrong.** `mode bypass` takes the
   processing out at once, `uninstall` the whole effect.
 * **`Deinklang is installed already`.** This very build is, and it runs;
   there is nothing to do. `install --replace` installs it anew.
+* **`Audio enhancements are switched off for this microphone`.** That is the
+  switch in the microphone's Windows sound settings; Windows also sets it by
+  itself after an effect failed to start ten times. In most places Windows
+  then runs no effect. The endpoint effect (EFX) was seen to run all the
+  same, on one version of Windows 11; the rest of the message says whether
+  yours was seen to run. If it does not run, `install` switches the
+  enhancements on again. Installing another build or with `--replace` does
+  that in any case.
+* **The microphone does not open any more in any program.** If Windows cannot
+  load the installed effect, for instance after an update of Windows,
+  `install` notices that and installs it anew. `uninstall` removes it.
 * **An earlier package is still installed.** `install` replaces it, and
   keeps the microphone, the mode and the settings. If the new effect does
-  not run, the setup puts the earlier one back and says so.
+  not run, the setup puts the earlier one back and says so. It then stays,
+  even if its test did not show that it works; the second window says what
+  was seen:
+  * `It is in place again, but the test did not see it run`: restart the PC
+    and run `selftest`.
+  * `It is in place again, but an ordinary recording does not open now`: try
+    the microphone in another program. If it does not work there either, run
+    `uninstall`.
+  * `Whether it works could not be told`: listen for yourself.
+  * `The mode and the settings that the effect had before could not be put
+    back`: it runs with what is there instead. `status` shows the mode, and
+    `mode` sets it.
+
+  Only if Windows says that it could not load or start an effect for an
+  ordinary recording with the earlier one too, or if its library or its
+  microphone is gone, it goes as well. Both windows then say `Deinklang is
+  not installed any more, neither the new build nor the one before.` If the
+  second window says `The effect that was there before could not be put back`,
+  nothing is on the microphone, but the earlier one is not lost: run
+  `install` again.
+* **`The library of another build stays for now`.** That is no harm: some
+  program still had the old file open, and the next `install` or `uninstall`
+  tries again.
 * **`The setup ended before it was done`.** The second window was closed too
-  early or ended by force. Run `uninstall`, and `start-audio` if there is no
-  sound.
+  early or ended by force. Do what the next lines say, and run `start-audio`
+  if there is no sound. After `Nothing is known that would have to be put
+  back`, do not run `uninstall` unless you want to remove what is installed.
+  After `Whether anything has to be put back cannot be told`, run `status`: it
+  says why the backup cannot be read.
 * **`An installation or a removal of Deinklang did not finish`.** If no other
   window of the setup is open, run `uninstall`; it puts back what was
   changed. `install` does the same and then installs anew. If there is no
   sound, run `start-audio`.
+* **`The installation that was there before is kept`.** An earlier package
+  was being replaced. Run `install`: it brings the earlier one back if the
+  new one does not stay. `uninstall` removes both. Once you have run that, the
+  earlier one does not come back: if it did not get through, run `uninstall`
+  again.
 * **`Another setup of Deinklang is at work`.** Another window of the setup
   is still open and working. Wait for it.
 * **The microphone `cannot be recorded from`.** Windows does not let desktop

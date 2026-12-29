@@ -7,6 +7,7 @@ paths:
   - "crates/deinklang/src/native/**"
   - "crates/deinklang/tests/command_line.rs"
   - "crates/deinklang-text/src/locale.rs"
+  - "crates/deinklang-service/src/attach.rs"
   - "docs/windows-trial.md"
 ---
 

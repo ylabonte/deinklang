@@ -85,6 +85,14 @@ impl Slot {
         }
     }
 
+    /// Whether Deinklang's effect is in this slot of a microphone.
+    pub fn holds_ours(self, state: &FxState) -> bool {
+        state
+            .get(&names::fx(self.pid()))
+            .and_then(Value::as_string)
+            .is_some_and(|class| is_ours(&class))
+    }
+
     fn pid(self) -> u32 {
         match self {
             Self::Endpoint => pid::ENDPOINT,
@@ -216,7 +224,7 @@ pub fn consequences(slot: Slot, state: &FxState) -> Vec<String> {
         if edit.name == names::DISABLE_EFFECTS {
             notes.push(
                 "Audio enhancements are switched off for this microphone; switching them on, \
-                 since no effect runs without them."
+                 since most slots run no effect without them."
                     .to_owned(),
             );
         } else if let Some(class) = before.as_string() {
