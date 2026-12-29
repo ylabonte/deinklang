@@ -13,7 +13,10 @@
 //! The file goes when the work is done. One that is there and does not change
 //! was left by a setup that was ended, so what tells is the beat. (Not the
 //! time of the file: Windows may bring that up to date only when the file is
-//! closed.)
+//! closed.) Two go by it, both with [`read`]: whoever started the setup
+//! ([`crate::helper`]), and the audio side of the service, which tells an
+//! installation that is being changed from one that was left behind
+//! (`installation.rs` in `deinklang-effect`).
 //!
 //! It is always the same length, so that a single write puts the new text in
 //! the place of the whole old one. Whoever reads takes anything that is not
@@ -99,7 +102,8 @@ impl Seen {
 }
 
 /// What the file at `path` says; none if there is none, or if it is not one
-/// the setup has written.
+/// the setup has written. Whose file it is has to be looked at before
+/// (`mapping::verify_file` in `deinklang-windows`) where that matters.
 pub fn read(path: &Path) -> Option<Seen> {
     let mut text = String::new();
     // One byte more shows that it is longer than it can be.

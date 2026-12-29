@@ -351,9 +351,8 @@ as far as writing there. It does not if the directory is not its own or another
 setup is at work, nor if it ends before there is a log it may write, for
 instance without administrator rights. Where the exit code leaves the reason
 open, the log of the window says how to learn it. Nothing in the window begins
-a job yet.
-`crates/deinklang-apo-setup/examples/for_window.rs` does what the window will,
-from a terminal.
+a job yet. `crates/deinklang-apo-setup/examples/for_window.rs` does what the
+window will, from a terminal.
 
 ## The audio side for Windows
 
@@ -373,9 +372,9 @@ this crate.
   else holds neither the block nor a recording. What somebody else wrote there
   is put right within a second or so.
 * **What is installed** is read from the setup's backup (`installation.rs`).
-  One that names no slot is being changed as long as that file, or
-  `progress.toml` next to it, has changed within five seconds, and was left
-  behind otherwise.
+  One that names no slot is being changed as long as that file has changed, or
+  the beat in `progress.toml` next to it has gone up, within five seconds, and
+  was left behind otherwise.
 * **Its own recording** runs only while somebody looks or calibrates, because
   the effect works only while a program records. It is of a kind the self-test
   saw go through the effect (`recording.rs`), and the spectrum is made of it.
