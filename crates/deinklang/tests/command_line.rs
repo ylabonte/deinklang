@@ -292,12 +292,13 @@ fn help_names_every_command_and_option() {
         "devices",
         "headless [--seconds N]",
         "process IN.wav OUT.wav",
-        "--input ID",
         "--config FILE",
         "--help",
     ] {
         assert!(text.contains(word), "{word} is missing in {text}");
     }
+    // On Windows it is refused.
+    assert_eq!(text.contains("--input ID"), !cfg!(windows), "{text}");
     for arguments in [&["-h"][..], &["process", "in.wav", "--help"]] {
         let same = sandbox.run(arguments);
         succeeded(&same);

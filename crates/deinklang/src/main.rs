@@ -46,9 +46,20 @@ const NO_SERVICE: u8 = 3;
 /// made from. The script that builds the package says so.
 const BUILD: Option<&str> = option_env!("DEINKLANG_BUILD");
 
-/// The help text.
-fn usage(texts: Texts) -> String {
-    texts.say(Message::Usage { program: ID })
+/// The help text, where the microphone is chosen with the setup
+/// (`elsewhere`) or here.
+fn usage(texts: Texts, elsewhere: bool) -> String {
+    let setup = explain::SETUP;
+    let (processing, input) = if elsewhere {
+        (Message::UsageByEffect { setup }, String::new())
+    } else {
+        (Message::UsageByService, texts.say(Message::UsageInput))
+    };
+    texts.say(Message::Usage {
+        program: ID,
+        processing: &texts.say(processing),
+        input: &input,
+    })
 }
 
 struct Arguments {
@@ -363,7 +374,10 @@ impl Complaint {
             problem,
         });
         match self.failure {
-            Failure::Misused(_) => format!("{complaint}\n\n{}", usage(self.texts)),
+            Failure::Misused(_) => {
+                let help = usage(self.texts, native::SET_UP_ELSEWHERE);
+                format!("{complaint}\n\n{help}")
+            }
             Failure::Failed(_) => complaint,
         }
     }
@@ -464,7 +478,7 @@ fn main() -> ExitCode {
             }
         }
         Ok(None) => {
-            let help = usage(language_so_far(&wanted));
+            let help = usage(language_so_far(&wanted), native::SET_UP_ELSEWHERE);
             // If nobody reads the help there is nothing to do about it.
             let _ = std::io::stdout().write_all(help.as_bytes());
             Ok(ExitCode::SUCCESS)
@@ -530,6 +544,12 @@ mod tests {
             assert_eq!(check_input(texts, None, true), Ok(()));
             let refused = check_input(texts, Some("usb"), true).unwrap_err();
             assert!(refused.contains("--input") && refused.contains(explain::SETUP));
+            // So the help does not offer it there, nor speak of a service.
+            for elsewhere in [false, true] {
+                let help = usage(texts, elsewhere);
+                assert_eq!(help.contains("--input"), !elsewhere, "{help}");
+                assert_eq!(help.contains(explain::SETUP), elsewhere, "{help}");
+            }
         }
     }
 
@@ -636,9 +656,9 @@ mod tests {
         let complaint = printed(misused);
         let (first, help) = complaint.split_once("\n\n").unwrap();
         assert_eq!(first, "deinklang: unbekannter Befehl tanzen");
-        assert_eq!(help, usage(german));
+        assert_eq!(help, usage(german, native::SET_UP_ELSEWHERE));
         assert!(help.starts_with("Aufruf: deinklang [BEFEHL]\n"), "{help}");
-        let english = usage(Texts::new(Language::En));
+        let english = usage(Texts::new(Language::En), false);
         assert!(english.starts_with("Usage: deinklang [COMMAND]\n"));
         // What a terminal gets that says nothing about itself.
         assert!(english.is_ascii());
@@ -785,7 +805,10 @@ mod tests {
         for language in Language::ALL {
             let texts = Texts::proof(language);
             // The name of the program is what is typed to start it.
-            assert_eq!(proof::stray_besides(&usage(texts), &[ID]), None);
+            for elsewhere in [false, true] {
+                let help = usage(texts, elsewhere);
+                assert_eq!(proof::stray_besides(&help, &[ID, explain::SETUP]), None);
+            }
             for mistake in mistakes() {
                 let typed = mistake.typed().to_owned();
                 let complaint = Complaint::new(texts, Failure::Misused(mistake)).printed();

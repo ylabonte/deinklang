@@ -1206,12 +1206,13 @@ messages! {
 
     /// The help. `program` is the name of the command. The names of the
     /// commands and options are what is typed and stay as they are.
-    Usage { program: &'a str } => {
+    /// `processing` is one of the two messages after this one, and `input` the
+    /// third or, where the microphone is not chosen here, nothing.
+    Usage { program: &'a str, processing: &'a str, input: &'a str } => {
         en: "\
 Usage: {program} [COMMAND]
 
-Without a command the window opens. The processing is done by a service
-in the background, which the window starts if none is running.
+Without a command the window opens. {processing}
 
 Commands:
   service                     Run the service until it is told to end, or, with
@@ -1223,16 +1224,14 @@ Commands:
   process IN.wav OUT.wav      Run a recording through the chain
 
 Options:
-  --input ID                  Use this microphone (see `devices`)
-  --config FILE               Use this configuration file
+{input}  --config FILE               Use this configuration file
   --for-window                With `service`: end with the last window
   -h, --help                  Show this help
 ",
         de: "\
 Aufruf: {program} [BEFEHL]
 
-Ohne Befehl öffnet sich das Fenster. Die Bearbeitung übernimmt ein Dienst
-im Hintergrund, den das Fenster startet, wenn keiner läuft.
+Ohne Befehl öffnet sich das Fenster. {processing}
 
 Befehle:
   service                     Den Dienst laufen lassen, bis er beendet wird;
@@ -1244,11 +1243,26 @@ Befehle:
   process EIN.wav AUS.wav     Eine Aufnahme durch die Kette schicken
 
 Optionen:
-  --input ID                  Dieses Mikrofon nutzen (siehe `devices`)
-  --config DATEI              Diese Konfigurationsdatei nutzen
+{input}  --config DATEI              Diese Konfigurationsdatei nutzen
   --for-window                Mit `service`: mit dem letzten Fenster enden
   -h, --help                  Diese Hilfe anzeigen
 ",
+    }
+    UsageByService => {
+        en: "The processing is done by a service\n\
+             in the background, which the window starts if none is running.",
+        de: "Die Bearbeitung übernimmt ein Dienst\n\
+             im Hintergrund, den das Fenster startet, wenn keiner läuft.",
+    }
+    UsageByEffect { setup: &'a str } => {
+        en: "The processing is done by an effect\n\
+             on the microphone, which \"{setup} install\" puts there.",
+        de: "Die Bearbeitung übernimmt ein Effekt\n\
+             am Mikrofon, den „{setup} install“ einrichtet.",
+    }
+    UsageInput => {
+        en: "  --input ID                  Use this microphone (see `devices`)\n",
+        de: "  --input ID                  Dieses Mikrofon nutzen (siehe `devices`)\n",
     }
     /// How the program reports a failure on the command line: who is
     /// speaking, then one of the messages here.
@@ -1542,7 +1556,12 @@ mod tests {
     #[test]
     fn the_help_lines_up_in_both_languages() {
         for language in Language::ALL {
-            let help = Message::Usage { program: "x" }.text(language, false);
+            let help = Message::Usage {
+                program: "x",
+                processing: "x",
+                input: &Message::UsageInput.text(language, false),
+            };
+            let help = help.text(language, false);
             let explained: Vec<&str> = help.lines().filter(|line| line.starts_with("  ")).collect();
             // Six commands, one of them in two lines, and four options.
             assert_eq!(explained.len(), 11);
