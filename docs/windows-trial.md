@@ -280,8 +280,8 @@ second window. There the line `Deinklang's effect is removed.` should
 appear. Then run `list` and `status` again and compare them with section 3.
 If it says `Not everything could be put back` or
 `Deinklang's effect is off the microphone, but the backup was kept`, run
-`uninstall` again; the record of what is left is kept. If it says so a second
-time, send `setup.log` (section 9). While it works, it records from the
+`uninstall` again, with the microphone plugged in and no other program using
+it; the record of what is left is kept. If it says so a second time, send `setup.log` (section 9). While it works, it records from the
 microphone for a moment, to see whether it opens, and the sound may stop a
 second time. If it says `What the installation changed is taken back`, the
 microphone did not open: that line has the reason. Send `setup.log`

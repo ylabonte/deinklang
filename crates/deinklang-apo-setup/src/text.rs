@@ -509,7 +509,8 @@ pub fn formats_kept(reason: &str) -> String {
          microphone, and it is not certain that all of that is in place to stay: {reason}. Run \
          `uninstall` to try again. If it comes to the same again, an effect of the driver may \
          be the cause: \"Audio enhancements\" switched off in the microphone's Windows sound \
-         settings may help, or a newer driver."
+         settings may help, or a newer driver. If the microphone is gone for good, delete \
+         %ProgramData%\\Deinklang\\backup.toml instead: nothing else is in it any more."
     )
 }
 

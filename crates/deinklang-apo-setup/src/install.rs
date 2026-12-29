@@ -561,7 +561,9 @@ fn replacing(
 /// would end the installation that is to put things right.
 fn after_an_interruption(system: &mut dyn System, journal: &mut Journal) -> Result<(), Refusal> {
     system.say(text::GOING_ON);
-    if start_audio_and_revive(system, journal) {
+    let away = away(system, journal);
+    if start_audio(system) {
+        revive_all(system, journal, &away);
         Ok(())
     } else {
         Err((
@@ -850,7 +852,7 @@ fn leave_as_it_is(
     let older_kept = journal.backup.keeps_older();
     system.say(&format!("Stopping the audio services failed: {error}"));
     let started = start_audio(system);
-    match whole.map(|slot| journal.finish(system, &slot)) {
+    match whole.map(|slot| journal.finish(system, &slot, &[])) {
         Some(Ok(())) => system.say("Nothing was changed."),
         Some(Err(error)) => system.say(&text::not_updated(&error)),
         None => system.say(&text::unfinished(older_kept)),
@@ -1186,8 +1188,8 @@ fn attach(
 
         match test(system, journal, job)? {
             Judgement::Loaded => {
-                formats::revive_others(system, journal);
-                journal.finish(system, slot.name())?;
+                let seen = formats::revive_others(system, journal);
+                journal.finish(system, slot.name(), &seen)?;
                 return Ok(Attempt::Installed { slot, settings });
             }
             Judgement::Untestable => return Ok(Attempt::Untestable),
@@ -1312,6 +1314,20 @@ fn take_back(system: &mut dyn System, journal: &mut Journal, how: Undo) -> bool 
         formats::put_back(system, journal);
     }
     complete
+}
+
+/// The microphones on record that Windows does not offer, for
+/// [`revive_all`]: nobody is to wait for one that was pulled out long ago.
+/// None while something is half done, when the sound may be down and the list
+/// not tell. A backup that was only kept for the formats lists no change.
+fn away(system: &mut dyn System, journal: &Journal) -> Vec<String> {
+    let backup = &journal.backup;
+    if backup.slot.is_none() && !(backup.changes.is_empty() && backup.keys.is_empty()) {
+        return Vec::new();
+    }
+    let mut away = journal.microphones_with_formats();
+    away.retain(|microphone| !formats::is_there(system, microphone));
+    away
 }
 
 /// The second step of giving back the formats ([`formats::revive`]), for all
@@ -1515,6 +1531,9 @@ fn start_audio_and_look(
         report(system, "Stopping the audio services", again);
         if stopped {
             (started, revived) = look(system, journal);
+        } else {
+            // One of the two may have stopped all the same.
+            started = start_audio(system);
         }
     }
     let unsure = if journal.microphones_with_formats().is_empty() {
@@ -1583,15 +1602,10 @@ pub fn uninstall(system: &mut dyn System, backup: &Path) -> Outcome {
             return Outcome::Unreadable;
         }
     };
-    // Asked while the list can tell: nobody is to wait for a microphone that
-    // was pulled out long ago. After an interruption the sound may be down.
-    let away: Vec<String> = match &journal {
-        Some(journal) if journal.backup.slot.is_some() => {
-            let mut away = journal.microphones_with_formats();
-            away.retain(|microphone| !formats::is_there(system, microphone));
-            away
-        }
-        _ => Vec::new(),
+    // Asked before the sound stops, while the list can tell.
+    let away = match &journal {
+        Some(journal) => away(system, journal),
+        None => Vec::new(),
     };
     // Whoever removes everything does not want an older one back either.
     if let Some(journal) = &mut journal
@@ -1738,6 +1752,9 @@ pub(crate) mod tests {
         pub unheard_from_test: Option<(usize, Verdict)>,
         /// Steps that fail, by the name they are recorded under.
         pub failing: Vec<&'static str>,
+        /// Whether a stop of the audio services that fails leaves the sound
+        /// off all the same: one of the two went down.
+        pub stops_halfway: bool,
         /// What happened, in order.
         pub steps: Vec<String>,
         pub said: Vec<String>,
@@ -2108,9 +2125,9 @@ pub(crate) mod tests {
 
     impl System for FakeSystem {
         fn stop_audio(&mut self) -> io::Result<()> {
-            self.step("stop audio")?;
-            self.audio_running = false;
-            Ok(())
+            let stopped = self.step("stop audio");
+            self.audio_running &= stopped.is_err() && !self.stops_halfway;
+            stopped
         }
 
         fn start_audio(&mut self) -> io::Result<()> {

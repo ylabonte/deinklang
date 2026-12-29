@@ -1443,7 +1443,7 @@ mod tests {
             Journal::create(&scratch.file(), &microphone.id, &microphone.name, None).unwrap();
         let load = || Journal::load(&scratch.file());
         assert!(!journal::none_left(&load(), &none()));
-        journal.finish(&mut bare_machine(), "efx").unwrap();
+        journal.finish(&mut bare_machine(), "efx", &[]).unwrap();
         assert!(!journal::none_left(&load(), &load()));
         assert!(journal::none_left(&load(), &none()));
         // Another program has it open: that says nothing of the kind.

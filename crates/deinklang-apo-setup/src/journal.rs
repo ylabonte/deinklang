@@ -16,6 +16,7 @@
 //! build = "85944171f73967e8"
 //! program = "0.1.0"   # the version of the setup
 //! block = "shared-3.bin"
+//! unseen = ["{0.0.1.00000000}.{6b4e9d1c-...}"]  # got formats back, not seen to work
 //!
 //! [reaches]           # what the self-test saw
 //! default = "ran"
@@ -237,6 +238,10 @@ pub struct Backup {
     /// The file of the shared block ([`Backup::block_file`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub block: Option<String>,
+    /// The microphones that got some of `formats` written back and were not
+    /// seen to work since ([`Journal::doubt`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    unseen: Vec<String>,
     /// For which kinds of stream the self-test saw the object run. Missing
     /// if it was not run.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -461,9 +466,6 @@ pub struct Journal {
     pub backup: Backup,
     /// Whether the file is damaged and this is its copy.
     pub recovered: bool,
-    /// Whether values Windows keeps of the formats were missing in this run
-    /// ([`crate::formats`]).
-    pub gave_back: bool,
 }
 
 /// Where the copy is.
@@ -627,7 +629,6 @@ impl Journal {
         let mut journal = Self {
             path: path.to_owned(),
             recovered: false,
-            gave_back: false,
             backup: Backup::begin(endpoint, endpoint_name, enhancements),
         };
         if let Err(error) = journal.save_with(settle) {
@@ -697,7 +698,6 @@ impl Journal {
             path: path.to_owned(),
             backup,
             recovered: false,
-            gave_back: false,
         }))
     }
 
@@ -716,27 +716,41 @@ impl Journal {
         Ok(())
     }
 
-    /// Notes that the installation is whole, in `slot`.
-    pub fn finish(&mut self, registry: &mut dyn Registry, slot: &str) -> io::Result<()> {
-        self.finish_with(registry, slot, &mut settled)
+    /// Notes that the installation is whole, in `slot`, and drops the formats
+    /// of the microphones `seen` to work without them. Not before: if this
+    /// fails, the effect may go back to one of those.
+    pub fn finish(
+        &mut self,
+        registry: &mut dyn Registry,
+        slot: &str,
+        seen: &[String],
+    ) -> io::Result<()> {
+        self.finish_with(registry, slot, seen, &mut settled)
     }
 
     fn finish_with(
         &mut self,
         registry: &mut dyn Registry,
         slot: &str,
+        seen: &[String],
         settle: &mut Settle,
     ) -> io::Result<()> {
         registry.flush()?;
+        let before = self.backup.clone();
         self.backup.slot = Some(slot.to_owned());
-        let previous = self.backup.previous.take();
+        self.backup.previous = None;
+        for microphone in seen {
+            self.forget_formats_of(microphone);
+        }
         let saved = self.save_with(settle);
         if saved.is_err() {
             // What follows is taking back, and must not be saved as whole.
             // The files may say so already, for the reason in `replace`. If
             // they cannot be written now either, taking back tries again.
-            self.backup.slot = None;
-            self.backup.previous = previous;
+            self.backup = Backup {
+                slot: None,
+                ..before
+            };
             let _ = self.save_with(settle);
         }
         saved
@@ -792,6 +806,7 @@ impl Journal {
         let fresh = Backup {
             previous: self.backup.previous.clone(),
             formats: self.backup.formats.clone(),
+            unseen: self.backup.unseen.clone(),
             ..Backup::begin(endpoint, endpoint_name, enhancements)
         };
         if self.backup != fresh {
@@ -833,12 +848,32 @@ impl Journal {
             .collect()
     }
 
-    /// Drops those of a microphone that has them back; in the file with the
-    /// next [`Journal::save`].
+    /// Drops those of a microphone; in the file with the next
+    /// [`Journal::save`].
     pub fn forget_formats_of(&mut self, endpoint: &str) {
         self.backup
             .formats
             .retain(|format| !same_name(&format.endpoint, endpoint));
+        self.backup
+            .unseen
+            .retain(|known| !same_name(known, endpoint));
+    }
+
+    /// Notes that a microphone is about to get values back. Until it was seen
+    /// to work with them they may be nowhere else, also for a later run, which
+    /// finds nothing missing. If this fails, they may not be written.
+    pub fn doubt(&mut self, endpoint: &str) -> io::Result<()> {
+        let mut next = self.backup.clone();
+        if !self.is_in_doubt(endpoint) {
+            next.unseen.push(endpoint.to_owned());
+        }
+        self.rewrite(next)
+    }
+
+    /// Whether that is noted of a microphone.
+    pub fn is_in_doubt(&self, endpoint: &str) -> bool {
+        let mut unseen = self.backup.unseen.iter();
+        unseen.any(|known| same_name(known, endpoint))
     }
 
     /// Notes that all of Deinklang is about to go: the installation is not
@@ -1382,7 +1417,7 @@ pub(crate) mod tests {
         // A registry nobody can wait for: the file stays as it is.
         let (mut journal, mut registry) = changed(&scratch.file());
         registry.refuse.push(names::HIVE.to_owned());
-        assert!(journal.finish(&mut registry, "efx").is_err());
+        assert!(journal.finish(&mut registry, "efx", &[]).is_err());
         registry.refuse.clear();
         assert_eq!(listed(&scratch.file()), 3);
         for file in files(&scratch.file()) {
@@ -1490,8 +1525,19 @@ pub(crate) mod tests {
         let scratch = Scratch::new();
         let mut registry = MemoryRegistry::default();
         let mut journal = Journal::create(&scratch.file(), ENDPOINT, "Mic", None).unwrap();
+        let value = Value {
+            kind: crate::registry::REG_BINARY,
+            data: vec![1],
+        };
+        let name = "{3d6e1656-2e50-4c4c-8d85-d0acae3c6c68},2";
+        journal
+            .keep_formats(&[Format::new(ENDPOINT, name, &value)])
+            .unwrap();
+        journal.doubt(ENDPOINT).unwrap();
+        let before = journal.backup.clone();
         // It fails for good, and goes well after that.
         let mut left = TRIES;
+        let seen = [ENDPOINT.to_owned()];
         let mut settle = |renamed: &Path| {
             if renamed == scratch.file() && left > 0 {
                 left -= 1;
@@ -1499,12 +1545,16 @@ pub(crate) mod tests {
             }
             Ok(())
         };
-        let ended = journal.finish_with(&mut registry, "efx", &mut settle);
+        let ended = journal.finish_with(&mut registry, "efx", &seen, &mut settle);
         assert!(ended.is_err());
+        // The effect may go back to where it was, so the formats stay too.
+        assert_eq!(journal.backup, before);
         for file in [scratch.file(), copy(&scratch.file())] {
             let written = Journal::read(&file).unwrap().unwrap();
-            assert_eq!(written.backup.slot, None, "{}", file.display());
+            assert_eq!(written.backup, before, "{}", file.display());
         }
+        journal.finish(&mut registry, "efx", &seen).unwrap();
+        assert!(journal.formats_of(ENDPOINT).is_empty() && !journal.is_in_doubt(ENDPOINT));
     }
 
     #[test]
@@ -1518,10 +1568,10 @@ pub(crate) mod tests {
         };
         assert_eq!(slot(), None);
         std::fs::create_dir(newer(&scratch.file())).unwrap();
-        assert!(journal.finish(&mut registry, "efx").is_err());
+        assert!(journal.finish(&mut registry, "efx", &[]).is_err());
         assert_eq!(journal.backup.slot, None);
         std::fs::remove_dir(newer(&scratch.file())).unwrap();
-        journal.finish(&mut registry, "efx").unwrap();
+        journal.finish(&mut registry, "efx", &[]).unwrap();
         assert_eq!(slot().as_deref(), Some("efx"));
         journal.abandon().unwrap();
         assert_eq!(slot(), None);
@@ -1985,7 +2035,7 @@ pub(crate) mod tests {
         journal.supersede(None).unwrap();
         assert_eq!(loaded().previous, None);
 
-        journal.finish(&mut registry, "efx").unwrap();
+        journal.finish(&mut registry, "efx", &[]).unwrap();
         journal.supersede(Some("chain")).unwrap();
         let previous = loaded().previous.unwrap();
         assert_eq!(previous.slot, "efx");
@@ -1999,11 +2049,11 @@ pub(crate) mod tests {
         // Neither lost nor called whole if the end cannot be written.
         let [_, _, next] = files(&scratch.file());
         std::fs::create_dir(&next).unwrap();
-        assert!(journal.finish(&mut registry, "sfx").is_err());
+        assert!(journal.finish(&mut registry, "sfx", &[]).is_err());
         assert_eq!(journal.backup.previous, Some(previous));
         assert_eq!(loaded().slot, None);
         std::fs::remove_dir(&next).unwrap();
-        journal.finish(&mut registry, "sfx").unwrap();
+        journal.finish(&mut registry, "sfx", &[]).unwrap();
         assert_eq!(loaded().previous, None);
         assert_eq!(loaded().slot.as_deref(), Some("sfx"));
 
@@ -2024,7 +2074,7 @@ pub(crate) mod tests {
         let scratch = Scratch::new();
         let loaded = || Journal::load(&scratch.file()).unwrap().unwrap().backup;
         let mut journal = Journal::create(&scratch.file(), ENDPOINT, "Mic", None).unwrap();
-        journal.finish(&mut registry(), "efx").unwrap();
+        journal.finish(&mut registry(), "efx", &[]).unwrap();
         journal.supersede(None).unwrap();
         let noted = journal.backup.clone();
         assert!(noted.keeps_older());

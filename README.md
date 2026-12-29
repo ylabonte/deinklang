@@ -755,8 +755,15 @@ If something goes wrong on the way:
   opened with the audio services started since the values were written. If one
   cannot be written, the services do not stop or start, or the microphone is
   not there or does not open, the setup says that the backup was kept, and
-  `uninstall` or `install` tries again. That the microphone is as it was before
-  is only said if it opens; otherwise the setup names the reason.
+  `uninstall` or `install` tries again. The backup itself says which microphone
+  that is about, so the next run does not give it up either because nothing is
+  missing any more. Such a microphone has to be plugged in for `uninstall` to
+  finish. If it is gone for good, delete
+  `%ProgramData%\Deinklang\backup.toml` once `uninstall` has said that the
+  effect is off and the backup was kept: it holds nothing else then. If nothing
+  was missing, nobody has to see the microphone work, and the backup goes also
+  while it is unplugged. That the microphone is as it was before is only said if
+  it opens; otherwise the setup names the reason.
 * **`%ProgramData%\Deinklang` is refused.** `install` and `uninstall` work
   with administrator rights and follow the backup they find there. So the
   directory and the files in it have to belong to the administrators or

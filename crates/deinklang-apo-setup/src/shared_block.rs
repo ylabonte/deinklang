@@ -389,7 +389,7 @@ mod tests {
         let mut journal =
             Journal::create(&scratch.file(), &microphone().id, "Microphone", None).unwrap();
         assert_eq!(load(), Installation::Unfinished);
-        journal.finish(&mut bare_machine(), "efx").unwrap();
+        journal.finish(&mut bare_machine(), "efx", &[]).unwrap();
         assert_eq!(load(), Installation::Whole);
         // As at the beginning of a removal.
         journal.abandon().unwrap();
