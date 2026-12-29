@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::task::Poll;
 use std::time::Duration;
 
-use deinklang_apo_setup::endpoint::Presence;
+use deinklang_apo_setup::endpoint::{Endpoint, Presence};
 use deinklang_dsp::calibration::Frame;
 use deinklang_dsp::{Meters, Settings, supports};
 use deinklang_engine::{InputDevice, MeterSnapshot, SAMPLE_RATE};
@@ -34,9 +34,17 @@ const AGAIN: Duration = Duration::from_secs(1);
 /// meanwhile: the computer slept, and everything stood still.
 const PAUSE: Duration = STANDSTILL;
 
-/// How often the last word is tried. Every try can fail if others write
-/// without a pause, and the program has to come to an end.
+/// How often in a row the last word is tried. Every try can fail if others
+/// write without a pause.
 const LAST_TRIES: usize = 10;
+
+/// How long the last word is waited with for the block. Another program can
+/// hold the opening up for some ten seconds, and longer than that as well, but
+/// the program has to come to an end.
+const LAST_PATIENCE: Duration = Duration::from_secs(15);
+
+/// How often it is looked meanwhile.
+const LAST_PAUSE: Duration = Duration::from_millis(20);
 
 /// How much of its own recording is kept for the spectrum, in seconds.
 const KEPT_S: usize = 2;
@@ -77,8 +85,9 @@ impl<M: Mapped> Held<M> {
     }
 
     /// Writes what is to stay when nobody looks after the block any more.
-    fn write_last(&self, mut write: impl FnMut(Block) -> bool) {
-        (0..LAST_TRIES).any(|_| write(self.block()));
+    /// Whether it got through.
+    fn write_last(&self, mut write: impl FnMut(Block) -> bool) -> bool {
+        (0..LAST_TRIES).any(|_| write(self.block()))
     }
 
     fn keep_with(&mut self, control: &Control, now: Duration, write: impl Fn(Block) -> bool) {
@@ -183,19 +192,7 @@ impl<S: Senses> Effect<S> {
         }
         self.looked_at = now;
 
-        // Another build of the effect is no reason: the block has the same
-        // layout, and until it is replaced it is to do what is set.
-        let ours = match &seen.installation {
-            Installation::Whole(whole)
-                if whole.block == Some(VERSION)
-                    && seen.claimed
-                    && seen.session_active
-                    && !self.left =>
-            {
-                Some(whole)
-            }
-            _ => None,
-        };
+        let ours = in_our_care(&seen).filter(|_| !self.left);
         self.look_after_the_block(ours.is_some(), seen.changes, now);
         self.record(ours, &seen);
         self.hear(&seen, now);
@@ -324,6 +321,38 @@ impl<S: Senses> Effect<S> {
         });
     }
 
+    /// Gives other programs the microphone as it is, and waits for the block
+    /// if need be. Whether that was done, or is nothing for this process to do.
+    fn give_back(&mut self) -> bool {
+        let last = self.control(Mode::Bypass);
+        let give_up = self.senses.now() + LAST_PATIENCE;
+        loop {
+            // Somebody else may be in front of the machine by now. And what is
+            // still being opened, or could not be, is tried further.
+            self.look();
+            match &self.held {
+                Some(held) if held.write_last(|block| block.write_control(&last)) => return true,
+                Some(_) => {}
+                None if self.nothing_to_give_back() => return true,
+                None => {}
+            }
+            if self.senses.now() >= give_up {
+                return false;
+            }
+            self.senses.wait(LAST_PAUSE);
+        }
+    }
+
+    /// Whether no block will come that this process could write to. Before
+    /// anything was seen that is not known.
+    fn nothing_to_give_back(&self) -> bool {
+        // An effect that finds no block leaves the voice alone.
+        let missing = matches!(self.way, Way::Blocked(Trouble::Missing, _));
+        self.seen
+            .as_ref()
+            .is_some_and(|seen| missing || in_our_care(seen).is_none())
+    }
+
     /// Puts what was just set into the block without waiting for the next
     /// look.
     fn write(&mut self) {
@@ -334,6 +363,31 @@ impl<S: Senses> Effect<S> {
             held.keep(&control, now);
         }
     }
+}
+
+/// The installation, if it is this process that has to tell it what to do.
+///
+/// Another build of the effect is no reason against it: the block has the same
+/// layout, and until it is replaced it is to do what is set.
+fn in_our_care(seen: &Seen) -> Option<&Whole> {
+    match &seen.installation {
+        Installation::Whole(whole) => {
+            (whole.block == Some(VERSION) && seen.claimed && seen.session_active).then_some(whole)
+        }
+        _ => None,
+    }
+}
+
+/// The microphones a program can record from.
+pub fn usable(endpoints: &[Endpoint]) -> Vec<InputDevice> {
+    let usable = endpoints
+        .iter()
+        .filter(|endpoint| endpoint.presence == Presence::Active);
+    let device = usable.map(|endpoint| InputDevice {
+        id: endpoint.id.clone(),
+        name: endpoint.name.clone(),
+    });
+    device.collect()
 }
 
 /// The meters as the chain has them.
@@ -431,14 +485,7 @@ impl<S: Senses> Audio for Effect<S> {
 
     fn inputs(&self) -> Option<Vec<InputDevice>> {
         let endpoints = self.seen.as_ref()?.endpoints.as_ref().ok()?;
-        let usable = endpoints
-            .iter()
-            .filter(|endpoint| endpoint.presence == Presence::Active);
-        let device = usable.map(|endpoint| InputDevice {
-            id: endpoint.id.clone(),
-            name: endpoint.name.clone(),
-        });
-        Some(device.collect())
+        Some(usable(endpoints))
     }
 
     fn delivery(&self) -> Delivery {
@@ -467,18 +514,24 @@ impl<S: Senses> Audio for Effect<S> {
     /// after the next start of the computer, before this program runs.
     ///
     /// Only a block that is open can be told. While it is still being opened,
-    /// after a failure to open it, or if the last look finds it spoilt, nothing
-    /// is written and the voice stays processed: opening it can take many
-    /// seconds, and nothing here may wait. It also stays processed, and nobody
-    /// is told, if others write so much that every one of the last tries fails.
+    /// or if that failed or it is found spoilt, this waits and tries again, for
+    /// [`LAST_PATIENCE`] at the most. If the block cannot be told by then the
+    /// voice stays processed, and the log says so. While a setup is at work
+    /// nothing is waited for or written: it keeps the mode there was.
     fn leave(&mut self, why: Leaving) {
-        if why == Leaving::Asked {
-            // Somebody else may be in front of the machine by now.
-            self.look();
-            let last = self.control(Mode::Bypass);
-            if let Some(held) = &self.held {
-                held.write_last(|block| block.write_control(&last));
-            }
+        // Nobody looks any more, and the microphone is not to be opened now.
+        self.listening = false;
+        if why == Leaving::Asked && !self.give_back() {
+            log::warn!(
+                "Other programs still get the processed voice: the block shared with the effect \
+                 could not be written to within {} seconds ({}).",
+                LAST_PATIENCE.as_secs(),
+                match &self.way {
+                    Way::Opening => "it did not open",
+                    Way::Open => "others kept writing to it",
+                    Way::Blocked(_, words) => words,
+                }
+            );
         }
         self.left = true;
         self.held = None;

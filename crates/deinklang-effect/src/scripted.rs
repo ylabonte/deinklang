@@ -129,6 +129,8 @@ impl Mapped for Open {
 pub struct World {
     pub now: Duration,
     pub seen: Option<Seen>,
+    /// The one that is there from the beginning, whatever becomes of it.
+    pub shared: Block<'static>,
     /// None while it takes its time to open.
     pub block: Option<Result<Block<'static>, io::ErrorKind>>,
     open: Rc<()>,
@@ -138,6 +140,8 @@ pub struct World {
     /// Everything that was wanted of the recording.
     pub recorded: Vec<Option<Recording>>,
     pub samples: Vec<f32>,
+    /// What happens while somebody waits, each time.
+    pub meanwhile: Option<fn(&mut World)>,
 }
 
 impl World {
@@ -157,14 +161,17 @@ pub struct Scripted(pub Rc<RefCell<World>>);
 
 impl Scripted {
     pub fn new() -> Self {
+        let shared = block();
         Self(Rc::new(RefCell::new(World {
             now: Duration::from_secs(1_000),
             seen: Some(healthy()),
-            block: Some(Ok(block())),
+            shared,
+            block: Some(Ok(shared)),
             open: Rc::new(()),
             mapped: Vec::new(),
             recorded: Vec::new(),
             samples: Vec::new(),
+            meanwhile: None,
         })))
     }
 }
@@ -199,5 +206,13 @@ impl Senses for Scripted {
 
     fn now(&self) -> Duration {
         self.0.borrow().now
+    }
+
+    fn wait(&mut self, time: Duration) {
+        let world = &mut *self.0.borrow_mut();
+        world.now += time;
+        if let Some(meanwhile) = world.meanwhile {
+            meanwhile(world);
+        }
     }
 }

@@ -14,7 +14,9 @@ use deinklang_windows::block::{State, zeroed};
 use deinklang_windows::instance::{Instance, Stream};
 
 use super::*;
-use crate::scripted::{BUILD, ENDPOINT, OURS, Scripted, World, block, endpoint, slots, stream};
+use crate::scripted::{
+    BUILD, ENDPOINT, OURS, Scripted, World, block, endpoint, healthy, slots, stream, whole,
+};
 
 /// An audio side in its world, and the test's hand in that.
 struct Bench {
@@ -750,7 +752,7 @@ fn the_last_word_is_tried_again_if_others_keep_it_out() {
     assert_eq!((bench.told(), tries), (last, 5));
     // They may never stop, and the program has to end.
     let held = bench.effect.held.as_mut().unwrap();
-    held.write_last(|_| false);
+    assert!(!held.write_last(|_| false));
 }
 
 #[test]
@@ -762,25 +764,165 @@ fn the_last_word_goes_by_who_is_in_front_of_the_machine_now() {
     assert_eq!(bench.told().mode, Mode::Chain);
 }
 
+/// The moment at which something changes for somebody who waits since the
+/// beginning.
+fn after(world: &World, seconds: u64) -> bool {
+    world.now >= Duration::from_secs(1_000 + seconds)
+}
+
 #[test]
-fn a_block_that_is_not_open_at_the_end_is_not_waited_for() {
+fn quitting_while_the_block_does_not_open_waits_until_it_does() {
+    // The world as it is at first, and how it comes round while the last word
+    // is waited with.
+    type Case = (&'static str, fn(&mut World), fn(&mut World));
+    let cases: [Case; 5] = [
+        (
+            "it is still being opened",
+            |world| world.block = None,
+            |world| {
+                if after(world, 11) {
+                    world.block = Some(Ok(world.shared));
+                }
+            },
+        ),
+        (
+            "opening it has failed",
+            |world| world.block = Some(Err(ErrorKind::PermissionDenied)),
+            |world| {
+                if after(world, 3) {
+                    world.block = Some(Ok(world.shared));
+                }
+            },
+        ),
+        (
+            "it fails only while it is waited for",
+            |world| world.block = None,
+            |world| {
+                world.block = Some(if after(world, 6) {
+                    Ok(world.shared)
+                } else {
+                    Err(ErrorKind::PermissionDenied)
+                });
+            },
+        ),
+        (
+            "nothing of the machine is known yet",
+            |world| world.seen = None,
+            |world| {
+                if after(world, 1) {
+                    world.seen = Some(healthy());
+                }
+            },
+        ),
+        ("it is there with the first look", |_| {}, |_| {}),
+    ];
+    for (name, at_first, meanwhile) in cases {
+        let mut bench = Bench::new();
+        at_first(&mut bench.world());
+        bench.effect.start(None, &settings(3.0));
+        bench.effect.listen(true);
+        bench.world().meanwhile = Some(meanwhile);
+        bench.effect.leave(Leaving::Asked);
+        let shared = bench.world().shared;
+        let told = shared.read_control().unwrap().1;
+        assert_eq!(told.mode, Mode::Bypass, "{name}");
+        assert_eq!(told.settings, settings(3.0), "{name}");
+        assert!(!bench.world().is_open(), "{name}");
+        assert_eq!(bench.last_recording(), None, "{name}");
+        // That was the last word.
+        let sequence = shared.sequence();
+        bench.pass(20, |_| {});
+        assert_eq!(shared.sequence(), sequence, "{name}");
+    }
+}
+
+#[test]
+fn a_block_that_is_spoilt_at_the_end_is_opened_anew_and_told() {
+    let mut bench = Bench::new();
+    let words = Box::leak(zeroed());
+    let mended = bench.world().shared;
+    let ours = bench.effect.control(Mode::Chain);
+    bench.world().block = Some(Ok(Block::format(words, &ours)));
+    bench.effect.start(None, &settings(3.0));
+    words[0].store(0, Ordering::Relaxed);
+    // Mended by whoever opens it, which takes a moment.
+    let mut world = bench.world();
+    world.block = None;
+    world.now += AGAIN;
+    world.meanwhile = Some(|world| world.block = Some(Ok(world.shared)));
+    drop(world);
+    bench.effect.leave(Leaving::Asked);
+    assert_eq!(mended.read_control().unwrap().1.mode, Mode::Bypass);
+}
+
+#[test]
+fn quitting_comes_to_an_end_if_the_block_never_opens() {
     for there in [None, Some(Err(ErrorKind::PermissionDenied))] {
         let mut bench = Bench::new();
-        let block = bench.block();
-        let (sequence, beat) = (block.sequence(), block.service_beat());
+        let shared = bench.world().shared;
+        let sequence = shared.sequence();
         bench.world().block = there;
         bench.effect.start(None, &settings(3.0));
         bench.effect.listen(true);
+        let recordings = bench.world().recorded.len();
+        let begun = bench.world().now;
         bench.effect.leave(Leaving::Asked);
+        let waited = bench.world().now - begun;
+        assert!(waited >= LAST_PATIENCE, "{waited:?}");
+        assert!(waited < LAST_PATIENCE + AGAIN, "{waited:?}");
         assert_eq!(bench.last_recording(), None);
+        assert_eq!(
+            bench.world().recorded.len(),
+            recordings + 1,
+            "it ends at once"
+        );
         // Nor is it taken, or anything written, once it could be opened.
-        bench.world().block = Some(Ok(block));
+        bench.world().block = Some(Ok(shared));
         let asked = bench.world().mapped.len();
         bench.pass(20, |_| {});
         assert_eq!(bench.world().mapped.len(), asked);
         assert!(!bench.world().is_open());
-        assert_eq!((block.sequence(), block.service_beat()), (sequence, beat));
+        assert_eq!(shared.sequence(), sequence);
     }
+}
+
+#[test]
+fn nothing_is_waited_for_at_the_end_that_is_not_ours_to_tell() {
+    let not_ours: [fn(&mut Seen); 5] = [
+        |seen| seen.claimed = false,
+        |seen| seen.session_active = false,
+        |seen| seen.installation = Installation::Nothing,
+        |seen| seen.installation = Installation::Changing,
+        |seen| {
+            seen.installation = Installation::Whole(Whole {
+                block: Some(VERSION + 1),
+                ..whole()
+            });
+        },
+    ];
+    for change in not_ours {
+        let mut bench = Bench::new();
+        bench.world().block = None;
+        change(bench.world().seen());
+        bench.effect.start(None, &settings(3.0));
+        let begun = bench.world().now;
+        bench.effect.leave(Leaving::Asked);
+        assert_eq!(bench.world().now, begun);
+    }
+    // Without a block the effect leaves the voice alone.
+    let mut bench = Bench::new();
+    bench.world().block = Some(Err(ErrorKind::NotFound));
+    bench.effect.start(None, &settings(3.0));
+    let begun = bench.world().now;
+    bench.effect.leave(Leaving::Asked);
+    assert_eq!(bench.world().now, begun);
+    // And the end of the session waits for nothing at all.
+    let mut bench = Bench::new();
+    bench.world().block = None;
+    bench.effect.start(None, &settings(3.0));
+    let begun = bench.world().now;
+    bench.effect.leave(Leaving::SessionEnds);
+    assert_eq!(bench.world().now, begun);
 }
 
 #[test]

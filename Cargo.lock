@@ -875,6 +875,8 @@ dependencies = [
  "deinklang-engine",
  "deinklang-service",
  "deinklang-windows",
+ "log",
+ "windows 0.101.0",
 ]
 
 [[package]]

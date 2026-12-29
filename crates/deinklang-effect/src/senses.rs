@@ -1,6 +1,7 @@
 //! Everything the audio side asks of Windows. What is behind it runs on
 //! threads of its own, because Windows can take its time with any of this, and
-//! the caller draws a window; so nothing here may wait.
+//! the caller draws a window; so nothing here may wait, but for the one that is
+//! there to wait.
 
 use std::io;
 use std::sync::Arc;
@@ -47,6 +48,10 @@ pub trait Senses {
 
     /// The time since some moment, on a clock that never goes back.
     fn now(&self) -> Duration;
+
+    /// Lets this much time pass, while the threads behind this go on. Only for
+    /// the end, when no window has to be drawn any more.
+    fn wait(&mut self, time: Duration);
 }
 
 /// The machine as it was a moment ago.
