@@ -423,7 +423,7 @@ fn a_block_that_cannot_be_opened_is_tried_again_every_second() {
     let state = bench.effect.state();
     assert!(
         matches!(&state, AudioState::Failed(trouble)
-            if *trouble == ProcessorTrouble::System(
+            if *trouble == ProcessorTrouble::OutOfReach(
                 std::io::Error::from(ErrorKind::PermissionDenied).to_string()).into()),
         "{state:?}"
     );

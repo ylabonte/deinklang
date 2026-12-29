@@ -521,6 +521,9 @@ fn processor_shape(trouble: &ProcessorTrouble, limit: usize) -> ReasonShape {
         ProcessorTrouble::ExclusiveUse => "exclusive_use",
         ProcessorTrouble::MicrophoneGone => "microphone_gone",
         ProcessorTrouble::OtherUser => "other_user",
+        ProcessorTrouble::OutOfReach(words) => {
+            return reason_shape("out_of_reach", Some(words), None, limit);
+        }
         ProcessorTrouble::System(words) => {
             return reason_shape("system", Some(words), None, limit);
         }
@@ -851,6 +854,7 @@ fn processor_trouble(reason: ReasonShape) -> Result<ProcessorTrouble, Violation>
         "exclusive_use" => ProcessorTrouble::ExclusiveUse,
         "microphone_gone" => ProcessorTrouble::MicrophoneGone,
         "other_user" => ProcessorTrouble::OtherUser,
+        "out_of_reach" => ProcessorTrouble::OutOfReach(reason.words.unwrap_or_default()),
         // One that is not known here is said to be there, and no more: the
         // name of its kind would tell nobody anything.
         _ => ProcessorTrouble::System(reason.words.unwrap_or_default()),
@@ -1275,6 +1279,7 @@ mod tests {
             | ProcessorTrouble::ExclusiveUse
             | ProcessorTrouble::MicrophoneGone
             | ProcessorTrouble::OtherUser
+            | ProcessorTrouble::OutOfReach(_)
             | ProcessorTrouble::System(_) => (),
         };
         let troubles = vec![
@@ -1289,6 +1294,7 @@ mod tests {
             ProcessorTrouble::ExclusiveUse,
             ProcessorTrouble::MicrophoneGone,
             ProcessorTrouble::OtherUser,
+            ProcessorTrouble::OutOfReach("Access is denied.".into()),
             ProcessorTrouble::System("Element not found.".into()),
             ProcessorTrouble::System(String::new()),
         ];

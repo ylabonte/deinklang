@@ -508,6 +508,12 @@ messages! {
         de: "Ein anderer Benutzer dieses Computers ist aktiv; für das \
              Mikrofon gelten dessen Einstellungen",
     }
+    /// `detail` is what the system said, mostly that another program has the
+    /// file open. That is over in seconds, or the program has to be closed.
+    ProcessorOutOfReach { detail: &'a str } => {
+        en: "Your settings do not reach the effect: {detail}",
+        de: "Einstellungen erreichen den Effekt nicht: {detail}",
+    }
     /// `detail` is what the system said.
     ProcessorProblem { detail: &'a str } => {
         en: "There is a problem with the microphone: {detail}",

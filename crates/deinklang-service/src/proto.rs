@@ -97,6 +97,9 @@ pub enum ProcessorTrouble {
     /// Somebody else is using this computer right now, and the processing
     /// follows their settings.
     OtherUser,
+    /// The settings do not get to the processing, because the file they go
+    /// through cannot be opened; why, in the words of the system.
+    OutOfReach(String),
     /// Anything else, in the words of the system; empty if it had none.
     System(String),
 }

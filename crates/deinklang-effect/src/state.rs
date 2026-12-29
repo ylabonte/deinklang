@@ -99,7 +99,7 @@ fn trouble(facts: &Facts, whole: &Whole) -> Option<ProcessorTrouble> {
         return Some(match trouble {
             Trouble::Missing | Trouble::Damaged => ProcessorTrouble::Incomplete,
             Trouble::OtherVersion => ProcessorTrouble::Outdated,
-            Trouble::Unreachable => ProcessorTrouble::System(words.clone()),
+            Trouble::Unreachable => ProcessorTrouble::OutOfReach(words.clone()),
         });
     }
     let instance = |state| facts.live.iter().find(|entry| entry.state == state);
@@ -294,7 +294,7 @@ mod tests {
             (
                 "block",
                 |case| case.way = Way::Blocked(Trouble::Unreachable, "in use".to_owned()),
-                failed(System("in use".to_owned())),
+                failed(OutOfReach("in use".to_owned())),
             ),
             (
                 "faulted",
@@ -455,7 +455,7 @@ mod tests {
             (Trouble::OtherVersion, ProcessorTrouble::Outdated),
             (
                 Trouble::Unreachable,
-                ProcessorTrouble::System("words".to_owned()),
+                ProcessorTrouble::OutOfReach("words".to_owned()),
             ),
         ] {
             let state = with(|case| case.way = Way::Blocked(trouble, "words".to_owned()));

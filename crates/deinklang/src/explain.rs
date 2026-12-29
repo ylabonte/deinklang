@@ -70,6 +70,7 @@ pub fn processor(
             texts.say(Message::ProcessorMicrophoneGone { microphone })
         }
         ProcessorTrouble::OtherUser => texts.say(Message::ProcessorOtherUser),
+        ProcessorTrouble::OutOfReach(detail) => texts.say(Message::ProcessorOutOfReach { detail }),
         ProcessorTrouble::System(words) if words.is_empty() => {
             texts.say(Message::ProcessorUnknownProblem { setup })
         }
@@ -175,6 +176,14 @@ pub fn processor_troubles() -> Vec<(&'static str, ProcessorTrouble)> {
         ("trouble-microphone-gone", ProcessorTrouble::MicrophoneGone),
         ("trouble-other-user", ProcessorTrouble::OtherUser),
         (
+            "trouble-out-of-reach",
+            ProcessorTrouble::OutOfReach(
+                "The process cannot access the file because it is being used by another process. \
+                 (os error 32)"
+                    .into(),
+            ),
+        ),
+        (
             "trouble-system-problem",
             ProcessorTrouble::System("Element not found. (0x80070490)".into()),
         ),
@@ -191,9 +200,9 @@ pub fn processor_troubles() -> Vec<(&'static str, ProcessorTrouble)> {
 pub fn words_of_the_system(trouble: &Trouble) -> Option<&str> {
     match trouble {
         Trouble::Engine(AudioError::ThreadNotStarted(words) | AudioError::Backend(words))
-        | Trouble::Processor(ProcessorTrouble::System(words)) => {
-            Some(words.as_str()).filter(|words| !words.is_empty())
-        }
+        | Trouble::Processor(
+            ProcessorTrouble::OutOfReach(words) | ProcessorTrouble::System(words),
+        ) => Some(words.as_str()).filter(|words| !words.is_empty()),
         Trouble::Engine(_) | Trouble::Processor(_) => None,
     }
 }
@@ -555,6 +564,8 @@ mod tests {
                 "Not connected or switched off: Mikrofon (Scarlett 2i2 USB)",
                 "Another user of this computer is active; their settings apply to the \
                  microphone",
+                "Your settings do not reach the effect: The process cannot access the file \
+                 because it is being used by another process. (os error 32)",
                 "There is a problem with the microphone: Element not found. (0x80070490)",
                 "There is a problem with the microphone. deinklang-apo-setup status may say \
                  more",
