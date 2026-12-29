@@ -187,6 +187,7 @@ mod tests {
     use deinklang_engine::MeterSnapshot;
 
     use super::*;
+    use crate::attach::Reach;
     use crate::proto::{AudioState, Lifetime, Live, Status};
     use crate::wire::{Closing, Refusal, Refused};
     use crate::wizard::Phase;
@@ -196,6 +197,8 @@ mod tests {
             audio: AudioState::Running,
             bypass,
             rate: 48_000,
+            processed: None,
+            reach: Reach::Every,
         })
     }
 

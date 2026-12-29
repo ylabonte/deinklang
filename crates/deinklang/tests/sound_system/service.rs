@@ -4,7 +4,7 @@
 use deinklang_dsp::Settings;
 use deinklang_engine::{Names, VIRTUAL_MIC_ID};
 use deinklang_service::audio::{Audio, System};
-use deinklang_service::proto::AudioState;
+use deinklang_service::proto::{AudioState, Trouble};
 
 use crate::session::{
     CAPTURE_PORT, MICROPHONE, MICROPHONE_PORT, NICKNAMED_MICROPHONE, Running, SPARE_HUM_HZ,
@@ -200,7 +200,7 @@ fn an_opening_that_fails_shows_in_the_state() {
     without_sound_server(|_| {
         let mut audio = audio();
         audio.start(None, &transparent());
-        let AudioState::Failed(reason) = audio.state() else {
+        let AudioState::Failed(Trouble::Engine(reason)) = audio.state() else {
             panic!("{:?}", audio.state());
         };
         assert!(is_from_pipewire(&reason), "{reason:?}");
@@ -225,7 +225,7 @@ fn another_instance_shows_in_the_state_until_it_has_gone() {
         audio.start(None, &transparent());
         assert_eq!(
             audio.state(),
-            AudioState::Failed(deinklang_engine::Error::AlreadyRunning)
+            AudioState::Failed(deinklang_engine::Error::AlreadyRunning.into())
         );
 
         // Trying again once the other one has gone leaves nothing of the
@@ -246,7 +246,7 @@ fn a_sound_server_that_goes_away_shows_in_the_state() {
         let audio = running(session, &transparent());
         session.stop_server();
         let reason = eventually("the audio side to report it", || match audio.state() {
-            AudioState::Failed(reason) => Some(reason),
+            AudioState::Failed(Trouble::Engine(reason)) => Some(reason),
             _ => None,
         });
         assert!(is_from_pipewire(&reason), "{reason:?}");

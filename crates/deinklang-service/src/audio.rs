@@ -1,6 +1,7 @@
 //! The audio side as the service sees it, so that everything above it can
 //! run without a sound system.
 
+use std::path::PathBuf;
 use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
@@ -10,7 +11,19 @@ use deinklang_engine::{
     Engine, EngineConfig, InputDevice, MeterSnapshot, Names, SAMPLE_RATE, StreamState,
 };
 
-use crate::proto::AudioState;
+use crate::attach::Reach;
+use crate::proto::{AudioState, Delivery};
+
+/// Why an audio side is let go of.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Leaving {
+    /// Somebody has asked for the program to end: other programs get the
+    /// microphone as it is again.
+    Asked,
+    /// Nobody has: the session ends, or the last window was closed. Where
+    /// the system runs the processing, it goes on without this program.
+    SessionEnds,
+}
 
 pub trait Audio {
     /// Opens the microphone and the virtual microphone, closing what was
@@ -40,6 +53,17 @@ pub trait Audio {
     fn read_output(&mut self, into: &mut Vec<f32>);
     /// The microphones that can be used, if they can be listed right now.
     fn inputs(&self) -> Option<Vec<InputDevice>>;
+    /// How other programs get the processed voice. The same for as long as
+    /// this audio side is there.
+    fn delivery(&self) -> Delivery;
+    /// The microphone that is processed in place, if one is.
+    fn processed(&self) -> Option<InputDevice>;
+    /// Whether every program gets the processed voice.
+    fn reach(&self) -> Reach;
+    /// Called once, before this audio side goes, unless the program is ended
+    /// by force. One whose processing goes with it has nothing to do for
+    /// that.
+    fn leave(&mut self, _why: Leaving) {}
 }
 
 /// Signal in, frames out, for one opening of the microphone. Whoever opens
@@ -126,11 +150,11 @@ impl Audio for System {
 
     fn state(&self) -> AudioState {
         if let Some(error) = &self.error {
-            return AudioState::Failed(error.clone());
+            return AudioState::Failed(error.clone().into());
         }
         match self.open.as_ref().map(|open| open.engine.state()) {
             Some(StreamState::Running) => AudioState::Running,
-            Some(StreamState::Failed(error)) => AudioState::Failed(error),
+            Some(StreamState::Failed(error)) => AudioState::Failed(error.into()),
             Some(StreamState::Connecting) | None => AudioState::Connecting,
         }
     }
@@ -181,6 +205,21 @@ impl Audio for System {
     fn inputs(&self) -> Option<Vec<InputDevice>> {
         deinklang_engine::inputs().ok()
     }
+
+    fn delivery(&self) -> Delivery {
+        Delivery::Virtual {
+            name: self.names.microphone.clone(),
+        }
+    }
+
+    fn processed(&self) -> Option<InputDevice> {
+        None
+    }
+
+    fn reach(&self) -> Reach {
+        // Whoever has chosen the virtual microphone gets what it delivers.
+        Reach::Every
+    }
 }
 
 /// What a [`Scripted`] audio side reports, and what was asked of it.
@@ -195,6 +234,15 @@ pub struct Script {
     pub input: Vec<f32>,
     pub output: Vec<f32>,
     pub inputs: Option<Vec<InputDevice>>,
+    pub delivery: Delivery,
+    pub processed: Option<InputDevice>,
+    pub reach: Reach,
+    /// Everything that was said about why this audio side goes.
+    pub leavings: Vec<Leaving>,
+    /// A file that somebody else writes, and what was in it when the last
+    /// of these was said: shows which of the two came first.
+    pub watched_file: Option<PathBuf>,
+    pub file_at_leaving: Option<String>,
     /// The device asked for at every opening of the microphone.
     pub starts: Vec<Option<String>>,
     /// The parameters in force, and how often they were changed while the
@@ -224,6 +272,10 @@ pub struct Script {
 pub struct Scripted(Arc<Mutex<Script>>);
 
 impl Scripted {
+    /// What other programs call the virtual microphone, unless the script
+    /// says otherwise.
+    pub const MICROPHONE: &str = "Microphone of a test";
+
     /// How many copies share the script. A test that holds one tells
     /// from this whether whoever it gave another has let go of it.
     pub fn shared_by(&self) -> usize {
@@ -238,6 +290,14 @@ impl Scripted {
             input: Vec::new(),
             output: Vec::new(),
             inputs: None,
+            delivery: Delivery::Virtual {
+                name: Self::MICROPHONE.to_owned(),
+            },
+            processed: None,
+            reach: Reach::Every,
+            leavings: Vec::new(),
+            watched_file: None,
+            file_at_leaving: None,
             starts: Vec::new(),
             settings: Settings::default(),
             settings_changes: 0,
@@ -323,6 +383,25 @@ impl Audio for Scripted {
     fn inputs(&self) -> Option<Vec<InputDevice>> {
         self.script().inputs.clone()
     }
+
+    fn delivery(&self) -> Delivery {
+        self.script().delivery.clone()
+    }
+
+    fn processed(&self) -> Option<InputDevice> {
+        self.script().processed.clone()
+    }
+
+    fn reach(&self) -> Reach {
+        self.script().reach
+    }
+
+    fn leave(&mut self, why: Leaving) {
+        let mut script = self.script();
+        script.leavings.push(why);
+        let file = script.watched_file.as_ref();
+        script.file_at_leaving = file.and_then(|file| std::fs::read_to_string(file).ok());
+    }
 }
 
 #[cfg(test)]
@@ -366,6 +445,20 @@ mod tests {
         }
         assert_eq!(frames[0], Frame::default());
         assert_eq!(frames[1..], frames_of(&signal));
+    }
+
+    #[test]
+    fn the_engine_offers_a_microphone_of_its_own_to_whoever_wants_it() {
+        let mut audio = System::new(Names {
+            microphone: "Deinklang Mikrofon".into(),
+            capture: "Deinklang Mikrofon (Eingang)".into(),
+        });
+        let name = "Deinklang Mikrofon".into();
+        assert_eq!(audio.delivery(), Delivery::Virtual { name });
+        assert_eq!((audio.processed(), audio.reach()), (None, Reach::Every));
+        // It takes that microphone along, however it ends.
+        audio.leave(Leaving::SessionEnds);
+        assert_eq!(audio.state(), AudioState::Connecting);
     }
 
     #[test]

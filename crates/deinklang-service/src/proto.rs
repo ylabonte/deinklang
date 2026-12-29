@@ -8,6 +8,7 @@
 use deinklang_engine::{InputDevice, MeterSnapshot};
 
 use crate::analysis::POINTS;
+use crate::attach::Reach;
 use crate::config::{self, Config};
 use crate::wizard::Phase;
 
@@ -16,10 +17,99 @@ use crate::wizard::Phase;
 pub enum AudioState {
     /// Waiting for the audio system or the device.
     Connecting,
-    /// Audio is flowing.
+    /// Audio is flowing. For a microphone that is processed in place:
+    /// another program is recording from it, and gets it processed.
     Running,
-    /// The microphone could not be opened, or the stream has ended; why.
-    Failed(deinklang_engine::Error),
+    /// Everything is in place, and no other program is recording: the
+    /// processing starts with the first that does.
+    Ready,
+    /// The processing has not been put on any microphone yet. That is how
+    /// everybody starts, and no fault.
+    NotAttached,
+    /// Something keeps the voice from being processed; what.
+    Failed(Trouble),
+}
+
+impl AudioState {
+    /// Whether there can be something to measure, so that it is worth
+    /// looking at the rate of the displays.
+    pub const fn has_sound(&self) -> bool {
+        match self {
+            // One program goes without the processing. What the others get,
+            // and what the displays show, goes on.
+            Self::Connecting
+            | Self::Running
+            | Self::Ready
+            | Self::Failed(Trouble::Processor(ProcessorTrouble::Faulted)) => true,
+            Self::NotAttached | Self::Failed(_) => false,
+        }
+    }
+}
+
+/// Why the voice is not processed, by who found out.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Trouble {
+    /// The engine that runs the chain in this process.
+    Engine(deinklang_engine::Error),
+    /// Whoever looks after a chain that the system runs on the microphone
+    /// itself.
+    Processor(ProcessorTrouble),
+}
+
+impl From<deinklang_engine::Error> for Trouble {
+    fn from(error: deinklang_engine::Error) -> Self {
+        Self::Engine(error)
+    }
+}
+
+impl From<ProcessorTrouble> for Trouble {
+    fn from(trouble: ProcessorTrouble) -> Self {
+        Self::Processor(trouble)
+    }
+}
+
+/// What can be wrong with a microphone that is processed in place. Named
+/// by what it means for the user and not by what the system calls it, so
+/// that it fits every system that works this way.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ProcessorTrouble {
+    /// What processes the microphone is of another version of this program,
+    /// which this one cannot talk to.
+    Outdated,
+    /// Only a part of what was set up is still there.
+    Incomplete,
+    /// The record of what was set up cannot be read.
+    Unreadable,
+    /// The system was told to run no processing on this microphone.
+    SwitchedOff,
+    /// Everything is in place, and the system does not run it.
+    NotRunning,
+    /// The microphone runs at a rate the chain cannot; in Hz.
+    WrongRate(u32),
+    /// The processing has failed for one of the programs that record.
+    Faulted,
+    /// The system does not let this program use the microphone.
+    AccessDenied,
+    /// A program has the microphone to itself, past the processing.
+    ExclusiveUse,
+    /// The microphone is unplugged or switched off.
+    MicrophoneGone,
+    /// Somebody else is using this computer right now, and the processing
+    /// follows their settings.
+    OtherUser,
+    /// Anything else, in the words of the system; empty if it had none.
+    System(String),
+}
+
+/// How other programs get the processed voice.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Delivery {
+    /// From a microphone of its own, which has to be chosen in them;
+    /// `name` is what they call it.
+    Virtual { name: String },
+    /// From the real microphone, which is processed in place: there is
+    /// nothing to choose.
+    Direct,
 }
 
 /// A problem worth showing that is not about audio.
@@ -53,7 +143,7 @@ pub enum Request {
     /// Drop that calibration, running or finished. An `id` that is not
     /// the one in force does nothing: it was overtaken.
     EndCalibration { id: u64 },
-    /// End the service, and the virtual microphone with it.
+    /// End the service, and the processing with it.
     Quit,
 }
 
@@ -161,8 +251,7 @@ pub struct Welcome {
     pub config: Box<Config>,
     pub status: Status,
     pub notice: Option<Notice>,
-    /// What other programs call the virtual microphone.
-    pub microphone: String,
+    pub delivery: Delivery,
     pub service: ServiceInfo,
 }
 
@@ -174,6 +263,11 @@ pub struct Status {
     /// The rate the voice is processed at, in Hz; never zero. The delay
     /// of the processing and the curve of the tone depend on it.
     pub rate: u32,
+    /// The microphone that is processed in place, if one is.
+    pub processed: Option<InputDevice>,
+    /// Whether every program gets the processed voice, or some may go past
+    /// it. Only in question for a microphone that is processed in place.
+    pub reach: Reach,
 }
 
 /// One moment of what the displays show.

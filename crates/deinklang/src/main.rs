@@ -265,7 +265,6 @@ fn run(arguments: Arguments, wanted: Vec<String>) -> Result<ExitCode, Complaint>
         (Some("service"), []) => {
             let names = names::in_the_language_of_the_system(&wanted);
             let start = cli::ServiceStart {
-                microphone: names.microphone.clone(),
                 config,
                 path,
                 lifetime: if arguments.for_window {

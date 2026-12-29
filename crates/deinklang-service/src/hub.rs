@@ -14,12 +14,13 @@ use std::time::Duration;
 
 use deinklang_engine::Error as AudioError;
 
-use crate::audio::Audio;
+use crate::audio::{Audio, Leaving};
 use crate::config::Config;
 use crate::core::{Core, Report};
 use crate::link::NOTHING_DUE;
 use crate::proto::{
-    AudioState, Event, Everything, HandOver, Lifetime, Notice, Request, Role, ServiceInfo, Welcome,
+    AudioState, Event, Everything, HandOver, Lifetime, Notice, Request, Role, ServiceInfo, Trouble,
+    Welcome,
 };
 use crate::wizard::Phase;
 
@@ -71,7 +72,6 @@ struct Measurement {
 
 pub struct Hub<A: Audio> {
     core: Core<A>,
-    microphone: String,
     config_file: Option<String>,
     lifetime: Lifetime,
     clients: BTreeMap<ClientId, Client>,
@@ -90,18 +90,11 @@ pub struct Hub<A: Audio> {
 }
 
 impl<A: Audio> Hub<A> {
-    /// A hub around `core`. `microphone` is what other programs call the
-    /// virtual microphone, `config_file` where the core keeps the
+    /// A hub around `core`. `config_file` is where the core keeps the
     /// configuration, for telling clients.
-    pub fn new(
-        core: Core<A>,
-        microphone: String,
-        config_file: Option<String>,
-        lifetime: Lifetime,
-    ) -> Self {
+    pub fn new(core: Core<A>, config_file: Option<String>, lifetime: Lifetime) -> Self {
         Self {
             core,
-            microphone,
             config_file,
             lifetime,
             clients: BTreeMap::new(),
@@ -137,7 +130,7 @@ impl<A: Audio> Hub<A> {
             config: Box::new(self.core.config().clone()),
             status: self.core.status(),
             notice: self.core.notice().cloned(),
-            microphone: self.microphone.clone(),
+            delivery: self.core.delivery(),
             service: ServiceInfo {
                 process: std::process::id(),
                 program: crate::wire::PROGRAM.to_owned(),
@@ -318,20 +311,19 @@ impl<A: Audio> Hub<A> {
     /// somebody looks or a measurement records, and until a change has
     /// waited long enough to be written; a little longer than that rate
     /// while something is about to happen without anybody asking; a second
-    /// otherwise, also for displays that a failed microphone leaves with
-    /// nothing to show. Where the system has no sound for this program and
-    /// nobody looks, nothing is due.
+    /// otherwise, also for displays that a failed microphone, or none that
+    /// was set up, leaves with nothing to show. Where the system has no
+    /// sound for this program and nobody looks, nothing is due.
     pub fn due_in(&self) -> Duration {
         let waiting_to_end = self.lifetime == Lifetime::WithWindows && self.windows() == 0;
         let watched = self.clients.values().any(|client| client.watching);
         let audio = self.audio();
-        let failed = matches!(audio, AudioState::Failed(_));
-        if watched && !failed || self.core.measuring() {
+        if watched && audio.has_sound() || self.core.measuring() {
             return DISPLAY_INTERVAL;
         }
         let otherwise = if waiting_to_end || self.core.retrying() {
             Duration::from_millis(100)
-        } else if !watched && audio == AudioState::Failed(AudioError::Unsupported) {
+        } else if !watched && audio == no_sound_here() {
             NOTHING_DUE
         } else {
             SIGN_OF_LIFE
@@ -383,15 +375,10 @@ impl<A: Audio> Hub<A> {
         self.core.notice()
     }
 
-    /// What other programs call the virtual microphone.
-    pub fn microphone(&self) -> &str {
-        &self.microphone
-    }
-
-    /// Writes what is still to be written: the service is about to end,
-    /// or the window that ran it is.
-    pub fn close(&mut self) {
-        self.core.save();
+    /// The service is about to end, or the window that ran it is: writes
+    /// what is still to be written, and tells the audio side `why` it goes.
+    pub fn close(&mut self, why: Leaving) {
+        self.core.leave(why);
         self.pass_on();
     }
 
@@ -446,6 +433,12 @@ impl<A: Audio> Hub<A> {
     }
 }
 
+/// How the audio side is doing where the system has no sound for this
+/// program.
+const fn no_sound_here() -> AudioState {
+    AudioState::Failed(Trouble::Engine(AudioError::Unsupported))
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
@@ -454,16 +447,17 @@ mod tests {
     use deinklang_engine::{InputDevice, MeterSnapshot, SAMPLE_RATE};
 
     use super::*;
+    use crate::attach::Reach;
     use crate::audio::Scripted;
     use crate::config::Config;
     use crate::core::{SAVE_DELAY_S, SIGNAL_PATIENCE_S};
-    use crate::proto::{AudioState, Live, Status};
+    use crate::proto::{AudioState, Delivery, Live, ProcessorTrouble, Status};
     use crate::server::testing::{only, welcome_in};
 
     fn hub_on(config: Config, lifetime: Lifetime) -> (Hub<Scripted>, Scripted) {
         let audio = Scripted::new(AudioState::Running);
         let core = Core::new(audio.clone(), config, None);
-        let hub = Hub::new(core, "Microphone of a test".into(), None, lifetime);
+        let hub = Hub::new(core, None, lifetime);
         (hub, audio)
     }
 
@@ -504,6 +498,8 @@ mod tests {
             audio: AudioState::Running,
             bypass,
             rate: SAMPLE_RATE,
+            processed: None,
+            reach: Reach::Every,
         }
     }
 
@@ -551,7 +547,9 @@ mod tests {
             config: Box::new(warmer(0.4)),
             status: running(true),
             notice: None,
-            microphone: "Microphone of a test".into(),
+            delivery: Delivery::Virtual {
+                name: Scripted::MICROPHONE.into(),
+            },
             service: ServiceInfo {
                 process: std::process::id(),
                 program: env!("CARGO_PKG_VERSION").into(),
@@ -566,7 +564,6 @@ mod tests {
             events(&mut hub),
             [(second, Event::Welcome(Box::new(welcome)))]
         );
-        assert_eq!(hub.microphone(), "Microphone of a test");
         // Nothing is repeated while nothing changes.
         hub.tick(1.0);
         assert_eq!(events(&mut hub), []);
@@ -735,12 +732,14 @@ mod tests {
         assert_eq!(events(&mut hub), [(window, status.clone()), (tool, status)]);
 
         let gone = deinklang_engine::Error::Backend("gone".into());
-        audio.script().state = AudioState::Failed(gone.clone());
+        audio.script().state = AudioState::Failed(gone.clone().into());
         hub.tick(1.0);
         let failed = Event::Status(Status {
-            audio: AudioState::Failed(gone),
+            audio: AudioState::Failed(gone.into()),
             bypass: true,
             rate: 48_000,
+            processed: None,
+            reach: Reach::Every,
         });
         assert_eq!(events(&mut hub), [(window, failed.clone()), (tool, failed)]);
 
@@ -1078,9 +1077,9 @@ mod tests {
     fn changes_are_written_also_when_nobody_is_connected_any_more() {
         let path = temporary_file("saved.toml");
         let audio = Scripted::new(AudioState::Running);
-        let core = Core::new(audio, Config::default(), Some(path.clone()));
+        let core = Core::new(audio.clone(), Config::default(), Some(path.clone()));
         let file = Some(path.display().to_string());
-        let mut hub = Hub::new(core, "Microphone".into(), file.clone(), Lifetime::Stays);
+        let mut hub = Hub::new(core, file.clone(), Lifetime::Stays);
         let window = hub.connect(Role::Window);
         let welcome = welcome_in(only(&told(&mut hub, window)));
         assert_eq!(welcome.service.config_file, file);
@@ -1102,8 +1101,13 @@ mod tests {
         // What is still waiting at the end is written at the end.
         let window = hub.connect(Role::Window);
         hub.handle(window, set(&warmer(0.6)));
-        hub.close();
+        audio.script().watched_file = Some(path.clone());
+        hub.close(Leaving::Asked);
         assert_eq!(Config::load(&path).unwrap(), warmer(0.6));
+        // By the time the audio side hears of the end, it is on the disk.
+        let written = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(audio.script().leavings, [Leaving::Asked]);
+        assert_eq!(audio.script().file_at_leaving, Some(written));
         assert_eq!(hub.notice(), None);
         std::fs::remove_file(&path).unwrap();
     }
@@ -1116,7 +1120,7 @@ mod tests {
         let audio = Scripted::new(AudioState::Running);
         let path = blocker.join("config.toml");
         let core = Core::new(audio, Config::default(), Some(path));
-        let mut hub = Hub::new(core, "Microphone".into(), None, Lifetime::Stays);
+        let mut hub = Hub::new(core, None, Lifetime::Stays);
         let one = arrived(&mut hub, Role::Window);
         let other = arrived(&mut hub, Role::Tool);
         hub.handle(one, set(&warmer(0.3)));
@@ -1137,9 +1141,9 @@ mod tests {
 
     #[test]
     fn where_there_is_no_sound_only_a_change_wants_a_tick() {
-        let audio = Scripted::new(AudioState::Failed(AudioError::Unsupported));
+        let audio = Scripted::new(AudioState::Failed(AudioError::Unsupported.into()));
         let core = Core::new(audio, Config::default(), None);
-        let mut hub = Hub::new(core, "Microphone".into(), None, Lifetime::Stays);
+        let mut hub = Hub::new(core, None, Lifetime::Stays);
         let window = arrived(&mut hub, Role::Window);
         hub.tick(0.0);
         assert_eq!(hub.due_in(), NOTHING_DUE);
@@ -1153,9 +1157,9 @@ mod tests {
     #[test]
     fn whoever_looks_hears_once_a_second_from_a_service_whose_microphone_failed() {
         for error in [AudioError::Backend("gone".into()), AudioError::Unsupported] {
-            let audio = Scripted::new(AudioState::Failed(error));
+            let audio = Scripted::new(AudioState::Failed(error.into()));
             let core = Core::new(audio.clone(), Config::default(), None);
-            let mut hub = Hub::new(core, "Microphone".into(), None, Lifetime::Stays);
+            let mut hub = Hub::new(core, None, Lifetime::Stays);
             let window = arrived(&mut hub, Role::Window);
             hub.handle(window, Request::Watch(true));
             assert_eq!(hub.due_in(), SIGN_OF_LIFE);
@@ -1171,11 +1175,38 @@ mod tests {
     }
 
     #[test]
+    fn the_displays_are_measured_wherever_there_can_be_sound() {
+        let states = [
+            (AudioState::Connecting, true),
+            (AudioState::Running, true),
+            (AudioState::Ready, true),
+            // One program goes without the processing, the others do not.
+            (AudioState::Failed(ProcessorTrouble::Faulted.into()), true),
+            (AudioState::Failed(ProcessorTrouble::Outdated.into()), false),
+            (AudioState::NotAttached, false),
+        ];
+        for (state, measured) in states {
+            let audio = Scripted::new(state.clone());
+            let core = Core::new(audio, Config::default(), None);
+            let mut hub = Hub::new(core, None, Lifetime::Stays);
+            let window = arrived(&mut hub, Role::Window);
+            assert_eq!(hub.due_in(), SIGN_OF_LIFE, "{state:?}");
+            hub.handle(window, Request::Watch(true));
+            let expected = if measured {
+                DISPLAY_INTERVAL
+            } else {
+                SIGN_OF_LIFE
+            };
+            assert_eq!(hub.due_in(), expected, "{state:?}");
+        }
+    }
+
+    #[test]
     fn a_calibration_on_a_microphone_that_failed_gets_its_ticks_until_it_has_ended() {
         for error in [AudioError::Backend("gone".into()), AudioError::Unsupported] {
-            let audio = Scripted::new(AudioState::Failed(error));
+            let audio = Scripted::new(AudioState::Failed(error.into()));
             let core = Core::new(audio, Config::default(), None);
-            let mut hub = Hub::new(core, "Microphone".into(), None, Lifetime::Stays);
+            let mut hub = Hub::new(core, None, Lifetime::Stays);
             let window = arrived(&mut hub, Role::Window);
             hub.tick(0.0);
             let resting = hub.due_in();
@@ -1199,9 +1230,11 @@ mod tests {
 
     #[test]
     fn a_predecessor_in_the_way_of_the_microphone_wants_quick_ticks() {
-        let audio = Scripted::new(AudioState::Failed(deinklang_engine::Error::AlreadyRunning));
+        let audio = Scripted::new(AudioState::Failed(
+            deinklang_engine::Error::AlreadyRunning.into(),
+        ));
         let core = Core::new(audio, Config::default(), None).expecting_a_predecessor();
-        let mut hub = Hub::new(core, "Microphone".into(), None, Lifetime::Stays);
+        let mut hub = Hub::new(core, None, Lifetime::Stays);
         assert_eq!(hub.due_in(), Duration::from_millis(100));
         hub.tick(0.0);
         hub.tick(crate::core::PREDECESSOR_PATIENCE_S);
