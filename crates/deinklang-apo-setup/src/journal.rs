@@ -602,7 +602,8 @@ impl Journal {
     }
 
     /// Reads the backup of the current installation, if there is one. In
-    /// place of a damaged file its copy is read, if that is whole. A file
+    /// place of a damaged file its copy is read, if that is whole; if the copy
+    /// cannot be read, that is the error, because it may soon be over. A file
     /// that names anything an installation does not change is refused
     /// ([`Backup::in_scope`]), and one of a newer version too
     /// ([`io::ErrorKind::Unsupported`]).
@@ -612,8 +613,17 @@ impl Journal {
             Ok(Some(journal)) => journal.checked(path).map(Some),
             Err(damage) if damage.kind() == io::ErrorKind::InvalidData => {
                 let copy = copy(path);
-                let Ok(Some(journal)) = Self::read(&copy) else {
-                    return Err(damage);
+                let journal = match Self::read(&copy) {
+                    Ok(Some(journal)) => journal,
+                    Err(error)
+                        if !matches!(
+                            error.kind(),
+                            io::ErrorKind::InvalidData | io::ErrorKind::Unsupported
+                        ) =>
+                    {
+                        return Err(error);
+                    }
+                    _ => return Err(damage),
                 };
                 let journal = journal.checked(&copy)?;
                 Ok(Some(Self {
@@ -1209,7 +1219,12 @@ pub(crate) mod tests {
             assert_eq!(error.kind(), io::ErrorKind::InvalidData, "{other}");
         }
         std::fs::remove_file(copy(&scratch.file())).unwrap();
-        assert!(Journal::load(&scratch.file()).is_err());
+        let error = Journal::load(&scratch.file()).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        // One that cannot be read may be whole. A directory never can.
+        std::fs::create_dir(copy(&scratch.file())).unwrap();
+        let error = Journal::load(&scratch.file()).unwrap_err();
+        assert_ne!(error.kind(), io::ErrorKind::InvalidData);
     }
 
     #[test]

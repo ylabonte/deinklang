@@ -602,19 +602,28 @@ fn an_effect_that_runs_with_the_effects_switched_off_is_remembered() {
     let switched = |off| Some(slots(&[(OURS, true)], off));
     assert_eq!(bench.when(|seen| seen.effects = switched(true)), off);
     let mut instance = Instance::join(bench.block(), stream(1));
-    // It may be the end of what ran before, so not at once.
-    let state = bench.pass(19, |_| run(&mut instance, State::Chain));
-    assert_eq!(state, off);
+    assert_eq!(bench.pass(1, |_| {}), off, "it has begun, no more");
     let state = bench.pass(1, |_| run(&mut instance, State::Chain));
     assert_eq!(state, AudioState::Ready);
     assert_eq!(bench.pass(100, |_| {}), AudioState::Ready);
+    // Not to be read for a moment, and still so afterwards.
+    assert_eq!(bench.when(|seen| seen.effects = None), AudioState::Ready);
+    let state = bench.when(|seen| seen.effects = switched(true));
+    assert_eq!(state, AudioState::Ready);
     // Switched on and off again, that is to be seen anew.
     bench.when(|seen| seen.effects = switched(false));
     assert_eq!(bench.when(|seen| seen.effects = switched(true)), off);
-    // So it is with another installation.
-    let state = bench.pass(20, |_| run(&mut instance, State::Chain));
+    let mut instance = Instance::join(bench.block(), stream(1));
+    let state = bench.pass(1, |_| run(&mut instance, State::Chain));
     assert_eq!(state, AudioState::Ready);
-    assert_eq!(bench.when(|seen| seen.changes = 7), off);
+    // So it is with another installation, whose switch is one of its own.
+    bench.when(|seen| {
+        seen.changes = 7;
+        seen.effects = None;
+    });
+    let mut instance = Instance::join(bench.block(), stream(1));
+    bench.pass(1, |_| run(&mut instance, State::Chain));
+    assert_eq!(bench.when(|seen| seen.effects = switched(true)), off);
 }
 
 #[test]
@@ -622,38 +631,69 @@ fn an_effect_that_ran_until_it_was_switched_off_does_not_run_in_spite_of_that() 
     let off = failed(ProcessorTrouble::SwitchedOff);
     // Windows ends it with the switch, a little later, or with the recording.
     for goes_on in [0, 9, 50] {
-        for reaches in [crate::scripted::whole().reaches, None] {
+        for (slot, value) in [(Slot::Stream, STREAM), (Slot::Endpoint, OURS)] {
             let mut bench = Bench::started();
             bench.when(|seen| {
                 seen.others_recording = Some(true);
                 if let Installation::Whole(whole) = &mut seen.installation {
-                    whole.slot = Some(Slot::Stream);
-                    whole.reaches = reaches;
+                    whole.slot = Some(slot);
                 }
-                seen.effects = Some(slots(&[(STREAM, true)], false));
+                seen.effects = Some(slots(&[(value, true)], false));
             });
             let mut instance = Instance::join(bench.block(), stream(1));
             let state = bench.pass(30, |_| run(&mut instance, State::Chain));
             assert_eq!(state, AudioState::Running);
-            let switched = Some(slots(&[(STREAM, true)], true));
+            let switched = Some(slots(&[(value, true)], true));
             assert_eq!(bench.when(|seen| seen.effects = switched), off);
-            let state = bench.pass(goes_on, |_| run(&mut instance, State::Chain));
-            assert_eq!(state == AudioState::Running, goes_on == 50);
+            for tenth in 0..goes_on {
+                let state = bench.pass(1, |_| run(&mut instance, State::Chain));
+                assert_eq!(state, off, "{goes_on} {tenth}");
+            }
+            // The call ends, and nobody records for a minute. The next one is
+            // not processed.
             drop(instance);
-            // The other program records on, and nothing processes it.
-            for tenth in 1..=600 {
-                let state = bench.pass(1, |_| {});
-                assert!(
-                    state == off || goes_on == 50 && tenth < 20,
-                    "{goes_on} {tenth}"
-                );
+            for others in [false, true] {
+                bench.when(|seen| seen.others_recording = Some(others));
+                for tenth in 0..600 {
+                    assert_eq!(bench.pass(1, |_| {}), off, "{goes_on} {others} {tenth}");
+                }
             }
         }
     }
 
-    // Our own recording shows it as well.
+    // Nor is it proof if nobody looked for a while.
     let mut bench = Bench::started();
-    bench.when(|seen| seen.effects = Some(slots(&[(OURS, true)], true)));
+    let mut instance = Instance::join(bench.block(), stream(1));
+    bench.pass(1, |_| run(&mut instance, State::Chain));
+    let switched = Some(slots(&[(OURS, true)], true));
+    assert_eq!(bench.when(|seen| seen.effects = switched.clone()), off);
+    bench.pass(1, |world| {
+        world.now += Duration::from_millis(1_800);
+        run(&mut instance, State::Chain);
+    });
+    assert_eq!(bench.pass(10, |_| {}), off);
+
+    // Nor what already ran when this program started, or when the block could
+    // be opened at last.
+    for opens_late in [false, true] {
+        let mut bench = Bench::new();
+        bench.world().seen().effects = switched.clone();
+        let mut instance = Instance::join(bench.block(), stream(1));
+        let block = bench.world().block;
+        if opens_late {
+            bench.world().block = None;
+        }
+        bench.effect.start(None, &settings(3.0));
+        bench.pass(5, |_| run(&mut instance, State::Chain));
+        bench.world().block = block;
+        let state = bench.pass(50, |_| run(&mut instance, State::Chain));
+        assert_eq!(state, off, "{opens_late}");
+    }
+
+    // One that did run in spite of it can stop doing so. Our own recording
+    // shows that as well.
+    let mut bench = Bench::started();
+    bench.when(|seen| seen.effects = switched);
     let mut instance = Instance::join(bench.block(), stream(1));
     let state = bench.pass(30, |_| run(&mut instance, State::Chain));
     assert_eq!(state, AudioState::Ready);
@@ -701,6 +741,27 @@ fn the_last_word_goes_by_who_is_in_front_of_the_machine_now() {
     bench.world().seen().session_active = false;
     bench.effect.leave(Leaving::Asked);
     assert_eq!(bench.told().mode, Mode::Chain);
+}
+
+#[test]
+fn a_block_that_is_not_open_at_the_end_is_not_waited_for() {
+    for there in [None, Some(Err(ErrorKind::PermissionDenied))] {
+        let mut bench = Bench::new();
+        let block = bench.block();
+        let (sequence, beat) = (block.sequence(), block.service_beat());
+        bench.world().block = there;
+        bench.effect.start(None, &settings(3.0));
+        bench.effect.listen(true);
+        bench.effect.leave(Leaving::Asked);
+        assert_eq!(bench.last_recording(), None);
+        // Nor is it taken, or anything written, once it could be opened.
+        bench.world().block = Some(Ok(block));
+        let asked = bench.world().mapped.len();
+        bench.pass(20, |_| {});
+        assert_eq!(bench.world().mapped.len(), asked);
+        assert!(!bench.world().is_open());
+        assert_eq!((block.sequence(), block.service_beat()), (sequence, beat));
+    }
 }
 
 #[test]

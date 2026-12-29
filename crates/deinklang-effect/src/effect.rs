@@ -204,6 +204,7 @@ impl<S: Senses> Effect<S> {
         self.held = None;
         self.way = Way::Opening;
         self.open_at = now;
+        self.off = Since::default();
         self.in_spite = false;
     }
 
@@ -291,14 +292,17 @@ impl<S: Senses> Effect<S> {
         let live = motion.map(|motion| motion.live(now)).unwrap_or_default();
         let still_while_we_hear = still && self.hears.lasts(STANDSTILL, now);
         let still_while_others_record = still && self.others_record.lasts(STANDSTILL, now);
-        let off = seen
-            .effects
-            .as_ref()
-            .is_some_and(|it| it.effects_disabled());
-        self.off.note(off, now);
-        // What moves then was seen to a second or more after the switch, so it
-        // is not the end of what ran before.
-        let runs = moves && self.off.lasts(STANDSTILL, now);
+        // While that cannot be read, what was read last holds.
+        if let Some(effects) = &seen.effects {
+            self.off.note(effects.effects_disabled(), now);
+        }
+        let off = self.off.lasts(Duration::ZERO, now);
+        // Windows may let a stream that began before the switch keep the effect
+        // until it ends, so only one that began later is proof. The price: if
+        // this program starts, or the switch comes, during a recording that the
+        // effect goes on serving, the effects are called switched off until
+        // Windows makes a new instance.
+        let runs = motion.is_some_and(|motion| motion.has_begun_during(&self.off, now));
         let left_out = still_while_we_hear || still_while_others_record;
         self.in_spite = off && !left_out && (self.in_spite || runs);
         self.state = state(&Facts {
@@ -458,7 +462,8 @@ impl<S: Senses> Audio for Effect<S> {
     /// Only a block that is open can be told. While it is still being opened,
     /// after a failure to open it, or if the last look finds it spoilt, nothing
     /// is written and the voice stays processed: opening it can take many
-    /// seconds, and nothing here may wait.
+    /// seconds, and nothing here may wait. It also stays processed, and nobody
+    /// is told, if others write so much that every one of the last tries fails.
     fn leave(&mut self, why: Leaving) {
         if why == Leaving::Asked {
             // Somebody else may be in front of the machine by now.

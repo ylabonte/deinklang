@@ -131,7 +131,10 @@ fn serves_another(facts: &Facts, whole: &Whole) -> bool {
         Some(true) => {
             // In these slots streams share an instance: all of them, or those
             // of one processing mode. In the others each may have its own, and
-            // one of them may be ours.
+            // one of them may be ours. The price in the mode slot: if ours is
+            // the only one there and the other program records in a mode that
+            // goes past the effect, this still says that it is served. That
+            // there are such modes is for [`Whole::reach`] to say.
             let shared = matches!(whole.slot, Some(Slot::Endpoint | Slot::Mode));
             let ours = usize::from(matches!(facts.seen.recording, Hearing::Open { .. }));
             shared || facts.live.len() > ours

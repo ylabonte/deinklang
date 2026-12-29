@@ -352,11 +352,16 @@ this crate.
   The calibration takes the effect's frames instead.
 * **How it is doing** is one table (`state.rs`), read from the top. What stands
   still is only known by watching it (`motion.rs`): that Windows does not run
-  the effect is said after two seconds in which it should have run.
+  the effect is said after two seconds in which it should have run. If Windows
+  has the effects of the microphone switched off, only a stream that began
+  after that proves that ours runs all the same: Windows may let one that ran
+  before keep it until it ends. So an effect that does run in spite of the
+  switch can be called switched off until the next recording begins.
 * **At the end** it switches the effect to bypass if somebody asked the program
   to end, which gives the microphone back. It can do so only if the shared
   block is open at that moment: it does not wait for one that is still being
-  opened or that failed to open, and the voice then stays processed. If only
+  opened or that failed to open, and the voice then stays processed. So it does
+  if other programs write to the block through all of its last tries. If only
   the session ends it writes nothing, and the voice stays processed too.
 
 ## The platform layers

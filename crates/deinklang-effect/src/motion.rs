@@ -26,12 +26,19 @@ impl Since {
         self.0
             .is_some_and(|since| now.saturating_sub(since) >= time)
     }
+
+    /// Whether it holds and already did before `at`.
+    fn began_before(&self, at: Duration) -> bool {
+        self.0.is_some_and(|since| since < at)
+    }
 }
 
 /// An instance as it was last seen.
 #[derive(Clone, Copy)]
 struct Instance {
     entry: Entry,
+    /// When it was new. None if it was there from the beginning.
+    came_at: Option<Duration>,
     moved_at: Option<Duration>,
 }
 
@@ -64,6 +71,7 @@ impl Motion {
             instances: status.entries.map(|entry| {
                 entry.map(|entry| Instance {
                     entry,
+                    came_at: None,
                     moved_at: None,
                 })
             }),
@@ -82,15 +90,16 @@ impl Motion {
             *known = entry.map(|entry| {
                 // One that is new has begun since the last look, and begins to
                 // count at 0.
-                let (before, moved_at) = match known {
+                let (before, came_at, moved_at) = match known {
                     Some(known) if known.entry.number == entry.number => {
-                        (known.entry.beat, known.moved_at)
+                        (known.entry.beat, known.came_at, known.moved_at)
                     }
-                    _ => (0, None),
+                    _ => (0, Some(now), None),
                 };
                 let moved = entry.beat != before;
                 Instance {
                     entry,
+                    came_at,
                     moved_at: if moved { Some(now) } else { moved_at },
                 }
             });
@@ -117,15 +126,29 @@ impl Motion {
             .map(|instance| instance.entry)
             .collect()
     }
+
+    /// Whether an instance processes audio that came while `since` already
+    /// held.
+    pub fn has_begun_during(&self, since: &Since, now: Duration) -> bool {
+        self.instances.iter().flatten().any(|instance| {
+            instance.lives(now) && instance.came_at.is_some_and(|at| since.began_before(at))
+        })
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use deinklang_windows::block::State;
+    use std::sync::atomic::Ordering;
+
+    use deinklang_windows::Block;
+    use deinklang_windows::block::{State, zeroed};
     use deinklang_windows::instance::Instance as Stream;
 
     use super::*;
     use crate::scripted::{block, stream};
+
+    /// Where the block counts the blocks of audio.
+    const CALLS: usize = 141;
 
     fn at(milliseconds: u64) -> Duration {
         Duration::from_millis(milliseconds)
@@ -169,6 +192,22 @@ mod tests {
         assert!(!motion.moves(at(3_100)) && motion.live(at(3_100)).is_empty());
         assert!(!motion.stands_still(at(4_000)));
         assert!(motion.stands_still(at(4_100)));
+    }
+
+    #[test]
+    fn a_counter_that_goes_back_moves_too() {
+        let words = Box::leak(zeroed());
+        let block = Block::format(words, &block().read_control().unwrap().1);
+        // It wraps, and any program can set it.
+        for before in [u32::MAX, 7] {
+            let calls = &words[CALLS];
+            calls.store(before, Ordering::Relaxed);
+            let mut motion = Motion::new(&block.status(), at(0));
+            assert_eq!(block.status().counter(Counter::Calls), before);
+            calls.store(0, Ordering::Relaxed);
+            motion.update(&block.status(), at(3_000));
+            assert!(motion.moves(at(3_000)) && !motion.stands_still(at(3_000)));
+        }
     }
 
     #[test]

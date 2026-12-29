@@ -157,7 +157,8 @@ impl Records {
 
     fn read(&mut self, changed: bool, loaded: io::Result<Option<Journal>>) {
         // One that was read is damaged or newer until it changes. Whatever kept
-        // it from being read can end without a trace in its date.
+        // it, or the copy of a damaged one, from being read can end without a
+        // trace in its date.
         if let Err(error) = &loaded
             && !matches!(
                 error.kind(),
@@ -370,6 +371,25 @@ mod tests {
             records.look(at(0.0)),
             Installation::Whole(whole) if whole.slot == Some(Slot::Stream)
         ));
+    }
+
+    #[test]
+    fn a_copy_that_cannot_be_read_at_first_is_tried_again() {
+        let directory = Directory::new();
+        directory.install(Some("sfx"));
+        std::fs::write(directory.backup(), "").unwrap();
+        let copy = directory.0.join("backup.toml.old");
+        let aside = directory.0.join("aside");
+        // A directory cannot be read as a file, whoever tries.
+        std::fs::rename(&copy, &aside).unwrap();
+        std::fs::create_dir(&copy).unwrap();
+        let mut records = Records::new(&directory.0);
+        for now in [0.0, 0.5, 1.0] {
+            assert_eq!(records.look(at(now)), Installation::Unreadable);
+        }
+        std::fs::remove_dir(&copy).unwrap();
+        std::fs::rename(&aside, &copy).unwrap();
+        assert!(matches!(records.look(at(1.5)), Installation::Whole(_)));
     }
 
     #[test]
