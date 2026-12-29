@@ -516,9 +516,15 @@ driver, a voice chat or a game make of it is not known. Its tests pass
 under Wine, and the CI runs them on Windows; they cover the effect itself
 and the decisions of the setup. Try it on a machine where a silent
 microphone for a few minutes is no disaster, and read what the setup
-prints. **The window has not been tried with the effect on any Windows yet**,
-not even in the virtual machine: its decisions are tested on a machine the
-tests make up.
+prints.
+
+**The window has been tried only in a virtual machine**, too: with Windows 11,
+drawn on the processor, and with nobody speaking into a real microphone. It
+showed the effect, switched it, noticed when it was replaced or removed, and
+left it as it should when it was closed and when the user logged off. How it
+looks and what it costs with a real graphics card, and what it shows of a
+real voice, is not known. What was changed since because of that trial is only
+covered by the tests.
 
 [docs/windows-trial.md](docs/windows-trial.md) leads through a first trial
 on a PC: what to look up before, what happens to the sound, what is
@@ -573,7 +579,10 @@ Linux. Its settings are kept in `%APPDATA%\deinklang\config\config.toml`.
 * It is drawn through Direct3D 12, or OpenGL where there is no adapter for
   that, and on the processor if there is no graphics card. The environment
   variable `WGPU_BACKEND` (`dx12`, `gl`, `vulkan`) picks one. Without a
-  graphics card the log has a warning about that at every start.
+  graphics card the log has a warning about that at every start, and each
+  picture is expensive: in the virtual machine about one second of processor
+  time, spread over several cores. The window therefore draws two pictures a
+  second there while the levels move, and one while they do not.
 * It opens inside what the taskbar leaves of the screen, and stays inside
   when the scale of the screen changes. If it is minimised or maximised at
   that moment, it is fitted in as soon as it has its own size again. All
@@ -714,8 +723,9 @@ If something goes wrong on the way:
 * **The window was closed, or the machine went down, in the middle.** The
   audio services are stopped and started several times while `install`
   runs. Closing the window starts them before the program goes; logging
-  off does not. `uninstall` puts back whatever was changed up to then;
-  `install` does that too and then installs anew, on the same microphone.
+  off does not. Run `install`, as the window and `status` say: it puts back
+  whatever was changed up to then and installs anew, on the same microphone.
+  `uninstall` only puts it back.
   If it was an update, the older installation is kept until the new one is
   whole: `install` brings it back if the new build does not stay, and
   `uninstall` removes it too. It gives the older one up before its first
