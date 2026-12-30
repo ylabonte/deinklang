@@ -71,17 +71,19 @@ pub fn console_width() -> Option<usize> {
 /// Puts a file in the place of another. The caller flushes it afterwards
 /// (see `settle` in `crate::journal`).
 pub fn rename_through(from: &Path, to: &Path) -> io::Result<()> {
+    // The tests of this crate do without the second flag, as they do without
+    // the flushes (`write_through` in `crate::journal`). tests/backup.rs has
+    // the crate as the program does, and passes it.
+    let flags = if cfg!(test) {
+        MOVEFILE_REPLACE_EXISTING
+    } else {
+        MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH
+    };
     // SAFETY: both paths are valid for the duration of the call. Within
     // one directory this is a rename. With the second flag it is to return
     // when that is on the disk (Learn, "MoveFileExW"), but the last one
     // before a power failure was seen to be lost all the same.
-    unsafe {
-        MoveFileExW(
-            &HSTRING::from(from),
-            &HSTRING::from(to),
-            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
-        )
-    }?;
+    unsafe { MoveFileExW(&HSTRING::from(from), &HSTRING::from(to), flags) }?;
     Ok(())
 }
 
