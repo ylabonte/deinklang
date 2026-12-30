@@ -64,6 +64,9 @@ pub struct Microphone {
     /// Whether an effect of its driver ran then. Windows may have switched them
     /// off since, also for that very recording.
     driver_effect: bool,
+    /// Whether its effects were switched off when the run came to it
+    /// ([`Seen::note_the_switches`]).
+    was_off: Option<bool>,
     /// Why nobody looked in the end.
     pub unlooked: Option<&'static str>,
     pub kept: Option<Kept>,
@@ -113,6 +116,10 @@ pub struct Seen {
     /// Whether the audio services went on running while the effects were put
     /// back: then Windows has not read them anew, whatever a look shows.
     pub not_stopped: bool,
+    /// Whether this run started the audio services and has written none of the
+    /// values since. Until then Windows still goes by what it read before, and
+    /// that a microphone opens proves nothing ([`crate::formats::trust`]).
+    pub started_since: bool,
     /// Whether an earlier run was ended half-way, and this one goes on from there.
     pub unfinished: bool,
     /// Whether a microphone was to get values back, which the user was told.
@@ -178,10 +185,22 @@ impl Seen {
         self.microphones.iter().all(Microphone::opens)
     }
 
-    /// Whether the effects of any are switched off now.
-    pub fn any_switched_off(&self, system: &dyn System) -> bool {
+    /// Notes of those that are new in the list whether their effects are
+    /// switched off, before a recording can be what makes Windows do that.
+    pub fn note_the_switches(&mut self, system: &dyn System) {
+        for known in &mut self.microphones {
+            let off = || is_switched_off(system, &known.endpoint);
+            known.was_off.get_or_insert_with(off);
+        }
+    }
+
+    /// Whether the effects of any are switched off now, and those that were
+    /// when the run came to them only count if `also_before`.
+    pub fn any_switched_off(&self, system: &dyn System, also_before: bool) -> bool {
         let mut all = self.microphones.iter();
-        all.any(|known| is_switched_off(system, &known.endpoint))
+        all.any(|known| {
+            (also_before || known.was_off != Some(true)) && is_switched_off(system, &known.endpoint)
+        })
     }
 
     /// Whether the backup has to stay for any of them.

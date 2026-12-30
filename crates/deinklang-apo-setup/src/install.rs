@@ -643,6 +643,7 @@ fn prepare(
     }
     let endpoint = choose(system, request, there.as_ref().map(|it| &it.backup))?;
     seen.know(&endpoint.id, Some(&endpoint.name));
+    seen.note_the_switches(system);
     let opened = !request.verify || can_be_tested(system, seen, &endpoint, there.as_mut())?;
 
     let there_already = there.as_ref().map(|journal| &journal.backup);
@@ -802,6 +803,7 @@ fn install_and_look(
     };
     if let Some(journal) = &there {
         seen.know_all(journal);
+        seen.note_the_switches(system);
     }
     let unfinished = there
         .as_ref()
@@ -1284,6 +1286,7 @@ fn attach(
             formats::put_back(system, journal, seen);
         }
         system.start_audio()?;
+        seen.started_since = true;
         // What was wanting was a start, and what the test finds counts now.
         let microphone = seen.of(&job.endpoint);
         microphone.kept = None;
@@ -1361,7 +1364,7 @@ fn self_test(
     } else {
         // Every kind opened with what was written back.
         microphone.kept = None;
-        formats::trust(system, journal, endpoint);
+        formats::trust(system, journal, seen, endpoint);
     }
     Ok(results)
 }
@@ -1629,8 +1632,11 @@ fn roll_back(
             &unrecorded.join(", "),
             open,
         ));
-    } else if !replaced || !seen.any_switched_off(system) {
-        // With the installation before they may have been on.
+    } else if seen.any_switched_off(system, replaced) {
+        // Windows did it in this run, or they may have been on before the
+        // installation that was replaced.
+        system.say("The installation's own changes are taken back.");
+    } else {
         let what = if open { "Everything" } else { "The registry" };
         let when = if replaced {
             " Deinklang was installed"
@@ -1713,7 +1719,9 @@ fn start_audio_and_look(
     journal: &mut Journal,
     seen: &mut Seen,
 ) -> (bool, bool) {
+    let stopped = !seen.not_stopped && !system.audio_runs();
     let started = start_audio(system);
+    seen.started_since = stopped && started;
     let mut late = false;
     for microphone in seen.to_look_at() {
         late |= formats::look(system, journal, seen, &microphone);

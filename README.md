@@ -797,8 +797,9 @@ If something goes wrong on the way:
   that. If the same build is installed and nothing else is to be done,
   `install` leaves the switch alone if its test sees the effect run. If the
   installation is taken back in the same run, the switch goes back to what
-  that run found. If Windows switches the effects off after that, because
-  recordings go on failing, they stay off, and the setup says so.
+  that run found right before its first change. If Windows switches the
+  effects off after that, because recordings go on failing, they stay off, and
+  the setup says so.
 
   In every other case effects that are switched off stay off: when `uninstall`
   begins, when an older effect is put back, and on a microphone the effect
