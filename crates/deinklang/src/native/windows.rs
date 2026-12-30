@@ -36,7 +36,7 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::RemoteDesktop::{
     NOTIFY_FOR_THIS_SESSION, WTSRegisterSessionNotification, WTSUnRegisterSessionNotification,
 };
-use windows::Win32::System::SystemInformation::OSVERSIONINFOW;
+use windows::Win32::System::SystemInformation::{GetTickCount, OSVERSIONINFOW};
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi};
 use windows::Win32::UI::Shell::{
@@ -44,15 +44,15 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CallWindowProcW, DefWindowProcW, GCLP_HICON, GCLP_HICONSM, GUI_INMOVESIZE, GUITHREADINFO,
-    GWLP_WNDPROC, GetGUIThreadInfo, GetWindowLongPtrW, GetWindowPlacement, GetWindowRect, ICON_BIG,
-    ICON_SMALL, IMAGE_ICON, IsIconic, IsWindowVisible, IsZoomed, LR_DEFAULTCOLOR, LoadImageW,
-    MB_ICONERROR, MB_OK, MB_SETFOREGROUND, MB_SYSTEMMODAL, MB_TOPMOST, MessageBoxW, PostMessageW,
-    PostThreadMessageW, SIZE_MINIMIZED, SM_CXICON, SM_CXSMICON, SPI_SETWORKAREA, SW_HIDE,
-    SW_SHOWMAXIMIZED, SW_SHOWMINNOACTIVE, SW_SHOWNA, SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOZORDER,
-    SendMessageW, SetClassLongPtrW, SetWindowLongPtrW, SetWindowPlacement, SetWindowPos,
-    WINDOWPLACEMENT, WM_APP, WM_DESTROY, WM_DPICHANGED, WM_MOUSEMOVE, WM_NULL, WM_PAINT,
-    WM_SETICON, WM_SETTINGCHANGE, WM_SIZE, WM_WTSSESSION_CHANGE, WNDPROC, WTS_SESSION_LOCK,
-    WTS_SESSION_UNLOCK,
+    GWLP_WNDPROC, GetGUIThreadInfo, GetMessageTime, GetWindowLongPtrW, GetWindowPlacement,
+    GetWindowRect, ICON_BIG, ICON_SMALL, IMAGE_ICON, IsIconic, IsWindowVisible, IsZoomed,
+    LR_DEFAULTCOLOR, LoadImageW, MB_ICONERROR, MB_OK, MB_SETFOREGROUND, MB_SYSTEMMODAL, MB_TOPMOST,
+    MessageBoxW, PostMessageW, PostThreadMessageW, SIZE_MINIMIZED, SM_CXICON, SM_CXSMICON,
+    SPI_SETWORKAREA, SW_HIDE, SW_SHOWMAXIMIZED, SW_SHOWMINNOACTIVE, SW_SHOWNA, SW_SHOWNORMAL,
+    SWP_NOACTIVATE, SWP_NOZORDER, SendMessageW, SetClassLongPtrW, SetWindowLongPtrW,
+    SetWindowPlacement, SetWindowPos, WINDOWPLACEMENT, WM_APP, WM_DESTROY, WM_DPICHANGED,
+    WM_MOUSEMOVE, WM_NULL, WM_PAINT, WM_SETICON, WM_SETTINGCHANGE, WM_SIZE, WM_WTSSESSION_CHANGE,
+    WNDPROC, WTS_SESSION_LOCK, WTS_SESSION_UNLOCK,
 };
 use windows::core::{HSTRING, PCWSTR, w};
 
@@ -223,6 +223,10 @@ thread_local! {
 
     /// What changes of the scale have left to be done about the window.
     static REFIT: RefCell<Refit> = const { RefCell::new(Refit::new()) };
+
+    /// When the window was told last that the screen is locked, in the
+    /// milliseconds that messages have as their time.
+    static LOCKED_AT: Cell<u32> = const { Cell::new(0) };
 }
 
 /// A message of this program to its own window: to see whether there is
@@ -243,8 +247,8 @@ const LOOK: u32 = WM_APP + 1;
 fn mind_the_settings(window: HWND) {
     let ours = minding_settings as *const c_void as isize;
     // SAFETY: The window is this thread's own, and both functions are for
-    // messages: what Windows names is one, or nothing. Nothing is handled between the two calls: messages arrive
-    // on this thread.
+    // messages: what Windows names is one, or nothing. Nothing is handled
+    // between the two calls: messages arrive on this thread.
     unsafe {
         let before = GetWindowLongPtrW(window, GWLP_WNDPROC);
         BEFORE.set(std::mem::transmute::<isize, WNDPROC>(before));
@@ -272,8 +276,12 @@ unsafe extern "system" fn minding_settings(
         put_right(window);
         return LRESULT(0);
     }
-    if somebody_is_there(message) && locked() {
-        unlocked(window);
+    if locked() {
+        // SAFETY: It only says when the message that is being handled was sent.
+        let at = unsafe { GetMessageTime() } as u32;
+        if somebody_is_there(message, at, LOCKED_AT.get()) {
+            unlocked(window);
+        }
     }
     let mut later = false;
     if message == WM_DPICHANGED {
@@ -316,7 +324,11 @@ unsafe extern "system" fn minding_settings(
             }
         }
         WM_WTSSESSION_CHANGE => match w.0 as u32 {
-            WTS_SESSION_LOCK => LOCKED.store(true, Ordering::Relaxed),
+            WTS_SESSION_LOCK => {
+                // SAFETY: It takes nothing and cannot fail.
+                LOCKED_AT.set(unsafe { GetTickCount() });
+                LOCKED.store(true, Ordering::Relaxed);
+            }
             WTS_SESSION_UNLOCK => unlocked(window),
             _ => {}
         },
@@ -789,11 +801,29 @@ mod tests {
         assert!(!locked());
         assert!(to_be_drawn(), "at once");
         assert!(draws());
-        // If the news of that does not come, a click will do.
+        // If the news of that does not come, a click will do, but not one that
+        // has waited since before the lock. Only a message that waits has a time
+        // of its own, in steps of some 16 milliseconds.
+        let press = || {
+            // SAFETY: As above.
+            unsafe { PostMessageW(Some(window), WM_LBUTTONDOWN, WPARAM(0), LPARAM(0)) }.unwrap();
+        };
+        let hand_out = || {
+            let mut message = MSG::default();
+            let (first, last) = (WM_LBUTTONDOWN, WM_LBUTTONDOWN);
+            // SAFETY: As above, and the message is a structure of ours.
+            unsafe {
+                assert!(PeekMessageW(&mut message, Some(window), first, last, PM_REMOVE).as_bool());
+                DispatchMessageW(&message);
+            }
+        };
+        press();
+        std::thread::sleep(std::time::Duration::from_millis(50));
         tell(WTS_SESSION_LOCK);
-        assert!(!draws());
-        // SAFETY: As above.
-        unsafe { SendMessageW(window, WM_LBUTTONDOWN, None, None) };
+        hand_out();
+        assert!(locked() && !draws());
+        press();
+        hand_out();
         assert!(!locked());
         assert!(to_be_drawn() && draws());
         // SAFETY: As above.

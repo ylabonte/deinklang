@@ -56,13 +56,20 @@ pub fn way(message: u32, locked: bool) -> Way {
     }
 }
 
-/// Whether `message` shows that somebody is in front of the window. No button
-/// reaches it from behind the lock, so if Windows has failed to say that the
-/// screen is unlocked, the first click finds that out, and the window does not
-/// stand still for good. Keys do not count: that of the shortcut that locks the
-/// screen can still be waiting for a window that is slow to draw.
-pub fn somebody_is_there(message: u32) -> bool {
-    matches!(message, LEFT_DOWN | RIGHT_DOWN | MIDDLE_DOWN | EXTRA_DOWN)
+/// Whether `message` shows that somebody is in front of the window, although it
+/// was told at `locked_at` that the screen is locked. No button reaches it from
+/// behind the lock, so if Windows has failed to say that the screen is
+/// unlocked, the first click finds that out, and the window does not stand
+/// still for good. Keys do not count: that of the shortcut that locks the
+/// screen comes to the window as well, at about the same time.
+///
+/// A window that is slow to draw can have a press waiting from before the lock:
+/// Windows hands out the news of the lock first. So the press has to be from
+/// later. Both times are in milliseconds since the start of Windows, and begin
+/// anew after 49 days.
+pub fn somebody_is_there(message: u32, at: u32, locked_at: u32) -> bool {
+    let later = at.wrapping_sub(locked_at) <= u32::MAX / 2;
+    later && matches!(message, LEFT_DOWN | RIGHT_DOWN | MIDDLE_DOWN | EXTRA_DOWN)
 }
 
 #[cfg(test)]
@@ -97,13 +104,28 @@ mod tests {
         for (down, up) in buttons {
             assert_eq!(way(down, false), Way::ToolkitAfterTheMove, "{down:#x}");
             assert_eq!(way(up, false), Way::ToolkitAfterTheMove, "{up:#x}");
-            assert!(somebody_is_there(down) && !somebody_is_there(up));
+            assert!(somebody_is_there(down, 2, 1) && !somebody_is_there(up, 2, 1));
         }
         for message in OTHERS
             .into_iter()
             .chain([PAINT, SETTING_CHANGE, MOUSE_MOVE])
         {
-            assert!(!somebody_is_there(message), "{message:#x}");
+            assert!(!somebody_is_there(message, 2, 1), "{message:#x}");
+        }
+    }
+
+    #[test]
+    fn a_press_from_before_the_lock_does_not_show_that_somebody_is_there() {
+        // Also where the milliseconds begin anew in between.
+        for locked_at in [5_000, 3, 0, u32::MAX] {
+            let pressed = |after: i32| {
+                somebody_is_there(LEFT_DOWN, locked_at.wrapping_add_signed(after), locked_at)
+            };
+            assert!(!pressed(-1) && !pressed(-400), "{locked_at}");
+            assert!(
+                pressed(0) && pressed(1) && pressed(3_600_000),
+                "{locked_at}"
+            );
         }
     }
 }
