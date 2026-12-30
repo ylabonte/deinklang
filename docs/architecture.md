@@ -364,9 +364,12 @@ stop still says that it runs, so it is not believed until it was seen to stop.
 The same goes for a console window that is closed. What cannot be helped: if
 an audio service takes longer to stop than Windows waits, it stays stopped,
 also after the next sign-in, until `start-audio`, the next `install` or
-`uninstall`, or a restart. That a service is not believed, that nothing more is
-begun and that a stop is not waited for came after that trial and is tested
-against services and a machine in memory only.
+`uninstall`, or a restart. Services of the sound card's maker that were stopped
+along with the audio services stay stopped until Windows is restarted if the
+setup is ended in the middle, because only that process knew of them. That a
+service is not believed, that nothing more is begun and that a stop is not
+waited for came after that trial and is tested against services and a machine in
+memory only.
 
 What the setup says is in `setup.log`, also what it said before it could open
 that (`log.rs`), if it gets as far as writing there. It does not if the

@@ -505,7 +505,7 @@ pub fn closing_not_noticed(watched: bool, error: &io::Error) -> String {
 /// Said when Ctrl-C is pressed in the middle of the work.
 pub const NOT_STOPPING: &str = "\
 Not stopping half-way: the audio services may be down and the registry \
-half-changed. This ends by itself within a minute or two.";
+half-changed. This ends by itself, usually within a few minutes.";
 
 /// What Windows shows somebody who logs off or shuts down while the setup
 /// works for the window.

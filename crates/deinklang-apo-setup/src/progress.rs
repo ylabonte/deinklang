@@ -10,8 +10,13 @@
 //! of = 4
 //! ```
 //!
-//! The stage is `putting-back` for as long as something is taken back or the
-//! older effect is put back, also while that one is tested again.
+//! The stage is `putting-back` from where the job goes back, or begins to
+//! remove, until it is done: while everything it changed is taken back, and
+//! while the older effect is put back and tested again. The other stages do not
+//! mean that the microphone is untouched. An update takes the older effect off
+//! while it is still `preparing` (`testing`, if it tested that one first), as
+//! an installation does with what an unfinished one left. And what a way that
+//! failed has changed is undone while it is still `testing`, before the next.
 //!
 //! The file goes when the work is done. One that is there and does not change
 //! was left by a setup that was ended, so what tells is the beat. (Not the

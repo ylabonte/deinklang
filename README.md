@@ -835,7 +835,9 @@ was; `uninstall` puts that back.
   that very moment, and takes longer than that, stays stopped: there is no
   sound after the next sign-in either. `deinklang-apo-setup
   start-audio` brings it back, as does the next `install` or `uninstall`, or a
-  restart of the computer.
+  restart of the computer. Services of the sound card's maker that were stopped
+  along with the audio services stay stopped until Windows is restarted if the
+  setup is ended in the middle.
 * Only 64-bit Intel/AMD is built and tested.
 
 ## Working on the code
