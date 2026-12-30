@@ -2511,6 +2511,7 @@ mod tests {
         bench.begin(Errand::Repair);
         bench.script().state = State::Over(Outcome::Failed);
         bench.pass(0.1);
+        let just_after = bench.now + 0.1;
         let mut app = App::preview(Config::default(), Status::Running);
         app.measured = moment(-20.0);
         app.setting_up = Some(bench.it);
@@ -2522,7 +2523,36 @@ mod tests {
         // What the repair came to is looked for all the same.
         app.measured = NOTHING;
         assert!(!app.moving() && app.due_in(true) <= SETUP_INTERVAL);
-        assert!(app.due_in(false) <= UNSEEN_SETUP_INTERVAL);
+        // What the service has to do sooner does not wait for that.
+        app.script().wakes = false;
+        app.pass(true, just_after);
+        app.pace = Pace::new(true);
+        assert!(app.link.due_in() < SLOW_FRAME_INTERVAL && !app.moving());
+        assert_eq!(app.due_in(true), SLOW_FRAME_INTERVAL);
+        // Nor does what arrives wait as it does beside a setup.
+        app.pace = Pace::new(false);
+        app.clock = Box::new(move || just_after);
+        app.tick(&egui::Context::default());
+        assert!(app.awaits_a_setup());
+        assert_eq!(app.pace.left(Some(Duration::ZERO)), FRAME_INTERVAL);
+
+        // Unseen, and with a service that has nothing to do itself.
+        let mut quiet = App::preview(Config::default(), Status::Offline(Outage::Ended));
+        assert!(quiet.due_in(false) > UNSEEN_SETUP_INTERVAL);
+        quiet.setting_up = app.setting_up.take();
+        assert_eq!(quiet.due_in(false), UNSEEN_SETUP_INTERVAL);
+        assert_eq!(quiet.due_in(true), SETUP_INTERVAL);
+    }
+
+    #[test]
+    fn the_card_does_not_keep_the_service_waiting_for_the_list_of_microphones() {
+        let mut app = App::preview(Config::default(), Status::NotAttached);
+        app.pass(true, 0.0);
+        app.setting_up = Some(crate::attach::testing::Bench::first().it);
+        let service = app.link.due_in();
+        app.listed_at = Some(0.0);
+        assert!(service < Duration::from_secs_f64(LISTS_EVERY_S));
+        assert_eq!(app.due_in(true), service);
     }
 
     #[test]
