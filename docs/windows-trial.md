@@ -9,8 +9,12 @@ the first trial with real hardware. It is to answer two questions:
 "No" is as useful an answer as "yes". The window sets the microphone up, looks
 after it and removes it again. The commands in between are for finding out
 more: the window writes its own settings into the effect, so close it when a
-section says so. Half an hour is enough. **Not during a call,
-a recording or a game**: setting up and removing interrupt all sound.
+section says so. Half an hour is enough. **Not during a call, a recording or a
+game**: setting up and removing interrupt all sound.
+
+This sheet is in English, and names the buttons as the window has them in
+English. If yours speaks another language, set it to English behind the gear for
+the time of the trial.
 
 ## 1. Look up first
 
@@ -20,14 +24,14 @@ a recording or a game**: setting up and removing interrupt all sound.
 * **SmartScreen.** If Windows shows "Windows protected your PC" when you start
   the window, that is because nobody has signed it: More info > Run anyway. Note
   that it came.
-* **Smart App Control.** Windows Security > App & browser control > Smart
-  App Control. If it is on, it blocks this package, which is not signed, the
-  window as well as the effect; there is no exception for a single program. Then decide whether the trial
-  is worth switching it off for. It protects the whole PC, and not every
-  state of Windows 11 lets you switch it on again without setting Windows
-  up anew. Read what Windows says when you go to switch it off, and stop
-  there if it says that there is no way back. Installing the updates of
-  Windows first may change that.
+* **Smart App Control.** Windows Security > App & browser control > Smart App
+  Control. If it is on, it blocks this package, which is not signed, the
+  window as well as the effect; there is no exception for a single program.
+  Then decide whether the trial is worth switching it off for. It protects the
+  whole PC, and not every state of Windows 11 lets you switch it on again
+  without setting Windows up anew. Read what Windows says when you go to
+  switch it off, and stop there if it says that there is no way back.
+  Installing the updates of Windows first may change that.
 * **Access to the microphone.** Settings > Privacy & security > Microphone:
   "Let desktop apps access your microphone" has to be on.
 * **The microphone's format.** Settings > System > Sound > your microphone >
@@ -94,9 +98,10 @@ question, look at the taskbar**: it may lie behind other windows. The window
 then shows how far the setup is. It takes one or two minutes and cannot be
 stopped half-way; you may close the window, the work goes on.
 
-At the end the window says what came of it, and offers what helps next. If your
-microphone is set up, speak: the bar has to move. Do not calibrate yet. **Write
-down the words of this last page**, whatever they are, and choose **Later**. Then go on with section 6.
+At the end the window says what came of it, and offers what helps next. If
+your microphone is set up, speak: the bar has to move. Do not calibrate yet.
+**Write down the words of this last page**, whatever they are, and choose
+**Later**. Then go on with section 6.
 
 If it did not work, write down what the page says. The same can be done in the
 terminal, which says more; close the window for that:
@@ -196,7 +201,8 @@ for that, `DisableProtectedAudioDG`. It is never set unless you ask for it.
 
 Removing Deinklang puts the switch back to what it was. If you accept that,
 press **Unsigned effects …** on the page that says that nothing ran; it asks
-once more. Write down the words of the page this ends on as well. In the terminal it is:
+once more. Write down the words of the page this ends on as well. In the
+terminal it is:
 
 ```
 .\deinklang-apo-setup install --endpoint 1 --allow-unsigned

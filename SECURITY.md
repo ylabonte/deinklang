@@ -92,19 +92,20 @@ on Windows part of it runs inside the audio engine. So these matter most:
 * the Windows setup tool, which runs with administrator rights: what it
   writes, what it trusts when it runs again, and what it leaves behind. The
   window, a program with ordinary rights, starts it, and Windows asks the user
-  before it gives it more. It then takes the identifier of a microphone and a few switches, and no path, and everybody
-  may read how far it is (`%ProgramData%\Deinklang\progress.toml`).
-  The window reads that file and the setup's backup to know what is installed,
-  records from the microphone named in the backup for its displays, and writes
-  its settings into the shared block in the same directory. Before the first
-  installation every user can create that directory. So the window believes
-  neither file, and does not open the block, unless both the directory and the
-  file belong to the administrators or the system and are no links: a way
-  around that is a vulnerability. If something else is there, the window says
-  that the installation cannot be read, and the setup refuses to work: another
-  user can keep Deinklang from being set up that way, until an administrator
-  removes what is there. What this check does not see: it goes by the owner, not
-  by who else may write. A directory that belongs to the administrators but lets
+  before it gives it more. It then takes the identifier of a microphone and a
+  few switches, and no path, and everybody may read how far it is
+  (`%ProgramData%\Deinklang\progress.toml`). The window reads that file and
+  the setup's backup to know what is installed, records from the microphone
+  named in the backup for its displays, and writes its settings into the
+  shared block in the same directory. Before the first installation every user
+  can create that directory. So the window believes neither file, and does not
+  open the block, unless both the directory and the file belong to the
+  administrators or the system and are no links: a way around that is a
+  vulnerability. If something else is there, the window says that the
+  installation cannot be read, and the setup refuses to work: another user can
+  keep Deinklang from being set up that way, until an administrator removes
+  what is there. What this check does not see: it goes by the owner, not by
+  who else may write. A directory that belongs to the administrators but lets
   others write files of theirs into it, or change those that are there, is
   accepted until the setup has run once and has set its own access list. How
   anybody gets such a directory to that place without administrator rights is

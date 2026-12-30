@@ -67,8 +67,15 @@ two of them would write each other's settings over, it takes the lock of the
 service first (`arranged` in `crates/deinklang/src/line.rs`), and a second one
 says that the program is open already and ends. The settings are read once the
 lock is held (`claimed_then_read` in `crates/deinklang/src/main.rs`), because
-until then another one may still save them. It cannot attach the effect
-either; that is the setup's. The steps to both are the checklist in
+until then another one may still save them.
+
+The window has the setup do what takes administrator rights: put the effect on a
+microphone, finish an installation that did not get to its end, start Windows'
+sound and take the effect off again
+([how](#the-setup-as-a-helper-of-the-window)). It cannot yet move the effect to
+another microphone, replace an older version, or repair one that is switched off
+or that Windows does not run; those take the setup in a terminal. The steps to
+that and to the service are the checklist in
 [a comment on issue 9](https://github.com/ylabonte/deinklang/issues/9#issuecomment-8139740682).
 
 **The two ways of delivery.** A virtual microphone does not need a driver
@@ -352,10 +359,10 @@ keeps the window waiting. For Windows that is `Setup` in
 With `--for-window` the setup shows nothing and waits for no key, takes a
 microphone by its GUID only and no library but its own, and begins no further
 slot after three minutes. What it then comes to is `OutOfTime`, or `ShutsOut`
-if the effect ran in one of those that were tried. That is looked at between two slots only, so the
-whole can take longer: five minutes were seen with a library that was slow to
-load. While the older effect is put back, the stage is `putting-back`
-throughout, its test included.
+if the effect ran in one of those that were tried. That is looked at between
+two slots only, so the whole can take longer: five minutes were seen with a
+library that was slow to load. While the older effect is put back, the stage
+is `putting-back` throughout, its test included.
 
 If the user logs off meanwhile, the setup asks Windows to wait. On Windows 11
 that was seen to work for logging off, restarting and shutting down: Windows
@@ -415,6 +422,8 @@ that, and the card of the first start. The rules of the model:
 * What came of the job is the setup's word. What is in place now is only ever
   read from the state, and not before the audio side can have seen the result:
   after two seconds at the earliest, and after eight at the latest.
+* A click beside the dialog closes no page. It is how the window comes to the
+  front, and what came of a job is nowhere else.
 * The consent to unsigned effects is given on its page, for that errand and for
   trying the same again, and for nothing else.
 * A repair goes by the setup's own record. If one has taken everything back,
@@ -422,7 +431,9 @@ that, and the card of the first start. The rules of the model:
   by its name (`once_more` in `offer.rs`).
 * What has come to the same twice is not offered a third time. A repair that
   leaves the state it began from is not offered again until another repair has
-  changed something, or the effect works or is gone.
+  changed something, or the effect works or is gone. One that Windows did not
+  start, or that was ended from outside, does not count: it has tried nothing,
+  or nobody knows what.
 
 The model is looked after also while the window is not drawn. It asks for a
 picture four times a second while a setup works, and for one a second where the
@@ -438,18 +449,19 @@ button, and their sentences name the command.
 This was seen in a trial on Windows 11 with `for_window` and has to be tried with
 the window:
 
-* **After "Cancel" nobody hears the outcome.** The program that had started the
-  setup was ended about 0.2 seconds after the sign-out began, before the user
-  had chosen, while the setup went on. That was a console program; how the
-  window fares has to be tried. When it starts and finds `progress.toml`
+* **After "Cancel" nobody hears the outcome.** The program that had started
+  the setup was ended about 0.2 seconds after the sign-out began, before the
+  user had chosen, while the setup went on. That was a console program; how
+  the window fares has to be tried. When it starts and finds `progress.toml`
   with a beat that goes up, a setup is at work that it did not begin, and the
   backup says afterwards what is installed. The audio side goes by both
-  already: once it has seen the beat go up, it says that a setup is at work and
-  how far that is, while the backup names no slot or the sound is off. Before
-  that it is connecting, because the file may have been left behind. Then it
-  says how the installation is. It does not say what came of the job. The file can be empty for a
-  moment just after it is made. `progress::read` then returns nothing, as if
-  there were no file, so one look is not enough to say that no setup is at work.
+  already: once it has seen the beat go up, it says that a setup is at work
+  and how far that is, while the backup names no slot or the sound is off.
+  Before that it is connecting, because the file may have been left behind.
+  Then it says how the installation is. It does not say what came of the job.
+  The file can be empty for a moment just after it is made. `progress::read`
+  then returns nothing, as if there were no file, so one look is not enough to
+  say that no setup is at work.
 * **The question for administrator rights may open behind other windows**, as
   a button in the taskbar only. It then has no time-out (six minutes were
   seen), and the job stays at `Asking`. In front it is taken for declined
