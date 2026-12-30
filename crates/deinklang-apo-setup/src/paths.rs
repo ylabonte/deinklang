@@ -143,4 +143,12 @@ mod tests {
         std::fs::write(scratch.0.join("notes.txt"), "theirs").unwrap();
         there.examine(|_| Ok(()), theirs).unwrap();
     }
+
+    #[test]
+    fn somebody_else_s_directory_does_not_keep_the_sound_from_being_started() {
+        let scratch = Scratch::new();
+        let there = Unseen::new(scratch.0.clone());
+        assert!(there.examine(refused, refused).is_err());
+        assert_eq!(there.without_a_look().directory(), scratch.0);
+    }
 }
