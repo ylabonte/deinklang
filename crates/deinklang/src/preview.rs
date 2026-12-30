@@ -326,7 +326,7 @@ const ABOUT_SETTING_UP: [Message<'_>; 24] = [
     Message::RemoveFromMicrophone,
     Message::WorkingForeign,
     Message::StageAskingHidden,
-    Message::StageTrying { n: 2, of: 6 },
+    Message::StageTrying { n: 2, of: 4 },
     Message::WorkingOn,
     Message::WorkingLate,
     Message::WorkingVeryLate { name: NAME },
@@ -379,7 +379,9 @@ fn first_start(language: Language, microphones: &[InputDevice]) -> (App, attach:
 fn at_a_page(language: Language, state: AudioState, prepare: impl FnOnce(&mut Bench)) -> App {
     let microphones = [scarlett(), headset(), built_in()];
     let mut bench = Bench::new(state);
-    bench.it.take_inputs(&microphones, Some(scarlett().id));
+    bench
+        .it
+        .take_inputs(&microphones, Some(scarlett().id), f64::NEG_INFINITY);
     bench.processed = Some(scarlett());
     prepare(&mut bench);
     bench.pass(-bench.now);
@@ -459,7 +461,7 @@ fn views_of_setting_up(language: Language) -> Vec<(&'static str, App)> {
             }
         })
     };
-    let trying = SetupStage::Trying { n: 2, of: 6 };
+    let trying = SetupStage::Trying { n: 2, of: 4 };
     let mut views = vec![
         ("set-up", first(some, None)),
         ("set-up-one", first(&many[..1], None)),
@@ -550,6 +552,45 @@ fn views_of_setting_up(language: Language) -> Vec<(&'static str, App)> {
         (
             "over-removal-failed",
             over(Errand::Remove, &Ready, Outcome::Failed, &incomplete()),
+        ),
+        (
+            "over-gone-for-good",
+            over(
+                Errand::Repair,
+                &incomplete(),
+                Outcome::NoSuchMicrophone,
+                &incomplete(),
+            ),
+        ),
+        (
+            "over-repair-incomplete",
+            over(
+                Errand::Repair,
+                &incomplete(),
+                Outcome::UndoIncomplete,
+                &incomplete(),
+            ),
+        ),
+        (
+            "over-removal-incomplete",
+            over(
+                Errand::Remove,
+                &incomplete(),
+                Outcome::UndoIncomplete,
+                &incomplete(),
+            ),
+        ),
+        (
+            "over-consent-taken-back",
+            page(NotAttached, &|bench| {
+                bench.begin(Errand::SetUp);
+                bench.end(Outcome::NothingLoaded { consent: false }, NotAttached);
+                bench.pass(10.0);
+                bench.press(Press::Step(Step::Unsigned));
+                bench.press(Press::Allow);
+                bench.end(Outcome::OutOfTime { consent: true }, NotAttached);
+                bench.pass(10.0);
+            }),
         ),
         (
             "over-sound",
@@ -956,6 +997,13 @@ fn scenes(language: Language, render: bool, mut show: impl FnMut(&str, &mut Harn
         (MIN_WINDOW_SIZE, &SHOUTING, "-small"),
     ] {
         for (name, app) in views(language) {
+            // Around a page of the setup nothing of the stages can be read, and
+            // the level on it is to look like that of a voice.
+            let moment = if app.page().is_some() {
+                &SPEECH
+            } else {
+                moment
+            };
             let mut harness = sized_harness(app, render, size);
             animate(&mut harness, 12, moment);
             show(&format!("{name}-{tag}{suffix}"), &mut harness);
@@ -4400,8 +4448,8 @@ fn somebody_who_only_clicks_gets_from_the_first_start_to_the_calibration() {
         // the dialog stays, with nothing beside it that speaks of a fault.
         for (stage, audio) in [
             (
-                SetupStage::Trying { n: 1, of: 6 },
-                AudioState::SettingUp(SetupStage::Trying { n: 1, of: 6 }),
+                SetupStage::Trying { n: 1, of: 4 },
+                AudioState::SettingUp(SetupStage::Trying { n: 1, of: 4 }),
             ),
             (
                 SetupStage::Testing,

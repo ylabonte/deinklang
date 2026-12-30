@@ -21,7 +21,9 @@
 
 use deinklang_engine::InputDevice;
 use deinklang_engine::identity::NAME;
-use deinklang_service::attach::offer::{Ended, Errand, Offer, Remedy, Step, job, next, offer};
+use deinklang_service::attach::offer::{
+    Ended, Errand, Offer, Remedy, Step, job, next, offer, once_more,
+};
 use deinklang_service::attach::{Attacher, Attaching, Job, Outcome, Reach, Stage, State, Warning};
 use deinklang_service::proto::{AudioState, ProcessorTrouble, Trouble};
 use deinklang_text::{Message, Texts};
@@ -163,7 +165,9 @@ impl Question {
 #[derive(Clone)]
 struct Attempt {
     errand: Errand,
-    /// The microphone that was chosen for it, if one was to be.
+    /// The microphone it is about, if that is known: the one that was chosen, or
+    /// for a repair the one the effect is on. The setup goes by its own record
+    /// then, but if a repair takes everything back there is none any more.
     microphone: Option<InputDevice>,
     consent: bool,
 }
@@ -172,6 +176,29 @@ impl Attempt {
     fn job(&self) -> Option<Job> {
         let chosen = self.microphone.as_ref().map(|it| it.id.as_str());
         job(self.errand, chosen, self.consent)
+    }
+
+    /// The same once more, in the `state` things are in now.
+    fn again(&self, state: &AudioState) -> Self {
+        Self {
+            errand: once_more(self.errand, state),
+            ..self.clone()
+        }
+    }
+
+    /// What tells this attempt from others: two that try to do the same to the
+    /// same microphone are alike, whatever was there before them.
+    fn sort(&self) -> Option<Job> {
+        let of_the_record = matches!(self.errand, Errand::Repair | Errand::Update);
+        let named = Self {
+            errand: if of_the_record {
+                Errand::SetUp
+            } else {
+                self.errand
+            },
+            ..self.clone()
+        };
+        named.job().or_else(|| self.job())
     }
 }
 
@@ -245,6 +272,11 @@ const fn unsettled(state: &AudioState) -> bool {
     matches!(state, AudioState::Connecting | AudioState::SettingUp(_))
 }
 
+/// Whether the microphone is processed as it should be.
+const fn in_order(state: &AudioState) -> bool {
+    matches!(state, AudioState::Ready | AudioState::Running)
+}
+
 /// Whether enough time has gone by at `now` for the result of a job that ended
 /// at `at` to be seen in `state`.
 fn seen_by(now: f64, at: f64, state: &AudioState) -> bool {
@@ -261,7 +293,7 @@ pub struct SettingUp {
     /// The number of the page, and its buttons as they were last on display.
     number: u64,
     shown: Vec<Press>,
-    /// Since when they have been the same.
+    /// Since when what can be pressed, and what that would do, has been the same.
     fresh_since: f64,
     microphones: Vec<InputDevice>,
     default: Option<String>,
@@ -272,10 +304,10 @@ pub struct SettingUp {
     warning: Option<Warning>,
     asked_at: Option<f64>,
     /// The job before, and what came of it.
-    last: Option<(Errand, Job, Outcome)>,
+    last: Option<(Job, Outcome)>,
     /// How things stood before a repair that is over, and since when it is.
     repaired: Option<(AudioState, f64)>,
-    /// What a repair has not changed.
+    /// What a repair has not changed, until a repair has, or the effect works.
     in_vain: Option<AudioState>,
     /// Since when a setup that this window has not begun is at work.
     another_since: Option<f64>,
@@ -314,8 +346,17 @@ impl SettingUp {
     /// That one is marked until the user marks another. If the marked one is
     /// unplugged, none is until it is back or the user marks one: whoever
     /// presses the button a moment later must not set up another than they have
-    /// seen there.
-    pub fn take_inputs(&mut self, microphones: &[InputDevice], default: Option<String>) {
+    /// seen there. For the same reason a mark that has moved by itself counts as
+    /// new at `now`, and what is new takes no press at first.
+    pub fn take_inputs(&mut self, microphones: &[InputDevice], default: Option<String>, now: f64) {
+        let before = self.chosen().map(|it| it.id.clone());
+        self.mark(microphones, default);
+        if before != self.chosen().map(|it| it.id.clone()) {
+            self.fresh_since = now;
+        }
+    }
+
+    fn mark(&mut self, microphones: &[InputDevice], default: Option<String>) {
         self.microphones = microphones.to_vec();
         self.default = default;
         let there = |id: &String| microphones.iter().any(|it| it.id == *id);
@@ -421,22 +462,31 @@ impl SettingUp {
         if let Some((before, _)) = self
             .repaired
             .take_if(|(_, at)| seen_by(now, *at, state))
-            .filter(|(before, _)| before == state)
+            .filter(|_| !unsettled(state))
         {
-            self.in_vain = Some(before);
+            self.in_vain = (before == *state).then_some(before);
+        }
+        if in_order(state) || *state == AudioState::NotAttached {
+            self.in_vain = None;
         }
 
         // Whoever began it, this window can only watch. What it asks would come
-        // to nothing.
-        let own = matches!(self.page, Some(Page::Working(_) | Page::Over(_)));
+        // to nothing. What came of a job of its own stays to be read, unless it
+        // is that the other setup was in the way: that one's page says more.
+        let own = match &self.page {
+            Some(Page::Working(_)) => true,
+            Some(Page::Over(over)) => over.ended.outcome != Outcome::AlreadyWorking,
+            Some(Page::Ask(_) | Page::Unsigned(_)) | None => false,
+        };
         if matches!(state, AudioState::SettingUp(_)) && !own && now >= self.own_until {
             if self.another_since.is_none() {
                 self.another_since = Some(now);
                 news.another = true;
-                self.turn_to(None, now);
+                self.turn_to(None);
             }
-        } else {
-            self.another_since = None;
+        } else if self.another_since.take().is_some() {
+            // What was behind its page comes up under the pointer.
+            self.fresh_since = now;
         }
 
         self.show_buttons(now, state);
@@ -462,10 +512,11 @@ impl SettingUp {
         }
     }
 
-    fn turn_to(&mut self, page: Option<Page>, now: f64) {
+    /// The buttons of the page are new as soon as they are known
+    /// ([`Self::show_buttons`]).
+    fn turn_to(&mut self, page: Option<Page>) {
         self.page = page;
         self.number += 1;
-        self.fresh_since = now;
     }
 
     fn end(&mut self, working: Working, outcome: Outcome, now: f64) {
@@ -476,9 +527,9 @@ impl SettingUp {
         // Whoever says no twice has not found out anything about the setup.
         let mut repeated = false;
         if outcome != Outcome::Declined
-            && let Some(job) = attempt.job()
+            && let Some(sort) = attempt.sort()
         {
-            let this = (errand, job, outcome);
+            let this = (sort, outcome);
             repeated = self.last.as_ref() == Some(&this);
             self.last = Some(this);
         }
@@ -500,11 +551,17 @@ impl SettingUp {
             at: now,
             looked: !looks(errand, outcome),
         };
-        self.turn_to(Some(Page::Over(over)), now);
+        self.turn_to(Some(Page::Over(over)));
     }
 
     fn begin(&mut self, attempt: Attempt, now: f64, state: &AudioState) -> Option<Act> {
-        let attaching = self.attacher.begin(attempt.job()?);
+        let Some(job) = attempt.job() else {
+            // Nobody knows which microphone it is about any more: the user has to
+            // say.
+            self.turn_to(None);
+            return None;
+        };
+        let attaching = self.attacher.begin(job);
         let working = Working {
             attempt,
             attaching,
@@ -513,14 +570,21 @@ impl SettingUp {
             since: None,
             before: state.clone(),
         };
-        self.turn_to(Some(Page::Working(working)), now);
+        self.turn_to(Some(Page::Working(working)));
         Some(Act::Begun)
     }
 
     /// Does what a press asks for, and says what is left to be done. A press
     /// that comes too soon after what is pressed has come up does nothing, and
-    /// neither does one of something that is not there.
-    pub fn press(&mut self, press: Press, now: f64, state: &AudioState) -> Option<Act> {
+    /// neither does one of something that is not there. `processed` is the
+    /// microphone the effect is on, if that is known.
+    pub fn press(
+        &mut self,
+        press: Press,
+        now: f64,
+        state: &AudioState,
+        processed: Option<&InputDevice>,
+    ) -> Option<Act> {
         // Marking another one can be undone as quickly.
         let harmless = matches!(press, Press::Pick(_));
         let too_soon = now - self.fresh_since < TAKES_NO_PRESS_S;
@@ -534,16 +598,22 @@ impl SettingUp {
         if of_the_page != self.page.is_some() || (of_the_page && !self.shown.contains(&press)) {
             return None;
         }
-        let act = self.carry_out(press, now, state);
+        let act = self.carry_out(press, now, state, processed);
         // The page can be drawn before the next pass.
         self.show_buttons(now, state);
         act
     }
 
-    fn carry_out(&mut self, press: Press, now: f64, state: &AudioState) -> Option<Act> {
+    fn carry_out(
+        &mut self,
+        press: Press,
+        now: f64,
+        state: &AudioState,
+        processed: Option<&InputDevice>,
+    ) -> Option<Act> {
         let first = |errand| Attempt {
             errand,
-            microphone: None,
+            microphone: processed.cloned(),
             consent: false,
         };
         match press {
@@ -561,7 +631,7 @@ impl SettingUp {
                 self.begin(attempt, now, state)
             }
             Press::Remove => {
-                self.turn_to(Some(Page::Ask(Question::Remove)), now);
+                self.turn_to(Some(Page::Ask(Question::Remove)));
                 None
             }
             // The page says what: consent comes from its own page only.
@@ -570,16 +640,16 @@ impl SettingUp {
                     Some(Page::Ask(question)) => first(question.errand()),
                     Some(Page::Unsigned(over)) => Attempt {
                         consent: true,
-                        ..over.attempt.clone()
+                        ..over.attempt.again(state)
                     },
-                    Some(Page::Over(over)) => over.attempt.clone(),
+                    Some(Page::Over(over)) => over.attempt.again(state),
                     Some(Page::Working(_)) | None => return None,
                 };
                 self.begin(attempt, now, state)
             }
             Press::Close | Press::Step(Step::Choose) => {
                 // The card is where a microphone is chosen.
-                self.turn_to(None, now);
+                self.turn_to(None);
                 None
             }
             Press::Step(Step::Unsigned) => {
@@ -587,17 +657,17 @@ impl SettingUp {
                     Some(Page::Over(over)) => Some(Page::Unsigned(over)),
                     page => page,
                 };
-                self.turn_to(page, now);
+                self.turn_to(page);
                 None
             }
             Press::Step(Step::Calibrate) => {
-                self.turn_to(None, now);
+                self.turn_to(None);
                 Some(Act::Calibrate)
             }
             Press::Step(Step::OwnLog) => Some(Act::OwnLog),
             Press::Step(Step::Remedy(remedy)) | Press::Remedy(remedy) => match remedy {
                 Remedy::Repair => {
-                    self.turn_to(Some(Page::Ask(Question::Repair)), now);
+                    self.turn_to(Some(Page::Ask(Question::Repair)));
                     None
                 }
                 Remedy::StartSound => self.begin(first(Errand::StartSound), now, state),
@@ -607,7 +677,7 @@ impl SettingUp {
                 // The first is what the card is for. No state offers the other
                 // two yet ([`offer`]): they need pages of their own.
                 Remedy::SetUp | Remedy::Update | Remedy::Choose => {
-                    self.turn_to(None, now);
+                    self.turn_to(None);
                     None
                 }
             },
@@ -623,12 +693,16 @@ impl SettingUp {
         }
         let folder = Step::Remedy(Remedy::Folder);
         let mut steps = next(&over.ended, state, self.warning);
+        let unnamed = over.attempt.again(state).job().is_none();
         for step in &mut steps {
             // The banner would say so as well.
             if let Step::Remedy(Remedy::Repair | Remedy::Update) = step
                 && self.is_in_vain(state)
             {
                 *step = folder;
+            }
+            if unnamed && matches!(step, Step::Again | Step::Unsigned) {
+                *step = Step::Choose;
             }
         }
         steps.dedup();
@@ -692,6 +766,17 @@ impl SettingUp {
                 let since = working.since.map(|since| now - since);
                 let errand = Some(working.attempt.errand);
                 let mut lines = Vec::new();
+                let attempt = &working.attempt;
+                if let Some(microphone) = attempt
+                    .microphone
+                    .as_ref()
+                    .filter(|_| attaches(attempt.errand))
+                {
+                    let microphone = &explain::processed(texts, Some(microphone));
+                    lines.push(Line::Words(
+                        texts.say(Message::WorkingOnMicrophone { microphone }),
+                    ));
+                }
                 lines.extend(line_of(working.stage, errand).map(|it| Line::Stage(texts.say(it))));
                 lines.push(moving(now - working.begun));
                 lines.extend(while_it_works(texts, since));
@@ -728,7 +813,7 @@ impl SettingUp {
         } = over.ended;
         let named = over.attempt.microphone.as_ref().or(around.processed);
         let microphone = &explain::processed(texts, named);
-        let attaches = !matches!(errand, Errand::Remove | Errand::StartSound);
+        let attaches = attaches(errand);
         let done = matches!(outcome, Outcome::Done { .. } | Outcome::AlreadyThere);
         if done && !over.looked {
             // Nothing is claimed before it was seen.
@@ -736,7 +821,7 @@ impl SettingUp {
             let lines = vec![looking, moving(now - over.at)];
             return (say(title_of(errand)), lines);
         }
-        let in_order = matches!(state, AudioState::Ready | AudioState::Running);
+        let in_order = in_order(state);
         let silent = *state == AudioState::Failed(ProcessorTrouble::SoundOff.into());
         let title = match (errand, outcome) {
             (_, Outcome::SoundNotStarted) => Message::OverNoSound,
@@ -749,6 +834,12 @@ impl SettingUp {
             _ => Message::OverNotSetUp,
         };
 
+        // Something of an installation is there and has to be finished or taken
+        // off.
+        let unfinished = |trouble| *state == AudioState::Failed(Trouble::Processor(trouble));
+        let stuck = over.looked
+            && (unfinished(ProcessorTrouble::Incomplete)
+                || unfinished(ProcessorTrouble::HalfReplaced));
         let words = |message: Message<'_>| Line::Words(say(message));
         let mut lines = Vec::new();
         match outcome {
@@ -775,7 +866,19 @@ impl SettingUp {
                 }
             }
             Outcome::Done { .. } => {}
-            other => lines.push(words(cause(errand, other, repeated))),
+            other => lines.push(words(cause(errand, other, repeated, stuck))),
+        }
+        let gone = matches!(
+            outcome,
+            Outcome::NoSuchMicrophone | Outcome::MicrophoneUnavailable
+        );
+        if gone && attaches && stuck {
+            lines.push(words(Message::OverGoneForGood { name: NAME }));
+        }
+        // What the page that asked for it has said of the way back.
+        let nothing_left = over.looked && *state == AudioState::NotAttached;
+        if over.attempt.consent && looks(errand, outcome) && nothing_left {
+            lines.push(words(Message::OverConsentTakenBack { name: NAME }));
         }
 
         let steps: Vec<Step> = self.shown.iter().filter_map(step_of).collect();
@@ -891,10 +994,11 @@ fn ask(question: Question, around: &Around<'_>) -> (String, Vec<Line>) {
             Message::AskRemove { name },
         ),
     };
-    let mut lines = vec![
-        Line::Words(texts.say(about)),
-        Line::Words(texts.say(Message::AskPrice)),
-    ];
+    let price = match question {
+        Question::Repair => Message::AskPrice,
+        Question::Remove => Message::AskPriceRemoving,
+    };
+    let mut lines = vec![Line::Words(texts.say(about)), Line::Words(texts.say(price))];
     lines.extend(in_a_call(around));
     (texts.say(title), lines)
 }
@@ -913,8 +1017,17 @@ fn ask_for_consent(over: &Over, around: &Around<'_>) -> (String, Vec<Line>) {
     (texts.say(Message::UnsignedTitle), lines)
 }
 
-/// Why a job has come to nothing.
-fn cause(errand: Errand, outcome: Outcome, repeated: bool) -> Message<'static> {
+/// Whether an errand puts the effect on a microphone.
+const fn attaches(errand: Errand) -> bool {
+    match errand {
+        Errand::SetUp | Errand::Move | Errand::Update | Errand::Repair => true,
+        Errand::Remove | Errand::StartSound => false,
+    }
+}
+
+/// Why a job has come to nothing. `stuck` is whether it is seen to have left
+/// something half done.
+fn cause(errand: Errand, outcome: Outcome, repeated: bool, stuck: bool) -> Message<'static> {
     let name = NAME;
     let removing = errand == Errand::Remove;
     match outcome {
@@ -939,7 +1052,9 @@ fn cause(errand: Errand, outcome: Outcome, repeated: bool) -> Message<'static> {
         Outcome::PlaceRefused => Message::OverPlaceRefused { log: OWN_LOG },
         Outcome::Unreadable => Message::OverUnreadable,
         Outcome::Stopped => Message::OverStopped,
-        Outcome::Failed if removing => Message::OverFailedRemoving,
+        // Without that it need not even have begun: Windows may not have started
+        // the setup, or the record could not be written.
+        Outcome::Failed if removing && stuck => Message::OverFailedRemoving,
         Outcome::Failed => Message::OverFailed,
     }
 }
@@ -947,7 +1062,7 @@ fn cause(errand: Errand, outcome: Outcome, repeated: bool) -> Message<'static> {
 /// What the setup is doing, if that says more than the title does. The errand is
 /// none if this window has not begun it.
 fn line_of(stage: Stage, errand: Option<Errand>) -> Option<Message<'static>> {
-    let attaches = !matches!(errand, Some(Errand::Remove | Errand::StartSound));
+    let attaches = errand.is_none_or(attaches);
     Some(match stage {
         Stage::Asking => Message::StageAsking,
         Stage::Preparing if errand == Some(Errand::StartSound) => return None,
@@ -1091,7 +1206,9 @@ pub mod testing {
         pub fn first() -> Self {
             let mut bench = Self::new(AudioState::NotAttached);
             let there = [microphone("one"), microphone("two")];
-            bench.it.take_inputs(&there, Some("one".into()));
+            bench
+                .it
+                .take_inputs(&there, Some("one".into()), f64::NEG_INFINITY);
             bench
         }
 
@@ -1107,7 +1224,12 @@ pub mod testing {
         /// Presses once the page has been there for long enough.
         pub fn press(&mut self, press: Press) -> Option<Act> {
             self.pass(TAKES_NO_PRESS_S);
-            self.it.press(press, self.now, &self.state)
+            self.press_now(press)
+        }
+
+        pub fn press_now(&mut self, press: Press) -> Option<Act> {
+            let processed = self.processed.as_ref();
+            self.it.press(press, self.now, &self.state, processed)
         }
 
         /// Begins `errand` in the way the window has for it.
@@ -1276,8 +1398,8 @@ mod tests {
             bench.begin(Errand::SetUp);
             bench.end(outcome, AudioState::NotAttached);
             bench.pass(LOOKS_AT_MOST_S);
-            assert!(says(&bench, cause(Errand::SetUp, outcome, false)));
-            causes.push(TEXTS.say(cause(Errand::SetUp, outcome, false)));
+            assert!(says(&bench, cause(Errand::SetUp, outcome, false, false)));
+            causes.push(TEXTS.say(cause(Errand::SetUp, outcome, false, false)));
         }
         let all = causes.len();
         causes.sort();
@@ -1359,7 +1481,7 @@ mod tests {
             for stage in [
                 Stage::Asking,
                 Stage::Preparing,
-                Stage::Trying { n: 1, of: 6 },
+                Stage::Trying { n: 1, of: 4 },
                 Stage::Testing,
                 Stage::PuttingBack,
             ] {
@@ -1384,6 +1506,22 @@ mod tests {
     }
 
     #[test]
+    fn why_the_switch_is_not_offered_is_said() {
+        for warning in [None, Some(Warning::BlocksUnsigned)] {
+            for (_, outcome) in OUTCOMES {
+                let mut bench = Bench::first();
+                bench.script().warning = warning;
+                bench.begin(Errand::SetUp);
+                bench.end(outcome, AudioState::NotAttached);
+                bench.pass(LOOKS_AT_LEAST_S);
+                let none_ran = outcome == Outcome::NothingLoaded { consent: false };
+                let wanted = none_ran && warning.is_some();
+                assert_eq!(says(&bench, Message::OverBlocksUnsigned), wanted);
+            }
+        }
+    }
+
+    #[test]
     fn a_double_click_gives_no_consent() {
         let mut bench = Bench::first();
         bench.begin(Errand::SetUp);
@@ -1397,7 +1535,7 @@ mod tests {
         assert_eq!(bench.presses(), [Press::Close, Press::Allow]);
         // The second click.
         bench.pass(0.3);
-        assert_eq!(bench.it.press(Press::Allow, bench.now, &bench.state), None);
+        assert_eq!(bench.press_now(Press::Allow), None);
         assert_eq!(begun(&bench), 1);
         assert_eq!(bench.press(Press::Allow), Some(Act::Begun));
         let job = Job::Attach {
@@ -1423,7 +1561,7 @@ mod tests {
         bench.pass(LOOKS_AT_LEAST_S);
         let again = Press::Step(Step::Again);
         assert!(bench.presses().contains(&again));
-        let press = |bench: &mut Bench| bench.it.press(again.clone(), bench.now, &bench.state);
+        let press = |bench: &mut Bench| bench.press_now(again.clone());
         assert_eq!(press(&mut bench), None);
         bench.pass(TAKES_NO_PRESS_S);
         assert_eq!(press(&mut bench), Some(Act::Begun));
@@ -1438,8 +1576,13 @@ mod tests {
         .map(|(press, errand)| (press, at(errand).state))
         {
             let mut bench = Bench::new(state);
-            assert_eq!(bench.press(errand), None);
-            assert!(says(&bench, Message::AskPrice));
+            assert_eq!(bench.press(errand.clone()), None);
+            let price = if errand == Press::Remove {
+                Message::AskPriceRemoving
+            } else {
+                Message::AskPrice
+            };
+            assert!(says(&bench, price));
             assert!(!says(&bench, Message::AskInACall));
             assert_eq!(begun(&bench), 0);
             // The way out comes first, so the keyboard is there.
@@ -1586,6 +1729,199 @@ mod tests {
     }
 
     #[test]
+    fn a_repair_that_has_helped_makes_good_one_that_was_in_vain() {
+        let broken = ProcessorTrouble::Incomplete.into_state();
+        let in_vain = || {
+            let mut bench = Bench::new(broken.clone());
+            bench.begin(Errand::Repair);
+            bench.end(Outcome::Failed, broken.clone());
+            bench.pass(LOOKS_AT_LEAST_S);
+            assert!(bench.it.is_in_vain(&broken));
+            bench
+        };
+        // The next one gets further, even if not all the way.
+        for after in [AudioState::Ready, ProcessorTrouble::NotRunning.into_state()] {
+            let mut bench = in_vain();
+            bench.script().state = State::Working(Stage::Testing);
+            assert_eq!(bench.press(Press::Step(Step::Again)), Some(Act::Begun));
+            bench.end(Outcome::FINISHED, after);
+            bench.pass(LOOKS_AT_LEAST_S);
+            assert!(!bench.it.is_in_vain(&broken));
+            assert_eq!(bench.it.offer(&broken).remedy, Some(Remedy::Repair));
+        }
+        // Or it was put right in a terminal.
+        for after in [AudioState::Running, AudioState::NotAttached] {
+            let mut bench = in_vain();
+            bench.state = after;
+            bench.pass(0.1);
+            assert!(!bench.it.is_in_vain(&broken));
+        }
+        // What passes by says nothing.
+        let mut bench = in_vain();
+        bench.state = AudioState::Connecting;
+        bench.pass(0.1);
+        assert!(bench.it.is_in_vain(&broken));
+    }
+
+    #[test]
+    fn a_page_that_is_closed_early_does_not_keep_what_a_repair_came_to_from_being_seen() {
+        let broken = ProcessorTrouble::Incomplete.into_state();
+        let mut bench = Bench::new(broken.clone());
+        bench.begin(Errand::Repair);
+        bench.end(Outcome::Failed, broken.clone());
+        bench.press(Press::Close);
+        assert!(bench.view(TEXTS).is_none());
+        // The window has to look after itself until then.
+        assert!(bench.it.moves());
+        bench.pass(LOOKS_AT_LEAST_S);
+        assert!(bench.it.is_in_vain(&broken) && !bench.it.moves());
+    }
+
+    #[test]
+    fn a_removal_that_is_done_needs_no_second_look() {
+        let mut bench = at(Errand::Remove);
+        bench.begin(Errand::Remove);
+        bench.end(Outcome::FINISHED, AudioState::Ready);
+        assert!(says(&bench, Message::OverRemoved { name: NAME }));
+        assert!(!says(&bench, Message::NowLooking) && !bench.it.moves());
+    }
+
+    fn attach_to(microphone: Option<&str>, consent: bool) -> Job {
+        Job::Attach {
+            microphone: microphone.map(str::to_owned),
+            consent,
+        }
+    }
+
+    #[test]
+    fn after_a_repair_that_took_everything_back_the_same_microphone_is_set_up() {
+        let nothing = AudioState::NotAttached;
+        let nothing_ran = Outcome::NothingLoaded { consent: false };
+        let begun = |bench: &Bench| bench.script().begun.last().cloned().unwrap();
+
+        let mut bench = at(Errand::Repair);
+        bench.begin(Errand::Repair);
+        assert_eq!(begun(&bench), attach_to(None, false));
+        bench.end(nothing_ran, nothing.clone());
+        // Nothing is processed any more, and the window has forgotten which
+        // microphone that was.
+        bench.processed = None;
+        bench.pass(LOOKS_AT_LEAST_S);
+        bench.press(Press::Step(Step::Unsigned));
+        assert_eq!(bench.press(Press::Allow), Some(Act::Begun));
+        assert_eq!(begun(&bench), attach_to(Some("in place"), true));
+
+        // And so on, also when it is tried again without the consent. The same
+        // microphone in the same way is the same twice, whatever it is called.
+        let too_long = Outcome::OutOfTime { consent: false };
+        let mut bench = at(Errand::Repair);
+        bench.begin(Errand::Repair);
+        bench.end(too_long, nothing.clone());
+        bench.processed = None;
+        bench.pass(LOOKS_AT_LEAST_S);
+        bench.script().state = State::Working(Stage::Asking);
+        bench.press(Press::Step(Step::Again));
+        assert_eq!(begun(&bench), attach_to(Some("in place"), false));
+        bench.end(too_long, nothing.clone());
+        bench.pass(LOOKS_AT_LEAST_S);
+        let unsigned = Press::Step(Step::Unsigned);
+        assert_eq!(bench.presses(), [Press::Close, unsigned]);
+
+        // Nobody knows which one it was: the card asks.
+        let mut bench = at(Errand::Repair);
+        bench.processed = None;
+        bench.begin(Errand::Repair);
+        bench.end(nothing_ran, nothing);
+        bench.pass(LOOKS_AT_LEAST_S);
+        let choose = Press::Step(Step::Choose);
+        assert_eq!(bench.presses(), [Press::Close, choose.clone()]);
+        assert_eq!(bench.press(choose), None);
+        assert!(bench.view(TEXTS).is_none());
+    }
+
+    #[test]
+    fn a_question_whose_microphone_is_not_known_any_more_leads_back_to_the_card() {
+        let broken = ProcessorTrouble::Incomplete.into_state();
+        let mut bench = at(Errand::Repair);
+        bench.processed = None;
+        bench.begin(Errand::Repair);
+        bench.end(Outcome::NothingLoaded { consent: false }, broken);
+        bench.pass(LOOKS_AT_LEAST_S);
+        bench.press(Press::Step(Step::Unsigned));
+        // Somebody removes what is left meanwhile.
+        bench.state = AudioState::NotAttached;
+        assert_eq!(bench.press(Press::Allow), None);
+        assert!(bench.view(TEXTS).is_none());
+        assert_eq!(begun(&bench), 1);
+    }
+
+    #[test]
+    fn trying_again_keeps_the_consent() {
+        let mut bench = Bench::first();
+        bench.begin(Errand::SetUp);
+        let nothing_ran = Outcome::NothingLoaded { consent: false };
+        bench.end(nothing_ran, AudioState::NotAttached);
+        bench.pass(LOOKS_AT_LEAST_S);
+        bench.press(Press::Step(Step::Unsigned));
+        for outcome in [Outcome::OutOfTime { consent: true }, Outcome::Failed] {
+            bench.script().state = State::Working(Stage::Asking);
+            let press = bench.presses().pop().unwrap();
+            assert_eq!(bench.press(press), Some(Act::Begun));
+            let last = bench.script().begun.last().cloned();
+            assert_eq!(last, Some(attach_to(Some("one"), true)));
+            bench.end(outcome, AudioState::NotAttached);
+            bench.pass(LOOKS_AT_LEAST_S);
+            assert_eq!(bench.presses().last(), Some(&Press::Step(Step::Again)));
+        }
+    }
+
+    #[test]
+    fn who_has_given_the_consent_is_told_what_becomes_of_it() {
+        let taken_back = Message::OverConsentTakenBack { name: NAME };
+        for (consent, after, wanted) in [
+            (true, AudioState::NotAttached, true),
+            (false, AudioState::NotAttached, false),
+            // Then it is taken back with the rest.
+            (true, ProcessorTrouble::Incomplete.into_state(), false),
+        ] {
+            let mut bench = Bench::first();
+            bench.begin(Errand::SetUp);
+            let nothing_ran = Outcome::NothingLoaded { consent: false };
+            bench.end(nothing_ran, AudioState::NotAttached);
+            bench.pass(LOOKS_AT_LEAST_S);
+            if consent {
+                bench.press(Press::Step(Step::Unsigned));
+                bench.press(Press::Allow);
+                bench.end(Outcome::NothingLoaded { consent }, after.clone());
+                assert!(!says(&bench, taken_back), "it has not been seen yet");
+                bench.pass(LOOKS_AT_LEAST_S);
+            }
+            assert_eq!(says(&bench, taken_back), wanted, "{consent} {after:?}");
+        }
+    }
+
+    #[test]
+    fn a_microphone_that_does_not_come_back_is_no_dead_end() {
+        let way_out = Message::OverGoneForGood { name: NAME };
+        let broken = ProcessorTrouble::Incomplete.into_state();
+        for outcome in [Outcome::NoSuchMicrophone, Outcome::MicrophoneUnavailable] {
+            let mut bench = at(Errand::Repair);
+            bench.begin(Errand::Repair);
+            bench.end(outcome, broken.clone());
+            bench.pass(LOOKS_AT_LEAST_S);
+            assert!(says(&bench, way_out), "{outcome:?}");
+            // What it speaks of is there.
+            assert!(bench.it.offer(&broken).removes);
+            // On the card another one can be chosen right away.
+            let mut bench = Bench::first();
+            bench.begin(Errand::SetUp);
+            bench.end(outcome, AudioState::NotAttached);
+            bench.pass(LOOKS_AT_LEAST_S);
+            assert!(!says(&bench, way_out), "{outcome:?}");
+        }
+    }
+
+    #[test]
     fn the_state_from_before_the_job_is_not_taken_for_its_result() {
         let mut bench = Bench::first();
         bench.begin(Errand::SetUp);
@@ -1658,6 +1994,13 @@ mod tests {
         bench.end(Outcome::Failed, AudioState::Ready);
         bench.pass(LOOKS_AT_LEAST_S);
         assert!(says(&bench, Message::OverNotRemoved));
+        // That something is left half done is only said where it is.
+        assert!(says(&bench, Message::OverFailed));
+        let mut bench = at(Errand::Remove);
+        bench.begin(Errand::Remove);
+        bench.end(Outcome::Failed, ProcessorTrouble::Incomplete.into_state());
+        assert!(!says(&bench, Message::OverFailedRemoving), "not seen yet");
+        bench.pass(LOOKS_AT_LEAST_S);
         assert!(says(&bench, Message::OverFailedRemoving));
     }
 
@@ -1681,7 +2024,7 @@ mod tests {
                             | Outcome::PlaceRefused
                             | Outcome::Unreadable
                     );
-                    let said = texts.say(cause(errand, outcome, false));
+                    let said = texts.say(cause(errand, outcome, false, false));
                     assert!(refused || !said.contains(promise), "{outcome:?}: {said}");
                 }
             }
@@ -1739,15 +2082,36 @@ mod tests {
         let there = [microphone("one"), microphone("two")];
         let mut it = Bench::new(AudioState::NotAttached).it;
         let chosen = |it: &SettingUp| it.chosen().map(|it| it.id.clone());
-        it.take_inputs(&there, Some("two".into()));
+        it.take_inputs(&there, Some("two".into()), 0.0);
         assert_eq!(chosen(&it).as_deref(), Some("two"));
         assert!(it.is_default(&there[1]) && !it.is_default(&there[0]));
-        it.take_inputs(&there, Some("one".into()));
+        it.take_inputs(&there, Some("one".into()), 0.0);
         assert_eq!(chosen(&it).as_deref(), Some("one"));
         let state = AudioState::NotAttached;
-        it.press(Press::Pick("two".into()), 0.0, &state);
-        it.take_inputs(&there, Some("one".into()));
+        it.press(Press::Pick("two".into()), 0.0, &state, None);
+        it.take_inputs(&there, Some("one".into()), 0.0);
         assert_eq!(chosen(&it).as_deref(), Some("two"));
+    }
+
+    #[test]
+    fn a_mark_that_moves_by_itself_is_not_set_up_by_a_press_that_was_meant_for_another() {
+        let there = [microphone("one"), microphone("two")];
+        let two = || Some("two".into());
+        let mut bench = Bench::first();
+        bench.pass(5.0);
+        // A headset is plugged in, just as the user presses the button.
+        bench.it.take_inputs(&there, two(), bench.now);
+        bench.now += 0.01;
+        assert_eq!(bench.press_now(Press::SetUp), None);
+        assert_eq!(begun(&bench), 0);
+        // The same list again is nothing new.
+        bench.now += TAKES_NO_PRESS_S;
+        bench.it.take_inputs(&there, two(), bench.now);
+        assert_eq!(bench.press_now(Press::SetUp), Some(Act::Begun));
+        assert_eq!(bench.script().begun, [attach_to(Some("two"), false)]);
+        // And the page says which one it is, while Windows still asks.
+        let microphone = "Mikrofon (two)";
+        assert!(says(&bench, Message::WorkingOnMicrophone { microphone }));
     }
 
     #[test]
@@ -1758,12 +2122,12 @@ mod tests {
             if by_the_user {
                 bench.press(Press::Pick("one".into()));
             }
-            bench.it.take_inputs(&there[1..], Some("two".into()));
+            bench.it.take_inputs(&there[1..], Some("two".into()), 0.0);
             assert_eq!(bench.it.chosen(), None);
             // Nor is it set up by a click that comes a moment too late.
             assert_eq!(bench.press(Press::SetUp), None);
             assert_eq!(begun(&bench), 0);
-            bench.it.take_inputs(&there, Some("two".into()));
+            bench.it.take_inputs(&there, Some("two".into()), 0.0);
             assert_eq!(bench.it.chosen(), Some(&there[0]));
         }
     }
@@ -1772,13 +2136,13 @@ mod tests {
     fn without_a_default_nobody_is_chosen_among_several() {
         let there = [microphone("one"), microphone("two")];
         let mut it = Bench::new(AudioState::NotAttached).it;
-        it.take_inputs(&there, None);
+        it.take_inputs(&there, None, 0.0);
         assert_eq!(it.chosen(), None);
-        it.take_inputs(&there[..1], None);
+        it.take_inputs(&there[..1], None, 0.0);
         assert_eq!(it.chosen(), Some(&there[0]));
         // A default that is not in the list is none.
         let mut it = Bench::new(AudioState::NotAttached).it;
-        it.take_inputs(&there, Some("three".into()));
+        it.take_inputs(&there, Some("three".into()), 0.0);
         assert_eq!(it.chosen(), None);
     }
 
@@ -1792,12 +2156,13 @@ mod tests {
         assert!(says(&bench, Message::StageAskingWhere { setup }));
         assert!(!says(&bench, Message::WorkingOn));
         assert!(!says(&bench, Message::WorkingVeryLate { name: NAME }));
-        let trying = Stage::Trying { n: 2, of: 6 };
+        let trying = Stage::Trying { n: 2, of: 4 };
         bench.script().state = State::Working(trying);
         bench.pass(0.1);
-        assert!(says(&bench, Message::StageTrying { n: 2, of: 6 }));
+        assert!(says(&bench, Message::StageTrying { n: 2, of: 4 }));
         assert!(says(&bench, Message::WorkingOn));
-        assert_eq!(words(&bench.view(TEXTS).unwrap()).len(), 2);
+        // Besides the microphone.
+        assert_eq!(words(&bench.view(TEXTS).unwrap()).len(), 3);
         bench.pass(45.0);
         assert!(says(&bench, Message::WorkingSeconds { seconds: 45 }));
         bench.pass(LATE_S - 45.0);
@@ -1844,6 +2209,43 @@ mod tests {
         bench.pass(0.1);
         assert!(bench.view(TEXTS).is_none() && !bench.it.is_at_work());
         assert_eq!(begun(&bench), 0);
+    }
+
+    #[test]
+    fn what_came_of_a_job_stays_to_be_read_when_another_setup_begins() {
+        let mut bench = Bench::first();
+        bench.begin(Errand::SetUp);
+        bench.end(
+            Outcome::NothingLoaded { consent: false },
+            AudioState::NotAttached,
+        );
+        bench.pass(LOOKS_AT_MOST_S + 1.0);
+        bench.state = AudioState::SettingUp(Stage::Testing);
+        assert!(!bench.pass(0.1).another);
+        assert!(says(&bench, Message::OverNothingLoaded { name: NAME }));
+        bench.press(Press::Close);
+        bench.pass(0.1);
+        assert!(says(&bench, Message::WorkingForeign));
+    }
+
+    #[test]
+    fn the_setup_that_was_in_the_way_is_watched_until_it_is_done() {
+        let mut bench = Bench::first();
+        bench.begin(Errand::SetUp);
+        bench.end(Outcome::AlreadyWorking, AudioState::Connecting);
+        // Its beat has not been seen yet.
+        assert!(says(&bench, Message::OverAlreadyWorking { name: NAME }));
+        bench.state = AudioState::SettingUp(Stage::Testing);
+        assert!(bench.pass(1.0).another);
+        assert!(says(&bench, Message::WorkingForeign));
+        assert!(says(&bench, Message::StageTesting));
+        bench.state = AudioState::NotAttached;
+        bench.pass(60.0);
+        assert!(bench.view(TEXTS).is_none());
+        // The card is back, and takes no press that was meant for something else.
+        assert_eq!(bench.press_now(Press::SetUp), None);
+        bench.script().state = State::Working(Stage::Asking);
+        assert_eq!(bench.press(Press::SetUp), Some(Act::Begun));
     }
 
     #[test]

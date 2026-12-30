@@ -782,7 +782,7 @@ impl App {
         let Some(setting_up) = &mut self.setting_up else {
             return;
         };
-        let act = setting_up.press(press, now, &state);
+        let act = setting_up.press(press, now, &state, self.processed.as_ref());
         // It is drawn as it is now, whatever comes of the press.
         ctx.request_repaint();
         let place = match act {
@@ -1310,8 +1310,9 @@ impl App {
                     self.notice = notice;
                 }
                 Event::Inputs { devices, default } => {
+                    let now = (self.clock)();
                     if let Some(setting_up) = &mut self.setting_up {
-                        setting_up.take_inputs(&devices, default);
+                        setting_up.take_inputs(&devices, default, now);
                     }
                     self.devices = devices;
                 }

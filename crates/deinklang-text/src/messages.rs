@@ -462,6 +462,13 @@ messages! {
              paar Sekunden aus, manchmal mehrmals, und es dauert meist ein \
              bis zwei Minuten: also besser nicht während eines Gesprächs.",
     }
+    /// The same for a removal, which has nothing to try and to test.
+    AskPriceRemoving => {
+        en: "Windows asks for permission first. Then all sound stops for a \
+             moment, sometimes more than once: better not during a call.",
+        de: "Zuerst fragt Windows um Erlaubnis. Dann setzt aller Ton kurz aus, \
+             manchmal mehrmals: also besser nicht während eines Gesprächs.",
+    }
     AskInACall => {
         en: "A program is recording from this microphone right now. If you \
              are in a call, it will be interrupted.",
@@ -522,6 +529,11 @@ messages! {
     WorkingForeign => {
         en: "A setup is at work",
         de: "Ein Setup arbeitet gerade",
+    }
+    /// On the page of a job of this window, whose microphone is known.
+    WorkingOnMicrophone { microphone: &'a str } => {
+        en: "“{microphone}” is being set up.",
+        de: "„{microphone}“ wird eingerichtet.",
     }
     StageAsking => {
         en: "Waiting for your permission …",
@@ -732,6 +744,13 @@ messages! {
         de: "Windows führt {name} an diesem Mikrofon nicht aus, auch nicht \
              mit zugelassenen unsignierten Effekten.",
     }
+    /// After an attempt with that consent, when nothing is installed. Somebody
+    /// else can have set the switch, and then it stays.
+    OverConsentTakenBack { name: &'a str } => {
+        en: "If {name} had allowed unsigned effects, that is taken back.",
+        de: "Hatte {name} unsignierte Effekte zugelassen, ist das wieder \
+             zurückgenommen.",
+    }
     OverShutsOut { name: &'a str } => {
         en: "{name} ran, but some programs could then no longer have recorded \
              from this microphone. So it was not kept.",
@@ -767,19 +786,30 @@ messages! {
         en: "This microphone is not there any more. Nothing was changed.",
         de: "Dieses Mikrofon ist nicht mehr da. Es wurde nichts verändert.",
     }
+    /// Where a repair cannot do without the microphone it is about.
+    OverGoneForGood { name: &'a str } => {
+        en: "If that microphone does not come back, remove {name} in the \
+             settings menu. Then you can set up another.",
+        de: "Kommt dieses Mikrofon nicht wieder, entferne {name} im \
+             Einstellungsmenü. Dann kannst du ein anderes einrichten.",
+    }
+    /// Right whether the page has a button for the repair or that was in vain.
     OverUndoIncomplete { name: &'a str } => {
         en: "Not everything could be put back, so {name} stays on the \
-             microphone. Restart the computer, then repair it.",
+             microphone. If repairing does not help, restart the computer and \
+             repair it then.",
         de: "Nicht alles ließ sich zurücknehmen, deshalb bleibt {name} am \
-             Mikrofon. Starte den Computer neu und repariere es dann.",
+             Mikrofon. Hilft Reparieren nicht, starte den Computer neu und \
+             repariere es dann.",
     }
     /// The same after a removal, which is what is then to be done once more.
     OverUndoIncompleteRemoving { name: &'a str } => {
         en: "Not everything could be put back, so {name} stays on the \
-             microphone. Restart the computer, then remove it once more.",
+             microphone. If trying again does not help, restart the computer \
+             and remove it then.",
         de: "Nicht alles ließ sich zurücknehmen, deshalb bleibt {name} am \
-             Mikrofon. Starte den Computer neu und entferne es dann noch \
-             einmal.",
+             Mikrofon. Hilft ein neuer Versuch nicht, starte den Computer neu \
+             und entferne es dann.",
     }
     OverSoundNotStarted => {
         en: "Windows' sound is not running.",
@@ -789,10 +819,12 @@ messages! {
         en: "It did not start again. Restart the computer.",
         de: "Er ist wieder nicht angelaufen. Starte den Computer neu.",
     }
+    /// If the other one is still seen at work, its own page takes the place of
+    /// this one.
     OverAlreadyWorking { name: &'a str } => {
-        en: "Another setup of {name} is at work. Wait until it is done.",
-        de: "Ein anderes Setup von {name} arbeitet gerade. Warte, bis es \
-             fertig ist.",
+        en: "Another setup of {name} was at work. Try again once it is done.",
+        de: "Ein anderes Setup von {name} war gerade am Werk. Versuch es noch \
+             einmal, sobald es fertig ist.",
     }
     OverNewerInstalled { name: &'a str } => {
         en: "A newer {name} is on this computer. Use that one, or remove it \
@@ -833,6 +865,7 @@ messages! {
         en: "The setup ran into a problem.",
         de: "Beim Setup ist ein Fehler aufgetreten.",
     }
+    /// Only where the state shows that a removal has begun and got stuck.
     OverFailedRemoving => {
         en: "Not everything is put back yet. Is the microphone connected? \
              Then try again.",
@@ -880,7 +913,7 @@ messages! {
     // What is in place after a job, as the window sees it.
 
     NowLooking => {
-        en: "Looking what is in place now …",
+        en: "Checking what is in place now …",
         de: "Sehe nach, was jetzt eingerichtet ist …",
     }
     NowOn { name: &'a str, microphone: &'a str } => {

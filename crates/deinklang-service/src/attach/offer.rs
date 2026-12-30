@@ -160,13 +160,26 @@ pub fn job(errand: Errand, chosen: Option<&str>, consent: bool) -> Option<Job> {
     })
 }
 
+/// What it takes to do once more what a job for `errand` was to do, now that
+/// things are as `state` says. An update and a repair go by the helper's own
+/// record. If such a job has taken everything back, there is none any more, and
+/// the helper would not know which microphone is meant: it has to be set up from
+/// the beginning, by its name.
+pub const fn once_more(errand: Errand, state: &AudioState) -> Errand {
+    match (errand, state) {
+        (Errand::Update | Errand::Repair, AudioState::NotAttached) => Errand::SetUp,
+        _ => errand,
+    }
+}
+
 /// A way on after a job has ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Step {
-    /// The same errand, with the same microphone and consent.
+    /// The same errand, with the same microphone and consent, as far as that is
+    /// still possible ([`once_more`]).
     Again,
-    /// The question whether to do without a signature, and then the same
-    /// errand with that consent.
+    /// The question whether to do without a signature, and then the same as
+    /// [`Self::Again`] with that consent.
     Unsigned,
     /// Back to the choice of the microphone.
     Choose,
@@ -210,7 +223,8 @@ pub fn next(ended: &Ended, state: &AudioState, warning: Option<Warning>) -> Vec<
         repeated,
     } = ended;
     let remedy = offer(state).remedy.map(Step::Remedy);
-    let itself = remedy.filter(|step| step.begins(errand) == Some(errand));
+    let same = once_more(errand, state);
+    let itself = remedy.filter(|step| step.begins(same) == Some(same));
     // Once more may help; the same twice is something to look into.
     let once = |first: Option<Step>| if repeated { Some(FOLDER) } else { first };
     let unsigned = match warning {
@@ -268,7 +282,7 @@ pub fn next(ended: &Ended, state: &AudioState, warning: Option<Warning>) -> Vec<
         | Outcome::Blocked => [None, None],
     };
     let possible = steps.into_iter().flatten().filter(|step| match step {
-        Step::Again | Step::Unsigned => can_begin(errand, state),
+        Step::Again | Step::Unsigned => can_begin(same, state),
         Step::Choose => can_choose(state),
         Step::Remedy(remedy) => remedy
             .errand()
@@ -299,6 +313,8 @@ const fn can_begin(errand: Errand, state: &AudioState) -> bool {
     match (state, errand) {
         (AudioState::SettingUp(_), _) => false,
         (_, Errand::StartSound) => true,
+        // There is no record to go by.
+        (AudioState::NotAttached, Errand::Update | Errand::Repair) => false,
         (AudioState::Failed(Trouble::Processor(Unreadable(_))), _) => false,
         (AudioState::Failed(Trouble::Processor(Newer)), errand) => {
             matches!(errand, Errand::Remove)
@@ -488,6 +504,20 @@ mod tests {
     }
 
     #[test]
+    fn what_has_no_record_any_more_is_set_up_and_not_repaired() {
+        for (state, ..) in table() {
+            for errand in ERRANDS {
+                let by_the_record = matches!(errand, Errand::Update | Errand::Repair);
+                let wanted = match state {
+                    AudioState::NotAttached if by_the_record => Errand::SetUp,
+                    _ => errand,
+                };
+                assert_eq!(once_more(errand, &state), wanted, "{state:?}");
+            }
+        }
+    }
+
+    #[test]
     fn every_remedy_that_takes_the_helper_has_its_errand() {
         for (remedy, errand) in [
             (Remedy::SetUp, Some(Errand::SetUp)),
@@ -660,6 +690,16 @@ mod tests {
                 &[sound],
                 &[FOLDER],
             ),
+            // Everything was taken back: the microphone is set up once more.
+            (
+                Repair,
+                Outcome::NothingLoaded { consent: false },
+                &none,
+                &[Unsigned],
+                &[Unsigned],
+            ),
+            (Repair, no_switch, &none, &[Again], &[Unsigned]),
+            (Repair, Outcome::Failed, &none, &[Again], &[FOLDER]),
             (SetUp, Outcome::AlreadyWorking, &none, &[], &[]),
             (SetUp, Outcome::NewerInstalled, &failed(Newer), &[], &[]),
             (SetUp, Outcome::PartMissing, &none, &[], &[]),

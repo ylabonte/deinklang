@@ -137,7 +137,9 @@ mod tests {
     use crate::shared_block::Installation;
     use crate::text;
     use deinklang_dsp::Settings;
-    use deinklang_service::attach::offer::{Errand, Remedy, job, offer};
+    use deinklang_service::attach::offer::{
+        Ended, Errand, Remedy, Step, job, next, offer, once_more,
+    };
     use deinklang_service::attach::{Job, Outcome, Reach, Stage};
     use deinklang_service::proto::{AudioState, ProcessorTrouble, Unread};
     use deinklang_windows::Mode;
@@ -832,6 +834,79 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// What the window makes of the machine when the setup is done with it, as
+    /// far as the backup tells.
+    fn state_after(system: &FakeSystem, backup: &std::path::Path) -> AudioState {
+        let trouble = |trouble: ProcessorTrouble| AudioState::Failed(trouble.into());
+        match Journal::load(backup).unwrap() {
+            _ if !system.audio_running => trouble(ProcessorTrouble::SoundOff),
+            None => AudioState::NotAttached,
+            Some(journal) if journal.backup.slot.is_some() => AudioState::Ready,
+            Some(journal) if journal.backup.keeps_older() => {
+                trouble(ProcessorTrouble::HalfReplaced)
+            }
+            Some(_) => trouble(ProcessorTrouble::Incomplete),
+        }
+    }
+
+    #[test]
+    fn what_the_window_offers_after_a_job_is_no_job_that_must_fail() {
+        // The window goes on by what it is offered. A repair that has taken
+        // everything back leaves no record, and what is then to be done once
+        // more has to name the microphone.
+        let mut taken_back = 0;
+        for (name, _, system, scratch) in machines_of_all_kinds() {
+            let Some(before) = Journal::load(&scratch.file()).unwrap() else {
+                continue;
+            };
+            let microphone = before.backup.endpoint.clone();
+            let there = system.endpoints.iter().any(|it| it.id == microphone);
+            let files =
+                journal::files(&scratch.file()).map(|path| (std::fs::read(&path).ok(), path));
+            for in_time in [true, false] {
+                for (text, path) in &files {
+                    match text {
+                        Some(text) => std::fs::write(path, text).unwrap(),
+                        None => drop(std::fs::remove_file(path)),
+                    }
+                }
+                let mut system = system.clone();
+                // Whatever is tried, nothing of ours runs.
+                system.working.clear();
+                system.slow_from_test = (!in_time).then_some(1);
+                let mut attempt = (Errand::Repair, false);
+                let mut last = None;
+                for step in 0..6 {
+                    let when = format!("{name}, in time: {in_time}, {step}: {attempt:?}");
+                    let (errand, consent) = attempt;
+                    let job = job(errand, Some(&microphone), consent).unwrap();
+                    let outcome = done(&mut system, &scratch.file(), &job);
+                    if there {
+                        assert_ne!(outcome, Outcome::NoSuchMicrophone, "{when}");
+                    }
+                    let state = state_after(&system, &scratch.file());
+                    let ended = Ended {
+                        errand,
+                        outcome,
+                        repeated: last == Some((consent, outcome)),
+                    };
+                    last = Some((consent, outcome));
+                    let steps = next(&ended, &state, None);
+                    attempt = if steps.contains(&Step::Unsigned) {
+                        (once_more(errand, &state), true)
+                    } else if steps.contains(&Step::Again) {
+                        (once_more(errand, &state), consent)
+                    } else {
+                        break;
+                    };
+                    let nothing_left = state == AudioState::NotAttached;
+                    taken_back += usize::from(errand == Errand::Repair && nothing_left);
+                }
+            }
+        }
+        assert!(taken_back > 20, "{taken_back}");
     }
 
     #[test]

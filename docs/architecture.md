@@ -417,9 +417,12 @@ that, and the card of the first start. The rules of the model:
   after two seconds at the earliest, and after eight at the latest.
 * The consent to unsigned effects is given on its page, for that errand and for
   trying the same again, and for nothing else.
+* A repair goes by the setup's own record. If one has taken everything back,
+  there is none any more, and to try it again is to set up the same microphone,
+  by its name (`once_more` in `offer.rs`).
 * What has come to the same twice is not offered a third time. A repair that
-  leaves the state it began from is not offered again until the window is
-  started anew.
+  leaves the state it began from is not offered again until another repair has
+  changed something, or the effect works or is gone.
 
 The model is looked after also while the window is not drawn. It asks for a
 picture four times a second while a setup works, and for one a second where the
