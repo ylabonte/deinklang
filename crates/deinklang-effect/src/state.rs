@@ -53,7 +53,12 @@ pub fn state(facts: &Facts) -> AudioState {
         Installation::Nothing => return AudioState::NotAttached,
         Installation::Changing => return AudioState::Connecting,
         Installation::Unreadable => return failed(ProcessorTrouble::Unreadable),
-        Installation::Unfinished => return failed(ProcessorTrouble::Incomplete),
+        Installation::Unfinished { older_kept: true } => {
+            return failed(ProcessorTrouble::HalfReplaced);
+        }
+        Installation::Unfinished { older_kept: false } => {
+            return failed(ProcessorTrouble::Incomplete);
+        }
         Installation::Whole(whole) => whole,
     };
     match trouble(facts, whole) {
@@ -357,8 +362,12 @@ mod tests {
                 failed(ProcessorTrouble::Unreadable),
             ),
             (
-                Installation::Unfinished,
+                Installation::Unfinished { older_kept: false },
                 failed(ProcessorTrouble::Incomplete),
+            ),
+            (
+                Installation::Unfinished { older_kept: true },
+                failed(ProcessorTrouble::HalfReplaced),
             ),
         ] {
             let everything_wrong = with(|case| {

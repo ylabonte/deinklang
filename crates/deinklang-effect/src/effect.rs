@@ -410,7 +410,7 @@ impl<S: Senses> Effect<S> {
                 // A setup at work keeps the mode there was. And one that was
                 // left unfinished counts as at work in the first seconds.
                 Installation::Changing
-                | Installation::Unfinished
+                | Installation::Unfinished { .. }
                 | Installation::Unreadable => true,
                 Installation::Whole(whole) => whole.block != Some(VERSION),
             };

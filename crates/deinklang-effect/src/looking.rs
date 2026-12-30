@@ -274,7 +274,7 @@ mod tests {
         // Left behind, there is nothing to spare.
         assert_eq!(
             looker.look(at(9_000)).installation,
-            Installation::Unfinished
+            Installation::Unfinished { older_kept: false }
         );
         assert_eq!(world.asked(), ["session", "endpoints"]);
     }

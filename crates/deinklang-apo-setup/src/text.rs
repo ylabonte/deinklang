@@ -104,7 +104,8 @@ new build once more and, if that does not stay, brings the one before back if \
 it still can. `uninstall` removes that one too.";
 
 /// What to do about an installation or a removal that did not finish. The
-/// window gives the same advice (`ProcessorIncomplete` in `deinklang-text`):
+/// window gives the same advice (`ProcessorIncomplete` and
+/// `ProcessorHalfReplaced` in `deinklang-text`):
 /// `install` is right whatever was interrupted, and `uninstall` is for whoever
 /// wants it gone.
 pub const FINISH: &str = "\

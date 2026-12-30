@@ -304,7 +304,7 @@ fn whoever_is_not_in_charge_writes_nothing_and_holds_nothing() {
             AudioState::Connecting,
         ),
         (
-            |seen| seen.installation = Installation::Unfinished,
+            |seen| seen.installation = Installation::Unfinished { older_kept: false },
             failed(ProcessorTrouble::Incomplete),
         ),
         (
@@ -1125,7 +1125,7 @@ fn nothing_is_waited_for_at_the_end_that_is_not_ours_to_tell() {
         (|seen| seen.installation = Installation::Nothing, false),
         (|seen| seen.installation = Installation::Changing, true),
         (
-            |seen| seen.installation = Installation::Unfinished,
+            |seen| seen.installation = Installation::Unfinished { older_kept: false },
             true,
         ),
         (|seen| seen.installation = Installation::Unreadable, true),

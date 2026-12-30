@@ -454,6 +454,17 @@ messages! {
              andere hören dich womöglich unbearbeitet. Führe {setup} install \
              aus, um das zu beheben",
     }
+    /// The same after `install --replace` was interrupted, or did not get
+    /// through. `install` tries the new version once more and brings the one
+    /// before back if that does not stay; the setup says so itself.
+    ProcessorHalfReplaced { name: &'a str, setup: &'a str } => {
+        en: "Replacing {name} did not finish, so others may hear you \
+             unprocessed. The version before is kept: run {setup} install to \
+             finish",
+        de: "{name} wurde nicht fertig ersetzt; andere hören dich womöglich \
+             unbearbeitet. Die vorige Version ist noch da: Führe {setup} \
+             install aus",
+    }
     ProcessorUnreadable { name: &'a str, setup: &'a str } => {
         en: "{name} cannot read how this microphone was set up. Run {setup} \
              uninstall: it takes everything back or says what is in the way",

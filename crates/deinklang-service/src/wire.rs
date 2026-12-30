@@ -83,7 +83,8 @@ use crate::wizard::Phase;
 ///    in the welcome.
 /// 6. `live` is not reported at every tick any more: it stands until the next
 ///    one, and while the displays are still that comes a second later. An older
-///    window would let them fall in between.
+///    window would let them fall in between. And `half_replaced` among what
+///    can be wrong with a microphone that is processed in place.
 pub const PROTOCOL: u32 = 6;
 /// The longest line, in bytes, the line feed included.
 pub const MAX_LINE: usize = 65_536;
@@ -507,6 +508,7 @@ fn processor_shape(trouble: &ProcessorTrouble, limit: usize) -> ReasonShape {
     let kind = match trouble {
         ProcessorTrouble::Outdated => "outdated",
         ProcessorTrouble::Incomplete => "incomplete",
+        ProcessorTrouble::HalfReplaced => "half_replaced",
         ProcessorTrouble::Unreadable => "unreadable",
         ProcessorTrouble::SwitchedOff => "switched_off",
         ProcessorTrouble::NotRunning => "not_running",
@@ -845,6 +847,7 @@ fn processor_trouble(reason: ReasonShape) -> Result<ProcessorTrouble, Violation>
     Ok(match reason.kind.as_str() {
         "outdated" => ProcessorTrouble::Outdated,
         "incomplete" => ProcessorTrouble::Incomplete,
+        "half_replaced" => ProcessorTrouble::HalfReplaced,
         "unreadable" => ProcessorTrouble::Unreadable,
         "switched_off" => ProcessorTrouble::SwitchedOff,
         "not_running" => ProcessorTrouble::NotRunning,
@@ -1270,6 +1273,7 @@ mod tests {
         let listed = |trouble: &ProcessorTrouble| match trouble {
             ProcessorTrouble::Outdated
             | ProcessorTrouble::Incomplete
+            | ProcessorTrouble::HalfReplaced
             | ProcessorTrouble::Unreadable
             | ProcessorTrouble::SwitchedOff
             | ProcessorTrouble::NotRunning
@@ -1285,6 +1289,7 @@ mod tests {
         let troubles = vec![
             ProcessorTrouble::Outdated,
             ProcessorTrouble::Incomplete,
+            ProcessorTrouble::HalfReplaced,
             ProcessorTrouble::Unreadable,
             ProcessorTrouble::SwitchedOff,
             ProcessorTrouble::NotRunning,

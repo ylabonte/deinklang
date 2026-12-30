@@ -69,7 +69,11 @@ pub enum Installation {
     /// A setup is at work, or it is too early to say that none is.
     Changing,
     /// An installation or a removal that did not get to its end.
-    Unfinished,
+    Unfinished {
+        /// Whether the installation that was to be replaced is kept, so that
+        /// the setup can bring it back.
+        older_kept: bool,
+    },
     /// The backup is damaged, was written by a newer version, or cannot be
     /// opened.
     Unreadable,
@@ -84,6 +88,15 @@ fn stamp(path: &Path) -> Option<Stamp> {
     Some((file.modified().ok(), file.len()))
 }
 
+/// What the backup said.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Known {
+    kind: Kind,
+    /// What it says of an installation that is whole.
+    whole: Option<Whole>,
+    older_kept: bool,
+}
+
 /// Follows the backup. To be asked every half a second or so.
 pub struct Records {
     backup: PathBuf,
@@ -95,7 +108,7 @@ pub struct Records {
     /// When either of them last changed, or this began.
     moved_at: Option<Duration>,
     /// What the backup said, once it could be read.
-    known: Option<(Kind, Option<Whole>)>,
+    known: Option<Known>,
     changes: u32,
 }
 
@@ -144,13 +157,22 @@ impl Records {
             self.read(backup, load(&self.backup));
         }
         let quiet = now.saturating_sub(self.moved_at.unwrap_or(now)) >= SETUP_PATIENCE;
-        match &self.known {
-            Some((Kind::Whole, Some(whole))) => Installation::Whole(whole.clone()),
-            Some((Kind::Nothing, _)) => Installation::Nothing,
+        let Some(known) = &self.known else {
             // Another program keeps it closed and nothing is known from
             // before: that may be over in a moment, or never.
-            None | Some((Kind::Unfinished, _)) if !quiet => Installation::Changing,
-            Some((Kind::Unfinished, _)) => Installation::Unfinished,
+            return if quiet {
+                Installation::Unreadable
+            } else {
+                Installation::Changing
+            };
+        };
+        match (known.kind, &known.whole) {
+            (Kind::Whole, Some(whole)) => Installation::Whole(whole.clone()),
+            (Kind::Nothing, _) => Installation::Nothing,
+            (Kind::Unfinished, _) if !quiet => Installation::Changing,
+            (Kind::Unfinished, _) => Installation::Unfinished {
+                older_kept: known.older_kept,
+            },
             _ => Installation::Unreadable,
         }
     }
@@ -173,11 +195,15 @@ impl Records {
             self.changes = self.changes.wrapping_add(u32::from(changed));
             return;
         }
-        let whole = loaded.ok().flatten().and_then(|journal| {
-            let slot = journal.backup.slot.as_deref()?;
-            Some(Whole::of(&journal.backup, slot))
+        let backup = loaded.ok().flatten().map(|journal| journal.backup);
+        let known = Some(Known {
+            kind,
+            whole: backup.as_ref().and_then(|backup| {
+                let slot = backup.slot.as_deref()?;
+                Some(Whole::of(backup, slot))
+            }),
+            older_kept: backup.as_ref().is_some_and(Backup::keeps_older),
         });
-        let known = Some((kind, whole));
         if changed || self.known != known {
             self.changes = self.changes.wrapping_add(1);
         }
@@ -193,6 +219,7 @@ pub(crate) mod tests {
     use deinklang_apo_setup::journal::Previous;
     use deinklang_apo_setup::selftest::Reached;
     use deinklang_windows::block::VERSION;
+    use deinklang_windows::identity::BLOCK_FILE;
 
     use super::*;
     use crate::scripted::ENDPOINT;
@@ -299,6 +326,35 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_replacement_that_did_not_finish_says_that_the_older_one_is_kept() {
+        let directory = Directory::new();
+        let mut journal = directory.install(None);
+        journal.backup.previous = Some(Previous {
+            endpoint: ENDPOINT.to_owned(),
+            endpoint_name: "Scarlett".to_owned(),
+            slot: "efx".to_owned(),
+            library: None,
+            build: None,
+            program: None,
+            block: BLOCK_FILE.to_owned(),
+            mode: None,
+            unsigned: false,
+            reaches: None,
+        });
+        journal.save().unwrap();
+        let mut records = Records::new(&directory.0);
+        assert_eq!(records.look(at(0.0)), Installation::Changing);
+        let kept = Installation::Unfinished { older_kept: true };
+        assert_eq!(records.look(at(5.0)), kept);
+        // It could not be brought back, and is gone.
+        journal.backup.previous = None;
+        journal.save().unwrap();
+        assert_eq!(records.look(at(6.0)), Installation::Changing);
+        let gone = Installation::Unfinished { older_kept: false };
+        assert_eq!(records.look(at(11.0)), gone);
+    }
+
+    #[test]
     fn an_installation_that_is_not_whole_is_being_changed_while_the_setup_moves() {
         let directory = Directory::new();
         let mut journal = directory.install(None);
@@ -306,7 +362,10 @@ pub(crate) mod tests {
         // It may have been left behind long ago, but that is not known yet.
         assert_eq!(records.look(at(10.0)), Installation::Changing);
         assert_eq!(records.look(at(14.9)), Installation::Changing);
-        assert_eq!(records.look(at(15.0)), Installation::Unfinished);
+        assert_eq!(
+            records.look(at(15.0)),
+            Installation::Unfinished { older_kept: false }
+        );
         // The setup begins to beat, and stops.
         for second in 1..=20 {
             directory.beat(second);
@@ -314,16 +373,25 @@ pub(crate) mod tests {
             assert_eq!(records.look(now), Installation::Changing, "{second}");
         }
         assert_eq!(records.look(at(44.9)), Installation::Changing);
-        assert_eq!(records.look(at(45.0)), Installation::Unfinished);
+        assert_eq!(
+            records.look(at(45.0)),
+            Installation::Unfinished { older_kept: false }
+        );
         // It takes its file away: that is no sign of life.
         std::fs::remove_file(directory.0.join(PROGRESS_FILE)).unwrap();
-        assert_eq!(records.look(at(46.0)), Installation::Unfinished);
+        assert_eq!(
+            records.look(at(46.0)),
+            Installation::Unfinished { older_kept: false }
+        );
         // One that does not beat, which are all so far, notes its changes.
         journal.backup.previous = None::<Previous>;
         journal.backup.endpoint_name.push_str(" (2nd)");
         journal.save().unwrap();
         assert_eq!(records.look(at(50.0)), Installation::Changing);
-        assert_eq!(records.look(at(55.0)), Installation::Unfinished);
+        assert_eq!(
+            records.look(at(55.0)),
+            Installation::Unfinished { older_kept: false }
+        );
         journal.backup.slot = Some("lfx".to_owned());
         journal.save().unwrap();
         assert!(matches!(records.look(at(56.0)), Installation::Whole(_)));

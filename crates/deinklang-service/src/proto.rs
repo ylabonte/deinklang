@@ -78,6 +78,9 @@ pub enum ProcessorTrouble {
     Outdated,
     /// Only a part of what was set up is still there.
     Incomplete,
+    /// Another version was being put in the place of what was set up, and that
+    /// did not get to its end. The one before is kept.
+    HalfReplaced,
     /// The record of what was set up cannot be read.
     Unreadable,
     /// The system was told to run no processing on this microphone.

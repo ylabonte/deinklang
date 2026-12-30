@@ -55,6 +55,7 @@ pub fn processor(
     match trouble {
         ProcessorTrouble::Outdated => texts.say(Message::ProcessorOutdated { name, setup }),
         ProcessorTrouble::Incomplete => texts.say(Message::ProcessorIncomplete { name, setup }),
+        ProcessorTrouble::HalfReplaced => texts.say(Message::ProcessorHalfReplaced { name, setup }),
         ProcessorTrouble::Unreadable => texts.say(Message::ProcessorUnreadable { name, setup }),
         ProcessorTrouble::SwitchedOff => texts.say(Message::ProcessorSwitchedOff),
         ProcessorTrouble::NotRunning => texts.say(Message::ProcessorNotRunning { name, setup }),
@@ -166,6 +167,7 @@ pub fn processor_troubles() -> Vec<(&'static str, ProcessorTrouble)> {
     vec![
         ("trouble-outdated", ProcessorTrouble::Outdated),
         ("trouble-incomplete", ProcessorTrouble::Incomplete),
+        ("trouble-half-replaced", ProcessorTrouble::HalfReplaced),
         ("trouble-unreadable", ProcessorTrouble::Unreadable),
         ("trouble-switched-off", ProcessorTrouble::SwitchedOff),
         ("trouble-not-running", ProcessorTrouble::NotRunning),
@@ -547,6 +549,8 @@ mod tests {
                 "Deinklang is only partly set up on this microphone, so others may hear you \
                  unprocessed. Run deinklang-apo-setup install: it finishes or undoes \
                  that",
+                "Replacing Deinklang did not finish, so others may hear you unprocessed. The \
+                 version before is kept: run deinklang-apo-setup install to finish",
                 "Deinklang cannot read how this microphone was set up. Run \
                  deinklang-apo-setup uninstall: it takes everything back or says what is in \
                  the way",
@@ -578,7 +582,7 @@ mod tests {
             id: "{0.0.1}".into(),
             name: " ".into(),
         };
-        let nameless = |language| said(language, None).swap_remove(9);
+        let nameless = |language| said(language, None).swap_remove(10);
         assert_eq!(said(Language::En, Some(&blank)), said(Language::En, None));
         assert_eq!(
             nameless(Language::En),
