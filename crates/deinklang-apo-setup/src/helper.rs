@@ -65,6 +65,16 @@ const LOOKS: u32 = 40;
 /// goes up at least once ([`crate::progress::BEAT`]).
 const LOOKS_FOR_A_BEAT: u32 = 8;
 
+/// What came of bringing the window to the front.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Brought {
+    InFront,
+    /// The system has agreed, but does not show the window there yet: its thread
+    /// may be in the middle of a picture.
+    NotSeenYet,
+    Refused,
+}
+
 /// What it takes to have the setup work.
 pub trait Starter {
     /// Asks the user for administrator rights and starts the setup with
@@ -74,9 +84,8 @@ pub trait Starter {
     /// Where the window is, if there is one.
     fn sight(&mut self) -> Option<Sight>;
 
-    /// Brings the window to the front, with the keyboard. Whether the system
-    /// has done so: it can refuse.
-    fn come_to_front(&mut self) -> bool;
+    /// Brings the window to the front, with the keyboard. The system can refuse.
+    fn come_to_front(&mut self) -> Brought;
 
     /// Has the taskbar say that there is something to see in the window.
     fn ask_for_attention(&mut self);
@@ -264,8 +273,12 @@ fn work(starter: &mut dyn Starter, job: &Job, tell: &dyn Fn(Stage)) -> Outcome {
 /// It is looked twice, because Windows may only just be about to hand the front
 /// on when it returns from the question. Nobody has gone to another window of
 /// their own accord in the quarter of a second between.
+///
+/// A window that is not seen in front after that gets the sign in the taskbar,
+/// whatever the reason: it ends by itself once the window is there. The log
+/// tells a refusal from a window that only takes its time.
 fn show_the_window(starter: &mut dyn Starter) {
-    let mut refused = false;
+    let mut brought = Brought::InFront;
     for again in [false, true] {
         if again {
             starter.pause();
@@ -273,16 +286,18 @@ fn show_the_window(starter: &mut dyn Starter) {
         let Some(sight) = starter.sight() else {
             return;
         };
-        refused = match call(Occasion::Answered, sight) {
-            Call::Nothing => false,
-            Call::ComeToFront => !starter.come_to_front(),
+        brought = match call(Occasion::Answered, sight) {
+            Call::Nothing => Brought::InFront,
+            Call::ComeToFront => starter.come_to_front(),
             Call::AskForAttention => return starter.ask_for_attention(),
         };
     }
-    if refused {
-        starter.note("Windows did not bring the window to the front");
-        starter.ask_for_attention();
-    }
+    starter.note(match brought {
+        Brought::InFront => return,
+        Brought::NotSeenYet => text::NOT_SEEN_IN_FRONT_YET,
+        Brought::Refused => text::FRONT_REFUSED,
+    });
+    starter.ask_for_attention();
 }
 
 /// Whether Windows' sound runs. If Windows does not say, the setup's word
@@ -336,8 +351,10 @@ mod tests {
         notes: Vec<String>,
         /// Where the window is at each look, and none after that.
         sight: VecDeque<Sight>,
-        /// Whether Windows lets it come to the front.
-        may_come: bool,
+        /// How often there was a pause before each look at it.
+        looked_after: Vec<u32>,
+        /// What Windows does when it is to come to the front.
+        brought: Brought,
         /// How often it was asked to, and how often there was a sign in the
         /// taskbar.
         came: u32,
@@ -358,7 +375,8 @@ mod tests {
                 pauses: 0,
                 notes: Vec::new(),
                 sight: VecDeque::new(),
-                may_come: true,
+                looked_after: Vec::new(),
+                brought: Brought::InFront,
                 came: 0,
                 signs: 0,
             }
@@ -382,12 +400,13 @@ mod tests {
         }
 
         fn sight(&mut self) -> Option<Sight> {
+            self.looked_after.push(self.pauses);
             self.sight.pop_front()
         }
 
-        fn come_to_front(&mut self) -> bool {
+        fn come_to_front(&mut self) -> Brought {
             self.came += 1;
-            self.may_come
+            self.brought
         }
 
         fn ask_for_attention(&mut self) {
@@ -575,34 +594,79 @@ mod tests {
         }
     }
 
+    /// Yes; No, or nobody answered; and what Windows says in place of a question,
+    /// or after it.
+    const ANSWERS: [Option<i32>; 3] = [None, Some(1223), Some(4551)];
+
     #[test]
     fn once_windows_has_asked_the_window_is_in_front_again() {
+        use Brought::{NotSeenYet, Refused};
         use Sight::*;
-        // Yes; No, or nobody answered; and what Windows says in place of a
-        // question, or after it.
-        for refused in [None, Some(1223), Some(4551)] {
-            for (sight, may_come, came, signs) in [
-                (vec![InFront, InFront], true, 0, 0),
-                (vec![Behind, InFront], true, 1, 0),
+        for refused in ANSWERS {
+            for (sight, brought, came, signs) in [
+                (vec![InFront, InFront], Brought::InFront, 0, 0),
+                (vec![Behind, InFront], Brought::InFront, 1, 0),
                 // The folder comes up a moment later, or once more.
-                (vec![InFront, Behind], true, 1, 0),
-                (vec![Behind, Behind], true, 2, 0),
-                // Windows refuses: then the taskbar has to say it, once.
-                (vec![Behind, Behind], false, 2, 1),
-                (vec![Behind, InFront], false, 1, 0),
+                (vec![InFront, Behind], Brought::InFront, 1, 0),
+                (vec![Behind, Behind], Brought::InFront, 2, 0),
+                // It is not there: then the taskbar has to say it, once.
+                (vec![Behind, Behind], Refused, 2, 1),
+                (vec![Behind, Behind], NotSeenYet, 2, 1),
+                // It was only slow, or somebody has clicked on it.
+                (vec![Behind, InFront], Refused, 1, 0),
+                (vec![Behind, InFront], NotSeenYet, 1, 0),
                 // The user has put it away, and it stays there.
-                (vec![Minimised, Minimised], true, 0, 1),
+                (vec![Minimised, Minimised], Brought::InFront, 0, 1),
                 // It was closed.
-                (vec![], true, 0, 0),
+                (vec![], Brought::InFront, 0, 0),
             ] {
                 let mut script = Script::ending_with(0);
                 script.refused = refused;
                 script.sight = sight.clone().into();
-                script.may_come = may_come;
+                script.brought = brought;
                 script.does(&Job::Remove);
                 let there = (script.came, script.signs);
-                assert_eq!(there, (came, signs), "{refused:?} {sight:?} {may_come}");
+                assert_eq!(there, (came, signs), "{refused:?} {sight:?} {brought:?}");
             }
+        }
+    }
+
+    #[test]
+    fn a_window_is_looked_for_again_only_after_a_moment() {
+        use Sight::*;
+        for refused in ANSWERS {
+            for (sight, looked_after) in [
+                // Whatever covers it may come up only then.
+                (vec![InFront, InFront], vec![0, 1]),
+                (vec![Behind, InFront], vec![0, 1]),
+                // Nothing to wait for.
+                (vec![Minimised], vec![0]),
+                (vec![], vec![0]),
+            ] {
+                let mut script = Script::ending_with(0);
+                script.refused = refused;
+                script.sight = sight.clone().into();
+                script.does(&Job::Remove);
+                assert_eq!(script.looked_after, looked_after, "{refused:?} {sight:?}");
+                assert_eq!(script.pauses, looked_after[looked_after.len() - 1]);
+            }
+        }
+    }
+
+    #[test]
+    fn the_log_says_that_windows_refused_only_if_it_did() {
+        for (brought, noted) in [
+            (Brought::InFront, None),
+            (Brought::NotSeenYet, Some(text::NOT_SEEN_IN_FRONT_YET)),
+            (Brought::Refused, Some(text::FRONT_REFUSED)),
+        ] {
+            let mut script = Script::ending_with(0);
+            script.sight = [Sight::Behind, Sight::Behind].into();
+            script.brought = brought;
+            script.does(&Job::Remove);
+            let ended = "The setup ended with code 0x0";
+            let expected: Vec<_> = noted.into_iter().chain([ended]).collect();
+            assert_eq!(script.notes, expected);
         }
     }
 

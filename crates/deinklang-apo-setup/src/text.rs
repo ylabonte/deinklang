@@ -702,7 +702,14 @@ The setup's directory, %ProgramData%\\Deinklang, is not in order. What is in the
 way cannot be seen without administrator rights; `deinklang-apo-setup install` \
 in a terminal names it.";
 
-/// The same, for a setup that may have ended before it could write its own log.
+/// For the same log, once Windows has asked for permission.
+pub const FRONT_REFUSED: &str = "Windows refused to bring the window to the front";
+
+/// Not a refusal: the window may be there a moment later.
+pub const NOT_SEEN_IN_FRONT_YET: &str = "\
+Windows agreed to bring the window to the front, but does not show it there yet";
+
+/// For the same log, for a setup that may have ended before it could write its own log.
 pub const MAY_NOT_BE_LOGGED: &str = "\
 If the end of %ProgramData%\\Deinklang\\setup.log does not say why, the setup \
 ended before it could write there. Started in a terminal, `deinklang-apo-setup` \

@@ -24,6 +24,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     IsWindow, SetForegroundWindow,
 };
 
+use crate::helper::Brought;
+
 /// None if there is no such window, or not any more.
 pub fn sight(window: HWND) -> Option<Sight> {
     // SAFETY: these only look, and take any number for a window.
@@ -40,12 +42,17 @@ pub fn sight(window: HWND) -> Option<Sight> {
     }
 }
 
-/// Whether the window is in front afterwards. If Windows does not say so yet, it
-/// counts as refused, for which there is a sign in the taskbar at the most.
-pub fn bring(window: HWND) -> bool {
+/// Asks for the front, and looks whether the window is there. That can take
+/// until its thread has seen to the change, which is not waited for here.
+pub fn bring(window: HWND) -> Brought {
     // SAFETY: a window that is gone is refused.
-    let brought = unsafe { SetForegroundWindow(window) }.as_bool();
-    brought && sight(window) == Some(Sight::InFront)
+    if !unsafe { SetForegroundWindow(window) }.as_bool() {
+        Brought::Refused
+    } else if sight(window) == Some(Sight::InFront) {
+        Brought::InFront
+    } else {
+        Brought::NotSeenYet
+    }
 }
 
 /// Has the window's button in the taskbar flash until the window is in front:
@@ -118,11 +125,13 @@ mod tests {
             tell.send((brought, sight(window))).unwrap();
         });
         let (brought, seen) = told.recv_timeout(Duration::from_secs(60)).unwrap();
-        assert!(!brought || seen == Some(Sight::InFront), "{seen:?}");
+        if brought == Brought::InFront {
+            assert_eq!(seen, Some(Sight::InFront));
+        }
 
         // SAFETY: as above.
         unsafe { DestroyWindow(window) }.unwrap();
         assert_eq!(sight(window), None);
-        assert!(!bring(window));
+        assert_eq!(bring(window), Brought::Refused);
     }
 }

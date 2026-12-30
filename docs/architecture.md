@@ -469,9 +469,11 @@ the front, whatever the answer was, because Windows gives that to whatever had i
 before, such as the folder the window was started from. The thread that waits for
 the setup does this as soon as the question is gone (`show_the_window` in
 `helper.rs`, `win/foreground.rs`), and not the window, whose next picture can be
-a second away. If the window is minimised, if Windows refuses, or if a job ends
-while the window is not in front, its button in the taskbar flashes, and nothing
-else happens: the user may be typing somewhere.
+a second away. It looks once more a quarter of a second later, because the other
+window can come up late. If the window is minimised, if it is still not seen in
+front, or if a job ends while it is not there, its button in the taskbar flashes,
+and nothing else happens: the user may be typing somewhere. The window's log
+tells whether Windows refused, or agreed and did not show the window in front yet.
 
 The window has no page yet for another microphone, an older version, or an
 effect that is switched off or does not run: `offer` gives those states no

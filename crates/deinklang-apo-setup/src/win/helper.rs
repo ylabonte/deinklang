@@ -23,7 +23,7 @@ use super::elevation::{self, Process, Shown};
 use super::foreground;
 use super::registry::WindowsRegistry;
 use crate::args;
-use crate::helper::{self, Starter, windows_codes};
+use crate::helper::{self, Brought, Starter, windows_codes};
 use crate::paths::Unseen;
 use crate::place::Place;
 use crate::progress::Seen;
@@ -152,7 +152,7 @@ impl Starter for Windows {
         foreground::sight(self.window())
     }
 
-    fn come_to_front(&mut self) -> bool {
+    fn come_to_front(&mut self) -> Brought {
         foreground::bring(self.window())
     }
 
