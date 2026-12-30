@@ -120,6 +120,8 @@ fn stop(
     stopped: &mut Vec<String>,
 ) -> io::Result<()> {
     if manager.state(name)? == State::Stopped {
+        // Perhaps only now, after a stop that was given up waiting for.
+        work.has_stopped(name);
         return Ok(());
     }
     for dependent in manager.active_dependents(name)? {
@@ -234,10 +236,12 @@ pub enum Answer {
 /// asked for as soon as it can come.
 const LOOK_AGAIN: Duration = Duration::from_millis(20);
 
-/// How often to look. That makes five seconds, the most Windows was seen to
-/// leave. Whether it is one or five does not matter here: there is nothing
-/// else to do with them, and giving up earlier would only waste the rest.
-const LOOKS: u32 = 250;
+/// How often to look. That makes thirty seconds, as long as a service gets to
+/// stop ([`PATIENCE`]), and is there only so that it ends at all: the program is
+/// gone before. Windows was seen to leave it five seconds at most. If the
+/// session goes on after all, the program ends by itself some ten seconds later
+/// (`crate::win::services`), and until then a slow service may still stop.
+const LOOKS: u32 = 1500;
 
 /// Whether the work is done, and with which exit code, and what the two
 /// threads of the program have to know of each other when it is ended early.
@@ -350,7 +354,7 @@ impl Work {
     /// A stop that Windows refused is doubted like any other. That can happen
     /// if the end begins between the note and the request, and this has started
     /// the audio service meanwhile, on which the builder then cannot be stopped.
-    /// The sound runs, and closing takes until the last look. That is accepted:
+    /// The sound runs, and this looks on until the program ends. That is accepted:
     /// telling such a refusal from a stop that may still come is not worth it
     /// for a gap of microseconds.
     pub fn rescue(&self, manager: &mut dyn Manager) -> bool {
@@ -380,7 +384,7 @@ impl Work {
 
     /// While the machine is being changed, an interrupt is not obeyed: the
     /// audio services may be stopped and the registry half-way, and the
-    /// work ends by itself within a minute or two. Closing cannot be
+    /// work ends by itself, usually within a few minutes. Closing cannot be
     /// refused; `rescue` starts the audio services before the program goes
     /// ([`Work::rescue`]), if it was this program that stopped them, and the
     /// backup lets `uninstall` put the rest back. Afterwards there is nothing
@@ -752,8 +756,9 @@ mod tests {
     fn a_service_that_was_asked_to_stop_is_not_believed_that_it_runs() {
         for name in [AUDIO, BUILDER] {
             // It takes the stop up at once, or late, and stops at once, or
-            // slowly.
-            for (runs, stops) in [(0, 1), (1, 0), (3, 0), (3, 3), (0, 40), (40, 5)] {
+            // slowly, the last one after seven seconds.
+            let slow = [(0, 1), (1, 0), (3, 0), (3, 3), (0, 40), (40, 5), (0, 350)];
+            for (runs, stops) in slow {
                 let when = format!("{name} runs for {runs} looks and stops for {stops}");
                 let mut manager = Fake::typical();
                 manager.slow = Some(Slow { name, runs, stops });
@@ -777,7 +782,7 @@ mod tests {
     #[test]
     fn a_service_that_does_not_stop_in_time_is_waited_for_until_windows_ends_the_program() {
         let looks_end = LOOK_AGAIN * LOOKS;
-        assert!(looks_end >= Duration::from_secs(5), "{looks_end:?}");
+        assert!(looks_end >= PATIENCE, "{looks_end:?}");
         // And several times within a small part of the one second that is
         // left after "Sign out anyway".
         assert!(LOOK_AGAIN * 5 <= Duration::from_millis(100));
@@ -829,6 +834,24 @@ mod tests {
             manager.stop_all(&mut services).unwrap();
             services.start(&mut manager).unwrap();
             assert!(believed_at_once(&mut manager));
+        }
+    }
+
+    #[test]
+    fn a_service_that_stopped_after_all_and_was_started_again_is_believed() {
+        for name in AUDIO_SERVICES {
+            let mut manager = Fake::typical();
+            let (runs, stops) = (0, 400);
+            manager.slow = Some(Slow { name, runs, stops });
+            let mut services = AudioServices::default();
+            let error = manager.stop_all(&mut services).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+            while manager.on_its_way.is_some() {
+                manager.pause(NEXT_LOOK);
+            }
+            manager.stop_all(&mut services).unwrap();
+            services.start(&mut manager).unwrap();
+            assert!(believed_at_once(&mut manager), "{name}");
         }
     }
 
