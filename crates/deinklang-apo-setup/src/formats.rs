@@ -4295,7 +4295,6 @@ pub(crate) mod tests {
                 );
                 // The one that failed ran when it did.
                 assert!(!system.said(text::AFTER_UNAVAILABLE), "{when}");
-                let mut system = system;
                 assert!(!effects_are_off(&system) || system.opens(&microphone().id));
             }
         }
