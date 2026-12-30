@@ -433,12 +433,21 @@ mod tests {
                 Message::Apply,
                 Message::HearOriginal,
                 Message::OriginalOn,
+                Message::SetUpStart,
+                Message::Later,
+                Message::Settings,
+                Message::RemoveFromMicrophone,
+                Message::Remove,
+                Message::OverRemoved { name: NAME },
             ]
-            .map(|message| texts.say(message)),
+            // Windows PowerShell reads the script as if it were in the code page
+            // of the machine, so that has to spell this one out.
+            .map(|message| texts.say(message).replace('…', "$([char]0x2026)")),
         );
         for words in wanted {
             assert!(script.contains(&format!("\"{words}\"")), "{words}");
         }
+        assert!(script.is_ascii());
         // A message box is found by its class, and closed: its button has no
         // way to be pressed. The main window that Windows names may be one
         // that nobody sees.

@@ -1,8 +1,8 @@
 # What only a real Windows can show, for the virtual machine: that the setup
-# puts the effect on a microphone, that the window looks after it, and that
-# both leave the machine as it was. Everything is told from exit codes, from
-# what the setup's `status` prints, and from the window as a screen reader
-# sees it.
+# puts the effect on a microphone when the window tells it to, that the window
+# looks after it, and that it comes off again. Everything is told from exit
+# codes, from what the setup's `status` prints, and from the window as a screen
+# reader sees it.
 #
 # NEVER on a PC somebody uses: all sound stops several times, and it takes
 # the settings of whoever is logged on for a trial of its own. Take a
@@ -15,6 +15,10 @@
 #   powershell -ExecutionPolicy Bypass -File windows-trial.ps1 -Voice voice.wav
 #   (log off and on again)
 #   powershell -ExecutionPolicy Bypass -File windows-trial.ps1 -Part Remove
+#
+# Stay with it: Windows asks for permission once in each part, when the window
+# has the setup begin, and no script can answer that. Choose Yes. The effect
+# goes on the microphone that is Windows' default.
 #
 # -Voice is a file with somebody speaking for half a minute, which has to
 # reach the microphone when it is played: through a cable, or in the host's
@@ -38,16 +42,23 @@
 #   script that sets the pointer: each ends where the button was let go, also
 #   if the same control is clicked right after it. Without a graphics card it
 #   can take about a second until that is seen.
-# * The window while the setup works, also with an installation that is being
-#   replaced and a step that takes longer than five seconds: while the backup
-#   names no slot it says that Deinklang is being set up, and never that
-#   something is partly set up or did not finish. If the setup is ended by force in the middle, it says so some
-#   five seconds later.
+# * The question of Windows: No, no answer for more than two minutes, and one
+#   that lies behind other windows. After each the next click works, also with
+#   the pointer still where it was.
+# * The window while a setup works that it has not begun, also one that replaces
+#   an installation and has a step that takes longer than five seconds. While
+#   the backup names no slot, or the sound is off, it says that a setup is at
+#   work and how far that is; in the first moment, until it has seen the beat in
+#   progress.toml go up, it is connecting. It never says that something is
+#   partly set up. If the setup is ended by force in the middle, it says so some
+#   five seconds later, and has the button that repairs it.
+# * Closing the window, minimising it, locking the screen and logging off while
+#   its setup works. The setup goes on, and the next look of the window shows
+#   what is in place.
 # * Another program that has the shared block to itself while the window opens,
 #   for some 45 seconds: the window stops complaining soon after that is over.
 param(
     [string]$Package = (Get-Location).Path,
-    [int]$Endpoint = 1,
     [string]$Voice = "",
     [ValidateSet("Trial", "Remove")][string]$Part = "Trial"
 )
@@ -209,10 +220,17 @@ function Invoke-Trial {
     if ($null -ne (Get-Process deinklang -ErrorAction SilentlyContinue)) {
         throw "Close Deinklang first."
     }
-    Check "the effect is attached" ((Invoke-Setup "install", "--endpoint", "$Endpoint") -in 0, 3)
-    Check "status names the microphone" (Test-Status "Installed on ")
-
+    Check "nothing is installed yet" (Test-Status "Not installed (there is no backup).")
     Start-Window "background"
+    Push-Button "Set up"
+    Write-Host "Windows asks for permission now, maybe behind another window: choose Yes."
+    # The button that puts the calibration off is there once the microphone is
+    # set up and answers.
+    Check "the window has the effect attached" `
+        (Wait-Until { $null -ne (Find-Element "Later") } 600)
+    Check "status names the microphone" (Test-Status "Installed on ")
+    Start-Sleep -Seconds 1 # A page takes no press in its first moment.
+    Push-Button "Later"
     Check "the window switches to the voice chain" `
         (Wait-Until { Test-Status "Shared block: mode chain" })
     Check "its own recording makes the effect work" `
@@ -274,8 +292,17 @@ function Invoke-Trial {
 
 function Invoke-Removal {
     Check "the voice is processed after logging off" (Test-Status "Shared block: mode chain")
-    Check "the effect is removed" ((Invoke-Setup "uninstall") -eq 0)
+    Start-Window "background"
+    Push-Button "Settings"
+    # Windows PowerShell does not read the three dots right from a file like this.
+    Push-Button "Remove from the microphone $([char]0x2026)"
+    Start-Sleep -Seconds 1 # A page takes no press in its first moment.
+    Push-Button "Remove"
+    Write-Host "Windows asks for permission now, maybe behind another window: choose Yes."
+    Check "the window has the effect removed" `
+        (Wait-Until { $null -ne (Find-Element "Deinklang is off the microphone") } 600)
     Check "status says so" (Test-Status "Not installed (there is no backup).")
+    Close-Window "background"
     Unregister-ScheduledTask -TaskName $Task -Confirm:$false -ErrorAction SilentlyContinue
     Remove-Item $Config -ErrorAction SilentlyContinue
 }

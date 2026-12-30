@@ -6,10 +6,10 @@ the first trial with real hardware. It is to answer two questions:
 1. Does Windows load the effect on your microphone?
 2. Do your voice chat and your games get the processed voice?
 
-"No" is as useful an answer as "yes". Everything here is typed into a
-terminal. The window that is in the package too comes last, in section 8: it
-writes its own settings into the effect, so leave it closed until then. Half an
-hour is enough. **Not during a call,
+"No" is as useful an answer as "yes". The window sets the microphone up, looks
+after it and removes it again. The commands in between are for finding out
+more: the window writes its own settings into the effect, so close it when a
+section says so. Half an hour is enough. **Not during a call,
 a recording or a game**: setting up and removing interrupt all sound.
 
 ## 1. Look up first
@@ -45,12 +45,12 @@ on a Windows server.
    Properties > Unblock, if that is offered.
 2. Extract the whole zip file into a folder of its own.
 3. Right-click into the folder > Open in Terminal. Every command below is
-   typed there.
+   typed there. The window is started by a double click on `deinklang.exe`.
 
 | File | What it is |
 | --- | --- |
-| `deinklang-apo-setup.exe` | The setup, a program for the terminal, with the effect inside |
-| `deinklang.exe` | The window, for section 8 |
+| `deinklang.exe` | The window |
+| `deinklang-apo-setup.exe` | The setup, with the effect inside: the window has it work, and the commands below are for it |
 | `windows-trial.txt` | This sheet; its last line names the source |
 | `LICENSE.txt` | The licence of Deinklang |
 | `third-party-licences.txt` | Those of what is built into it |
@@ -78,22 +78,36 @@ set the switch of section 5 already.
 
 Keep the text of both; you need it for comparison at the end.
 
-## 4. Install
+## 4. Set up
 
 Close voice chats, games, browsers and recorders. The self-test cannot tell
 kinds of stream apart while another program uses the microphone.
+
+Start `deinklang.exe`. As long as nothing is set up it shows your microphones,
+with the one marked that is Windows' default. Choose the one your voice chat
+uses and press **Set up**. Windows asks whether `deinklang-apo-setup.exe` may
+make changes, and names an unknown publisher: choose Yes. **If you see no
+question, look at the taskbar**: it may lie behind other windows. The window
+then shows how far the setup is. It takes one or two minutes and cannot be
+stopped half-way; you may close the window, the work goes on.
+
+At the end the window says what came of it, and offers what helps next. If your
+microphone is set up, speak: the bar has to move. Do not calibrate yet, choose
+**Later**, and note what else the page said. Then go on with section 6.
+
+If it did not work, note what the page says. The same can be done in the
+terminal, which says more; close the window for that:
 
 ```
 .\deinklang-apo-setup install --endpoint 1
 ```
 
-Instead of `1`, take the number that `list` gave your microphone. Windows
-asks for administrator rights, and the work goes on in a second window. It
-takes one or two minutes. **Leave that window open** until it says
+Instead of `1`, take the number that `list` gave your microphone. The work goes
+on in a second window. **Leave that window open** until it says
 `Press Enter to close this window.` Then it is done and can be closed in any
 way; the first window says in short what came of it.
 
-What happens:
+What happens, either way:
 
 * First your microphone is opened once for a moment, before anything is
   changed. If it cannot be recorded from, the setup says why and ends with
@@ -105,7 +119,8 @@ What happens:
   for up to five seconds if it starts slowly. Nothing it hears is kept.
 * If the effect runs, it stays. If not, everything is taken back by itself.
 
-This is what success looks like. The line `Installed as ...` names the place
+This is what success looks like in the terminal, and in `setup.log` (section 10)
+if the window had the setup work. The line `Installed as ...` names the place
 the effect got; there are also `legacy pre-mix effect (LFX)`, `stream effect
 (SFX)` and `mode effect (MFX)`:
 
@@ -156,7 +171,8 @@ Installed? Go on with section 6.
 
 ## 5. If nothing loaded
 
-Then it says `The audio engine did not run the effect in any slot.` and
+Then the window says that Windows did not run Deinklang on this microphone, and
+the terminal says `The audio engine did not run the effect in any slot.` and
 `Everything is as it was before.` You can stop here; that is a result.
 
 If it says `The audio engine ran the effect, but in no slot that leaves every
@@ -175,7 +191,9 @@ for that, `DisableProtectedAudioDG`. It is never set unless you ask for it.
 * The audio engine then loads unsigned effects of any other program too, if
   one was installed with administrator rights.
 
-`uninstall` puts the switch back to what it was. If you accept that:
+Removing Deinklang puts the switch back to what it was. If you accept that,
+press **Unsigned effects …** on the page that says that nothing ran; it asks
+once more. In the terminal it is:
 
 ```
 .\deinklang-apo-setup install --endpoint 1 --allow-unsigned
@@ -198,9 +216,11 @@ If it still did not run anywhere, remove it (section 9).
 
 ## 6. Who gets the effect?
 
-After the installation the effect is in probe mode: it makes the microphone
-12 dB quieter and does nothing else. That is easy to hear, and these two
-commands switch it at once, also while a program is recording:
+For this the effect has a probe mode: it makes the microphone 12 dB quieter
+and does nothing else. That is easy to hear. **Close the window first**: it runs
+the voice chain, and puts that back at once. After an installation from the
+terminal the effect is in probe mode already. These two commands switch it at
+once, also while a program is recording:
 
 ```
 .\deinklang-apo-setup mode bypass
@@ -278,6 +298,8 @@ change that while the window is open. Look at these:
   while others cover it.
 * `Calibrate` measures your room and your voice. Then listen to a recording of
   yourself once more.
+* The settings behind the gear have an entry that removes Deinklang from the
+  microphone. Leave that for section 9.
 * `Hear original` lets every program hear the untreated microphone until you
   switch it off or close the window. Closing it ends that at once: whoever
   listens hears the processed voice again.
@@ -290,17 +312,22 @@ say why.
 
 ## 9. Take everything back
 
-Close the window and what uses the microphone. All sound stops once more for a few seconds.
+Close what uses the microphone. All sound stops once more for a few seconds.
+In the window, open the settings behind the gear and choose **Remove from the
+microphone …**, then **Remove**. Windows asks for permission again. The window
+says at the end that Deinklang is off the microphone, and shows the list of
+microphones again. If it says that removing did not work, try again from that
+page. In the terminal it is:
 
 ```
 .\deinklang-apo-setup uninstall
 ```
 
-Windows asks for administrator rights again, and the work goes on in a
-second window. There the line `Deinklang's effect is removed.` should
-appear. Then run `list` and `status` again and compare them with section 3.
-If it says `Not everything could be put back`, run `uninstall` again; the
-record of what is left is kept.
+There the work goes on in a second window, in which the line `Deinklang's effect
+is removed.` should appear. If it says `Not everything could be put back`, run
+`uninstall` again; the record of what is left is kept.
+
+Close the window, run `list` and `status` again and compare them with section 3.
 
 What the installation changes, and what `uninstall` does with it:
 
@@ -330,16 +357,18 @@ trial, switch it on again.
 
 ## If something goes wrong
 
-* **No sound.** Type the command below, or restart the PC. In a terminal
+* **No sound.** The window says so after five seconds and has a button that
+  starts it. Or type the command below, or restart the PC. In a terminal
   that was started as administrator, `net start audiosrv` does the same.
 
 ```
 .\deinklang-apo-setup start-audio
 ```
 
-* **The window was closed in the middle, or the PC went down.** Run `status`.
-  If its first line says `did not finish`, run `install`; the window says the
-  same. It puts back what was changed up to then and installs anew. If an
+* **The setup was ended in the middle, or the PC went down.** Start the window.
+  If the microphone is set up only partly, it says so and has a button that
+  repairs it. In the terminal, run `status`, and if its first line says
+  `did not finish`, run `install`. That puts back what was changed up to then and installs anew. If an
   earlier package was being replaced, it brings that back should the new one
   not stay; `uninstall` would remove both. If it says
   `The backup cannot be read`, it cannot be told whether anything has to be
