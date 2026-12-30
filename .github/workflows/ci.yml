@@ -93,18 +93,23 @@ jobs:
           path: target/preview
           if-no-files-found: error
           retention-days: 7
-      # The same once more with the library as it is passed on: the
-      # optimised build is the one that runs in the audio engine. The
-      # setup's tests run once more too, with that library inside.
+      # The library once more as it is passed on: the optimised build is the
+      # one that runs in the audio engine. Of the setup's tests only one
+      # looks at the library inside, so the others are not repeated. A
+      # filter that matches nothing is a success for cargo, so the log has
+      # to say that this one passed.
       - run: cargo build --release --locked --package deinklang-apo
       - name: Tests with the optimised library
         env:
           DEINKLANG_APO_DLL: ${{ github.workspace }}\target\release\deinklang_apo.dll
         run: |
+          carried=library::tests::the_build_the_program_knows_is_that_of_the_library_it_carries
           {
             cargo test --locked --package deinklang-apo --test host &&
-              cargo test --locked --package deinklang-apo-setup --lib
-          } 2>&1 | tee "$RUNNER_TEMP/host.log" && status=0 || status=$?
+              cargo test --locked --package deinklang-apo-setup --lib -- --exact "$carried"
+          } 2>&1 | tee "$RUNNER_TEMP/host.log" &&
+            grep --quiet --fixed-strings "test $carried ... ok" "$RUNNER_TEMP/host.log" &&
+            status=0 || status=$?
           { echo "## Tests on Windows with the optimised library"; python ci/report.py tests "$RUNNER_TEMP/host.log"; } >> "$GITHUB_STEP_SUMMARY"
           exit "$status"
 
