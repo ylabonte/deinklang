@@ -354,11 +354,9 @@ pub(crate) mod tests {
         assert_eq!(records.look(at(2.0)), Installation::Whole(whole));
     }
 
-    #[test]
-    fn a_replacement_that_did_not_finish_says_that_the_older_one_is_kept() {
-        let directory = Directory::new();
-        let mut journal = directory.install(None);
-        journal.backup.previous = Some(Previous {
+    /// An installation that is being replaced.
+    fn older() -> Previous {
+        Previous {
             endpoint: ENDPOINT.to_owned(),
             endpoint_name: "Scarlett".to_owned(),
             slot: "efx".to_owned(),
@@ -369,7 +367,47 @@ pub(crate) mod tests {
             mode: None,
             unsigned: false,
             reaches: None,
-        });
+        }
+    }
+
+    #[test]
+    fn a_replacement_at_work_is_not_said_to_be_left_half_done() {
+        let directory = Directory::new();
+        let mut journal = directory.install(None);
+        journal.backup.previous = Some(older());
+        journal.save().unwrap();
+        let mut records = Records::new(&directory.0);
+        records.look(at(0.0));
+        // The backup stays as it is while one way after the other is tested,
+        // and while the older one is put back.
+        let setup = directory.setup();
+        for second in 1..=30 {
+            setup.stage(match second {
+                1..=20 => Stage::Testing,
+                _ => Stage::PuttingBack,
+            });
+            let now = at(f64::from(second));
+            assert_eq!(records.look(now), Installation::Changing, "{second}");
+        }
+        // Ended in the middle, it leaves its file behind.
+        let left = std::fs::read(directory.progress()).unwrap();
+        drop(setup);
+        std::fs::write(directory.progress(), left).unwrap();
+        assert_eq!(records.look(at(34.9)), Installation::Changing);
+        let kept = Installation::Unfinished { older_kept: true };
+        assert_eq!(records.look(at(35.0)), kept);
+        // The next one brings the older one back.
+        journal.backup.previous = None;
+        journal.backup.slot = Some("efx".to_owned());
+        journal.save().unwrap();
+        assert!(matches!(records.look(at(36.0)), Installation::Whole(_)));
+    }
+
+    #[test]
+    fn a_replacement_that_did_not_finish_says_that_the_older_one_is_kept() {
+        let directory = Directory::new();
+        let mut journal = directory.install(None);
+        journal.backup.previous = Some(older());
         journal.save().unwrap();
         let mut records = Records::new(&directory.0);
         assert_eq!(records.look(at(0.0)), Installation::Changing);
