@@ -185,6 +185,8 @@ function Push-Button([string]$Name) {
     }
     Check "there is a button `"$Name`" to press" $there
     if ($there) {
+        # What has just come up, or has just become usable, takes no press.
+        Start-Sleep -Seconds 1
         $press = [Windows.Automation.InvokePattern]::Pattern
         (Find-Element $Name).GetCurrentPattern($press).Invoke()
     }
@@ -229,7 +231,6 @@ function Invoke-Trial {
     Check "the window has the effect attached" `
         (Wait-Until { $null -ne (Find-Element "Later") } 600)
     Check "status names the microphone" (Test-Status "Installed on ")
-    Start-Sleep -Seconds 1 # A page takes no press in its first moment.
     Push-Button "Later"
     Check "the window switches to the voice chain" `
         (Wait-Until { Test-Status "Shared block: mode chain" })
@@ -296,7 +297,6 @@ function Invoke-Removal {
     Push-Button "Settings"
     # Windows PowerShell does not read the three dots right from a file like this.
     Push-Button "Remove from the microphone $([char]0x2026)"
-    Start-Sleep -Seconds 1 # A page takes no press in its first moment.
     Push-Button "Remove"
     Write-Host "Windows asks for permission now, maybe behind another window: choose Yes."
     Check "the window has the effect removed" `

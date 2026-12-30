@@ -1579,6 +1579,19 @@ mod tests {
     }
 
     #[test]
+    fn the_trial_in_the_virtual_machine_waits_until_a_press_counts() {
+        let script = include_str!("../../../ci/vm/windows-trial.ps1");
+        let press = script.split("function Push-Button").nth(1).unwrap();
+        let before = press.split(".Invoke()").next().unwrap();
+        let waits = before.split("Start-Sleep -Seconds ").nth(1);
+        let seconds: Option<f64> = waits.and_then(|it| it.split_whitespace().next()?.parse().ok());
+        assert!(
+            seconds.is_some_and(|it| it > TAKES_NO_PRESS_S),
+            "{seconds:?}"
+        );
+    }
+
+    #[test]
     fn a_button_that_turns_up_under_the_pointer_takes_no_press_at_first() {
         let mut bench = Bench::first();
         bench.begin(Errand::SetUp);
