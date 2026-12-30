@@ -2441,6 +2441,40 @@ mod tests {
         assert_ne!(app.due_in(true), FRAME_INTERVAL);
     }
 
+    /// How often a window with a job under way is drawn in ten seconds. The
+    /// effect is in `audio`, and its microphone delivers `meters`.
+    fn frames_beside_a_setup(
+        (by_the_processor, sound_wakes): (bool, bool),
+        audio: AudioState,
+        meters: impl Fn(f64) -> Option<MeterSnapshot>,
+    ) -> usize {
+        use crate::attach::testing::Bench;
+        use deinklang_service::attach::offer::Errand;
+
+        let microphone = Some(crate::attach::testing::microphone("in place"));
+        let mut app =
+            App::preview_in_place(Config::default(), audio.clone(), microphone, Reach::Every);
+        app.pace = Pace::new(by_the_processor);
+        app.script().wakes = sound_wakes;
+        let mut bench = Bench::new(AudioState::Ready);
+        bench.begin(Errand::Remove);
+        app.setting_up = Some(bench.it);
+        let time = Rc::new(std::cell::Cell::new(0.0));
+        let clock = time.clone();
+        app.clock = Box::new(move || clock.get());
+        let ctx = egui::Context::default();
+        let mut frames = 0;
+        while time.get() < 15.0 {
+            app.script().meters = meters(time.get());
+            app.tick(&ctx);
+            app.is_drawn(&ctx);
+            frames += usize::from(time.get() >= 5.0);
+            time.set(time.get() + app.due_in(true).as_secs_f64());
+        }
+        assert!(app.setting_up.as_ref().unwrap().working().is_some());
+        frames
+    }
+
     #[test]
     fn a_window_with_a_job_under_way_is_drawn_for_that_and_not_for_the_sound() {
         let silence = |_| Some(moment(-90.0));
