@@ -19,6 +19,9 @@ use deinklang_text::{Amount, Message, Texts};
 /// it is called on a command line.
 pub const SETUP: &str = "deinklang-apo-setup";
 
+/// Its file, which is what Windows calls it when it asks for permission.
+pub const SETUP_FILE: &str = "deinklang-apo-setup.exe";
+
 /// Why there is no audio.
 pub fn audio(texts: Texts, error: &AudioError) -> String {
     match error {
@@ -45,7 +48,8 @@ pub fn processed(texts: Texts, microphone: Option<&InputDevice>) -> String {
 }
 
 /// What is wrong with a `microphone` that is processed in place: a
-/// sentence that stands for itself.
+/// sentence that stands for itself. What helps is said by the commands of the
+/// setup, for a terminal.
 pub fn processor(
     texts: Texts,
     trouble: &ProcessorTrouble,
@@ -85,6 +89,25 @@ pub fn processor(
         }
         ProcessorTrouble::System(detail) => texts.say(Message::ProcessorProblem { detail }),
     }
+}
+
+/// The same in a window that has a button for what helps, or shows that there is
+/// none: it sends nobody to a terminal for that. Where the window cannot help
+/// yet, the command stays.
+pub fn processor_here(
+    texts: Texts,
+    trouble: &ProcessorTrouble,
+    microphone: Option<&InputDevice>,
+) -> String {
+    let name = NAME;
+    texts.say(match trouble {
+        ProcessorTrouble::Newer => Message::ProcessorNewerHere { name },
+        ProcessorTrouble::Incomplete => Message::ProcessorIncompleteHere { name },
+        ProcessorTrouble::HalfReplaced => Message::ProcessorHalfReplacedHere { name },
+        ProcessorTrouble::Unreadable(Unread::Damaged) => Message::ProcessorUnreadableHere,
+        ProcessorTrouble::SoundOff => Message::ProcessorSoundOffHere,
+        other => return processor(texts, other, microphone),
+    })
 }
 
 /// Why a configuration could not be read or written.

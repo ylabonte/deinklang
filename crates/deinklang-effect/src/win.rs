@@ -9,6 +9,8 @@
 
 use std::io;
 
+/// What sets a microphone up for a window.
+pub use deinklang_apo_setup::Setup;
 use deinklang_apo_setup::endpoint::{Endpoint, FxState};
 use deinklang_apo_setup::journal::guid_of;
 use deinklang_apo_setup::library::BUILD;

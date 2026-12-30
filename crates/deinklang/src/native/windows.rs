@@ -11,6 +11,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use deinklang_effect::win::{self, OnWindows};
 use deinklang_engine::identity::NAME;
 use deinklang_engine::{Error, InputDevice, Names};
+use deinklang_service::attach::Attacher;
 use deinklang_service::host::windows::{Lock, Windows};
 use deinklang_service::host::{Fault, Host};
 use deinklang_text::Texts;
@@ -59,7 +60,7 @@ use windows::core::{HSTRING, PCWSTR, w};
 
 use super::messages::{self, Way, somebody_is_there, way};
 use super::placement::{Edges, Refit, Shown, within};
-use super::{Dialog, NotShown, ShowFolder, graphics, paths};
+use super::{Dialog, NotShown, Place, ShowFolder, ShowPlace, graphics, paths};
 use crate::logbook;
 
 /// The number of the icon among the resources of the program file, as the
@@ -158,18 +159,37 @@ fn has_graphics_hardware() -> bool {
 
 /// What is left to do while the window is there and not yet on the screen.
 pub fn opened(context: &eframe::CreationContext<'_>) {
-    let Ok(handle) = context.window_handle() else {
+    let Some(window) = window_of(context) else {
         return;
     };
-    let RawWindowHandle::Win32(handle) = handle.as_raw() else {
-        return;
-    };
-    let window = HWND(handle.hwnd.get() as *mut c_void);
     put_icons(window);
     mind_the_settings(window);
     hear_of_the_lock(window);
     fit(window);
     wake_after_a_crash();
+}
+
+fn window_of(context: &eframe::CreationContext<'_>) -> Option<HWND> {
+    let handle = context.window_handle().ok()?;
+    match handle.as_raw() {
+        RawWindowHandle::Win32(handle) => Some(HWND(handle.hwnd.get() as *mut c_void)),
+        _ => None,
+    }
+}
+
+/// The setup next to this program. Windows asks for administrator rights in
+/// front of the window.
+pub fn attacher(context: &eframe::CreationContext<'_>) -> Option<Box<dyn Attacher>> {
+    let owner = window_of(context)?.0 as isize;
+    match win::Setup::beside_this_program(owner, logbook::note) {
+        Ok(setup) => Some(Box::new(setup)),
+        Err(error) => {
+            logbook::note(&format!(
+                "Windows does not say where this program is: {error}"
+            ));
+            None
+        }
+    }
 }
 
 /// Gives the window the icon of the program file, in the sizes that its
@@ -534,19 +554,72 @@ pub fn folders() -> Option<ShowFolder> {
     Some(show_folder)
 }
 
+fn show_folder(folder: &Path, not_shown: NotShown) {
+    show("The log folder", Order::explore(folder), not_shown);
+}
+
+pub fn guide() -> Option<ShowPlace> {
+    Some(show_place)
+}
+
+/// The names of the two pages are those Microsoft documents (Learn, "Launch
+/// Windows Settings").
+fn show_place(place: &Place, not_shown: NotShown) {
+    let (what, order) = match place {
+        Place::SetupFolder(folder) => ("The setup folder", Order::explore(folder)),
+        Place::SoundSettings => (
+            "The page ms-settings:sound",
+            Order::open("ms-settings:sound"),
+        ),
+        Place::PrivacySettings => (
+            "The page ms-settings:privacy-microphone",
+            Order::open("ms-settings:privacy-microphone"),
+        ),
+    };
+    show(what, order, not_shown);
+}
+
+/// What Windows is to do with something.
+struct Order {
+    verb: PCWSTR,
+    what: HSTRING,
+}
+
+// SAFETY: The verb is one of the constants below, which are there for as long
+// as the program is.
+unsafe impl Send for Order {}
+
+impl Order {
+    /// Something only folders can do. With "open", Windows could take the name
+    /// for that of a program next to the folder.
+    fn explore(folder: &Path) -> Self {
+        Self {
+            verb: w!("explore"),
+            what: HSTRING::from(folder),
+        }
+    }
+
+    /// For an address that this program knows, and nobody else has a say in.
+    fn open(address: &'static str) -> Self {
+        Self {
+            verb: w!("open"),
+            what: HSTRING::from(address),
+        }
+    }
+}
+
 /// On a thread of its own: Windows may take its time, load what other
 /// programs have added to its file manager and hand out messages
 /// meanwhile, and the window is in the middle of a frame.
-fn show_folder(folder: &Path, not_shown: NotShown) {
-    let folder = HSTRING::from(folder);
+fn show(what: &'static str, order: Order, not_shown: NotShown) {
     let failed = move |error: &dyn std::fmt::Display| {
-        logbook::note(&format!("The log folder was not shown: {error}"));
+        logbook::note(&format!("{what} was not shown: {error}"));
         not_shown();
     };
     let there = failed.clone();
     // Dropped, the thread goes on by itself.
     let started = std::thread::Builder::new().spawn(move || {
-        if let Err(error) = explore(&folder) {
+        if let Err(error) = carry_out(&order) {
             there(&error);
         }
     });
@@ -555,13 +628,13 @@ fn show_folder(folder: &Path, not_shown: NotShown) {
     }
 }
 
-/// Has the file manager show `folder`, and returns once it has been told.
-fn explore(folder: &HSTRING) -> windows::core::Result<()> {
+/// Has Windows carry out `order`, and returns once it has been told.
+fn carry_out(order: &Order) -> windows::core::Result<()> {
     // What the file manager is made of may ask for this.
     // SAFETY: The thread is ours, and nothing on it has asked for another
     // kind before. It is given back below if it was granted.
     let ready = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) };
-    let mut order = SHELLEXECUTEINFOW {
+    let mut execute = SHELLEXECUTEINFOW {
         cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
         // The thread ends right after the call and hands out no messages,
         // so nothing may be left to be done behind its back. And what goes
@@ -569,16 +642,14 @@ fn explore(folder: &HSTRING) -> windows::core::Result<()> {
         // would come up beside the window, from a thread that knows
         // nothing of it.
         fMask: SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI,
-        // Something only folders can do. With "open", Windows could take
-        // the name for that of a program next to the folder.
-        lpVerb: w!("explore"),
-        lpFile: PCWSTR(folder.as_ptr()),
+        lpVerb: order.verb,
+        lpFile: PCWSTR(order.what.as_ptr()),
         nShow: SW_SHOWNORMAL.0,
         ..Default::default()
     };
     // SAFETY: The structure says how long it is, and both texts in it end in
     // a zero and outlive the call.
-    let told = unsafe { ShellExecuteExW(&mut order) };
+    let told = unsafe { ShellExecuteExW(&mut execute) };
     if ready.is_ok() {
         // SAFETY: The counterpart of the call above, on the same thread.
         unsafe { CoUninitialize() };
@@ -657,8 +728,8 @@ mod tests {
     #[test]
     fn a_folder_that_is_gone_is_not_taken_for_shown() {
         let name = format!("deinklang-no-such-folder-{}", std::process::id());
-        let folder = HSTRING::from(std::env::temp_dir().join(name).as_path());
-        let answer = std::thread::spawn(move || explore(&folder));
+        let order = Order::explore(&std::env::temp_dir().join(name));
+        let answer = std::thread::spawn(move || carry_out(&order));
         assert!(answer.join().unwrap().is_err());
     }
 
@@ -667,9 +738,13 @@ mod tests {
         let name = format!("deinklang-no-such-folder-{}", std::process::id());
         let (tell, told) = std::sync::mpsc::channel();
         let not_shown = Arc::new(move || tell.send(()).unwrap());
-        show_folder(&std::env::temp_dir().join(name), not_shown);
+        let folder = std::env::temp_dir().join(name);
+        show_folder(&folder, not_shown.clone());
+        show_place(&Place::SetupFolder(folder), not_shown);
         let patience = std::time::Duration::from_secs(60);
-        assert_eq!(told.recv_timeout(patience), Ok(()));
+        for _ in 0..2 {
+            assert_eq!(told.recv_timeout(patience), Ok(()));
+        }
     }
 
     /// A window that is never shown, `width` and `height` pixels large, of a

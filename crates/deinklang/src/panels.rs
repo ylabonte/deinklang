@@ -11,12 +11,11 @@ use deinklang_engine::identity::NAME;
 use deinklang_service::proto::Delivery;
 use deinklang_text::{Amount, Message, Texts, Unit};
 use eframe::egui::{
-    self, Align, Align2, Color32, CursorIcon, Layout, Pos2, Rect, RichText, Role, Sense, Shape,
-    Stroke, Ui, WidgetInfo, pos2, vec2,
+    self, Align2, Color32, CursorIcon, Pos2, Rect, RichText, Role, Sense, Shape, Stroke, Ui,
+    WidgetInfo, pos2, vec2,
 };
 
 use crate::app::{App, GAP, Level, place};
-use crate::explain;
 use crate::spectrum::{self, MAX_HZ, MIN_HZ, SPECTRUM_FLOOR_DB};
 use crate::theme;
 use crate::widgets::{self, ButtonKind, Knob, Slider};
@@ -33,91 +32,6 @@ fn card_caption(ui: &Ui, rect: Rect, text: &str) {
         Align2::LEFT_TOP,
         text,
     );
-}
-
-// --- No microphone yet ----------------------------------------------------
-
-/// How long a button says that it has copied something, in seconds: after
-/// that it says again what it does.
-const COPIED_S: f64 = 2.0;
-
-/// What stands in place of everything that works on the voice while no
-/// microphone is set up: what that means, and what to do about it. Until the
-/// window can do it itself, that is two commands.
-pub fn set_up(app: &App, ui: &mut Ui) {
-    /// How wide the lines are at the most, and how high it all is in the
-    /// language that takes more room.
-    const SIZE: egui::Vec2 = vec2(600.0, 340.0);
-    /// Where the steps begin, behind their numbers.
-    const INDENT: f32 = 40.0;
-    let rect = ui.max_rect();
-    widgets::card(ui, rect);
-    let texts = app.texts;
-    let say = |message: Message<'_>| texts.say(message);
-    let words = |ui: &mut Ui, text: String, size: f32, color: Color32| {
-        ui.label(RichText::new(text).font(theme::regular(size)).color(color));
-    };
-    let setup = explain::SETUP;
-    let steps = [
-        (
-            say(Message::SetUpList { name: NAME }),
-            say(Message::CommandList { setup }),
-        ),
-        (
-            say(Message::SetUpInstall),
-            say(Message::CommandInstall { setup }),
-        ),
-    ];
-    // Which command was copied last, and when.
-    let copied = egui::Id::unique("copied");
-    let now = ui.input(|i| i.time);
-    let column = Rect::from_center_size(rect.center(), SIZE);
-    place(ui, column, |ui| {
-        ui.spacing_mut().item_spacing.y = 10.0;
-        ui.label(
-            RichText::new(say(Message::SetUpTitle))
-                .font(theme::semibold(22.0))
-                .color(theme::TEXT),
-        );
-        words(
-            ui,
-            say(Message::SetUpAbout { name: NAME }),
-            13.5,
-            theme::TEXT_DIM,
-        );
-        for (index, (what, command)) in steps.into_iter().enumerate() {
-            ui.add_space(8.0);
-            let top = ui.cursor().min;
-            let badge = top + vec2(13.0, 13.0);
-            ui.painter()
-                .circle_filled(badge, 13.0, theme::fade(theme::ACCENT, 0.16));
-            ui.painter().text(
-                badge,
-                Align2::CENTER_CENTER,
-                texts.amount(Amount::new(index as f32 + 1.0, 0, Unit::None)),
-                theme::semibold(13.0),
-                theme::ACCENT,
-            );
-            let step = Rect::from_min_size(top + vec2(INDENT, 4.0), vec2(SIZE.x - INDENT, 74.0));
-            let pressed = place(ui, step, |ui| {
-                words(ui, what, 13.5, theme::TEXT);
-                // No picture is asked for at the end of it: the window draws one
-                // a second even at rest.
-                let copy = match ui.data(|data| data.get_temp::<(usize, f64)>(copied)) {
-                    Some((last, at)) if last == index && now < at + COPIED_S => Message::Copied,
-                    _ => Message::Copy,
-                };
-                let line = vec2(ui.available_width(), 40.0);
-                let (line, _) = ui.allocate_exact_size(line, Sense::hover());
-                widgets::command(ui, line, &command, &say(copy))
-            });
-            if pressed {
-                ui.data_mut(|data| data.insert_temp(copied, (index, now)));
-            }
-        }
-        ui.add_space(8.0);
-        words(ui, say(Message::SetUpNote), 12.5, theme::TEXT_DIM);
-    });
 }
 
 // --- Levels ---------------------------------------------------------------
@@ -1465,9 +1379,47 @@ fn expert(app: &mut App, ui: &mut Ui) {
 
 // --- Calibration ----------------------------------------------------------
 
+/// A dialog on top of the window, which can do nothing else meanwhile. What the
+/// dialogs have in common is their look: this, [`title`], [`body`], [`hint`] and
+/// [`buttons`].
+pub fn dialog(
+    name: &str,
+    ctx: &egui::Context,
+    content: impl FnOnce(&mut Ui),
+) -> egui::ModalResponse<()> {
+    let frame = egui::Frame::new()
+        .fill(theme::PANEL)
+        .stroke(Stroke::new(1.0, theme::BORDER))
+        .corner_radius(16.0)
+        .inner_margin(26.0);
+    egui::Modal::new(egui::Id::unique(name))
+        .frame(frame)
+        .backdrop_color(theme::fade(Color32::BLACK, 0.62))
+        .show(ctx, |ui| {
+            ui.set_width(440.0);
+            ui.spacing_mut().item_spacing.y = 10.0;
+            content(ui);
+        })
+}
+
+pub fn title(ui: &mut Ui, text: &str) {
+    ui.label(
+        RichText::new(text)
+            .font(theme::semibold(19.0))
+            .color(theme::TEXT),
+    );
+}
+
+pub fn body(ui: &mut Ui, text: &str) {
+    ui.label(
+        RichText::new(text)
+            .font(theme::regular(13.5))
+            .color(theme::TEXT_DIM),
+    );
+}
+
 /// What the user decided in the dialog this frame.
 enum Decision {
-    None,
     Close,
     Start,
     Apply(Report),
@@ -1482,136 +1434,108 @@ pub fn calibration(app: &mut App, ctx: &egui::Context) {
     let progress = wizard.progress();
     let texts = app.texts;
     let say = |message: Message<'_>| texts.say(message);
-    let mut decision = Decision::None;
+    let mut decision = None;
 
-    let frame = egui::Frame::new()
-        .fill(theme::PANEL)
-        .stroke(Stroke::new(1.0, theme::BORDER))
-        .corner_radius(16.0)
-        .inner_margin(26.0);
-    let modal = egui::Modal::new(egui::Id::unique("calibration"))
-        .frame(frame)
-        .backdrop_color(theme::fade(Color32::BLACK, 0.62))
-        .show(ctx, |ui| {
-            ui.set_width(440.0);
-            ui.spacing_mut().item_spacing.y = 10.0;
-            let title = |ui: &mut Ui, text: &str| {
-                ui.label(
-                    RichText::new(text)
-                        .font(theme::semibold(19.0))
-                        .color(theme::TEXT),
-                );
-            };
-            let body = |ui: &mut Ui, text: &str| {
-                ui.label(
-                    RichText::new(text)
-                        .font(theme::regular(13.5))
-                        .color(theme::TEXT_DIM),
-                );
-            };
-
-            match &phase {
-                Phase::Intro => {
-                    title(ui, &say(Message::CalibrationTitle));
-                    body(
-                        ui,
-                        &say(Message::CalibrationIntro {
-                            name: NAME,
-                            silence: SILENCE_S,
-                            speech: SPEECH_S,
-                        }),
-                    );
-                    body(ui, &say(Message::CalibrationTip));
-                    ui.add_space(8.0);
-                    decision = buttons(
-                        ui,
-                        vec![
-                            (say(Message::Cancel), Decision::Close),
-                            (say(Message::StartMeasuring), Decision::Start),
-                        ],
-                    );
-                }
-                Phase::Silence | Phase::Speech => {
-                    if phase == Phase::Silence {
-                        title(ui, &say(Message::SilenceTitle));
-                        body(ui, &say(Message::SilenceBody));
-                    } else {
-                        title(ui, &say(Message::SpeechTitle));
-                        body(ui, &say(Message::SpeechBody));
-                    }
-                    ui.add_space(6.0);
-                    let (bar, _) =
-                        ui.allocate_exact_size(vec2(ui.available_width(), 6.0), Sense::hover());
-                    widgets::activity_bar(ui, bar, progress, theme::ACCENT);
-                    ui.add_space(2.0);
-                    live_level(ui, &say(Message::Microphone), &input);
-                    ui.add_space(8.0);
-                    decision = buttons(ui, vec![(say(Message::Cancel), Decision::Close)]);
-                }
-                Phase::Finished(Ok(report)) => {
-                    title(ui, &say(Message::ResultTitle));
-                    let level = |db| texts.amount(Amount::new(db, 0, Unit::FullScale));
-                    result_row(ui, &say(Message::Voice), &level(report.speech_level_db));
-                    result_row(ui, &say(Message::RoomNoise), &level(report.noise_floor_db));
-                    let gain = Amount::decibels(report.calibration.input_gain_db, 1).signed();
-                    result_row(ui, &say(Message::InputGain), &texts.amount(gain));
-                    for (applies, color, text) in [
-                        (report.hints.clipping, theme::BAD, Message::HintClipping),
-                        (report.hints.too_quiet, theme::WARN, Message::HintTooQuiet),
-                        (report.hints.noisy, theme::WARN, Message::HintNoisy),
-                    ] {
-                        if applies {
-                            hint(ui, color, &say(text));
-                        }
-                    }
-                    ui.add_space(8.0);
-                    decision = buttons(
-                        ui,
-                        vec![
-                            (say(Message::Discard), Decision::Close),
-                            (say(Message::Repeat), Decision::Start),
-                            (say(Message::Apply), Decision::Apply(*report)),
-                        ],
-                    );
-                }
-                Phase::Finished(Err(error)) => {
-                    title(ui, &say(Message::FailedTitle));
-                    let microphone = &app.name_of_processed();
-                    let in_place = app.delivery == Delivery::Direct;
-                    body(
-                        ui,
-                        &say(match error {
-                            CalibrationError::NoSpeech if in_place => {
-                                Message::NoSpeechInPlace { microphone }
-                            }
-                            CalibrationError::NoSignal if in_place => {
-                                Message::NoSignalInPlace { microphone }
-                            }
-                            CalibrationError::NoSpeech => Message::NoSpeech,
-                            CalibrationError::NoSignal => Message::NoSignal,
-                            CalibrationError::TooShort => Message::TooShort,
-                        }),
-                    );
-                    ui.add_space(8.0);
-                    decision = buttons(
-                        ui,
-                        vec![
-                            (say(Message::Close), Decision::Close),
-                            (say(Message::Repeat), Decision::Start),
-                        ],
-                    );
+    let modal = dialog("calibration", ctx, |ui| match &phase {
+        Phase::Intro => {
+            title(ui, &say(Message::CalibrationTitle));
+            body(
+                ui,
+                &say(Message::CalibrationIntro {
+                    name: NAME,
+                    silence: SILENCE_S,
+                    speech: SPEECH_S,
+                }),
+            );
+            body(ui, &say(Message::CalibrationTip));
+            ui.add_space(8.0);
+            decision = buttons(
+                ui,
+                vec![
+                    (say(Message::Cancel), Decision::Close),
+                    (say(Message::StartMeasuring), Decision::Start),
+                ],
+            );
+        }
+        Phase::Silence | Phase::Speech => {
+            if phase == Phase::Silence {
+                title(ui, &say(Message::SilenceTitle));
+                body(ui, &say(Message::SilenceBody));
+            } else {
+                title(ui, &say(Message::SpeechTitle));
+                body(ui, &say(Message::SpeechBody));
+            }
+            ui.add_space(6.0);
+            let (bar, _) = ui.allocate_exact_size(vec2(ui.available_width(), 6.0), Sense::hover());
+            widgets::activity_bar(ui, bar, progress, theme::ACCENT);
+            ui.add_space(2.0);
+            live_level(ui, &say(Message::Microphone), &input);
+            ui.add_space(8.0);
+            decision = buttons(ui, vec![(say(Message::Cancel), Decision::Close)]);
+        }
+        Phase::Finished(Ok(report)) => {
+            title(ui, &say(Message::ResultTitle));
+            let level = |db| texts.amount(Amount::new(db, 0, Unit::FullScale));
+            result_row(ui, &say(Message::Voice), &level(report.speech_level_db));
+            result_row(ui, &say(Message::RoomNoise), &level(report.noise_floor_db));
+            let gain = Amount::decibels(report.calibration.input_gain_db, 1).signed();
+            result_row(ui, &say(Message::InputGain), &texts.amount(gain));
+            for (applies, color, text) in [
+                (report.hints.clipping, theme::BAD, Message::HintClipping),
+                (report.hints.too_quiet, theme::WARN, Message::HintTooQuiet),
+                (report.hints.noisy, theme::WARN, Message::HintNoisy),
+            ] {
+                if applies {
+                    hint(ui, color, &say(text));
                 }
             }
-        });
+            ui.add_space(8.0);
+            decision = buttons(
+                ui,
+                vec![
+                    (say(Message::Discard), Decision::Close),
+                    (say(Message::Repeat), Decision::Start),
+                    (say(Message::Apply), Decision::Apply(*report)),
+                ],
+            );
+        }
+        Phase::Finished(Err(error)) => {
+            title(ui, &say(Message::FailedTitle));
+            let microphone = &app.name_of_processed();
+            let in_place = app.delivery == Delivery::Direct;
+            body(
+                ui,
+                &say(match error {
+                    CalibrationError::NoSpeech if in_place => {
+                        Message::NoSpeechInPlace { microphone }
+                    }
+                    CalibrationError::NoSignal if in_place => {
+                        Message::NoSignalInPlace { microphone }
+                    }
+                    CalibrationError::NoSpeech => Message::NoSpeech,
+                    CalibrationError::NoSignal => Message::NoSignal,
+                    CalibrationError::TooShort => Message::TooShort,
+                }),
+            );
+            ui.add_space(8.0);
+            decision = buttons(
+                ui,
+                vec![
+                    (say(Message::Close), Decision::Close),
+                    (say(Message::Repeat), Decision::Start),
+                ],
+            );
+        }
+    });
 
-    if modal.should_close() && matches!(decision, Decision::None) {
-        decision = Decision::Close;
+    if modal.should_close() && decision.is_none() {
+        decision = Some(Decision::Close);
     }
     match decision {
-        Decision::None => {}
-        Decision::Close => app.close_calibration(),
-        Decision::Start => app.start_calibration(),
-        Decision::Apply(report) => {
+        None => {}
+        Some(Decision::Close) => app.close_calibration(),
+        Some(Decision::Start) => app.start_calibration(),
+        Some(Decision::Apply(report)) => {
             app.config.apply_calibration(report.calibration);
             app.close_calibration();
         }
@@ -1621,34 +1545,53 @@ pub fn calibration(app: &mut App, ctx: &egui::Context) {
 /// The buttons at the bottom of the dialog, right-aligned in the given
 /// order; the last one is the action the step is about. Returns what the
 /// clicked button stands for.
-fn buttons(ui: &mut Ui, actions: Vec<(String, Decision)>) -> Decision {
-    let mut decision = Decision::None;
-    ui.allocate_ui_with_layout(
-        vec2(ui.available_width(), 34.0),
-        Layout::right_to_left(Align::Center),
-        |ui| {
-            ui.spacing_mut().item_spacing.x = 10.0;
-            let primary = actions.len().saturating_sub(1);
-            for (index, (text, action)) in actions.into_iter().enumerate().rev() {
-                let kind = if index == primary && index > 0 {
-                    ButtonKind::Primary
-                } else {
-                    ButtonKind::Secondary
-                };
-                let size = vec2(widgets::button_width(ui, &text) + 8.0, 34.0);
-                let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
-                if widgets::button(ui, rect, &text, kind).clicked() {
-                    decision = action;
-                }
+fn buttons<T>(ui: &mut Ui, actions: Vec<(String, T)>) -> Option<T> {
+    buttons_with_keyboard(ui, actions, false)
+}
+
+/// The same, and `first` gives the keyboard to the first of them. Each keeps it
+/// by its place in the row, also when more turn up beside it.
+pub fn buttons_with_keyboard<T>(ui: &mut Ui, actions: Vec<(String, T)>, first: bool) -> Option<T> {
+    const HEIGHT: f32 = 34.0;
+    const BETWEEN: f32 = 10.0;
+    let mut decision = None;
+    let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), HEIGHT), Sense::hover());
+    let widths: Vec<f32> = actions
+        .iter()
+        .map(|(text, _)| widgets::button_width(ui, text) + 8.0)
+        .collect();
+    let all = widths.iter().sum::<f32>() + BETWEEN * widths.len().saturating_sub(1) as f32;
+    let mut left = row.right() - all;
+    let primary = actions.len().saturating_sub(1);
+    let row = egui::UiBuilder::new()
+        .max_rect(row)
+        .scope_id(ui.scope_id().with("buttons"));
+    ui.scope_builder(row, |ui| {
+        let row = ui.max_rect();
+        // From left to right, which is the way the keyboard goes.
+        for (index, ((text, action), width)) in actions.into_iter().zip(widths).enumerate() {
+            let kind = if index == primary && index > 0 {
+                ButtonKind::Primary
+            } else {
+                ButtonKind::Secondary
+            };
+            let place = Rect::from_min_size(pos2(left, row.top()), vec2(width, HEIGHT));
+            left += width + BETWEEN;
+            let button = widgets::button(ui, place, &text, kind);
+            if first && index == 0 {
+                button.request_focus();
             }
-        },
-    );
+            if button.clicked() {
+                decision = Some(action);
+            }
+        }
+    });
     decision
 }
 
 /// A horizontal level display, so the user sees that the microphone hears
 /// them while measuring.
-fn live_level(ui: &mut Ui, name: &str, level: &Level) {
+pub fn live_level(ui: &mut Ui, name: &str, level: &Level) {
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 18.0), Sense::hover());
     let label = ui.painter().text(
         rect.left_center(),
@@ -1693,7 +1636,7 @@ fn result_row(ui: &mut Ui, name: &str, value: &str) {
     );
 }
 
-fn hint(ui: &mut Ui, color: Color32, text: &str) {
+pub fn hint(ui: &mut Ui, color: Color32, text: &str) {
     egui::Frame::new()
         .fill(theme::fade(color, 0.10))
         .corner_radius(9.0)

@@ -14,6 +14,7 @@ use deinklang_text::{Language, Message, Preference, Texts};
 use eframe::egui::{self, PopupCloseBehavior, Sense, Ui, vec2};
 
 use crate::app::App;
+use crate::attach::Press;
 use crate::native::Logs;
 use crate::{theme, widgets};
 
@@ -55,6 +56,10 @@ pub fn settings(app: &mut App, ui: &mut Ui) {
             if let Some(logs) = &app.logs {
                 rule(ui);
                 log_folder(logs, ui, texts);
+            }
+            if let Some(name) = app.removal() {
+                rule(ui);
+                removal(app, ui, &texts.say(name));
             }
         });
 }
@@ -119,6 +124,15 @@ fn log_folder(logs: &Logs, ui: &mut Ui, texts: Texts) {
         ui.close();
     }
     entry.on_hover_text(logs.folder().display().to_string());
+}
+
+/// The way to take the processing off the microphone. What it means is asked
+/// before anything happens.
+fn removal(app: &mut App, ui: &mut Ui, name: &str) {
+    if widgets::removal_entry(ui, WIDTH, name).clicked() {
+        ui.close();
+        app.press(ui.ctx(), Press::Remove);
+    }
 }
 
 /// Names the entries below it. Brighter than the captions of the cards:
