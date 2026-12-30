@@ -79,10 +79,10 @@ use crate::win::rename_through as rename;
 /// What the file is called, in the directory below `%ProgramData%`.
 pub const BACKUP_FILE: &str = "backup.toml";
 
-/// A file next to it that a setup at work renews once a second, so that
-/// whoever finds an installation that is not whole can tell one that is being
-/// changed from one that was left behind. Nothing writes it yet: it comes with
-/// the setup as a helper of the window.
+/// A file next to it with a beat that goes up once a second while a setup is
+/// at work, so that whoever finds an installation that is not whole can tell
+/// one that is being changed from one that was left behind
+/// ([`crate::progress`]).
 pub const PROGRESS_FILE: &str = "progress.toml";
 
 /// Version of the file format.
@@ -456,7 +456,9 @@ fn write_through(path: &Path, text: &str) -> io::Result<()> {
     if cfg!(test) {
         // The tests of this crate end installations at every single change,
         // which is thousands of files, and none of them pulls the plug.
-        // tests/backup.rs does wait.
+        // For the same reason they are not renamed through to the disk on
+        // Windows (`crate::win::rename_through`). tests/backup.rs does wait,
+        // for both.
         return Ok(());
     }
     file.sync_all()
@@ -488,7 +490,7 @@ fn replace(
 type Settle<'a> = dyn FnMut(&Path) -> io::Result<()> + 'a;
 
 /// [`settle`], which the tests of this crate leave out as they do the
-/// waiting in [`write_through`].
+/// waiting in [`write_through`] and, on Windows, in the renaming.
 fn settled(file: &Path) -> io::Result<()> {
     if cfg!(test) { Ok(()) } else { settle(file) }
 }

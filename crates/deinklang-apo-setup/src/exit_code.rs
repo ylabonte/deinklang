@@ -2,8 +2,8 @@
 //!
 //! Whoever started the setup with administrator rights sees nothing of it
 //! but its exit code: the setup itself, which asks for the rights and
-//! starts itself anew, and later the window. So these numbers do not
-//! change, and new ones are added at the end.
+//! starts itself anew, and the window ([`crate::helper`]). So these numbers
+//! do not change, and new ones are added at the end.
 //!
 //! 1 is not among them: the Task Manager and `taskkill /F` end a program
 //! with it, and a setup that was ended while the sound was off must not be

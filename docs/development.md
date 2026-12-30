@@ -55,7 +55,7 @@ first four have to be green before anything gets to `main`:
 
 As a rough measure, on a fast machine the whole test run takes one to two
 minutes and the coverage about four. In the CI the Windows audio effect usually
-takes longest, between ten and forty minutes.
+takes longest.
 
 A last job, which checks nothing, leaves a summary as a comment on the pull
 request and keeps it up to date: how many tests passed and failed on Linux,
@@ -94,6 +94,10 @@ Some tests do not run everywhere:
   `crates/deinklang-dsp/src/leveller_in_chain.rs`, are left out on Windows,
   where they would hear the same code as on Linux. `ci.yml` names them, so
   a new name has to be entered there too.
+* The setup's own tests run once on Windows, without a library inside. With
+  the optimised one inside, the CI runs only the test that looks at it, in
+  `crates/deinklang-apo-setup/src/library.rs`. `ci.yml` names that one too,
+  and fails if it did not run.
 
 ### What the tests cover
 
@@ -146,8 +150,19 @@ The library of the package, which is built on Linux, is loaded and driven the
 same way, and the setup of the package is checked for carrying that very
 file. The setup's decisions are tested everywhere against a machine in
 memory: every single change it makes is let fail once, and the program ended
-before every one. Attaching to a real microphone is not tested automatically;
-that is tried in a virtual machine.
+before every one. How the window is to have the setup work is tested
+everywhere too, against a Windows that plays a script, down to a setup that is
+killed or leaves the machine without sound. Attaching to a real microphone is
+not tested automatically, nor is the question for administrator rights or what
+happens when somebody logs off; that is tried in a virtual machine. For the
+last two there is a program that has the setup work as the window will:
+
+```sh
+cargo build --release --locked -p deinklang-apo-setup --example for_window
+```
+
+It takes the path of the setup and what to do (its head has the forms), and
+prints the stages and the outcome. It changes the machine, as the setup does.
 
 **The audio side for Windows** (`crates/deinklang-effect`) is tested everywhere
 as well, on a machine the tests make up and a shared block in memory: every row
@@ -349,10 +364,15 @@ With the version of the block change:
 
 The exit codes of the setup
 (`crates/deinklang-apo-setup/src/exit_code.rs`) are read by the setup that
-started itself anew with administrator rights, and later by the window: they
-never change, and new ones are added at the end. A code says what came of the
-new installation only. Whether an older one is gone or kept is in the backup:
-see `in_the_first_terminal` in `report.rs`.
+started itself anew with administrator rights, and by what is to start it for
+the window (`helper.rs` next to it): they never change, and new ones are added
+at the end. A code says what came of the new installation only. Whether an
+older one is gone or kept is in the backup: see `in_the_first_terminal` in
+`report.rs`.
+
+The file in which a setup says how far it is, `progress.toml`
+(`crates/deinklang-apo-setup/src/progress.rs`), has no number either: whoever
+reads it takes what it does not understand for no news.
 
 ## Dependencies and licences
 
