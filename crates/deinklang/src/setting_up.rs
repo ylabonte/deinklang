@@ -156,6 +156,8 @@ fn microphones(ui: &mut Ui, column: Rect, it: &SettingUp, texts: Texts) -> Optio
             .auto_shrink(false)
             .show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = widgets::TILE_GAP;
+                let marked = it.chosen().map(|it| it.id.clone());
+                let moved = is_new(ui, &(marked, all));
                 // Room for the scroll bar.
                 let bar = if all > shown { 14.0 } else { 0.0 };
                 let badge = texts.say(Message::SetUpDefault);
@@ -169,7 +171,9 @@ fn microphones(ui: &mut Ui, column: Rect, it: &SettingUp, texts: Texts) -> Optio
                     };
                     let badge = it.is_default(microphone).then_some(badge.as_str());
                     let tile = widgets::tile(ui, column.width() - bar, &choice, badge);
-                    if tile.gained_focus() {
+                    // The mark is what the button goes by. It can be on one
+                    // further down from the beginning, or go there by itself.
+                    if tile.gained_focus() || (moved && choice.chosen) {
                         tile.scroll_to_me(None);
                     }
                     if tile.clicked() {
@@ -181,6 +185,16 @@ fn microphones(ui: &mut Ui, column: Rect, it: &SettingUp, texts: Texts) -> Optio
     let below = pos2(column.left(), list.bottom() + 10.0);
     ui.painter().galley(below, note, theme::TEXT_DIM);
     pressed
+}
+
+/// Whether `now` is not what this was asked with in the frame before.
+fn is_new<T: Clone + PartialEq + Send + Sync + 'static>(ui: &Ui, now: &T) -> bool {
+    let id = ui.scope_id().with("before");
+    ui.data_mut(|data| {
+        let before = data.get_temp::<T>(id);
+        data.insert_temp(id, now.clone());
+        before.as_ref() != Some(now)
+    })
 }
 
 /// In place of the list while it is empty. A new microphone turns up by itself.

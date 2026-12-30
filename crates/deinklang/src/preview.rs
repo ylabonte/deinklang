@@ -373,6 +373,13 @@ fn first_start(language: Language, microphones: &[InputDevice]) -> (App, attach:
     (app, helper)
 }
 
+/// The first start with these `microphones`, of which the last is the default.
+fn with_the_last_as_default(language: Language, microphones: &[InputDevice]) -> App {
+    let (app, _) = first_start(language, microphones);
+    app.script().default_input = microphones.last().map(|it| it.id.clone());
+    app
+}
+
 /// A window in `state` with a page of the dialog that `prepare` goes to. That
 /// begins on the card, or if there is a microphone, on that. It ends when the
 /// window begins to be drawn.
@@ -466,6 +473,10 @@ fn views_of_setting_up(language: Language) -> Vec<(&'static str, App)> {
         ("set-up", first(some, None)),
         ("set-up-one", first(&many[..1], None)),
         ("set-up-many", first(&many, None)),
+        (
+            "set-up-default-last",
+            with_the_last_as_default(language, &many),
+        ),
         ("set-up-none", first(&[], None)),
         (
             "set-up-smart-app-control",
@@ -4392,6 +4403,55 @@ fn a_window_without_a_microphone_set_up_says_calmly_what_to_do_and_offers_nothin
         let button = harness.get_by_label(&calibrate);
         assert!(!button.accesskit_node().is_disabled());
     }
+}
+
+#[test]
+fn the_microphone_the_button_goes_by_is_in_sight() {
+    let microphones: Vec<InputDevice> = (1..=9)
+        .map(|n| InputDevice {
+            id: format!("{n}"),
+            name: format!("Line {n}"),
+        })
+        .collect();
+    let in_sight = |harness: &Harness<'_, App>, name: &str| {
+        let all = all_painted(harness);
+        let it = all.iter().find(|it| it.text == name).unwrap();
+        it.visible().height() > 0.9 * it.rect.height()
+    };
+    for size in [WINDOW_SIZE, MIN_WINDOW_SIZE] {
+        let app = with_the_last_as_default(Language::En, &microphones);
+        let mut harness = sized_harness(app, false, size);
+        wait(&mut harness, 1.0);
+        assert!(in_sight(&harness, "Line 9"));
+        assert!(!in_sight(&harness, "Line 1"));
+        // It moves by itself, because Windows has another default.
+        harness.state().script().default_input = Some("1".into());
+        wait(&mut harness, 6.0);
+        assert!(in_sight(&harness, "Line 1"));
+        // Who looks for another one is not taken back to it.
+        let list = find_painted(&harness, "Line 2").unwrap().center();
+        harness.hover_at(list);
+        harness.event(egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: Vec2::new(0.0, -2000.0),
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Wheel,
+            modifiers: Modifiers::NONE,
+        });
+        wait(&mut harness, 6.0);
+        assert!(in_sight(&harness, "Line 9"));
+    }
+}
+
+#[test]
+fn what_is_open_in_the_window_closes_when_a_setup_begins_elsewhere() {
+    let app = at_a_page(Language::En, AudioState::Ready, |_| ());
+    let mut harness = with_settings_open(app);
+    assert!(egui::Popup::is_any_open(&harness.ctx));
+    harness.state().script().state = AudioState::SettingUp(SetupStage::Testing);
+    wait(&mut harness, 1.0);
+    assert!(!egui::Popup::is_any_open(&harness.ctx));
+    assert_shows(&harness, Message::WorkingForeign);
 }
 
 /// Lets `seconds` go by in the window.
