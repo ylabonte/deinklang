@@ -1135,14 +1135,14 @@ messages! {
     ProcessorUnreadableHere { sheet: &'a str } => {
         en: "The record of this microphone is damaged. {sheet}, next to this \
              program, says what helps",
-        de: "Die Aufzeichnung zu diesem Mikrofon ist beschädigt. Was hilft, \
-             steht in {sheet} neben diesem Programm",
+        de: "Die Aufzeichnung zu diesem Mikrofon ist beschädigt. Hilfe \
+             (englisch): {sheet} neben diesem Programm",
     }
     ProcessorForeignHere { name: &'a str, sheet: &'a str } => {
         en: "The setup folder, or a file in it, is not from {name}'s setup. \
              {sheet}, next to this program, says what helps",
         de: "Im Setup-Ordner liegt Fremdes, oder er stammt nicht von {name}. \
-             Was hilft, steht in {sheet} neben diesem Programm",
+             Hilfe (englisch): {sheet} neben diesem Programm",
     }
     /// In place of what is wrong after a repair that has changed nothing.
     ProcessorRepairInVain => {
