@@ -346,7 +346,7 @@ What the installation changes, and what `uninstall` does with it:
 | `%ProgramData%\Deinklang\progress.toml` (how far the setup is) | removed; there only while it works |
 | `%ProgramData%\Deinklang\setup.log` | **stays**, see below |
 | `%ProgramData%\Deinklang\setup.lock` (empty) | **stays** |
-| Registry: the effects of this one microphone (`FxProperties`) | as before |
+| Registry: the effects of this one microphone (`FxProperties`) | as before, but see section "If something goes wrong" on "Audio enhancements" |
 | Registry: Windows' notes on the audio formats (`Properties`) | Windows' own; missing ones are put back |
 | Registry: two keys that make the effect known to Windows | removed |
 | Registry: `DisableProtectedAudioDG`, with `--allow-unsigned` only | as before |
@@ -391,7 +391,10 @@ trial, switch it on again.
   same, on one version of Windows 11; the rest of the message says whether
   yours was seen to run. If it does not run, `install` switches the
   enhancements on again. Installing another build or with `--replace` does
-  that in any case.
+  that in any case. `uninstall` puts the switch back to what it was before,
+  unless a recording had failed for which an effect may be to blame: then the
+  enhancements stay off, and it says `They stay off`. Where nothing is
+  installed any more, the setup leaves the switch alone.
 * **The microphone does not open any more in any program.** If Windows cannot
   load the installed effect, for instance after an update of Windows,
   `install` notices that and installs it anew. `uninstall` removes it.

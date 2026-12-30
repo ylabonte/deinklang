@@ -31,6 +31,15 @@
 //!   made for, and the microphone opens.
 //! * Those of a microphone that is not plugged in are left alone at a start.
 //!
+//! * With the effects switched off ("Audio enhancements") the microphone opened,
+//!   and Windows made only five of the values.
+//!
+//! So values go with the effects that ran when they were made, and that is what
+//! the setup goes by: [`FxState::before_the_mix`] counts none while they are
+//! switched off, a record says whether they were ([`Format::off`]), and what
+//! there will be without Deinklang includes the switch as the removal leaves it
+//! ([`Backup::taken_back`]).
+//!
 //! The machine in memory of the tests does the same, and can be told to behave
 //! in other ways that would fit what is known. How this file goes about it was
 //! worked out there. An earlier state of it was tried on Windows, and what that
@@ -60,15 +69,15 @@
 //! drops and makes anew all the time. That a microphone is gone or in use says
 //! nothing about them.
 //!
-//! Without a record, as after an installation by an earlier setup, the values
-//! from right before the first stop of the audio services are kept in memory
-//! ([`remember`]), and are good for this run wherever effects are back that they
-//! were seen to serve ([`BeforeTheMix::serves`]): the same before the mix, or
-//! the driver's in the place of Deinklang's. A refused update tries other slots,
-//! which costs them. So
-//! is what is there right before a round of recordings, until that is over
-//! ([`held`]). That is no record: it does not get into the backup, and is lost
-//! with the program. What was missing already when the setup came cannot be
+//! Without a record, as after an installation by an earlier setup, or with one
+//! that does not fit the effects there are now, the values from right before the
+//! first stop of the audio services are kept in memory ([`remember`]), and are
+//! good for this run wherever effects are back that they were seen to serve
+//! ([`BeforeTheMix::serves`]): the same before the mix, or the driver's in the
+//! place of Deinklang's. A refused update tries other slots, which costs them. So
+//! is what is there right before a round of recordings, until that is over.
+//! Which copy counts is decided in one place ([`source`]). What is in memory is
+//! no record: it does not get into the backup, and is lost with the program. What was missing already when the setup came cannot be
 //! cured. If such a microphone opens, but the recordings just cost it its
 //! values, the user is told that it may stop ([`text::fragile`]).
 //!
@@ -78,10 +87,12 @@
 //! change.
 //!
 //! The backup may hold the only copy. So it is noted in it ([`Journal::doubt`])
-//! if a recording failed, if none of the values was left, or if those there are
-//! may not fit the effects that come back, because the next run may find
-//! nothing missing. The note goes when every kind of recording opened
-//! ([`Journal::trust`]). The backup only goes if there is none, or if the audio
+//! if a recording failed for an effect while Deinklang's was on the microphone
+//! ([`note_failure`]) or left values missing, if none of the values was left, or
+//! if those there are may not fit the effects that come back, because the next
+//! run may find nothing missing. The note goes when every kind of recording
+//! opened with effects that say something about those that will be there without
+//! Deinklang ([`trust`]). The backup only goes if there is no note, or if the audio
 //! services started after the last value was written, an ordinary recording
 //! opened, and they were still there. Whatever else it comes to, it stays for
 //! the next run, and says of itself that it is no installation
@@ -89,6 +100,7 @@
 //! the microphones ([`crate::seen`]).
 //!
 //! [`BeforeTheMix::serves`]: crate::endpoint::BeforeTheMix::serves
+//! [`Backup::taken_back`]: crate::journal::Backup::taken_back
 
 use std::io;
 
@@ -121,52 +133,83 @@ pub fn read(registry: &dyn Registry, endpoint: &str) -> io::Result<Vec<Format>> 
         .collect())
 }
 
-/// What there is of a microphone's values right before the setup records from
-/// it, if the backup, should there be one, has none of them: records are not
-/// mixed. To that comes what was there before the first stop ([`remember`]) and
-/// is gone, if it serves the effects that are on the microphone now
-/// ([`BeforeTheMix::serves`]). A recording that fails can be what makes Windows
-/// drop the values, and then they are nowhere else. Where all open, Windows has
-/// worked out what it needs, and what is gone is out of date.
+/// Those a microphone has before the installation that is about to begin, for
+/// the backup, with what they were made for ([`Format::off`]). `original` is
+/// what the key of its effects holds.
+pub fn originals(
+    registry: &dyn Registry,
+    endpoint: &str,
+    original: &FxState,
+) -> io::Result<Vec<Format>> {
+    let mut values = read(registry, endpoint)?;
+    for value in &mut values {
+        value.off = original.effects_disabled();
+    }
+    Ok(values)
+}
+
+/// What to give back to a microphone whose effects are as they are now.
+pub enum Source {
+    /// What the backup has.
+    Backup,
+    /// What was there before the setup recorded from it, which is nowhere else.
+    Memory(Vec<Format>),
+}
+
+impl Source {
+    pub fn is_the_backup(&self) -> bool {
+        matches!(self, Self::Backup)
+    }
+}
+
+/// Which copy of a microphone's values is good for the effects it has now, to
+/// be asked right before the setup records from it: a recording that fails can
+/// be what makes Windows drop them. Two copies are never mixed.
 ///
-/// [`BeforeTheMix::serves`]: crate::endpoint::BeforeTheMix::serves
-pub fn held(
+/// Every copy goes with the effects its values were made for. The one in the
+/// backup is taken if it fits, or if there is none that does. The other one is
+/// what there is now and, of what was there before the first stop
+/// ([`remember`]), what is gone, if it fits. Where all recordings open, nothing
+/// of it is written: Windows has worked out what it needs, and what is gone is
+/// out of date.
+pub fn source(
     system: &dyn System,
     journal: Option<&Journal>,
     seen: &mut Seen,
     endpoint: &str,
-) -> Vec<Format> {
-    if journal.is_some_and(|journal| !journal.formats_of(endpoint).is_empty()) {
-        return Vec::new();
+) -> Source {
+    let guid = journal::guid_of(endpoint);
+    let now = FxState::read(system, guid).map(|now| now.before_the_mix());
+    let first = seen.of(endpoint).at_first.as_ref().filter(|first| {
+        let fits = now.as_ref().is_ok_and(|now| first.effects.serves(now));
+        fits && !first.values.is_empty()
+    });
+    if let Some(journal) = journal
+        && let Some(made_for) = journal.formats_were_made_for(system, endpoint)
+        && (first.is_none() || now.is_ok_and(|now| made_for.serves(&now)))
+    {
+        return Source::Backup;
     }
     // Without them the recordings still show whether it opens.
     let mut held = read(system, endpoint).unwrap_or_default();
-    if let Some(first) = &seen.of(endpoint).at_first
-        && FxState::read(system, journal::guid_of(endpoint))
-            .is_ok_and(|now| first.effects.serves(&now.before_the_mix()))
-    {
-        let there = |format: &&Format| held.iter().any(|it| same_name(&it.name, &format.name));
-        let gone: Vec<_> = first
-            .values
-            .iter()
-            .filter(|it| !there(it))
-            .cloned()
-            .collect();
-        held.extend(gone);
+    for value in first.iter().flat_map(|first| &first.values) {
+        if !held.iter().any(|it| same_name(&it.name, &value.name)) {
+            held.push(value.clone());
+        }
     }
-    held
+    Source::Memory(held)
 }
 
 /// Keeps in memory, right before the audio services stop for the first time,
-/// what Windows holds of the microphones the backup has nothing of. When the
-/// services start with another effect before the mix, it is gone, and
-/// installations by an earlier setup have no other copy. And which microphones
+/// what Windows holds of the microphones, and with which effects. When the
+/// services start with others before the mix, it is gone. And which microphones
 /// there are, which nobody can tell right after a start.
-pub fn remember(system: &mut dyn System, journal: Option<&Journal>, seen: &mut Seen) {
+pub fn remember(system: &mut dyn System, seen: &mut Seen) {
     for endpoint in seen.to_look_at() {
         seen.of(&endpoint).was_there = system.audio_runs() && is_there(system, &endpoint);
-        let values = held(system, journal, seen, &endpoint);
-        if let Ok(state) = FxState::read(system, journal::guid_of(&endpoint)) {
+        if let Ok(values) = read(system, &endpoint)
+            && let Ok(state) = FxState::read(system, journal::guid_of(&endpoint))
+        {
             seen.of(&endpoint).at_first = Some(AtFirst {
                 values,
                 effects: state.before_the_mix(),
@@ -175,10 +218,22 @@ pub fn remember(system: &mut dyn System, journal: Option<&Journal>, seen: &mut S
     }
 }
 
+/// The effects of a microphone now, and once Deinklang is gone.
+fn now_and_then(
+    system: &dyn System,
+    journal: &Journal,
+    endpoint: &str,
+) -> io::Result<(FxState, FxState)> {
+    let guid = journal::guid_of(endpoint);
+    let now = FxState::read(system, guid)?;
+    let then = journal.backup.taken_back(guid, &now);
+    Ok((now, then))
+}
+
 /// Notes, before Deinklang's effect goes off the microphones, for which of them
 /// Windows may have to work the formats out anew after that: an effect that is
-/// not Deinklang's is on it then, and the effects before the mix are others
-/// than now, or a value is not the one on record. Should that effect fail,
+/// not Deinklang's runs on it then, and what runs before the mix is something
+/// else than now, or a value is not the one on record. Should that effect fail,
 /// Windows drops all it has. What it has now is no copy, though it is all
 /// there: it was made for other effects, which the values need not show. In the
 /// trials they were the same byte for byte. So until somebody sees such a
@@ -189,11 +244,9 @@ pub fn remember(system: &mut dyn System, journal: Option<&Journal>, seen: &mut S
 /// If it cannot be written down, this run knows it all the same.
 pub fn doubt_what_will_not_fit(system: &mut dyn System, journal: &mut Journal, seen: &mut Seen) {
     for endpoint in journal.microphones_with_formats() {
-        let guid = journal::guid_of(&endpoint);
-        let Ok(now) = FxState::read(system, guid) else {
+        let Ok((now, then)) = now_and_then(system, journal, &endpoint) else {
             continue;
         };
-        let then = journal.backup.taken_back(guid, &now);
         // Not [`BeforeTheMix::serves`], which is what was seen in the trials:
         // here a mistake would cost the last copy.
         let anew = now.before_the_mix() != then.before_the_mix()
@@ -201,6 +254,19 @@ pub fn doubt_what_will_not_fit(system: &mut dyn System, journal: &mut Journal, s
         if then.others_run() && anew {
             let _ = journal.doubt(&endpoint, seen.known_name(system, &endpoint), false);
         }
+    }
+}
+
+/// Takes a doubt back after every kind of recording opened, if that says
+/// anything about the microphone without Deinklang. It does not where what runs
+/// before the mix is something else than then: an effect of the driver that fails
+/// may be out of the way, or switched off.
+pub fn trust(system: &dyn System, journal: &mut Journal, endpoint: &str) {
+    if now_and_then(system, journal, endpoint).is_ok_and(|(now, then)| {
+        now.effects_disabled() == then.effects_disabled()
+            && (!then.others_run() || now.before_the_mix() == then.before_the_mix())
+    }) {
+        journal.trust(endpoint);
     }
 }
 
@@ -240,7 +306,7 @@ pub fn wait_until_still(system: &mut dyn System, endpoint: &str) {
 
 /// What is known when values are written back that Windows does not have.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Found {
+pub enum Found {
     /// Nothing but that they are missing, which is no harm: Windows drops them
     /// when it starts with other effects, and has them again with the next
     /// recording.
@@ -258,74 +324,62 @@ impl Found {
         self == Self::Harm
     }
 
-    fn harm_or(harm: bool, other: Self) -> Self {
+    pub fn harm_or(harm: bool, other: Self) -> Self {
         if harm { Self::Harm } else { other }
     }
 }
 
-/// Writes those of a microphone's values on record that are missing. Returns
-/// how many those were. The user hears of it only if harm was `found`, and then
-/// also of those written before that. The backup notes it if somebody has to
-/// look then: also if none was left.
-fn give_back(
+/// Writes those of a microphone's values that are missing, from where they are
+/// to come. Returns how many those were. The user hears of it only if harm was
+/// `found`, and then also of those written before that. If they come from the
+/// backup, it notes that somebody has to look then: also if none was left.
+pub fn give_back(
     system: &mut dyn System,
-    journal: &mut Journal,
+    journal: Option<&mut Journal>,
     seen: &mut Seen,
     endpoint: &str,
+    source: &Source,
     found: Found,
 ) -> io::Result<usize> {
-    let on_record = journal.formats_of(endpoint);
-    let given = missing(system, endpoint, &on_record).and_then(|missing| {
-        let none_left = missing.len() == on_record.len();
-        // Or it is noted already, but not that there was harm.
-        let known = found.harm() && journal.is_in_doubt(endpoint);
-        if known || (found != Found::Missing || none_left) && !missing.is_empty() {
-            journal.doubt(endpoint, seen.known_name(system, endpoint), found.harm())?;
+    let given = match (source, journal) {
+        (Source::Memory(values), _) => missing(system, endpoint, values),
+        (Source::Backup, None) => Ok(Vec::new()),
+        (Source::Backup, Some(journal)) => {
+            let on_record = journal.formats_of(endpoint);
+            missing(system, endpoint, &on_record).and_then(|missing| {
+                let none_left = missing.len() == on_record.len();
+                // Or it is noted already, but not that there was harm.
+                let known = found.harm() && journal.is_in_doubt(endpoint);
+                if known || (found != Found::Missing || none_left) && !missing.is_empty() {
+                    let name = seen.known_name(system, endpoint);
+                    journal.doubt(endpoint, name, found.harm())?;
+                }
+                Ok(missing)
+            })
         }
-        let names: Vec<_> = missing.iter().map(|(name, _)| name.clone()).collect();
-        write(system, endpoint, missing)?;
-        Ok(names)
-    });
-    let count = given.map(|names| {
-        // One that went twice is still one.
-        let count = names.len();
-        seen.gave_back |= count > 0;
-        seen.of(endpoint).unsaid.extend(names);
-        count
-    });
-    if found.harm() {
-        let said = match &count {
-            Ok(_) => Ok(std::mem::take(&mut seen.of(endpoint).unsaid).len()),
-            Err(error) => Err(io::Error::new(error.kind(), error.to_string())),
-        };
-        tell(system, seen, endpoint, &said, text::formats_put_back);
-    }
-    count
-}
-
-/// The same with what it `held` before the setup recorded from it. The backup
-/// does not come into it: these may be the values Windows made with the
-/// effect on the microphone. The user hears of it if there was `harm`.
-pub fn give_back_held(
-    system: &mut dyn System,
-    seen: &mut Seen,
-    endpoint: &str,
-    held: &[Format],
-    harm: bool,
-) -> io::Result<usize> {
-    let missing = missing(system, endpoint, held);
-    let given = missing.and_then(|missing| write(system, endpoint, missing));
-    seen.gave_back |= given.as_ref().is_ok_and(|count| *count > 0);
-    if harm || given.is_err() {
-        tell(system, seen, endpoint, &given, text::formats_given_back);
-    }
+    };
+    let given = given.and_then(|missing| write(system, seen, endpoint, missing));
+    let words = match source {
+        Source::Backup => text::formats_put_back,
+        Source::Memory(_) => text::formats_given_back,
+    };
+    let said = match &given {
+        Err(error) if found.harm() || !source.is_the_backup() => {
+            Err(io::Error::new(error.kind(), error.to_string()))
+        }
+        _ if found.harm() => Ok(std::mem::take(&mut seen.of(endpoint).unsaid).len()),
+        _ => Ok(0),
+    };
+    tell(system, seen, endpoint, &said, words);
     given
 }
 
 /// Whether some recording from the microphone was seen to do harm while the
-/// effects were tried, in this run or in an earlier one that left word.
+/// effects were tried, in this run or, if it is on record, in an earlier one
+/// that left word.
 fn harmed(journal: &Journal, seen: &mut Seen, endpoint: &str) -> bool {
-    seen.of(endpoint).harmed || journal.has_failed(endpoint)
+    seen.of(endpoint).harmed
+        || journal.has_failed(endpoint) && !journal.formats_of(endpoint).is_empty()
 }
 
 /// Whether any of the values is gone that were there `before` a recording that
@@ -337,17 +391,18 @@ pub fn has_cost(system: &dyn System, endpoint: &str, before: &io::Result<Vec<For
     })
 }
 
-/// Notes that an effect may have made a recording fail, for a microphone on
-/// record: from now on its values may be nowhere but in the backup, also for a
-/// later run, which may find nothing missing. If that cannot be noted, whatever
-/// is written next says so.
+/// Notes that an effect may have made a recording fail while Deinklang's is on
+/// the microphone: from now on its values may be nowhere but in the backup, also
+/// for a later run, which may find nothing missing. And if the user switches the
+/// effects off after that, as the setup advises, a removal leaves them off. If it
+/// cannot be noted, whatever is written next says so.
 pub fn note_failure(
     system: &mut dyn System,
     journal: &mut Journal,
     seen: &mut Seen,
     endpoint: &str,
 ) {
-    if !journal.formats_of(endpoint).is_empty() {
+    if FxState::read(system, journal::guid_of(endpoint)).is_ok_and(|now| now.names_ours()) {
         let _ = journal.doubt(endpoint, seen.known_name(system, endpoint), true);
     }
 }
@@ -377,13 +432,20 @@ fn missing(
 /// lost if it is not written now. Returns how many, or the first error.
 fn write(
     system: &mut dyn System,
+    seen: &mut Seen,
     endpoint: &str,
     values: Vec<(String, Value)>,
 ) -> io::Result<usize> {
     let key = names::properties_key(journal::guid_of(endpoint));
     let mut given = Ok(values.len());
-    for (name, value) in &values {
-        given = given.and(system.set(&key, name, value).map(|()| values.len()));
+    for (name, value) in values {
+        let written = system.set(&key, &name, &value);
+        if written.is_ok() {
+            seen.gave_back = true;
+            // One that went twice is still one.
+            seen.of(endpoint).unsaid.insert(name);
+        }
+        given = given.and_then(|count| written.map(|()| count));
     }
     // Not flushed: whatever drops them from the backup does that first.
     given
@@ -394,15 +456,16 @@ fn tell(
     seen: &mut Seen,
     endpoint: &str,
     given: &io::Result<usize>,
-    words: fn(&str, usize) -> String,
+    words: fn(&str, usize, bool) -> String,
 ) {
     if matches!(given, Ok(0)) {
         return;
     }
     seen.gave_back = true;
     let name = seen.name_of(system, endpoint);
+    let again = given.is_ok() && std::mem::replace(&mut seen.of(endpoint).lost_before, true);
     system.say(&match given {
-        Ok(count) => words(&name, *count),
+        Ok(count) => words(&name, *count, again),
         Err(error) => text::formats_not_put_back(&name, error),
     });
 }
@@ -416,7 +479,7 @@ pub fn record(
     seen: &mut Seen,
     endpoint: &str,
 ) -> Result<(), StreamFault> {
-    let held = held(system, journal.as_deref(), seen, endpoint);
+    let source = source(system, journal.as_deref(), seen, endpoint);
     let before = read(system, endpoint);
     let opened = system.try_microphone(endpoint, StreamMode::Default);
     seen.of(endpoint).tried(opened.clone());
@@ -424,23 +487,36 @@ pub fn record(
         return opened;
     };
     wait_until_still(system, endpoint);
+    let mut journal = journal;
+    if fault.may_be_an_effect()
+        && let Some(journal) = &mut journal
+    {
+        note_failure(system, journal, seen, endpoint);
+    }
     if fault.may_be_an_effect() || has_cost(system, endpoint, &before) {
-        let _ = give_back_held(system, seen, endpoint, &held, true);
-        let harm = Found::Harm;
-        let given = journal.map_or(Ok(0), |it| give_back(system, it, seen, endpoint, harm));
-        match given {
-            Ok(0) => {}
-            Ok(_) => seen.of(endpoint).kept = Some(text::DROPPED_LATE.to_owned()),
-            Err(error) => seen.of(endpoint).kept = Some(error.to_string()),
+        let given = give_back(system, journal, seen, endpoint, &source, Found::Harm);
+        if source.is_the_backup() {
+            match given {
+                Ok(0) => {}
+                Ok(_) => seen.of(endpoint).kept = Some(text::DROPPED_LATE.to_owned()),
+                Err(error) => seen.of(endpoint).kept = Some(error.to_string()),
+            }
         }
     }
     opened
 }
 
-/// What Windows holds now that is not as the backup has it, for the user.
+/// What Windows holds now that is not as the backup has it, for the user. Not
+/// of a microphone whose effects are switched off now and were not then, or the
+/// other way round: that is said, and its values have to be others.
 pub fn differences(system: &mut dyn System, journal: &Journal, seen: &mut Seen) -> Vec<String> {
     let mut found = Vec::new();
     for endpoint in journal.microphones_with_formats() {
+        let now = FxState::read(system, journal::guid_of(&endpoint));
+        let made_for = journal.formats_were_made_for(system, &endpoint);
+        if now.is_ok_and(|now| made_for.is_some_and(|it| !it.serves(&now.before_the_mix()))) {
+            continue;
+        }
         let name = seen.name_of(system, &endpoint);
         let key = names::properties_key(journal::guid_of(&endpoint));
         for format in journal.formats_of(&endpoint) {
@@ -459,14 +535,16 @@ pub fn differences(system: &mut dyn System, journal: &Journal, seen: &mut Seen) 
 /// The first step, for every microphone in the list. What fails is tried again
 /// in the second.
 pub fn put_back(system: &mut dyn System, journal: &mut Journal, seen: &mut Seen) {
-    for endpoint in journal.microphones_with_formats() {
-        let found = Found::harm_or(harmed(journal, seen, &endpoint), Found::Missing);
-        let _ = give_back(system, journal, seen, &endpoint, found);
-    }
+    let mut microphones = journal.microphones_with_formats();
     for endpoint in seen.to_look_at() {
-        let first = held(system, Some(journal), seen, &endpoint);
-        let harm = seen.of(&endpoint).harmed;
-        let _ = give_back_held(system, seen, &endpoint, &first, harm);
+        if !microphones.iter().any(|known| same_name(known, &endpoint)) {
+            microphones.push(endpoint);
+        }
+    }
+    for endpoint in microphones {
+        let source = source(system, Some(journal), seen, &endpoint);
+        let found = Found::harm_or(harmed(journal, seen, &endpoint), Found::Missing);
+        let _ = give_back(system, Some(journal), seen, &endpoint, &source, found);
     }
 }
 
@@ -480,9 +558,12 @@ pub fn put_back_after_a_failure(
     seen: &mut Seen,
     endpoint: &str,
 ) {
-    if harmed(journal, seen, endpoint)
-        && give_back(system, journal, seen, endpoint, Found::Harm).is_ok_and(|count| count > 0)
-    {
+    if !harmed(journal, seen, endpoint) {
+        return;
+    }
+    let source = source(system, Some(journal), seen, endpoint);
+    let given = give_back(system, Some(journal), seen, endpoint, &source, Found::Harm);
+    if source.is_the_backup() && given.is_ok_and(|count| count > 0) {
         seen.of(endpoint).kept = Some(text::DROPPED_LATE.to_owned());
     }
 }
@@ -506,7 +587,7 @@ pub fn look(
     let offered = away.is_none() && system.wait_for_microphone(endpoint).is_ok();
     let sound = away != Some(text::NO_SOUND);
     let before = read(system, endpoint);
-    let held = held(system, Some(journal), seen, endpoint);
+    let source = source(system, Some(journal), seen, endpoint);
     // Without a look, what was seen before counts.
     let mut harm = !offered && harmed(journal, seen, endpoint);
     let mut all_open = offered;
@@ -525,23 +606,17 @@ pub fn look(
         }
     }
     let mut given = Ok(0);
-    // Whether what a recording that failed cost is written back. Unless that is
-    // seen, there is nothing to warn of.
     let mut cost = false;
-    if offered && !all_open {
-        wait_until_still(system, endpoint);
-        cost = has_cost(system, endpoint, &before);
-        harm |= cost;
-        cost &= give_back_held(system, seen, endpoint, &held, harm).is_ok();
-    }
     if !all_open {
-        let otherwise = if offered {
-            Found::NotOpened
-        } else {
-            Found::Missing
-        };
+        let mut otherwise = Found::Missing;
+        if offered {
+            wait_until_still(system, endpoint);
+            cost = has_cost(system, endpoint, &before);
+            harm |= cost;
+            otherwise = Found::NotOpened;
+        }
         let found = Found::harm_or(harm, otherwise);
-        given = give_back(system, journal, seen, endpoint, found);
+        given = give_back(system, Some(journal), seen, endpoint, &source, found);
     }
     let there = read(system, endpoint);
     let opened = offered.then(|| system.try_microphone(endpoint, StreamMode::Default));
@@ -551,13 +626,21 @@ pub fn look(
         harm |= fault.may_be_an_effect();
         wait_until_still(system, endpoint);
         harm |= has_cost(system, endpoint, &there);
-        let _ = give_back_held(system, seen, endpoint, &held, harm);
         let found = Found::harm_or(harm, Found::NotOpened);
-        let again = |count| Ok(count + give_back(system, journal, seen, endpoint, found)?);
-        given = given.and_then(again);
+        let more = give_back(system, Some(journal), seen, endpoint, &source, found);
+        given = given.and_then(|count| Ok(count + more?));
     }
     if all_open {
-        journal.trust(endpoint);
+        trust(system, journal, endpoint);
+    } else if offered && harm {
+        note_failure(system, journal, seen, endpoint);
+    }
+    // Unless what the recording cost is written back, there is nothing to warn
+    // of.
+    let fragile = cost && given.is_ok();
+    if !source.is_the_backup() {
+        // The backup need not stay for these.
+        given = Ok(0);
     }
     // What went with its driver has no use for them any more.
     let key = names::properties_key(journal::guid_of(endpoint));
@@ -574,7 +657,7 @@ pub fn look(
     if offered {
         microphone.failed = false;
         microphone.harmed = false;
-        microphone.fragile = cost && as_before && given.is_ok();
+        microphone.fragile = fragile && as_before;
     }
     match opened {
         Some(opened) => microphone.tried(opened),
@@ -583,7 +666,7 @@ pub fn look(
     microphone.kept = match given {
         Err(error) => Some(error.to_string()),
         Ok(_) if late => Some(text::DROPPED_LATE.to_owned()),
-        Ok(_) if in_doubt && !microphone.opens() => {
+        Ok(_) if in_doubt && microphone.on_record && !microphone.opens() => {
             let failed = journal.has_failed(endpoint);
             let why = if failed {
                 text::NOT_SEEN
@@ -652,7 +735,7 @@ mod tests {
     use crate::endpoint::{Endpoint, NO_NAME};
     use crate::install::tests::{
         BUILD, EVERY_STREAM, FakeSystem, KeptFormats, VOICE_CHATS, Windows, bare_machine, ended,
-        installed, kept_values, microphone, request, values_for, with_formats,
+        installed, kept_values, microphone, no_program, request, values_for, with_formats,
     };
     use crate::install::{Request, install, uninstall};
     use crate::journal::tests::Scratch;
@@ -689,7 +772,7 @@ mod tests {
     /// that open, and the setup goes another way after each.
     fn faults() -> [StreamFault; 2] {
         [
-            StreamFault::Refused("%1 is not a valid Win32 application. (0x800700C1)".to_owned()),
+            no_program(),
             StreamFault::Unclear("Unspecified error (0x80004005)".to_owned()),
         ]
     }
@@ -722,6 +805,7 @@ mod tests {
             windows,
             driver_fails: true,
             fault: Some(fault.clone()),
+            refused_in: vec![Slot::Mode],
         });
         system
     }
@@ -1156,6 +1240,7 @@ mod tests {
         let mut system = system(&faults()[0], Windows::AsSeen);
         with_an_older_one(&mut system, &scratch.file());
         driver_fails(&mut system, false);
+        system.formats.as_mut().unwrap().refused_in.clear();
         without_a_record(&scratch.file());
         system.refused.clear();
         let outcome = install(&mut system, &scratch.file(), &plain());
@@ -1413,6 +1498,7 @@ mod tests {
                 (StreamFault::Unavailable("in use".to_owned()), true),
                 (StreamFault::Denied("in use".to_owned()), false),
             ] {
+                // Neither speaks of an effect.
                 let scratch = Scratch::new();
                 let mut system = system(&faults()[0], Windows::AsSeen);
                 if removing {
@@ -1430,7 +1516,8 @@ mod tests {
                     install(&mut system, &scratch.file(), &request(&microphone()));
                 }
                 assert!(system.said(&shut(&microphone(), "in use")));
-                assert_eq!(system.said(text::AFTER_SHUT), advice);
+                assert_eq!(system.said(text::AFTER_UNAVAILABLE), advice);
+                assert!(!system.said(text::AFTER_SHUT));
                 assert!(!system.said("Everything is as it was before"));
                 // Nothing was missing, so nothing is lost with it. But after
                 // the stream slot was tried, somebody has to see it open.
@@ -2865,7 +2952,7 @@ mod tests {
     }
 
     fn assert_given_back(system: &mut FakeSystem, when: &str) {
-        let given = text::formats_given_back(&microphone().name, 4);
+        let given = text::formats_given_back(&microphone().name, 4, false);
         assert!(system.said(&given), "{when}: {:?}", system.said);
         assert!(!system.said(&shut(&microphone(), "")), "{when}");
         assert!(system.has_formats(&microphone().id), "{when}");
@@ -3028,6 +3115,7 @@ mod tests {
         let scratch = Scratch::new();
         let mut system = system(&faults()[0], Windows::MindsEveryEffectBeforeTheMix);
         with_an_older_one(&mut system, &scratch.file());
+        system.formats.as_mut().unwrap().refused_in.clear();
         let gone = Verdict::Unclear("unspecified".to_owned());
         let chats = &[StreamMode::Communications];
         system.shut = vec![(Slot::Endpoint, chats, gone)];
@@ -3115,7 +3203,11 @@ mod tests {
                 assert!(system.said("Nothing else was changed."), "{when}");
                 assert!(!system.said("Nothing was changed."), "{when}");
                 assert!(system.has_formats(&microphone().id), "{when}");
-                assert_eq!(system.said(&text::fragile(&microphone().name)), !on_record);
+                assert_eq!(
+                    system.said(&text::fragile(&microphone().name)),
+                    !on_record,
+                    "{when}"
+                );
                 assert!(!system.said(&shut(&microphone(), "")), "{when}");
                 assert!(!system.said("Not looked at"), "{when}");
                 // Nobody has seen yet that they last.
@@ -3123,7 +3215,8 @@ mod tests {
                 assert_eq!(stays, on_record, "{when}: {:?}", system.said);
                 let journal = Journal::load(&scratch.file()).unwrap().unwrap();
                 assert!(journal.backup.slot.is_some(), "{when}");
-                assert_eq!(journal.is_in_doubt(&microphone().id), on_record);
+                // Without a record it is for the switch of the effects.
+                assert!(journal.has_failed(&microphone().id));
             }
         }
     }
@@ -3340,6 +3433,30 @@ mod tests {
         }
     }
 
+    /// Switches "audio enhancements" on or off, on a microphone that has any.
+    fn switch_effects(system: &mut FakeSystem, microphone: &Endpoint, on: bool) {
+        let key = names::fx_key(microphone.guid());
+        if !system.registry.key_exists(&key).unwrap() {
+            return;
+        }
+        if on {
+            let registry = &mut system.registry;
+            registry.delete_value(&key, names::DISABLE_EFFECTS).unwrap();
+        } else {
+            let off = Value::dword(1);
+            let registry = &mut system.registry;
+            registry.set(&key, names::DISABLE_EFFECTS, &off).unwrap();
+        }
+    }
+
+    /// The machine of these tests with a microphone whose driver has no effects.
+    fn without_a_driver_effect(system: &mut FakeSystem) {
+        let key = names::fx_key(GUID);
+        system.registry.delete_key(&key).unwrap();
+        system.drop_formats(&microphone().id);
+        assert!(system.opens(&microphone().id));
+    }
+
     /// What happens to the machine between two runs of the setup, and what
     /// is to go wrong in the next.
     fn meanwhile(system: &mut FakeSystem, backup: &Path, dice: &mut Dice) {
@@ -3365,6 +3482,10 @@ mod tests {
                 }
                 _ => {}
             }
+            // By the user, or by Windows after ten failures.
+            if dice.once_in(4) {
+                switch_effects(system, &microphone, dice.once_in(3));
+            }
             if dice.once_in(5)
                 && let Ok(Some(mut journal)) = Journal::load(backup)
             {
@@ -3381,7 +3502,15 @@ mod tests {
         ]);
         formats.driver_fails = !dice.once_in(3);
         formats.fault = Some(dice.one_of(&[0, 1])).map(|at| faults()[at].clone());
-        let slot = dice.one_of(&[Slot::Endpoint, Slot::Endpoint, Slot::Mode, Slot::Stream]);
+        let refused_in = [&[Slot::Mode][..], &[Slot::Mode, Slot::Stream, Slot::PreMix]];
+        formats.refused_in = dice.one_of(&refused_in).to_vec();
+        let slot = dice.one_of(&[
+            Slot::Endpoint,
+            Slot::Endpoint,
+            Slot::Mode,
+            Slot::Stream,
+            Slot::PreMix,
+        ]);
         system.working = vec![(slot, EVERY_STREAM.to_vec())];
         if dice.once_in(4) {
             system.audio_running = false;
@@ -3464,15 +3593,17 @@ mod tests {
     }
 
     /// Holds what a run said against what the machine saw it do, which was
-    /// like `before`. `known` are the microphones the backup named then. What
-    /// is said last counts.
+    /// like `before`. `copy` is the backup as it was then. What is said last
+    /// counts.
     fn assert_all_is_said(
         system: &FakeSystem,
         before: &FakeSystem,
         backup: &Path,
-        known: &[String],
+        copy: Option<&Journal>,
         when: &str,
     ) {
+        let named = copy.iter().flat_map(|it| it.backup.microphones());
+        let known: Vec<_> = named.map(|(endpoint, _)| endpoint.to_owned()).collect();
         let last = |part: &str| system.said.iter().rposition(|it| it.contains(part));
         let journal = Journal::load(backup).unwrap();
         let on_record = journal.map_or(Vec::new(), |it| it.microphones_with_formats());
@@ -3519,15 +3650,25 @@ mod tests {
                 // was in order as far as anybody knows, and that nobody looked
                 // is said.
                 let in_order = count(before) > 1 || one.last == Some(true);
-                let quiet = unlooked.is_some() && (in_order || on_record.contains(&microphone.id));
+                // Or it was shut before, which is said as well.
+                let known = shut.is_some() || on_record.contains(&microphone.id);
+                let quiet = unlooked.is_some() && (in_order || known);
                 // Or they are there although the services started since, or it was
                 // said that they were written, and the backup has them still.
                 let given = last(&format!(
                     "notes on the audio formats of {name}. Without them"
                 ));
-                let lasted = one.written == Some(true) && count(system) >= count(before).max(2);
+                // More than the backup had Windows makes itself.
+                let copy = copy.map_or(Vec::new(), |it| it.formats_of(&microphone.id));
+                let whole = missing(system, &microphone.id, &copy).is_ok_and(|it| it.is_empty());
+                let as_many = count(system) >= count(before).max(2);
+                let lasted = one.written == Some(true) && (as_many || whole && !copy.is_empty());
                 let good = lasted || given.is_some() && on_record.contains(&microphone.id);
-                let said = stays.is_some() || without || failed || quiet || good;
+                // What Windows drops at a start with the effects it had before
+                // was no good before the setup came either, and it opens.
+                let stale = !one.changed && one.last == Some(true);
+                let stale = stale && !on_record.contains(&microphone.id);
+                let said = stays.is_some() || without || failed || quiet || good || stale;
                 assert!(said, "not seen to last, and not said: {when}");
                 // Only one change fails in a run, so while the effects are as
                 // they were, one value is lost at most. If a start costs more,
@@ -3908,16 +4049,15 @@ mod tests {
             system.formats.as_mut().unwrap().windows = Windows::DropsThemWithEveryVoiceChat;
         });
         let there = kept_values().len() - 1;
-        let said = text::formats_put_back(&microphone().name, there);
+        let said =
+            [false, true].map(|again| text::formats_put_back(&microphone().name, there, again));
         let lost: Vec<_> = system
             .said
             .iter()
             .filter(|line| line.contains("Windows had lost"))
             .collect();
-        assert!(!lost.is_empty());
-        for line in lost {
-            assert_eq!(*line, said);
-        }
+        // The same line twice in a row would look like a mistake.
+        assert_eq!(lost, said.iter().collect::<Vec<_>>());
     }
 
     #[test]
@@ -3947,6 +4087,263 @@ mod tests {
         });
         assert_eq!(outcome, Outcome::Failed);
         assert!(system.said(KEPT) && system.said(text::FILE_LEFT_OVER));
+    }
+
+    /// The sound is started anew, and somebody records.
+    fn starts_anew(system: &mut FakeSystem) {
+        system.audio_running = false;
+        system.start_audio().unwrap();
+        system.opens(&microphone().id);
+        system.fresh();
+    }
+
+    fn effects_are_off(system: &FakeSystem) -> bool {
+        FxState::read(&system.registry, GUID)
+            .unwrap()
+            .effects_disabled()
+    }
+
+    #[test]
+    fn effects_switched_off_since_do_not_cost_an_unplugged_microphone_its_only_copy() {
+        for fault in faults() {
+            for slot in [Slot::Endpoint, Slot::Stream, Slot::Mode, Slot::PreMix] {
+                let when = format!("{slot:?}, {fault:?}");
+                let scratch = Scratch::new();
+                let mut system = system(&fault, Windows::AsSeen);
+                with_an_older_one_in(&mut system, slot, &scratch.file());
+                switch_effects(&mut system, &microphone(), false);
+                starts_anew(&mut system);
+                system.endpoints[0].presence = Presence::Unplugged;
+                let outcome = uninstall(&mut system, &scratch.file());
+                // No recording was seen to fail, so they are on again, and with
+                // them the driver's effect that fails.
+                assert!(!effects_are_off(&system), "{when}");
+                assert_eq!(outcome, Outcome::Failed, "{when}: {:#?}", system.said);
+                assert!(system.said(&kept_until_seen(&microphone())), "{when}");
+                system.endpoints[0].presence = Presence::Active;
+                starts_anew(&mut system);
+                let outcome = uninstall(&mut system, &scratch.file());
+                assert_eq!(outcome, Outcome::FINISHED, "{when}: {:#?}", system.said);
+                assert_untouched(&mut system, &when);
+            }
+        }
+    }
+
+    #[test]
+    fn the_switch_of_the_effects_is_the_users_once_the_effect_is_gone() {
+        for fault in faults() {
+            // Windows drops the values again and again, so the backup stays.
+            let scratch = Scratch::new();
+            let mut system = system(&fault, Windows::DropsThemWithEveryVoiceChat);
+            with_an_older_one(&mut system, &scratch.file());
+            lose(&mut system, &microphone());
+            for _ in 0..2 {
+                let outcome = uninstall(&mut system, &scratch.file());
+                assert_eq!(outcome, Outcome::Failed, "{:#?}", system.said);
+                system.fresh();
+            }
+            // As the setup advises then.
+            switch_effects(&mut system, &microphone(), false);
+            starts_anew(&mut system);
+            // Neither an installation that does not begin touches the switch,
+            // nor the next removal.
+            system.failing = vec!["stop audio"];
+            install(&mut system, &scratch.file(), &request(&microphone()));
+            assert!(system.said("Nothing was changed."), "{:#?}", system.said);
+            assert!(!system.said("did not finish"), "{:#?}", system.said);
+            assert!(!system.said("Taking back what"), "{:#?}", system.said);
+            assert!(effects_are_off(&system));
+            system.failing.clear();
+            system.fresh();
+            let outcome = uninstall(&mut system, &scratch.file());
+            assert_eq!(outcome, Outcome::FINISHED, "{:#?}", system.said);
+            assert!(!scratch.file().exists());
+            assert!(effects_are_off(&system));
+            for line in &system.said {
+                assert!(!line.contains("nhancements"), "{line}");
+                assert!(!line.contains("Restoring"), "{line}");
+            }
+            assert!(system.opens(&microphone().id));
+        }
+    }
+
+    #[test]
+    fn effects_switched_off_after_a_failure_stay_off_when_the_effect_goes() {
+        for fault in faults() {
+            for on_record in [true, false] {
+                let scratch = Scratch::new();
+                let mut system = system(&fault, Windows::AsSeen);
+                with_an_older_one(&mut system, &scratch.file());
+                if !on_record {
+                    without_a_record(&scratch.file());
+                }
+                // Refused, and the recordings of voice chats fail meanwhile.
+                install(&mut system, &scratch.file(), &plain());
+                assert!(!effects_are_off(&system));
+                switch_effects(&mut system, &microphone(), false);
+                starts_anew(&mut system);
+                // Later tests in which all opens say nothing of the effects
+                // that are switched off.
+                let mut journal = Journal::load(&scratch.file()).unwrap().unwrap();
+                assert!(journal.has_failed(&microphone().id));
+                trust(&system, &mut journal, &microphone().id);
+                assert!(journal.has_failed(&microphone().id));
+
+                let outcome = uninstall(&mut system, &scratch.file());
+                assert_eq!(outcome, Outcome::FINISHED, "{:#?}", system.said);
+                assert!(effects_are_off(&system));
+                assert!(system.said(text::ENHANCEMENTS_STAY_OFF));
+                assert!(!system.said(text::ENHANCEMENTS_RESTORED));
+                assert!(system.opens(&microphone().id));
+            }
+        }
+    }
+
+    #[test]
+    fn what_windows_switches_off_in_an_attempt_is_on_again_also_after_a_failure() {
+        for fault in faults() {
+            let scratch = Scratch::new();
+            let mut system = system(&fault, Windows::AsSeen);
+            let off = (1, names::DISABLE_EFFECTS, Value::dword(1));
+            system.windows_writes.push(off);
+            let first = microphone();
+            let asked = Request {
+                slot: Some(Slot::Stream),
+                ..request(&first)
+            };
+            let outcome = install(&mut system, &scratch.file(), &asked);
+            assert!(!matches!(outcome, Outcome::Done { .. }));
+            assert!(!effects_are_off(&system), "{:#?}", system.said);
+            assert!(system.said(text::ENHANCEMENTS_RESTORED));
+            assert!(!system.said(text::ENHANCEMENTS_STAY_OFF));
+            assert_untouched(&mut system, "switched off meanwhile");
+        }
+    }
+
+    #[test]
+    fn a_refused_installation_over_effects_that_stay_off_does_not_call_that_as_before() {
+        for goes_back in [true, false] {
+            let scratch = Scratch::new();
+            let mut system = system(&faults()[0], Windows::AsSeen);
+            with_an_older_one(&mut system, &scratch.file());
+            install(&mut system, &scratch.file(), &plain());
+            switch_effects(&mut system, &microphone(), false);
+            starts_anew(&mut system);
+            if !goes_back {
+                // Its library is gone, so it is given up.
+                system.libraries.clear();
+            }
+            system.working.clear();
+            let outcome = install(&mut system, &scratch.file(), &plain());
+            assert_eq!(outcome == Outcome::WentBack, goes_back, "{outcome:?}");
+            assert!(!system.said("is as it was before"), "{:#?}", system.said);
+            assert_eq!(system.said(text::ENHANCEMENTS_STAY_OFF), !goes_back);
+            // With the older one they are on, and without any off.
+            assert_eq!(effects_are_off(&system), !goes_back, "{:#?}", system.said);
+        }
+    }
+
+    #[test]
+    fn a_record_from_while_the_effects_were_off_does_not_stand_in_for_what_was_there() {
+        for fault in faults() {
+            let scratch = Scratch::new();
+            let mut system = system(&fault, Windows::AsSeen);
+            switch_effects(&mut system, &microphone(), false);
+            starts_anew(&mut system);
+            // The installation switches them on.
+            with_an_older_one(&mut system, &scratch.file());
+            let journal = Journal::load(&scratch.file()).unwrap().unwrap();
+            let record = journal.formats_of(&microphone().id);
+            assert!(!record.is_empty() && record.iter().all(|it| it.off));
+            assert!(!effects_are_off(&system));
+            // An update that is refused tries the stream slot, which costs the
+            // values that are good for the effects as they are now.
+            let outcome = install(&mut system, &scratch.file(), &plain());
+            let refused = matches!(outcome, Outcome::WentBack | Outcome::MicrophoneUnavailable);
+            assert!(refused, "{outcome:?}: {:#?}", system.said);
+            starts_anew(&mut system);
+            assert!(system.opens(&microphone().id), "{:#?}", system.said);
+            // And the removal goes by the record.
+            assert_eq!(uninstall(&mut system, &scratch.file()), Outcome::FINISHED);
+            assert!(effects_are_off(&system));
+            assert!(system.opens(&microphone().id));
+        }
+    }
+
+    #[test]
+    fn a_microphone_nobody_could_test_is_not_said_not_to_have_opened() {
+        let scratch = Scratch::new();
+        let mut system = system(&faults()[0], Windows::AsSeen);
+        with_an_older_one(&mut system, &scratch.file());
+        driver_fails(&mut system, false);
+        system.endpoints[0].presence = Presence::Unplugged;
+        let outcome = install(&mut system, &scratch.file(), &request(&other()));
+        assert_eq!(outcome, Outcome::WentBack, "{:#?}", system.said);
+        assert!(!system.said(&shut(&microphone(), "")), "{:#?}", system.said);
+        assert!(system.said(&not_offered(&microphone(), true)));
+    }
+
+    #[test]
+    fn an_installation_nobody_tests_says_that_an_earlier_failure_is_open() {
+        for (failed, on_record) in [(true, true), (false, true), (true, false)] {
+            let scratch = Scratch::new();
+            let mut system = system(&faults()[0], Windows::AsSeen);
+            with_an_older_one(&mut system, &scratch.file());
+            if !on_record {
+                without_a_record(&scratch.file());
+            }
+            system.broken.clear();
+            if failed {
+                let mut journal = Journal::load(&scratch.file()).unwrap().unwrap();
+                journal.doubt(&microphone().id, None, true).unwrap();
+            }
+            let asked = Request {
+                verify: false,
+                ..plain()
+            };
+            install(&mut system, &scratch.file(), &asked);
+            let said = system.said(&kept(&microphone()));
+            assert_eq!(said, failed && on_record, "{:#?}", system.said);
+        }
+    }
+
+    #[test]
+    fn nothing_dropped_is_said_of_a_failure_on_record_if_there_is_no_sound() {
+        let (outcome, system, scratch) = removed_after(|system| {
+            system.registry.refuse = vec!["FxProperties".to_owned()];
+            system.failing = vec!["start audio"];
+            system.stops_halfway = true;
+        });
+        assert_eq!(outcome, Outcome::SoundNotStarted);
+        // The same, but with a recording that had failed.
+        let mut journal = Journal::load(&scratch.file()).unwrap().unwrap();
+        journal.doubt(&microphone().id, None, true).unwrap();
+        let mut system = system;
+        lose(&mut system, &microphone());
+        let mut seen = names_of(&journal);
+        let away = Some(text::NO_SOUND);
+        let late = look(&mut system, &mut journal, &mut seen, &microphone().id, away);
+        assert!(system.has_formats(&microphone().id));
+        assert!(!late);
+        let kept = seen.of(&microphone().id).kept.clone();
+        assert_eq!(kept.as_deref(), Some(text::NOT_SEEN));
+    }
+
+    #[test]
+    fn what_was_written_before_an_error_is_not_forgotten() {
+        let scratch = Scratch::new();
+        let mut system = system(&faults()[0], Windows::AsSeen);
+        with_an_older_one(&mut system, &scratch.file());
+        lose(&mut system, &microphone());
+        let mut journal = Journal::load(&scratch.file()).unwrap().unwrap();
+        system.fail_at = Some(system.changes + 2);
+        let mut seen = Seen::default();
+        let source = Source::Backup;
+        let id = microphone().id;
+        let (journal, found) = (Some(&mut journal), Found::Missing);
+        let given = give_back(&mut system, journal, &mut seen, &id, &source, found);
+        assert!(given.is_err());
+        assert_eq!(seen.nothing_changed(), "Nothing else was changed.");
     }
 
     #[test]
@@ -4032,6 +4429,8 @@ mod tests {
             let was_ended = ended(&mut system, at, |system| {
                 assert!(installed(system, &scratch.file(), &request(&to)));
             });
+            // Nothing of that is left to take back.
+            assert!(!system.said("Taking back what"), "{:#?}", system.said);
             let state = Installation::of(&load());
             let touched = !system.attached(&to.id).is_empty() || system.registered().is_some();
             let expected = [
@@ -4079,10 +4478,7 @@ mod tests {
         let mut system = system(&faults()[0], windows);
         driver_fails(&mut system, false);
         if bare {
-            let key = names::fx_key(GUID);
-            system.registry.delete_key(&key).unwrap();
-            system.drop_formats(&microphone().id);
-            assert!(system.opens(&microphone().id));
+            without_a_driver_effect(&mut system);
         }
         system.working = vec![(slot, EVERY_STREAM.to_vec())];
         // The driver's effect was out of the way until then.
@@ -4359,11 +4755,12 @@ mod tests {
             let mut dice = Dice(history.wrapping_mul(0x9E37_79B9_7F4A_7C15));
             let scratch = Scratch::new();
             let mut system = system(&faults()[0], Windows::AsSeen);
+            if dice.once_in(4) {
+                without_a_driver_effect(&mut system);
+            }
             for run in 1..=1 + dice.below(4) {
                 meanwhile(&mut system, &scratch.file(), &mut dice);
                 let journal = Journal::load(&scratch.file()).unwrap();
-                let backup = journal.iter().flat_map(|it| it.backup.microphones());
-                let known: Vec<_> = backup.map(|(endpoint, _)| endpoint.to_owned()).collect();
                 let removing = dice.once_in(3);
                 let microphones = [microphone(), other()];
                 let asked = Request {
@@ -4372,7 +4769,13 @@ mod tests {
                         Some(microphones[0].guid()),
                         Some(microphones[1].guid()),
                     ]),
-                    slot: dice.one_of(&[None, Some(Slot::Stream), Some(Slot::Endpoint)]),
+                    slot: dice.one_of(&[
+                        None,
+                        None,
+                        Some(Slot::Stream),
+                        Some(Slot::Endpoint),
+                        Some(Slot::PreMix),
+                    ]),
                     verify: !dice.once_in(5),
                     replace: dice.once_in(2),
                     ..plain()
@@ -4398,10 +4801,11 @@ mod tests {
                 if !was_ended {
                     let end = format!("{:?}", outcome.unwrap());
                     *ends.entry(end).or_insert(0) += 1;
-                    assert_all_is_said(&system, &before, &scratch.file(), &known, &when);
-                    let before = journal.as_ref();
-                    assert_no_copy_is_thrown_away(&system, before, &scratch.file(), &when);
+                    let copy = journal.as_ref();
+                    assert_all_is_said(&system, &before, &scratch.file(), copy, &when);
                 }
+                let before = journal.as_ref();
+                assert_no_copy_is_thrown_away(&system, before, &scratch.file(), &when);
             }
         }
         for end in [

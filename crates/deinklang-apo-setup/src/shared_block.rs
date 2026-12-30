@@ -402,9 +402,12 @@ mod tests {
         journal.abandon().unwrap();
         assert_eq!(load(), Installation::Unfinished);
         // And at the end of one that keeps the file for the formats.
-        journal.keep_for_formats();
+        journal.keep_for_formats(&[]);
         assert_eq!(load(), Installation::FormatsKept);
+        // Another removal has nothing to take back, and an installation has.
         journal.abandon().unwrap();
+        assert_eq!(load(), Installation::FormatsKept);
+        journal.renew(&microphone().id, "Microphone", None).unwrap();
         assert_eq!(load(), Installation::Unfinished);
         for file in journal::files(&scratch.file()) {
             std::fs::write(file, "not a backup").unwrap();

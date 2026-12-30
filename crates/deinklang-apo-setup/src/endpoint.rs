@@ -167,7 +167,7 @@ pub struct FxState {
 }
 
 /// See [`FxState::before_the_mix`].
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct BeforeTheMix {
     any: bool,
     /// The effects of the single streams.
@@ -178,6 +178,14 @@ pub struct BeforeTheMix {
 }
 
 impl BeforeTheMix {
+    /// With "audio enhancements" switched off.
+    pub fn switched_off() -> Self {
+        Self {
+            off: true,
+            ..Self::default()
+        }
+    }
+
     /// Whether what Windows worked out with the one was seen to be good for the
     /// other as well: where Deinklang's was the mode effect or the legacy one,
     /// in the place of the driver's, all of it outlived the swap both ways.
@@ -211,7 +219,12 @@ impl FxState {
     /// slots then run no effect ([`names::DISABLE_EFFECTS`]).
     pub fn effects_disabled(&self) -> bool {
         self.get(names::DISABLE_EFFECTS)
-            .is_some_and(|value| value.as_dword() != Some(0))
+            .is_some_and(Self::switches_off)
+    }
+
+    /// Whether the value of that switch says so.
+    pub fn switches_off(value: &Value) -> bool {
+        value.as_dword() != Some(0)
     }
 
     /// Whether Deinklang's effect is on the endpoint, in whichever slot.
@@ -241,16 +254,20 @@ impl FxState {
     /// What decides whether the formats Windows has worked out for the
     /// microphone still fit when the audio services start, as far as the
     /// trials on Windows showed ([`crate::formats`]): the effects that run
-    /// before the endpoint's own, whether there is any effect at all, and
-    /// whether they are switched off. States of which this is the same are the
-    /// same to it; it may differ where Windows would not mind.
+    /// before the endpoint's own, and whether there is any effect at all. While
+    /// "audio enhancements" are switched off, none counts, whatever is
+    /// registered. States of which this is the same are the same to it; it may
+    /// differ where Windows would not mind.
     pub fn before_the_mix(&self) -> BeforeTheMix {
+        if self.effects_disabled() {
+            return BeforeTheMix::switched_off();
+        }
         let one = |pid| self.get(&names::fx(pid)).cloned();
         BeforeTheMix {
             any: EFFECTS.into_iter().any(|pid| one(pid).is_some()),
             streams: [pid::STREAM, pid::COMPOSITE_STREAM].map(one),
             others: [pid::PRE_MIX, pid::MODE, pid::COMPOSITE_MODE].map(one),
-            off: self.effects_disabled(),
+            off: false,
         }
     }
 
@@ -389,6 +406,33 @@ pub(crate) mod tests {
             endpoint(2, "Headset Microphone (A50)", Presence::Active),
             endpoint(3, "Line (Scarlett 2i2 USB)", Presence::Unplugged),
         ]
+    }
+
+    #[test]
+    fn what_was_worked_out_for_the_drivers_effect_serves_ours_in_its_place_and_back() {
+        let state = |values: &[(&str, Value)]| {
+            let registry = MemoryRegistry::default().with(&names::fx_key(GUID), values);
+            FxState::read(&registry, GUID).unwrap().before_the_mix()
+        };
+        let one = |pid, class: &str| state(&[(&*names::fx(pid), Value::string(class))]);
+        let ours = "{00FC2DDE-A6EB-4EA6-AD32-98820846177C}";
+        let driver = one(pid::MODE, "{driver mfx}");
+        for pid in [pid::MODE, pid::PRE_MIX] {
+            assert!(driver.serves(&one(pid, ours)));
+            assert!(one(pid, ours).serves(&driver));
+        }
+        assert!(!driver.serves(&one(pid::MODE, "{another mfx}")));
+        assert!(!driver.serves(&one(pid::STREAM, ours)));
+        // While they are switched off it does not matter which they are.
+        let off = |class| {
+            state(&[
+                (&*names::fx(pid::STREAM), Value::string(class)),
+                (names::DISABLE_EFFECTS, Value::dword(1)),
+            ])
+        };
+        assert_eq!(off(ours), off("{driver sfx}"));
+        assert_eq!(off(ours), BeforeTheMix::switched_off());
+        assert!(!off(ours).serves(&driver) && !driver.serves(&off(ours)));
     }
 
     #[test]

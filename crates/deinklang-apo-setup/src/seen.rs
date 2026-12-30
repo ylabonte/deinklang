@@ -59,6 +59,8 @@ pub struct Microphone {
     /// The names of the values that were written back without a word, because
     /// nothing spoke of harm yet.
     pub unsaid: BTreeSet<String>,
+    /// Whether the user was told of some already.
+    pub lost_before: bool,
     /// Whether some kind of recording did not open in the last self-test: if
     /// the effect stays, somebody has to look at what that cost.
     pub failed: bool,
@@ -124,6 +126,9 @@ pub struct Seen {
     /// Whether the audio services went on running while the effects were put
     /// back: then Windows has not read them anew, whatever a look shows.
     pub not_stopped: bool,
+    /// Whether "audio enhancements" of the microphone the effect was on were
+    /// left switched off, although they were on before the installation.
+    pub stays_off: bool,
     /// Whether a microphone was to get values back, which the user was told.
     pub gave_back: bool,
 }
@@ -188,6 +193,17 @@ impl Seen {
     /// Whether the backup has to stay for any of them.
     pub fn keep_the_backup(&self) -> bool {
         self.microphones.iter().any(|known| known.kept.is_some())
+    }
+
+    /// Those it has to stay for, and what they are called.
+    pub fn kept(&mut self, system: &mut dyn System) -> Vec<(String, Option<String>)> {
+        let mut kept = self.microphones.clone();
+        kept.retain(|known| known.kept.is_some());
+        let named = |it: Microphone| {
+            let name = self.known_name(system, &it.endpoint);
+            (it.endpoint, name)
+        };
+        kept.into_iter().map(named).collect()
     }
 
     /// Those that can be opened. Of a leftover only the registry's key is

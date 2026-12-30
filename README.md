@@ -795,8 +795,15 @@ If something goes wrong on the way:
   switch alone if its test sees the effect run. Whenever it installs (the
   first time, an update, a repair, `--replace`, another slot, an older
   effect that is put back, or with `--no-verify`, which tests nothing), it
-  switches the effects on, and with them the driver's own; `uninstall`
-  puts back what the switch was before the first installation.
+  switches the effects on, and with them the driver's own. `uninstall`
+  puts back what the switch was before the first installation, with one
+  exception: if the effects are off by then, the driver has some, and the
+  backup says that a recording had failed for which an effect may be to blame,
+  they stay off, and the setup says so. With them on, programs may not get the microphone, and
+  for that the setup itself advises to switch them off. Whether it was the user
+  or Windows that did it cannot be told. Once Deinklang is gone, the setup does
+  not touch the switch any more, also not while the backup is kept for the notes
+  of the next point.
 * **Windows lost its notes on the microphone's audio formats.** Windows notes
   down which formats a microphone works with, and programs need these notes to
   record. It drops them when it starts with other effects, and makes them anew
@@ -805,7 +812,10 @@ If something goes wrong on the way:
   then no program gets the microphone any more, whatever is put back otherwise.
   So the setup copies these notes into its backup before the first installation
   on a microphone, as Windows held them without Deinklang's effect. It never
-  replaces them by notes from the time the effect is there. When it takes a
+  replaces them by notes from the time the effect is there. Only a copy from
+  while "Audio enhancements" were switched off gives way to a later one with
+  them switched on: without effects Windows makes fewer notes, and can always
+  make them anew. When it takes a
   slot or the installation back, puts an older effect back, or goes on after
   an interruption, it leaves each note that is there as it is and writes the
   missing ones from that copy. So a format chosen since stays where Windows
@@ -825,7 +835,9 @@ If something goes wrong on the way:
   `uninstall`: both bring back the notes the backup has.
 
   Without such a copy, as after an installation by an earlier version of the
-  setup, it goes by the notes Windows holds when it begins. After an update that
+  setup, or with one that was made while "Audio enhancements" were switched off
+  although they are on now, it goes by the notes Windows holds when it begins.
+  After an update that
   is refused, they are put back with the older effect, and with the driver's own
   if Deinklang's was in its place (as MFX or LFX) and does not come back. This
   copy is only in memory: it is lost if the setup is ended before that.
@@ -838,12 +850,15 @@ If something goes wrong on the way:
   after an ordinary recording from the microphone opened, with the audio
   services started since the notes were written:
 
-  * A recording from it had failed, or Windows had none of the notes left.
+  * A recording from it had failed for which an effect may be to blame, while
+    Deinklang's was on it or with a note missing after it, or Windows had none
+    of the notes left.
   * An effect of the driver is on it once Deinklang's is off, and Deinklang's
     was in another slot than EFX, or a note is not the one in the backup. Then
     Windows may have made its notes for other effects than those that are back.
     Should the driver's effect fail by now, they are gone at the next start, and
-    nobody can tell from the notes.
+    nobody can tell from the notes. An effect of the driver that is switched off
+    counts too if `uninstall` switches it on again.
 
   If that recording does not open, the microphone is not there, a note cannot be
   written, or the services do not stop or start, the setup says that the backup
@@ -857,7 +872,9 @@ If something goes wrong on the way:
   is off and the backup was kept: nothing else in it is needed then. If
   `uninstall` names several microphones there, delete it only if all of them are
   gone for good. In every other case nobody has to see the microphone work, and
-  the backup goes also while it is unplugged.
+  the backup goes also while it is unplugged, or if a recording fails only when
+  `uninstall` looks and all notes are there: then the setup names the
+  microphone, and the copy could not help it.
 
   At its end, a run names every microphone it recorded from or changed that did
   not open the last time, that nobody looked at after the last change, or whose
@@ -991,6 +1008,7 @@ was; `uninstall` puts that back.
   changed since then is tested only against a machine in memory that behaves as
   Windows was seen to: that an unplugged microphone does not lose its only copy,
   that a refused update leaves a microphone without a copy as sound as before,
+  everything about the switch "Audio enhancements" with regard to these notes,
   that one in order or in use hears of no harm, and the warning before the next
   voice chat.
 * A driver update or a larger Windows update can rewrite the microphone's

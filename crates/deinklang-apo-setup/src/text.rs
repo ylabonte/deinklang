@@ -492,21 +492,23 @@ pub fn other_file_stays(what: &str, error: &io::Error) -> String {
 /// Said when what Windows keeps of a microphone's formats was missing after
 /// something had failed, and is back ([`crate::formats`]). On a microphone in
 /// order Windows drops some of it as well, and nobody has to hear of that.
-pub fn formats_put_back(name: &str, count: usize) -> String {
+pub fn formats_put_back(name: &str, count: usize, again: bool) -> String {
+    let again = if again { " once more" } else { "" };
     format!(
-        "Windows had lost {count} of its notes on the audio formats of {name}. Without them \
-         programs may not be able to record from it. They are put back from the backup."
+        "Windows had lost {count} of its notes on the audio formats of {name}{again}. Without them \
+         programs may not be able to record from it. They are put back from the backup{again}."
     )
 }
 
 /// The same of a microphone without a record, for what was there until the
 /// setup tried effects on it or recorded from it.
-pub fn formats_given_back(name: &str, count: usize) -> String {
+pub fn formats_given_back(name: &str, count: usize, again: bool) -> String {
+    let again = if again { " once more" } else { "" };
     format!(
         "While this setup tried {name}, Windows lost {count} of its notes on the microphone's \
-         audio formats. Without them programs may not be able to record from it. They are put back \
-         as they were before, but the backup has no copy of them: if Windows drops them when its \
-         audio services start again, this setup cannot bring them back."
+         audio formats{again}. Without them programs may not be able to record from it. They are \
+         put back as they were before, but the backup has no copy of them: if Windows drops them \
+         when its audio services start again, this setup cannot bring them back."
     )
 }
 
@@ -525,7 +527,8 @@ pub fn fragile(name: &str) -> String {
          microphone's audio formats, without which no program can record. They are put back, but \
          the same can happen again at any time. An effect of the driver is the likely cause. If no \
          program gets the microphone any more, switch \"Audio enhancements\" off in its Windows \
-         sound settings: in a trial that made it open again. A newer driver may help too."
+         sound settings: in a trial that made it open again. `uninstall` leaves the driver's \
+         effects off then. A newer driver may help too."
     )
 }
 
@@ -540,6 +543,9 @@ pub fn shut(name: &str, fault: &StreamFault, on_record: bool) -> String {
     // Where Windows denies the access, the reason itself says what to do.
     let advice = match fault {
         StreamFault::Denied(_) => String::new(),
+        // It is gone or in use, and nothing speaks of an effect.
+        StreamFault::Unavailable(_) if on_record => format!(" {AFTER_UNAVAILABLE}"),
+        StreamFault::Unavailable(_) => format!(" {NO_RECORD} {AFTER_UNAVAILABLE}"),
         _ if on_record => format!(" {AFTER_SHUT}"),
         _ => format!(" {NO_RECORD} {AFTER_SHUT}"),
     };
@@ -605,11 +611,19 @@ pub const NO_RECORD: &str = "\
 The backup has no copy of Windows' notes on the microphone's audio formats, so \
 this setup cannot put them back if Windows has lost them.";
 
-/// Added to the reason, unless Windows denies the access.
+/// Added to the reason if that may be an effect. The backup notes such a
+/// failure while Deinklang's is on the microphone, so that `uninstall` does not
+/// undo this advice.
 pub const AFTER_SHUT: &str = "\
-Another program may be using it alone, or an effect of the driver may be the \
-cause: a newer driver may help, or \"Audio enhancements\" switched off in the \
-microphone's Windows sound settings.";
+An effect of the driver may be the cause, or another program may be using it \
+alone: a newer driver may help, or \"Audio enhancements\" switched off in the \
+microphone's Windows sound settings. `uninstall` leaves the driver's effects off \
+then.";
+
+/// The same if it is something else, but not that Windows denies the access.
+pub const AFTER_UNAVAILABLE: &str = "\
+Another program may be using it alone, or it may have been unplugged or \
+switched off.";
 
 /// Said when the effect is gone and the backup stays, because it may hold the
 /// only copy of the formats. [`stays_in_the_backup`] names every microphone
@@ -619,8 +633,9 @@ Deinklang's effect is off the microphone, but the backup was kept. Connect the \
 microphones named below, close programs that use them, and run `uninstall` \
 again. The backup has a copy of Windows' notes on their audio formats, without \
 which no program can record from them, and it is not certain yet that Windows \
-keeps its own. If `uninstall` says the same again, switch \"Audio enhancements\" \
-off in their Windows sound settings, or look for a newer driver. If you have \
+keeps its own. If `uninstall` says the same again although they are connected, \
+switch \"Audio enhancements\" off in their Windows sound settings, or get a newer \
+driver, and run it once more: it leaves that switch alone now. If you have \
 none of them any more, delete %ProgramData%\\Deinklang\\backup.toml: nothing else in it is \
 needed.";
 
@@ -870,10 +885,21 @@ pub fn in_the_first_terminal(
         }
         _ => unfinished.then(|| unfinished_with(way_on)),
     };
-    std::iter::once(came_to(outcome).to_owned())
+    let kept = outcome == Outcome::Failed && installation == Installation::FormatsKept;
+    let first = if kept && way_on == PUT_BACK {
+        REMOVED_BUT
+    } else {
+        came_to(outcome)
+    };
+    std::iter::once(first.to_owned())
         .chain(none_left.then(|| NONE_LEFT.to_owned()))
         .chain(more)
 }
+
+/// Said in place of "failed" after a removal that did all it could.
+pub const REMOVED_BUT: &str = "\
+Deinklang's effect is removed. One thing is left to do, about a copy in the \
+backup; the end of %ProgramData%\\Deinklang\\setup.log says more.";
 
 const DONE: &str = "\
 Done. If a microphone needs attention, the end of \
@@ -927,7 +953,18 @@ pub const ENHANCEMENTS_RESTORED: &str = "\
 Audio enhancements had been switched off for this microphone, which they \
 were not before the installation: Windows does that by itself when an \
 effect failed to start ten times (and a user can, in the sound settings). \
-They are on again, as they were.";
+They are on again, as they were. If the microphone does not work with them \
+once Deinklang is gone, switch them off in its Windows sound settings.";
+
+/// Said by `uninstall` when it does not do that, because a recording had failed
+/// for an effect.
+pub const ENHANCEMENTS_STAY_OFF: &str = "\
+Audio enhancements are switched off for this microphone, which they were not \
+before the installation. They stay off, because a recording from it had failed \
+when they were on, and an effect may have been the cause: with them on, \
+programs may not get the microphone. That also keeps the driver's own effects \
+from running. To try them, switch them on in the microphone's Windows sound \
+settings.";
 
 /// Said by `status` and `selftest` when a microphone's effects are switched
 /// off and Deinklang's was not seen to run.
@@ -938,7 +975,8 @@ Deinklang's included. Only the endpoint slot (EFX) was seen to run all the \
 same, on Windows 11 26H2. \
 Windows sets this by itself when an effect failed to start ten times. \
 If the effect does not run, `install` switches them on again; `uninstall` \
-puts back what was there before the installation; the switch \
+puts back what was there before the installation, but leaves them off if a \
+recording had failed for an effect; the switch \
 \"Audio enhancements\" in the microphone's Windows sound settings does it \
 by hand.";
 
@@ -1196,6 +1234,15 @@ mod tests {
             let kept = told(outcome, Installation::FormatsKept);
             assert_eq!(kept, [came_to(outcome), FORMATS_WAIT]);
         }
+        // Not after a removal: that did all it could.
+        let removed = |outcome| -> Vec<_> {
+            in_the_first_terminal(outcome, Installation::FormatsKept, PUT_BACK, false).collect()
+        };
+        assert_eq!(removed(Outcome::Failed), [REMOVED_BUT, FORMATS_WAIT]);
+        let stopped = Outcome::Stopped;
+        assert_eq!(removed(stopped), [came_to(stopped), FORMATS_WAIT]);
+        let mut unfinished = in_the_first_terminal(Outcome::Failed, open, PUT_BACK, false);
+        assert_eq!(unfinished.next().unwrap(), came_to(Outcome::Failed));
         let undone = Outcome::UndoIncomplete;
         assert_eq!(told(undone, open), [came_to(undone), FINISH]);
         let stopped = Outcome::Stopped;

@@ -32,7 +32,8 @@
 //! kind = 1
 //! data = "7b0030003000..."
 //!
-//! [[unseen]]          # a recording failed, no format was left, or other
+//! [[unseen]]          # a recording failed (that is noted without formats on
+//!                     # record too), no format was left, or other
 //!                     # effects came back; not all kinds of recording were
 //!                     # seen to open since
 //! endpoint = "{0.0.1.00000000}.{6b4e9d1c-...}"
@@ -42,6 +43,7 @@
 //! [[formats]]         # what Windows keeps of the microphone's formats
 //! endpoint = "{0.0.1.00000000}.{6b4e9d1c-...}"
 //! name = "{3d6e1656-2e50-4c4c-8d85-d0acae3c6c68},3"
+//! off = true          # only if read while its effects were switched off
 //! [formats.value]
 //! kind = 3
 //! data = "4100000001000000..."
@@ -49,7 +51,8 @@
 //! ```
 //!
 //! After a removal that only kept the file for the formats it says
-//! `removed = true` ([`Journal::keep_for_formats`]).
+//! `removed = true` ([`Journal::keep_for_formats`]). Then there is nothing to
+//! take back, and `enhancements` is not followed any more.
 //!
 //! While one installation takes the place of another, the table
 //! `[previous]` tells of the one that was there ([`Previous`]).
@@ -89,7 +92,7 @@ use deinklang_windows::identity::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::endpoint::{FxState, is_guid};
+use crate::endpoint::{BeforeTheMix, FxState, is_guid};
 use crate::formats::is_kept;
 use crate::names;
 use crate::registry::{Registry, Value, same_name};
@@ -181,6 +184,11 @@ pub struct Format {
     /// one to another, there are two.
     pub endpoint: String,
     pub name: String,
+    /// Whether "audio enhancements" were switched off when it was read: then it
+    /// was made for a microphone without effects, and is no good for one on
+    /// which they run.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub off: bool,
     value: Stored,
 }
 
@@ -189,6 +197,7 @@ impl Format {
         Self {
             endpoint: endpoint.to_owned(),
             name: name.to_owned(),
+            off: false,
             value: Stored::from(value),
         }
     }
@@ -383,11 +392,25 @@ impl Backup {
         found
     }
 
-    /// What the effects of the microphone with this GUID are once the changes
-    /// on record are taken back, if they are `now` what this says.
+    /// What the effects of the microphone with this GUID are without Deinklang,
+    /// if they are `now` what this says: the changes on record are taken back,
+    /// and the switch that turns the effects off is as it was before the
+    /// installation. If Deinklang is gone already, that switch is the user's.
     pub fn taken_back(&self, guid: &str, now: &FxState) -> FxState {
         let key = names::fx_key(guid);
         let mut then = now.clone();
+        let before = self.enhancements.as_ref().and_then(|it| it.value().ok());
+        // Where they were off before, that is one of the changes.
+        if !self.removed
+            && same_name(guid, self.endpoint_guid())
+            && !before.as_ref().is_some_and(FxState::switches_off)
+            && now.effects_disabled()
+        {
+            then.values
+                .retain(|(name, _)| !same_name(name, names::DISABLE_EFFECTS));
+            let value = before.map(|value| (names::DISABLE_EFFECTS.to_owned(), value));
+            then.values.extend(value);
+        }
         for change in self.changes.iter().rev() {
             if same_name(&change.key, &key) {
                 then.values
@@ -948,13 +971,46 @@ impl Journal {
     /// Notes what Windows keeps of a microphone's formats, which has to be
     /// read while Deinklang's effect is not on it. A microphone that is on
     /// record keeps that record as it is: with anything added since, it would
-    /// be a mixture. If this fails, nothing may be changed.
+    /// be a mixture. Only one from while the effects were switched off gives way
+    /// to one with them: Windows can always make that anew. If this fails,
+    /// nothing may be changed.
     pub fn keep_formats(&mut self, now: &[Format]) -> io::Result<()> {
-        let known = self.microphones_with_formats();
-        let new = |format: &&Format| !known.iter().any(|known| same_name(known, &format.endpoint));
+        let known = &self.backup.formats;
+        let better = |format: &Format, known: &Format| {
+            same_name(&known.endpoint, &format.endpoint) && known.off && !format.off
+        };
+        let new = |format: &&Format| {
+            let same = |known: &&Format| same_name(&known.endpoint, &format.endpoint);
+            known.iter().filter(same).all(|known| better(format, known))
+        };
+        let new: Vec<_> = now.iter().filter(new).cloned().collect();
         let mut next = self.backup.clone();
-        next.formats.extend(now.iter().filter(new).cloned());
+        next.formats
+            .retain(|known| !new.iter().any(|format| better(format, known)));
+        next.formats.extend(new);
         self.rewrite(next)
+    }
+
+    /// The effects a microphone's values on record were made for. None if there
+    /// are none.
+    pub fn formats_were_made_for(
+        &self,
+        registry: &dyn Registry,
+        endpoint: &str,
+    ) -> Option<BeforeTheMix> {
+        let mut formats = self.backup.formats.iter();
+        let one = formats.find(|format| same_name(&format.endpoint, endpoint))?;
+        if one.off {
+            return Some(BeforeTheMix::switched_off());
+        }
+        let guid = guid_of(endpoint);
+        // What cannot be read fits nothing that could be compared with it.
+        let now = FxState::read(registry, guid).unwrap_or_default();
+        let mut without = self.backup.taken_back(guid, &now);
+        without
+            .values
+            .retain(|(name, _)| !same_name(name, names::DISABLE_EFFECTS));
+        Some(without.before_the_mix())
     }
 
     /// The microphones there are such values of.
@@ -1033,24 +1089,43 @@ impl Journal {
     /// Notes that all of Deinklang is about to go: the installation is not
     /// whole from here on, and one that was to be replaced does not come
     /// back. If this fails, nothing may be changed that was not under way
-    /// already, and only `uninstall` may remove files then.
+    /// already, and only `uninstall` may remove files then. Of a backup that is
+    /// only kept for the formats, nothing changes.
     pub fn abandon(&mut self) -> io::Result<()> {
         self.rewrite(Backup {
             slot: None,
             previous: None,
-            removed: false,
             ..self.backup.clone()
         })
     }
 
     /// Notes that all of Deinklang is gone, and the file only stays for the
-    /// formats. If that cannot be noted, it counts as a removal that did not
-    /// finish, and the next one goes on from there all the same.
-    pub fn keep_for_formats(&mut self) {
-        let _ = self.rewrite(Backup {
-            removed: true,
-            ..self.backup.clone()
+    /// formats of these microphones, each with its name if that is known. The
+    /// others are in order, and theirs go. If that cannot be noted, it counts
+    /// as a removal that did not finish, and the next one goes on from there all
+    /// the same.
+    pub fn keep_for_formats(&mut self, microphones: &[(String, Option<String>)]) {
+        let mut next = self.backup.clone();
+        next.removed = true;
+        next.formats.retain(|format| {
+            let mut kept = microphones.iter();
+            kept.any(|(endpoint, _)| same_name(endpoint, &format.endpoint))
         });
+        let mut before = std::mem::take(&mut next.unseen);
+        next.unseen = microphones
+            .iter()
+            .map(|(endpoint, name)| {
+                let known = before
+                    .iter_mut()
+                    .find(|known| same_name(&known.endpoint, endpoint));
+                Unseen {
+                    endpoint: endpoint.clone(),
+                    failed: known.as_ref().is_some_and(|known| known.failed),
+                    name: name.clone().or(known.and_then(|known| known.name.take())),
+                }
+            })
+            .collect();
+        let _ = self.rewrite(next);
     }
 
     /// Removes the files: nothing is left to put back. The file itself
@@ -2167,6 +2242,54 @@ pub(crate) mod tests {
         let text = std::fs::read_to_string(scratch.file()).unwrap();
         let on_disk = parse(&text).unwrap();
         assert_eq!(on_disk.formats, [&first[..], &[other]].concat());
+    }
+
+    #[test]
+    fn a_kept_backup_has_the_formats_and_names_of_those_it_is_kept_for() {
+        let scratch = Scratch::new();
+        let name = "{3d6e1656-2e50-4c4c-8d85-d0acae3c6c68},3";
+        let value = Value {
+            kind: crate::registry::REG_BINARY,
+            data: vec![1],
+        };
+        let elsewhere = ENDPOINT.replace("0001", "0002");
+        let formats = [ENDPOINT, &elsewhere].map(|it| Format::new(it, name, &value));
+        let mut journal = Journal::create(&scratch.file(), ENDPOINT, "Mic", None).unwrap();
+        journal.keep_formats(&formats).unwrap();
+        journal.doubt(ENDPOINT, None, false).unwrap();
+        journal.keep_for_formats(&[(elsewhere.clone(), Some("Headset".to_owned()))]);
+        let journal = Journal::load(&scratch.file()).unwrap().unwrap();
+        let kept = journal.backup.kept_for();
+        assert_eq!(kept, [(&*elsewhere, Some("Headset"))]);
+        assert!(!journal.is_in_doubt(ENDPOINT));
+    }
+
+    #[test]
+    fn a_record_from_while_the_effects_were_off_gives_way_to_one_with_them() {
+        let scratch = Scratch::new();
+        let name = "{3d6e1656-2e50-4c4c-8d85-d0acae3c6c68},3";
+        let format = |endpoint: &str, byte: u8, off: bool| {
+            let value = Value {
+                kind: crate::registry::REG_BINARY,
+                data: vec![byte],
+            };
+            let one = Format::new(endpoint, name, &value);
+            Format { off, ..one }
+        };
+        let elsewhere = ENDPOINT.replace("0001", "0002");
+        let mut journal = Journal::create(&scratch.file(), ENDPOINT, "Mic", None).unwrap();
+        let other = format(&elsewhere, 9, true);
+        let off = format(ENDPOINT, 1, true);
+        journal.keep_formats(&[off.clone(), other.clone()]).unwrap();
+        journal.keep_formats(&[format(ENDPOINT, 2, true)]).unwrap();
+        assert_eq!(journal.formats_of(ENDPOINT), [off]);
+        // It is told from the others after the next start too.
+        let mut journal = Journal::load(&scratch.file()).unwrap().unwrap();
+        let on = format(ENDPOINT, 3, false);
+        journal.keep_formats(std::slice::from_ref(&on)).unwrap();
+        journal.keep_formats(&[format(ENDPOINT, 4, true)]).unwrap();
+        assert_eq!(journal.formats_of(ENDPOINT), [on]);
+        assert_eq!(journal.formats_of(&elsewhere), [other]);
     }
 
     /// The table a replacement keeps, with these three filled in.

@@ -227,7 +227,7 @@ fn the_sheet_names_what_the_setup_names() {
         assert!(sheet.contains(&quoted), "{quoted}");
         assert!(said.starts_with(quoted.trim_matches('`')), "{said}");
     }
-    // These two begin with the microphone's name.
+    // These have something before the part that is quoted.
     let denied = StreamFault::Denied(String::new());
     for (quoted, said) in [
         (
@@ -235,8 +235,9 @@ fn the_sheet_names_what_the_setup_names() {
             text::shut("", &denied, true),
         ),
         ("stays in the backup", text::stays_in_the_backup("", "")),
-        ("Windows had lost", text::formats_put_back("", 1)),
+        ("Windows had lost", text::formats_put_back("", 1, false)),
         ("may stop at the next voice chat", text::fragile("")),
+        ("They stay off", text::ENHANCEMENTS_STAY_OFF.to_owned()),
         (
             "opened for an ordinary recording when this setup last tried it",
             text::opened_since(""),

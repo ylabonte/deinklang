@@ -215,7 +215,8 @@ pub fn status(registry: &dyn Registry, snapshot: &Snapshot) -> io::Result<Vec<St
                 lines.push(format!("  {line}"));
             }
             let runs = matches!(&snapshot.block, Ok(report) if report.calls() > 0);
-            let note = enhancements_note(registry, guid, runs)?;
+            // Where nothing is installed, that is no reason for anything.
+            let note = enhancements_note(registry, guid, runs)?.filter(|_| !backup.removed);
             lines.extend(note.map(|note| format!("  {note}")));
         }
         Ok(None) => lines.push("Not installed (there is no backup).".to_owned()),
@@ -970,7 +971,7 @@ mod tests {
         assert!(first.contains(text::OLDER_KEPT), "{first}");
         assert!(!first.contains(text::PUT_BACK), "{first}");
         // One that is only kept for the formats of two microphones, one of
-        // which has no name.
+        // which has no name. A third one is in order.
         let place = Scratch::new();
         let mut kept = Journal::create(&place.file(), &microphone().id, "Mic", None);
         let kept = kept.as_mut().unwrap();
@@ -981,16 +982,23 @@ mod tests {
         };
         let name = "{3d6e1656-2e50-4c4c-8d85-d0acae3c6c68},3";
         let another = "{0.0.1.00000000}.{6b4e9d1c-0002-4a5b-8c7d-112233445566}";
-        for endpoint in [&*microphone().id, another] {
+        let third = "{0.0.1.00000000}.{6b4e9d1c-0003-4a5b-8c7d-112233445566}";
+        for endpoint in [&*microphone().id, another, third] {
             let format = Format::new(endpoint, name, &value);
             kept.keep_formats(&[format]).unwrap();
         }
-        kept.keep_for_formats();
+        kept.keep_for_formats(&[(microphone().id, None), (another.to_owned(), None)]);
         let of_kept = Snapshot {
             backup: Ok(Some(kept)),
             block: Err(String::new()),
             ..snapshot
         };
+        // Whether its effects are switched off is the user's business then.
+        let off = [(names::DISABLE_EFFECTS, Value::dword(1))];
+        let switched_off = registry.clone().with(&names::fx_key(GUID), &off);
+        let of_switched_off = status(&switched_off, &of_kept).unwrap();
+        let explained = |it: &String| it.contains(text::ENHANCEMENTS_OFF);
+        assert!(!of_switched_off.iter().any(explained));
         let lines_of_kept = status(&registry, &of_kept).unwrap();
         let first = &lines_of_kept[0];
         assert!(first.starts_with("Not installed. The backup is only kept"));

@@ -426,13 +426,14 @@ pub(crate) mod tests {
     fn a_backup_that_is_only_kept_for_the_formats_is_no_installation() {
         let directory = Directory::new();
         let mut journal = directory.install(None);
-        journal.keep_for_formats();
+        journal.keep_for_formats(&[]);
         let mut records = Records::new(&directory.0);
         for seconds in [0.0, 1.0, 100.0] {
             assert_eq!(records.look(at(seconds)), Installation::Nothing);
         }
         // A setup that begins with it is one at work.
-        journal.abandon().unwrap();
+        let endpoint = journal.backup.endpoint.clone();
+        journal.renew(&endpoint, "Microphone", None).unwrap();
         assert_eq!(records.look(at(101.0)), Installation::Changing);
     }
 
