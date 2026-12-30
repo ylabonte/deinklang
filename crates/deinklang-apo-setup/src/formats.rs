@@ -4529,6 +4529,42 @@ mod tests {
     }
 
     #[test]
+    fn whichever_change_of_a_removal_fails_effects_that_were_off_do_not_come_on_in_silence() {
+        let mut could_not = false;
+        for at in 1.. {
+            let when = format!("change {at}");
+            let scratch = Scratch::new();
+            let mut system = system(&faults()[0], Windows::AsSeen);
+            with_an_older_one(&mut system, &scratch.file());
+            switch_effects(&mut system, &microphone(), false);
+            starts_anew(&mut system);
+            let before = system.changes;
+            system.fail_at = Some(before + at);
+            let outcome = uninstall(&mut system, &scratch.file());
+            let over = system.changes < before + at;
+            system.fail_at = None;
+            let effects = names::fx_key(GUID);
+            could_not |= system.said(&format!("Could not put back {effects}"));
+            if !effects_are_off(&system) {
+                // Both say what helps if the microphone does not work.
+                let said = system.said(&on_again(&microphone())) || system.said(text::AFTER_SHUT);
+                assert!(said, "{when}: {:#?}", system.said);
+            }
+            if over {
+                assert_eq!(outcome, Outcome::FINISHED);
+                assert_left_off(&mut system, &when);
+                break;
+            }
+            switch_effects(&mut system, &microphone(), false);
+            starts_anew(&mut system);
+            uninstall(&mut system, &scratch.file());
+            assert!(effects_are_off(&system), "{when}: {:#?}", system.said);
+            assert!(system.opens(&microphone().id), "{when}: {:#?}", system.said);
+        }
+        assert!(could_not);
+    }
+
+    #[test]
     fn an_older_effect_that_windows_refuses_by_now_does_not_run_again_unseen() {
         // In the legacy slot, where none of the driver's runs beside it.
         let scratch = Scratch::new();
