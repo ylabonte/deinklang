@@ -175,7 +175,7 @@ fn the_sheet_names_what_the_setup_names() {
         ),
         (
             "Not everything could be put back",
-            &text::undo_incomplete(false),
+            &text::undo_incomplete(text::PUT_BACK),
         ),
         (
             "Another setup of Deinklang is at work",

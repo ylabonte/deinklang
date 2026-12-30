@@ -3,7 +3,7 @@
 //! ([`deinklang_service::host`]).
 //!
 //! Each platform that does something in its own way has a file here that
-//! answers the same seven questions; every other one shares `other.rs`:
+//! answers the same questions; every other one shares `other.rs`:
 //!
 //! * `console()`: makes what a command prints appear at the prompt it was
 //!   typed at.
@@ -12,10 +12,19 @@
 //! * `prepare(options, texts, icon)`: what the window is to be opened with.
 //!   `icon` draws the one for systems that ask the window for it.
 //! * `opened(context)`: what is left to do once the window is there.
+//! * `locked()`: whether the user has locked the screen, so that nobody sees
+//!   the window, if the system says so.
 //! * `plain(path)`: a path that was looked up, the way users write it.
 //! * `folders()`: how to show a folder to the user, if this program has any
 //!   to show there.
 //! * `version()`: the system and its version, for a report.
+//! * `claim()`: what a program has to hold that does the processing itself,
+//!   with no service, because only one of a user's may.
+//! * `audio(names, claim)`: the audio side of this system, which other
+//!   programs are to list under `names` where they see it at all.
+//! * `inputs()`: the microphones that can be used.
+//! * `SET_UP_ELSEWHERE`: whether it is a setup that chooses the microphone,
+//!   and not this program.
 //!
 //! The rest of the program asks here and does not know which system it is
 //! on.
@@ -24,14 +33,14 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use deinklang_engine::{Error, InputDevice, Names};
-use deinklang_service::audio::System;
 use eframe::{egui, wgpu};
 
 use crate::logbook;
 
 #[cfg(any(windows, test))]
 mod graphics;
+#[cfg(any(windows, test))]
+mod messages;
 #[cfg(any(windows, test))]
 mod paths;
 #[cfg(any(windows, test))]
@@ -44,7 +53,9 @@ mod platform;
 #[path = "windows.rs"]
 mod platform;
 
-pub use platform::{console, dialog, plain, prepare, version};
+pub use platform::{
+    SET_UP_ELSEWHERE, audio, claim, console, dialog, inputs, locked, plain, prepare, version,
+};
 
 /// Shows a text to the user in a window of the system's and returns when
 /// they have put it away.
@@ -112,17 +123,6 @@ pub fn logs() -> Option<Logs> {
 fn logs_beside(file: Option<&Path>, show: Option<ShowFolder>) -> Option<Logs> {
     let folder = file?.parent()?.to_owned();
     show.map(|show| Logs::new(folder, show))
-}
-
-/// The audio side of this system, which other programs are to list under
-/// `names`.
-pub fn audio(names: Names) -> System {
-    System::new(names)
-}
-
-/// The microphones that are plugged in.
-pub fn inputs() -> Result<Vec<InputDevice>, Error> {
-    deinklang_engine::inputs()
 }
 
 /// What Windows calls the adapter that draws on the processor. Through

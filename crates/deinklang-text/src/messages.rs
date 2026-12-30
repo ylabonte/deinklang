@@ -330,6 +330,12 @@ messages! {
         en: "another instance of {name} is already running",
         de: "es läuft schon eine andere Instanz von {name}",
     }
+    /// The program was started once more, and only one of a user's can do the
+    /// processing.
+    AlreadyOpen { name: &'a str } => {
+        en: "{name} is already open.",
+        de: "{name} ist schon geöffnet.",
+    }
     AudioUnsupported => {
         en: "audio is not supported on this platform yet",
         de: "auf diesem System wird Audio noch nicht unterstützt",
@@ -351,18 +357,71 @@ messages! {
         en: "could not describe the audio format",
         de: "das Audioformat ließ sich nicht beschreiben",
     }
-    /// Shown while no microphone has been set up for being processed in
-    /// place. That is how everybody starts, and no fault. `setup` is the
-    /// program that does it.
-    NotSetUp { setup: &'a str } => {
-        en: "No microphone is set up yet; others hear you unprocessed. \
-             “{setup} list” numbers them, “{setup} install --endpoint 1” \
-             sets up the first",
-        de: "Kein Mikrofon eingerichtet; andere hören dich unbearbeitet. \
-             „{setup} list“ zählt sie auf, „{setup} install --endpoint 1“ \
-             nimmt das erste",
+
+    // What the window shows in place of its controls while no microphone has
+    // been set up for being processed in place. That is how everybody starts,
+    // and no fault. `name` is the program's name, and `setup` the program that
+    // sets a microphone up.
+
+    SetUpTitle => {
+        en: "Set up your microphone",
+        de: "Richte dein Mikrofon ein",
     }
-    /// The same as a reason, on a terminal.
+    SetUpAbout { name: &'a str } => {
+        en: "{name} is not on any microphone yet, so others hear you \
+             unprocessed. The setup puts it on the one you choose. You go on \
+             using that microphone as before; what records from it gets the \
+             processed voice.",
+        de: "{name} ist noch auf keinem Mikrofon; andere hören dich \
+             unbearbeitet. Das Setup bringt es auf das Mikrofon, das du \
+             auswählst. Du benutzt es dann weiter wie bisher; was davon \
+             aufnimmt, bekommt die bearbeitete Stimme.",
+    }
+    /// The first of two steps. Its command stands below it.
+    SetUpList { name: &'a str } => {
+        en: "Open a terminal in the folder of {name} and have the microphones \
+             numbered:",
+        de: "Öffne ein Terminal im Ordner von {name} und lass die Mikrofone \
+             nummerieren:",
+    }
+    SetUpInstall => {
+        en: "Set one of them up by its number, here the first:",
+        de: "Richte eines davon mit seiner Nummer ein, hier das erste:",
+    }
+    /// What the setup costs whoever has typed the second command. It is all
+    /// that is read before.
+    SetUpNote => {
+        en: "Windows asks for administrator rights. The setup can take a \
+             minute or two and stops all sound for a few seconds, sometimes \
+             more than once: better not during a call. Programs with sound \
+             may have to be started again. This window notices by itself \
+             when it is done.",
+        de: "Windows fragt nach Administratorrechten. Das Setup kann ein bis \
+             zwei Minuten dauern und hält allen Ton für ein paar Sekunden an, \
+             manchmal mehrmals: also besser nicht während eines Gesprächs. \
+             Programme mit Ton musst du danach vielleicht neu starten. Dieses \
+             Fenster merkt von selbst, wenn es so weit ist.",
+    }
+    /// What is typed at a prompt is the same in every language. The prompt of
+    /// PowerShell only finds a program of the folder it is in like this.
+    CommandList { setup: &'a str } => {
+        en: ".\\{setup} list",
+        de: ".\\{setup} list",
+    }
+    CommandInstall { setup: &'a str } => {
+        en: ".\\{setup} install --endpoint 1",
+        de: ".\\{setup} install --endpoint 1",
+    }
+    /// The button next to a command, and what it says once it has done it.
+    Copy => {
+        en: "Copy",
+        de: "Kopieren",
+    }
+    Copied => {
+        en: "Copied",
+        de: "Kopiert",
+    }
+    /// That no microphone is set up, as a reason on a terminal.
     NoMicrophoneSetUp { setup: &'a str } => {
         en: "no microphone is set up yet; \"{setup} install\" does that",
         de: "es ist noch kein Mikrofon eingerichtet; das macht „{setup} \
@@ -376,27 +435,42 @@ messages! {
     // program's name. `setup` is the program that sets the microphone up: until
     // the window can do that itself, what helps is said by its commands.
 
+    /// If the one that is installed is newer, the setup says that it takes
+    /// `--downgrade` as well.
     ProcessorOutdated { name: &'a str, setup: &'a str } => {
         en: "This microphone was set up with another version of {name}, which \
-             your settings do not reach. Run {setup} uninstall, then set it \
-             up again",
+             your settings do not reach. Run {setup} install to replace it",
         de: "Das Mikrofon wurde mit einer anderen Version von {name} \
-             eingerichtet; Einstellungen wirken nicht. Hilfe: {setup} \
-             uninstall, dann neu einrichten",
+             eingerichtet; Einstellungen wirken nicht. Führe {setup} install \
+             aus, um sie zu ersetzen",
     }
+    /// What the setup's `status` says of it as well. Not `uninstall`: if an
+    /// earlier installation was being replaced, that would cost it.
     ProcessorIncomplete { name: &'a str, setup: &'a str } => {
         en: "{name} is only partly set up on this microphone, so others may \
-             hear you unprocessed. Run {setup} uninstall, then set it up \
-             again",
+             hear you unprocessed. Run {setup} install: it finishes or undoes \
+             that",
         de: "{name} ist an diesem Mikrofon nur teilweise eingerichtet; \
-             andere hören dich womöglich unbearbeitet. Hilfe: {setup} \
-             uninstall, dann neu einrichten",
+             andere hören dich womöglich unbearbeitet. Führe {setup} install \
+             aus, um das zu beheben",
+    }
+    /// The same after `install --replace` was interrupted, or did not get
+    /// through. `install` tries the new version once more and brings the one
+    /// before back if that does not stay; the setup says so itself.
+    ProcessorHalfReplaced { name: &'a str, setup: &'a str } => {
+        en: "Replacing {name} did not finish, so others may hear you \
+             unprocessed. The version before is kept: run {setup} install to \
+             finish",
+        de: "{name} wurde nicht fertig ersetzt; andere hören dich womöglich \
+             unbearbeitet. Die vorige Version ist noch da: Führe {setup} \
+             install aus",
     }
     ProcessorUnreadable { name: &'a str, setup: &'a str } => {
         en: "{name} cannot read how this microphone was set up. Run {setup} \
              uninstall: it takes everything back or says what is in the way",
         de: "{name} kann nicht lesen, wie dieses Mikrofon eingerichtet wurde. \
-             {setup} uninstall nimmt alles zurück oder nennt das Hindernis",
+             Führe {setup} uninstall aus: Das nimmt alles zurück oder nennt das \
+             Hindernis",
     }
     /// Undone by hand and not by the setup: that is one switch and leaves
     /// the sound running.
@@ -409,9 +483,11 @@ messages! {
     }
     ProcessorNotRunning { name: &'a str, setup: &'a str } => {
         en: "Windows does not run {name} on this microphone, so others hear \
-             you unprocessed. Run {setup} uninstall, then set it up again",
+             you unprocessed. Run {setup} install: it tests and repairs \
+             that",
         de: "Windows führt {name} an diesem Mikrofon nicht aus; andere hören \
-             dich unbearbeitet. Hilfe: {setup} uninstall, dann neu einrichten",
+             dich unbearbeitet. Führe {setup} install aus: Das prüft und \
+             repariert es",
     }
     /// `rate` is what the microphone is set to.
     ProcessorWrongRate { name: &'a str, rate: Amount } => {
@@ -448,6 +524,12 @@ messages! {
              to the microphone",
         de: "Ein anderer Benutzer dieses Computers ist aktiv; für das \
              Mikrofon gelten dessen Einstellungen",
+    }
+    /// `detail` is what the system said, mostly that another program has the
+    /// file open. That is over in seconds, or the program has to be closed.
+    ProcessorOutOfReach { detail: &'a str } => {
+        en: "Your settings do not reach the effect: {detail}",
+        de: "Einstellungen erreichen den Effekt nicht: {detail}",
     }
     /// `detail` is what the system said.
     ProcessorProblem { detail: &'a str } => {
@@ -1153,12 +1235,13 @@ messages! {
 
     /// The help. `program` is the name of the command. The names of the
     /// commands and options are what is typed and stay as they are.
-    Usage { program: &'a str } => {
+    /// `processing` is one of the two messages after this one, and `input` the
+    /// third or, where the microphone is not chosen here, nothing.
+    Usage { program: &'a str, processing: &'a str, input: &'a str } => {
         en: "\
 Usage: {program} [COMMAND]
 
-Without a command the window opens. The processing is done by a service
-in the background, which the window starts if none is running.
+Without a command the window opens. {processing}
 
 Commands:
   service                     Run the service until it is told to end, or, with
@@ -1170,16 +1253,14 @@ Commands:
   process IN.wav OUT.wav      Run a recording through the chain
 
 Options:
-  --input ID                  Use this microphone (see `devices`)
-  --config FILE               Use this configuration file
+{input}  --config FILE               Use this configuration file
   --for-window                With `service`: end with the last window
   -h, --help                  Show this help
 ",
         de: "\
 Aufruf: {program} [BEFEHL]
 
-Ohne Befehl öffnet sich das Fenster. Die Bearbeitung übernimmt ein Dienst
-im Hintergrund, den das Fenster startet, wenn keiner läuft.
+Ohne Befehl öffnet sich das Fenster. {processing}
 
 Befehle:
   service                     Den Dienst laufen lassen, bis er beendet wird;
@@ -1191,11 +1272,26 @@ Befehle:
   process EIN.wav AUS.wav     Eine Aufnahme durch die Kette schicken
 
 Optionen:
-  --input ID                  Dieses Mikrofon nutzen (siehe `devices`)
-  --config DATEI              Diese Konfigurationsdatei nutzen
+{input}  --config DATEI              Diese Konfigurationsdatei nutzen
   --for-window                Mit `service`: mit dem letzten Fenster enden
   -h, --help                  Diese Hilfe anzeigen
 ",
+    }
+    UsageByService => {
+        en: "The processing is done by a service\n\
+             in the background, which the window starts if none is running.",
+        de: "Die Bearbeitung übernimmt ein Dienst\n\
+             im Hintergrund, den das Fenster startet, wenn keiner läuft.",
+    }
+    UsageByEffect { setup: &'a str } => {
+        en: "The processing is done by an effect\n\
+             on the microphone, which \"{setup} install\" puts there.",
+        de: "Die Bearbeitung übernimmt ein Effekt\n\
+             am Mikrofon, den „{setup} install“ einrichtet.",
+    }
+    UsageInput => {
+        en: "  --input ID                  Use this microphone (see `devices`)\n",
+        de: "  --input ID                  Dieses Mikrofon nutzen (siehe `devices`)\n",
     }
     /// How the program reports a failure on the command line: who is
     /// speaking, then one of the messages here.
@@ -1228,6 +1324,14 @@ Optionen:
     NeedsWholeNumber { option: &'a str } => {
         en: "{option} needs a whole number",
         de: "{option} braucht eine ganze Zahl",
+    }
+    /// `--input` was given on a system on which the setup chooses the
+    /// microphone that is processed.
+    InputBySetup { setup: &'a str } => {
+        en: "--input has no effect on this system: \"{setup} install\" chooses \
+             the microphone that is processed",
+        de: "--input wirkt auf diesem System nicht: Welches Mikrofon \
+             bearbeitet wird, legt „{setup} install“ fest",
     }
     /// `detail` is what the window system said.
     NoWindow { detail: &'a str } => {
@@ -1481,7 +1585,12 @@ mod tests {
     #[test]
     fn the_help_lines_up_in_both_languages() {
         for language in Language::ALL {
-            let help = Message::Usage { program: "x" }.text(language, false);
+            let help = Message::Usage {
+                program: "x",
+                processing: "x",
+                input: &Message::UsageInput.text(language, false),
+            };
+            let help = help.text(language, false);
             let explained: Vec<&str> = help.lines().filter(|line| line.starts_with("  ")).collect();
             // Six commands, one of them in two lines, and four options.
             assert_eq!(explained.len(), 11);

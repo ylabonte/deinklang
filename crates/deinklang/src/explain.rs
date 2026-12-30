@@ -55,6 +55,7 @@ pub fn processor(
     match trouble {
         ProcessorTrouble::Outdated => texts.say(Message::ProcessorOutdated { name, setup }),
         ProcessorTrouble::Incomplete => texts.say(Message::ProcessorIncomplete { name, setup }),
+        ProcessorTrouble::HalfReplaced => texts.say(Message::ProcessorHalfReplaced { name, setup }),
         ProcessorTrouble::Unreadable => texts.say(Message::ProcessorUnreadable { name, setup }),
         ProcessorTrouble::SwitchedOff => texts.say(Message::ProcessorSwitchedOff),
         ProcessorTrouble::NotRunning => texts.say(Message::ProcessorNotRunning { name, setup }),
@@ -70,6 +71,7 @@ pub fn processor(
             texts.say(Message::ProcessorMicrophoneGone { microphone })
         }
         ProcessorTrouble::OtherUser => texts.say(Message::ProcessorOtherUser),
+        ProcessorTrouble::OutOfReach(detail) => texts.say(Message::ProcessorOutOfReach { detail }),
         ProcessorTrouble::System(words) if words.is_empty() => {
             texts.say(Message::ProcessorUnknownProblem { setup })
         }
@@ -115,6 +117,14 @@ pub fn place(texts: Texts, fault: &HostFault) -> String {
     }
 }
 
+/// The claim to do the processing in this program, or why it must not.
+pub fn claimed<T>(texts: Texts, claim: Result<T, HostFault>) -> Result<T, String> {
+    claim.map_err(|fault| match fault {
+        HostFault::Taken => texts.say(Message::AlreadyOpen { name: NAME }),
+        other => place(texts, &other),
+    })
+}
+
 /// Whether the service an outage is about is older than this program, so
 /// that it can be ended and replaced by this program's own.
 pub fn replaceable(outage: &Outage) -> bool {
@@ -157,6 +167,7 @@ pub fn processor_troubles() -> Vec<(&'static str, ProcessorTrouble)> {
     vec![
         ("trouble-outdated", ProcessorTrouble::Outdated),
         ("trouble-incomplete", ProcessorTrouble::Incomplete),
+        ("trouble-half-replaced", ProcessorTrouble::HalfReplaced),
         ("trouble-unreadable", ProcessorTrouble::Unreadable),
         ("trouble-switched-off", ProcessorTrouble::SwitchedOff),
         ("trouble-not-running", ProcessorTrouble::NotRunning),
@@ -166,6 +177,14 @@ pub fn processor_troubles() -> Vec<(&'static str, ProcessorTrouble)> {
         ("trouble-exclusive-use", ProcessorTrouble::ExclusiveUse),
         ("trouble-microphone-gone", ProcessorTrouble::MicrophoneGone),
         ("trouble-other-user", ProcessorTrouble::OtherUser),
+        (
+            "trouble-out-of-reach",
+            ProcessorTrouble::OutOfReach(
+                "The process cannot access the file because it is being used by another process. \
+                 (os error 32)"
+                    .into(),
+            ),
+        ),
         (
             "trouble-system-problem",
             ProcessorTrouble::System("Element not found. (0x80070490)".into()),
@@ -183,9 +202,9 @@ pub fn processor_troubles() -> Vec<(&'static str, ProcessorTrouble)> {
 pub fn words_of_the_system(trouble: &Trouble) -> Option<&str> {
     match trouble {
         Trouble::Engine(AudioError::ThreadNotStarted(words) | AudioError::Backend(words))
-        | Trouble::Processor(ProcessorTrouble::System(words)) => {
-            Some(words.as_str()).filter(|words| !words.is_empty())
-        }
+        | Trouble::Processor(
+            ProcessorTrouble::OutOfReach(words) | ProcessorTrouble::System(words),
+        ) => Some(words.as_str()).filter(|words| !words.is_empty()),
         Trouble::Engine(_) | Trouble::Processor(_) => None,
     }
 }
@@ -289,11 +308,12 @@ pub fn outages() -> Vec<Outage> {
 
 #[cfg(test)]
 mod tests {
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
 
     use deinklang_text::{Language, proof};
 
     use super::*;
+    use crate::{Complaint, Failure};
 
     /// Every reason the engine can give, with words of a system where
     /// there are any.
@@ -345,6 +365,62 @@ mod tests {
                 fault,
             })
             .collect()
+    }
+
+    /// It finds what it presses and waits for by the words of the window,
+    /// and runs nowhere but in a virtual machine.
+    #[test]
+    fn the_trial_in_the_virtual_machine_looks_for_words_the_window_has() {
+        // What it does, and not what its comments say of it.
+        let script = include_str!("../../../ci/vm/windows-trial.ps1");
+        let code = script.lines().filter(|line| !line.trim().starts_with('#'));
+        let script = code.collect::<Vec<_>>().join("\n");
+        let texts = Texts::new(Language::En);
+        // An element is found by the whole of its text, and the message box of
+        // a second start is one.
+        let taken = claimed::<()>(texts, Err(HostFault::Taken)).unwrap_err();
+        let second = Complaint::new(texts, Failure::Failed(taken));
+        let mut wanted = vec![second.shown(Some(Path::new("window.log")))];
+        wanted.extend(
+            [
+                Message::Calibrate,
+                Message::StartMeasuring,
+                Message::SpeechTitle,
+                Message::Apply,
+                Message::HearOriginal,
+                Message::OriginalOn,
+            ]
+            .map(|message| texts.say(message)),
+        );
+        for words in wanted {
+            assert!(script.contains(&format!("\"{words}\"")), "{words}");
+        }
+        // A message box is found by its class, and closed: its button has no
+        // way to be pressed. The main window that Windows names may be one
+        // that nobody sees.
+        assert!(script.contains("ClassName -eq \"#32770\""));
+        assert!(!script.contains("Push-Button \"OK\""));
+        assert!(!script.contains("MainWindow"));
+    }
+
+    #[test]
+    fn a_program_that_is_started_twice_says_that_it_is_open_already() {
+        for (language, words) in [
+            (Language::En, "Deinklang is already open."),
+            (Language::De, "Deinklang ist schon geöffnet."),
+        ] {
+            let texts = Texts::new(language);
+            assert_eq!(claimed(texts, Ok("claim")), Ok("claim"));
+            let taken = claimed::<()>(texts, Err(HostFault::Taken));
+            assert_eq!(taken.unwrap_err(), words);
+            // Anything else is no other program.
+            let refused = HostFault::System {
+                path: PathBuf::new(),
+                words: "too many threads".into(),
+            };
+            let refused = claimed::<()>(texts, Err(refused));
+            assert_eq!(refused.unwrap_err(), "too many threads");
+        }
     }
 
     #[test]
@@ -469,17 +545,19 @@ mod tests {
             said(Language::En, Some(&microphone)),
             [
                 "This microphone was set up with another version of Deinklang, which your \
-                 settings do not reach. Run deinklang-apo-setup uninstall, then set it up \
-                 again",
+                 settings do not reach. Run deinklang-apo-setup install to replace it",
                 "Deinklang is only partly set up on this microphone, so others may hear you \
-                 unprocessed. Run deinklang-apo-setup uninstall, then set it up again",
+                 unprocessed. Run deinklang-apo-setup install: it finishes or undoes \
+                 that",
+                "Replacing Deinklang did not finish, so others may hear you unprocessed. The \
+                 version before is kept: run deinklang-apo-setup install to finish",
                 "Deinklang cannot read how this microphone was set up. Run \
                  deinklang-apo-setup uninstall: it takes everything back or says what is in \
                  the way",
                 "The audio enhancements of this microphone are off, so others hear you \
                  unprocessed. Switch them on in Windows' sound settings",
                 "Windows does not run Deinklang on this microphone, so others hear you \
-                 unprocessed. Run deinklang-apo-setup uninstall, then set it up again",
+                 unprocessed. Run deinklang-apo-setup install: it tests and repairs that",
                 "The microphone runs at 384\u{a0}kHz, which Deinklang cannot process; choose \
                  48\u{a0}kHz in Windows' sound settings",
                 "The processing has failed for one of your programs; it sends your voice \
@@ -491,6 +569,8 @@ mod tests {
                 "Not connected or switched off: Mikrofon (Scarlett 2i2 USB)",
                 "Another user of this computer is active; their settings apply to the \
                  microphone",
+                "Your settings do not reach the effect: The process cannot access the file \
+                 because it is being used by another process. (os error 32)",
                 "There is a problem with the microphone: Element not found. (0x80070490)",
                 "There is a problem with the microphone. deinklang-apo-setup status may say \
                  more",
@@ -502,7 +582,7 @@ mod tests {
             id: "{0.0.1}".into(),
             name: " ".into(),
         };
-        let nameless = |language| said(language, None).swap_remove(9);
+        let nameless = |language| said(language, None).swap_remove(10);
         assert_eq!(said(Language::En, Some(&blank)), said(Language::En, None));
         assert_eq!(
             nameless(Language::En),

@@ -10,6 +10,7 @@ paths:
   - "crates/deinklang-text/src/locale.rs"
   - "crates/deinklang-service/src/attach.rs"
   - "docs/windows-trial.md"
+  - "ci/vm/**"
 ---
 
 # The Windows effect, its setup, and the service's layer for Windows
@@ -20,7 +21,8 @@ paths:
   [The Windows effect and its setup](../../docs/architecture.md#the-windows-effect-and-its-setup).
 - The service's audio side for Windows decides in plain code and asks Windows
   only through `Senses`, which may not wait: the window is drawn on the thread
-  that asks. A new state goes into the table in `state.rs`, with its row in the
+  that asks. `win.rs` answers and decides nothing, because no other system
+  compiles it and its coverage is not measured. A new state goes into the table in `state.rs`, with its row in the
   tests:
   [The audio side for Windows](../../docs/architecture.md#the-audio-side-for-windows).
 - What a host of the service has to do on every system is tested in
@@ -29,9 +31,13 @@ paths:
 - Changed who may open the service's pipe (`Pipe::new` in `host/windows.rs`)?
   Programs of the version before are strangers then, and `SECURITY.md` says
   who is let in.
+- What needs a real microphone is tried in the virtual machine with
+  `ci/vm/windows-trial.ps1`, never on a computer somebody uses.
 - What the window and the setup say to each other is decided in `helper.rs` and
-  `progress.rs` of `deinklang-apo-setup`, and tested on every system. What the
-  window reads there it trusts only after `mapping::verify_file`.
+  `progress.rs` of `deinklang-apo-setup`, and tested on every system. Whoever
+  starts the setup trusts what it reads there only after `mapping::verify_file`.
+  `installation.rs` of `deinklang-effect` does not look at whose the files are:
+  use what it says for nothing but what `SECURITY.md` names.
 - After changing a message of the setup, search `docs/windows-trial.md` for the
   old wording.
 - Before touching an exit code, the shared block's layout or the backup:

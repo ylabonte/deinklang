@@ -15,6 +15,7 @@ use std::time::Duration;
 use deinklang_engine::Error as AudioError;
 
 use crate::audio::{Audio, Leaving};
+use crate::client::Notify;
 use crate::config::{Config, OnClose};
 use crate::core::{Core, Report};
 use crate::link::NOTHING_DUE;
@@ -22,6 +23,7 @@ use crate::proto::{
     AudioState, Event, Everything, HandOver, Lifetime, Notice, Request, Role, ServiceInfo, Trouble,
     Welcome,
 };
+use crate::still::Still;
 use crate::wizard::Phase;
 
 /// How often the displays are measured while somebody looks.
@@ -95,6 +97,8 @@ pub struct Hub<A: Audio> {
     clients: BTreeMap<ClientId, Client>,
     next_client: u64,
     measurement: Option<Measurement>,
+    /// Which of the measurements are told to those who watch.
+    still: Still,
     /// Whether anybody has changed anything since the start.
     touched: bool,
     ending: Option<Ending>,
@@ -124,6 +128,7 @@ impl<A: Audio> Hub<A> {
             clients: BTreeMap::new(),
             next_client: 0,
             measurement: None,
+            still: Still::default(),
             touched: false,
             ending: None,
             now: 0.0,
@@ -204,6 +209,10 @@ impl<A: Audio> Hub<A> {
             }
             Request::Watch(watch) => {
                 entry.watching = watch;
+                if watch {
+                    // Whoever begins to look has seen nothing yet.
+                    self.still = Still::default();
+                }
                 self.watch_if_anybody_does();
             }
             Request::RestartAudio => self.core.restart_audio(),
@@ -296,9 +305,9 @@ impl<A: Audio> Hub<A> {
 
     /// Lets go of a client that has gone, and of what was kept for it.
     pub fn disconnect(&mut self, client: ClientId) {
-        if self.clients.remove(&client).is_none() {
+        let Some(gone) = self.clients.remove(&client) else {
             return;
-        }
+        };
         if self
             .measurement
             .as_ref()
@@ -306,6 +315,12 @@ impl<A: Audio> Hub<A> {
         {
             self.measurement = None;
             self.core.end_calibration();
+        }
+        // The original is for comparing, by somebody who looks at the
+        // window. Without one nobody would see that the voice goes out
+        // as it came in, and nothing would be there to switch it back.
+        if gone.role == Role::Window && self.windows() == 0 && self.core.status().bypass {
+            self.core.set_bypass(false);
         }
         self.watch_if_anybody_does();
         self.events.retain(|(to, _)| *to != client);
@@ -368,8 +383,9 @@ impl<A: Audio> Hub<A> {
     }
 
     /// How long the next tick can wait: the rate of the displays while
-    /// somebody looks or a measurement records, and until a change has
-    /// waited long enough to be written; a little longer than that rate
+    /// somebody looks or a measurement records, unless they are at rest and
+    /// the audio side says so by itself when sound begins, and until a change
+    /// has waited long enough to be written; a little longer than that rate
     /// while something is about to happen without anybody asking; a second
     /// otherwise, also for displays that a failed microphone, or none that
     /// was set up, leaves with nothing to show. Where the system has no
@@ -380,7 +396,8 @@ impl<A: Audio> Hub<A> {
         let waiting_to_end = undecided && self.without_a_window().is_some();
         let watched = self.clients.values().any(|client| client.watching);
         let audio = self.audio();
-        if watched && audio.has_sound() || self.core.measuring() {
+        let rests = self.core.wakes() && self.still.rests(self.now);
+        if watched && audio.has_sound() && !rests || self.core.measuring() {
             return DISPLAY_INTERVAL;
         }
         let otherwise = if waiting_to_end || self.core.retrying() {
@@ -394,6 +411,12 @@ impl<A: Audio> Hub<A> {
         saving.map_or(otherwise, |saving| {
             saving.clamp(DISPLAY_INTERVAL, otherwise)
         })
+    }
+
+    /// Hands the audio side what wakes whoever looks at the displays, for a
+    /// hub that has no clock but the window it is in.
+    pub fn wake_with(&mut self, wake: Notify) {
+        self.core.wake_with(wake);
     }
 
     /// How the audio side is doing.
@@ -490,6 +513,7 @@ impl<A: Audio> Hub<A> {
                             .push_back((client, Event::Notice(notice.clone())));
                     }
                 }
+                Report::Live(live) if !self.still.tells(&live, self.now) => {}
                 Report::Live(live) => {
                     for (&client, entry) in &self.clients {
                         if entry.watching {
@@ -674,6 +698,18 @@ mod tests {
         let window = arrived(&mut hub, Role::Window);
         hub.handle(window, Request::SetBypass(true));
         assert!(!untouched(&mut hub));
+    }
+
+    #[test]
+    fn a_command_that_ends_takes_the_original_from_nobody() {
+        // Commands come and go all the time, and none of them shows it.
+        let (mut hub, audio) = hub();
+        let tools = [Role::Tool, Role::Tool].map(|role| arrived(&mut hub, role));
+        hub.handle(tools[0], Request::SetBypass(true));
+        for tool in tools {
+            hub.disconnect(tool);
+            assert!(audio.script().bypass);
+        }
     }
 
     #[test]
@@ -1439,6 +1475,58 @@ mod tests {
                 SIGN_OF_LIFE
             };
             assert_eq!(hub.due_in(), expected, "{state:?}");
+        }
+    }
+
+    #[test]
+    fn displays_at_rest_are_told_once_a_second_and_measured_so_if_sound_wakes() {
+        for wakes in [false, true] {
+            let (mut hub, audio) = hub();
+            audio.script().wakes = wakes;
+            let window = arrived(&mut hub, Role::Window);
+            hub.handle(window, Request::Watch(true));
+            // As often as the hub asks for, for so many seconds; and what
+            // the window hears of it.
+            let mut now = 0.0;
+            let mut pass = |hub: &mut Hub<Scripted>, seconds: f64, moment: MeterSnapshot| {
+                let (until, mut ticks) = (now + seconds, 0);
+                while now < until {
+                    audio.script().meters = Some(moment);
+                    hub.tick(now);
+                    now += hub.due_in().as_secs_f64();
+                    ticks += 1;
+                }
+                (ticks, events(hub).len())
+            };
+            let (ticks, told) = pass(&mut hub, 0.5, speaking());
+            assert_eq!(ticks, told, "it is not known yet that this is a rest");
+            let (ticks, told) = pass(&mut hub, 10.0, speaking());
+            assert!((9..=13).contains(&told), "{told}");
+            if wakes {
+                assert!(ticks <= told + 1, "{ticks}");
+                assert_eq!(hub.due_in(), SIGN_OF_LIFE);
+            } else {
+                assert!(ticks > 290, "{ticks}");
+            }
+            // The first moment that differs is told, and looked after at the
+            // rate of the displays.
+            let louder = MeterSnapshot {
+                output_peak_db: 0.0,
+                ..speaking()
+            };
+            assert_eq!(pass(&mut hub, 0.01, louder), (1, 1));
+            assert_eq!(hub.due_in(), DISPLAY_INTERVAL);
+            // A measurement does not wait for sound.
+            pass(&mut hub, 2.0, louder);
+            hub.handle(window, Request::StartCalibration { id: 1 });
+            assert_eq!(hub.due_in(), DISPLAY_INTERVAL);
+            hub.handle(window, Request::EndCalibration { id: 1 });
+            let _ = events(&mut hub);
+            // A window that comes to look is told at once how things stand.
+            let late = arrived(&mut hub, Role::Window);
+            hub.handle(late, Request::Watch(true));
+            assert_eq!(hub.due_in(), DISPLAY_INTERVAL);
+            assert_eq!(pass(&mut hub, 0.01, louder), (1, 2));
         }
     }
 

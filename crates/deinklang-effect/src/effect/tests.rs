@@ -1,4 +1,4 @@
-use std::cell::RefMut;
+use std::cell::{RefCell, RefMut};
 use std::io::ErrorKind;
 use std::sync::atomic::Ordering;
 
@@ -6,15 +6,38 @@ use deinklang_apo_setup::plan::Slot;
 use deinklang_apo_setup::selftest::{Reached, Reaches, StreamMode};
 use deinklang_dsp::calibration::judge;
 use deinklang_dsp::util::lin_to_db;
-use deinklang_service::config::Config;
+use deinklang_service::config::{Config, OnClose};
 use deinklang_service::core::{Core, Report};
-use deinklang_service::proto::ProcessorTrouble;
+use deinklang_service::hub::Hub;
+use deinklang_service::link::{Link, Local};
+use deinklang_service::proto::{self, Lifetime, ProcessorTrouble, Request};
 use deinklang_service::wizard::Phase;
 use deinklang_windows::block::{State, zeroed};
 use deinklang_windows::instance::{Instance, Stream};
 
 use super::*;
-use crate::scripted::{BUILD, ENDPOINT, OURS, Scripted, World, block, endpoint, slots, stream};
+use crate::scripted::{
+    BUILD, ENDPOINT, OURS, Scripted, World, block, endpoint, healthy, slots, stream, whole,
+};
+
+thread_local! {
+    /// What was logged on this thread, which is that of one test.
+    static LOGGED: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+}
+
+struct Log;
+
+impl log::Log for Log {
+    fn enabled(&self, _: &log::Metadata<'_>) -> bool {
+        true
+    }
+
+    fn log(&self, record: &log::Record<'_>) {
+        LOGGED.with_borrow_mut(|lines| lines.push(record.args().to_string()));
+    }
+
+    fn flush(&self) {}
+}
 
 /// An audio side in its world, and the test's hand in that.
 struct Bench {
@@ -24,6 +47,10 @@ struct Bench {
 
 impl Bench {
     fn new() -> Self {
+        // Every test but the first finds it in place.
+        let _ = log::set_logger(&Log);
+        log::set_max_level(log::LevelFilter::Warn);
+        LOGGED.take();
         let world = Scripted::new();
         let effect = Effect::new(world.clone(), Some(BUILD));
         Self { effect, world }
@@ -153,6 +180,29 @@ fn settings_are_written_at_the_start_and_with_every_change() {
 }
 
 #[test]
+fn every_control_of_the_simple_view_reaches_the_block() {
+    let turn: [fn(&mut Config); 7] = [
+        |config| config.macros.denoise = 0.9,
+        |config| config.macros.deess = 0.9,
+        |config| config.macros.density = 0.9,
+        |config| config.macros.levelling_db = 9.0,
+        |config| config.macros.warmth = 0.9,
+        |config| config.macros.presence = 0.9,
+        |config| config.macros.air = 0.9,
+    ];
+    for (number, turn) in turn.into_iter().enumerate() {
+        let mut bench = Bench::new();
+        let mut config = Config::default();
+        bench.effect.start(None, &config.effective_settings());
+        let before = bench.told().settings;
+        turn(&mut config);
+        bench.effect.set_settings(&config.effective_settings());
+        assert_ne!(bench.told().settings, before, "{number}");
+        assert_eq!(bench.told().settings, config.effective_settings());
+    }
+}
+
+#[test]
 fn what_others_write_is_put_right_within_a_second() {
     let mut bench = Bench::started();
     let ours = bench.told();
@@ -254,7 +304,7 @@ fn whoever_is_not_in_charge_writes_nothing_and_holds_nothing() {
             AudioState::Connecting,
         ),
         (
-            |seen| seen.installation = Installation::Unfinished,
+            |seen| seen.installation = Installation::Unfinished { older_kept: false },
             failed(ProcessorTrouble::Incomplete),
         ),
         (
@@ -375,7 +425,7 @@ fn a_block_that_cannot_be_opened_is_tried_again_every_second() {
     let state = bench.effect.state();
     assert!(
         matches!(&state, AudioState::Failed(trouble)
-            if *trouble == ProcessorTrouble::System(
+            if *trouble == ProcessorTrouble::OutOfReach(
                 std::io::Error::from(ErrorKind::PermissionDenied).to_string()).into()),
         "{state:?}"
     );
@@ -431,6 +481,36 @@ fn it_records_while_somebody_listens_and_the_microphone_is_there() {
     bench.effect.listen(true);
     let mode = StreamMode::Raw;
     assert_eq!(bench.last_recording(), Some(Recording { mode, ..ours }));
+}
+
+#[test]
+fn sound_that_begins_is_noticed_only_while_our_own_recording_brings_something() {
+    let mut bench = Bench::started();
+    bench.effect.listen(true);
+    assert!(!bench.effect.wakes(), "nothing has arrived");
+    bench.pass(1, |world| world.samples = vec![0.0; 4_800]);
+    assert!(bench.effect.wakes());
+    // Asked once a second only it still does.
+    for _ in 0..3 {
+        let mut world = bench.world();
+        world.now += Duration::from_secs(1);
+        world.samples = vec![0.0; 48_000];
+        drop(world);
+        bench.effect.poll();
+        assert!(bench.effect.wakes());
+    }
+    // If the recording ends, somebody has to look.
+    bench.pass(10, |_| {});
+    assert!(!bench.effect.wakes());
+}
+
+#[test]
+fn what_wakes_the_window_is_handed_to_our_own_recording() {
+    let mut bench = Bench::new();
+    let wake: Notify = Arc::new(|| ());
+    bench.effect.wake_with(wake.clone());
+    let handed_on = bench.world().wake.take();
+    assert!(handed_on.is_some_and(|handed_on| Arc::ptr_eq(&handed_on, &wake)));
 }
 
 #[test]
@@ -558,7 +638,9 @@ fn an_effect_that_windows_leaves_out_is_noticed_after_two_seconds() {
     bench.world().seen().recording = Hearing::Open { rate: 48_000 };
     assert_eq!(bench.pass(20, deliver), AudioState::Ready);
     assert_eq!(bench.pass(1, deliver), not_running);
-    // It delivers nothing: that is the microphone's fault.
+    // Begun anew, it delivers for a moment and then nothing: that is the
+    // microphone's fault.
+    assert_eq!(bench.pass(1, deliver), not_running);
     assert_eq!(bench.pass(10, |_| {}), AudioState::Ready);
     // Looked at once a second it is still seen.
     let slowly = |world: &mut World| {
@@ -579,6 +661,149 @@ fn an_effect_that_windows_leaves_out_is_noticed_after_two_seconds() {
     bench.world().seen().others_recording = Some(true);
     assert_eq!(bench.pass(20, |_| {}), AudioState::Ready);
     assert_eq!(bench.pass(1, |_| {}), not_running);
+}
+
+/// A tenth of a second in which our own recording delivers. The effect runs in
+/// it if the block could be opened when it was asked for, as the effect's object
+/// does it. `joined` is the instance, and for how many recordings that was done.
+fn deliver(world: &mut World, joined: &mut (Option<Instance<'static>>, usize)) {
+    let asked = world.recorded.len();
+    if asked != joined.1 {
+        let block = world.block.and_then(Result::ok);
+        *joined = (block.map(|block| Instance::join(block, stream(1))), asked);
+    }
+    world.samples = vec![0.1; 4_800];
+    if let Some(instance) = &mut joined.0 {
+        run(instance, State::Chain);
+    }
+}
+
+#[test]
+fn a_recording_that_began_while_another_program_held_the_block_is_begun_anew() {
+    let mut bench = Bench::new();
+    let block = bench.world().block.take();
+    bench.world().block = Some(Err(ErrorKind::PermissionDenied));
+    bench.world().seen().recording = Hearing::Open { rate: 48_000 };
+    bench.effect.start(None, &settings(3.0));
+    bench.effect.listen(true);
+    let mut joined = (None, 0);
+    let state = bench.pass(450, |world| deliver(world, &mut joined));
+    let out_of_reach = |state: &AudioState| {
+        matches!(
+            state,
+            AudioState::Failed(proto::Trouble::Processor(ProcessorTrouble::OutOfReach(_)))
+        )
+    };
+    assert!(out_of_reach(&state), "{state:?}");
+    assert_eq!(bench.world().recorded.len(), 1, "nothing would come of it");
+
+    // The other program lets go of it.
+    bench.world().block = block;
+    let mut complained = 0;
+    for _ in 0..600 {
+        let state = bench.pass(1, |world| deliver(world, &mut joined));
+        complained += usize::from(state == failed(ProcessorTrouble::NotRunning));
+    }
+    assert_eq!(bench.effect.state(), AudioState::Ready);
+    assert!(complained <= 2, "{complained}");
+    let recorded = bench.world().recorded.clone();
+    assert_eq!(recorded.len(), 2);
+    assert_eq!(recorded[0], recorded[1]);
+}
+
+#[test]
+fn a_recording_that_the_effect_is_left_out_of_for_good_is_begun_anew_less_and_less_often() {
+    let mut bench = Bench::started();
+    bench.world().seen().recording = Hearing::Open { rate: 48_000 };
+    bench.effect.listen(true);
+    let silent = |world: &mut World| world.samples = vec![0.1; 4_800];
+    let not_running = failed(ProcessorTrouble::NotRunning);
+    let mut begun = Vec::new();
+    let mut known = bench.world().recorded.len();
+    for tenth in 1..=12_000 {
+        let state = bench.pass(1, silent);
+        assert_eq!(state == not_running, tenth > 20, "{tenth}: {state:?}");
+        let recorded = bench.world().recorded.len();
+        if recorded != known {
+            begun.push(tenth);
+            known = recorded;
+        }
+    }
+    let pauses: Vec<_> = begun.windows(2).map(|pair| pair[1] - pair[0]).collect();
+    assert_eq!(begun[0], 21, "when it is noticed");
+    assert_eq!(pauses, [100, 200, 400, 800, 1_600, 3_000, 3_000]);
+
+    // It runs, and is left out once more: that is noticed as if it was new.
+    let mut instance = Instance::join(bench.block(), stream(1));
+    bench.pass(5, |world| {
+        silent(world);
+        run(&mut instance, State::Chain);
+    });
+    for expected in [1, 1] {
+        let before = bench.world().recorded.len();
+        bench.pass(100, silent);
+        assert_eq!(bench.world().recorded.len() - before, expected);
+    }
+}
+
+#[test]
+fn what_is_said_of_the_effect_stays_while_a_slow_microphone_is_opened_anew() {
+    let mut bench = Bench::started();
+    bench.world().seen().recording = Hearing::Open { rate: 48_000 };
+    bench.effect.listen(true);
+    let not_running = failed(ProcessorTrouble::NotRunning);
+    // For how many tenths of a second nothing arrives after each new wish.
+    let mut silent_for = 13;
+    let (mut asked, mut pause) = (1, 0);
+    let mut deliver = |world: &mut World, silent_for: u32| {
+        if world.recorded.len() > asked {
+            (asked, pause) = (world.recorded.len(), silent_for);
+        }
+        if pause == 0 {
+            world.samples = vec![0.1; 4_800];
+        }
+        pause = pause.saturating_sub(1);
+    };
+    for tenth in 1..=400 {
+        let state = bench.pass(1, |world| deliver(world, silent_for));
+        assert_eq!(state == not_running, tenth > 20, "{tenth}: {state:?}");
+        // Until it is there, somebody has to look.
+        let wakes = !(31..=34).contains(&tenth);
+        assert!(bench.effect.wakes() == wakes || tenth > 34, "{tenth}");
+    }
+    assert_eq!(bench.world().recorded.len(), 4);
+    // One that brings nothing any more is not waited for without end.
+    silent_for = u32::MAX;
+    let state = bench.pass(400, |world| deliver(world, silent_for));
+    assert_eq!(state, AudioState::Ready);
+
+    // Nor is one that nobody wants any more.
+    let mut bench = Bench::started();
+    bench.world().seen().recording = Hearing::Open { rate: 48_000 };
+    bench.effect.listen(true);
+    let state = bench.pass(21, |world| world.samples = vec![0.1; 4_800]);
+    assert_eq!(state, not_running);
+    assert_eq!(bench.world().recorded.len(), 2, "begun anew");
+    bench.effect.listen(false);
+    assert_eq!(bench.pass(10, |_| {}), AudioState::Ready);
+}
+
+#[test]
+fn nothing_is_begun_anew_where_that_would_not_help() {
+    // Windows was told to run no effects.
+    let mut bench = Bench::started();
+    bench.world().seen().recording = Hearing::Open { rate: 48_000 };
+    bench.world().seen().effects = Some(slots(&[(OURS, true)], true));
+    bench.effect.listen(true);
+    let state = bench.pass(300, |world| world.samples = vec![0.1; 4_800]);
+    assert_eq!(state, failed(ProcessorTrouble::SwitchedOff));
+    assert_eq!(bench.world().recorded.len(), 1);
+    // Only another program records.
+    let mut bench = Bench::started();
+    bench.world().seen().others_recording = Some(true);
+    let state = bench.pass(300, |_| {});
+    assert_eq!(state, failed(ProcessorTrouble::NotRunning));
+    assert!(bench.world().recorded.is_empty());
 }
 
 #[test]
@@ -706,21 +931,24 @@ fn an_effect_that_ran_until_it_was_switched_off_does_not_run_in_spite_of_that() 
 
 #[test]
 fn quitting_gives_the_microphone_back_and_the_end_of_the_session_does_not() {
-    for (why, mode) in [
-        (Leaving::Asked, Mode::Bypass),
-        (Leaving::SessionEnds, Mode::Chain),
+    for (why, original, mode) in [
+        (Leaving::Asked, false, Mode::Bypass),
+        (Leaving::Asked, true, Mode::Bypass),
+        (Leaving::SessionEnds, false, Mode::Chain),
+        (Leaving::SessionEnds, true, Mode::Chain),
     ] {
         let mut bench = Bench::started();
-        bench.effect.set_bypass(true);
+        bench.effect.set_bypass(original);
+        assert_eq!(bench.told().original, original);
         bench.effect.listen(true);
         let sequence = bench.block().sequence();
         bench.effect.leave(why);
         let told = bench.told();
         assert_eq!(told.mode, mode);
         assert_eq!(told.settings, settings(3.0));
-        if why == Leaving::Asked {
-            assert!(!told.original);
-        } else {
+        // Whoever was comparing does not any more.
+        assert!(!told.original, "{why:?}");
+        if why == Leaving::SessionEnds && !original {
             assert_eq!(bench.block().sequence(), sequence, "nothing is written");
         }
         assert!(!bench.world().is_open());
@@ -738,6 +966,33 @@ fn quitting_gives_the_microphone_back_and_the_end_of_the_session_does_not() {
 }
 
 #[test]
+fn closing_the_window_while_the_original_is_heard_writes_once() {
+    // Twice would be the processed voice for as long as it takes to save, in
+    // between two stretches of the untouched one.
+    for (on_close, mode) in [
+        (OnClose::Background, Mode::Chain),
+        (OnClose::Quit, Mode::Bypass),
+    ] {
+        let bench = Bench::started();
+        let block = bench.block();
+        let config = Config {
+            on_close,
+            ..Config::default()
+        };
+        let core = Core::new(bench.effect, config, None);
+        let mut window = Local::new(Hub::new(core, None, Lifetime::Stays));
+        window.send(Request::Watch(true));
+        window.send(Request::SetBypass(true));
+        let told = || block.read_control().unwrap().1;
+        assert!(told().original);
+        let last = block.sequence();
+        window.close();
+        assert_eq!((told().mode, told().original), (mode, false));
+        assert_eq!(block.sequence(), last + 1, "{on_close:?}");
+    }
+}
+
+#[test]
 fn the_last_word_is_tried_again_if_others_keep_it_out() {
     let mut bench = Bench::started();
     let last = bench.effect.control(Mode::Bypass);
@@ -750,7 +1005,8 @@ fn the_last_word_is_tried_again_if_others_keep_it_out() {
     assert_eq!((bench.told(), tries), (last, 5));
     // They may never stop, and the program has to end.
     let held = bench.effect.held.as_mut().unwrap();
-    held.write_last(|_| false);
+    assert!(!held.write_last(|_| false));
+    assert_eq!(bench.effect.in_the_way(), "others kept writing to it");
 }
 
 #[test]
@@ -762,24 +1018,216 @@ fn the_last_word_goes_by_who_is_in_front_of_the_machine_now() {
     assert_eq!(bench.told().mode, Mode::Chain);
 }
 
+/// The moment at which something changes for somebody who waits since the
+/// beginning.
+fn after(world: &World, seconds: u64) -> bool {
+    world.now >= Duration::from_secs(1_000 + seconds)
+}
+
 #[test]
-fn a_block_that_is_not_open_at_the_end_is_not_waited_for() {
-    for there in [None, Some(Err(ErrorKind::PermissionDenied))] {
+fn quitting_while_the_block_does_not_open_waits_until_it_does() {
+    // The world as it is at first, and how it comes round while the last word
+    // is waited with.
+    type Case = (&'static str, fn(&mut World), fn(&mut World));
+    let cases: [Case; 5] = [
+        (
+            "it is still being opened",
+            |world| world.block = None,
+            |world| {
+                if after(world, 11) {
+                    world.block = Some(Ok(world.shared));
+                }
+            },
+        ),
+        (
+            "opening it has failed",
+            |world| world.block = Some(Err(ErrorKind::PermissionDenied)),
+            |world| {
+                if after(world, 3) {
+                    world.block = Some(Ok(world.shared));
+                }
+            },
+        ),
+        (
+            "it fails only while it is waited for",
+            |world| world.block = None,
+            |world| {
+                world.block = Some(if after(world, 6) {
+                    Ok(world.shared)
+                } else {
+                    Err(ErrorKind::PermissionDenied)
+                });
+            },
+        ),
+        (
+            "nothing of the machine is known yet",
+            |world| world.seen = None,
+            |world| {
+                if after(world, 1) {
+                    world.seen = Some(healthy());
+                }
+            },
+        ),
+        ("it is there with the first look", |_| {}, |_| {}),
+    ];
+    for (name, at_first, meanwhile) in cases {
         let mut bench = Bench::new();
-        let block = bench.block();
-        let (sequence, beat) = (block.sequence(), block.service_beat());
+        at_first(&mut bench.world());
+        bench.effect.start(None, &settings(3.0));
+        bench.effect.listen(true);
+        bench.world().meanwhile = Some(meanwhile);
+        bench.effect.leave(Leaving::Asked);
+        let shared = bench.world().shared;
+        let told = shared.read_control().unwrap().1;
+        assert_eq!(told.mode, Mode::Bypass, "{name}");
+        assert_eq!(told.settings, settings(3.0), "{name}");
+        assert!(!bench.world().is_open(), "{name}");
+        assert_eq!(bench.last_recording(), None, "{name}");
+        assert_eq!(LOGGED.take(), [""; 0], "{name}");
+        // That was the last word.
+        let sequence = shared.sequence();
+        bench.pass(20, |_| {});
+        assert_eq!(shared.sequence(), sequence, "{name}");
+    }
+}
+
+#[test]
+fn a_block_that_is_spoilt_at_the_end_is_opened_anew_and_told() {
+    let mut bench = Bench::new();
+    let words = Box::leak(zeroed());
+    let mended = bench.world().shared;
+    let ours = bench.effect.control(Mode::Chain);
+    bench.world().block = Some(Ok(Block::format(words, &ours)));
+    bench.effect.start(None, &settings(3.0));
+    words[0].store(0, Ordering::Relaxed);
+    // Mended by whoever opens it, which takes a moment.
+    let mut world = bench.world();
+    world.block = None;
+    world.now += AGAIN;
+    world.meanwhile = Some(|world| world.block = Some(Ok(world.shared)));
+    drop(world);
+    bench.effect.leave(Leaving::Asked);
+    assert_eq!(mended.read_control().unwrap().1.mode, Mode::Bypass);
+}
+
+#[test]
+fn quitting_comes_to_an_end_if_the_block_never_opens() {
+    let refused = std::io::Error::from(ErrorKind::PermissionDenied).to_string();
+    for (there, reason) in [
+        (None, "it did not open"),
+        (Some(Err(ErrorKind::PermissionDenied)), refused.as_str()),
+    ] {
+        let mut bench = Bench::new();
+        let shared = bench.world().shared;
+        let sequence = shared.sequence();
         bench.world().block = there;
         bench.effect.start(None, &settings(3.0));
         bench.effect.listen(true);
+        let recordings = bench.world().recorded.len();
+        let begun = bench.world().now;
+        // Windows does not show the microphone in use while it is waited for.
+        bench.world().meanwhile = Some(|world| assert_eq!(world.recorded.last(), Some(&None)));
         bench.effect.leave(Leaving::Asked);
+        let waited = bench.world().now - begun;
+        // As the README has it: the window stands still for that long.
+        assert_eq!(waited.as_secs(), 15, "{waited:?}");
+        // Nothing else tells the user that the voice stays processed.
+        let logged = LOGGED.take();
+        assert_eq!(logged.len(), 1);
+        for words in ["still get the processed voice", "15 seconds", reason] {
+            assert!(logged[0].contains(words), "{logged:?}");
+        }
         assert_eq!(bench.last_recording(), None);
+        assert_eq!(
+            bench.world().recorded.len(),
+            recordings + 1,
+            "it ends at once"
+        );
         // Nor is it taken, or anything written, once it could be opened.
-        bench.world().block = Some(Ok(block));
+        bench.world().block = Some(Ok(shared));
         let asked = bench.world().mapped.len();
         bench.pass(20, |_| {});
         assert_eq!(bench.world().mapped.len(), asked);
         assert!(!bench.world().is_open());
-        assert_eq!((block.sequence(), block.service_beat()), (sequence, beat));
+        assert_eq!(shared.sequence(), sequence);
+    }
+}
+
+fn of_another_block() -> Installation {
+    Installation::Whole(Whole {
+        block: Some(VERSION + 1),
+        ..whole()
+    })
+}
+
+#[test]
+fn nothing_is_waited_for_at_the_end_that_is_not_ours_to_tell() {
+    // And whether an effect may be there that goes on, which the log says.
+    let not_ours: [(Change, bool); 9] = [
+        (|seen| seen.claimed = false, false),
+        (|seen| seen.session_active = false, false),
+        (|seen| seen.installation = Installation::Nothing, false),
+        (|seen| seen.installation = Installation::Changing, true),
+        (
+            |seen| seen.installation = Installation::Unfinished { older_kept: false },
+            true,
+        ),
+        (|seen| seen.installation = Installation::Unreadable, true),
+        (|seen| seen.installation = of_another_block(), true),
+        (
+            |seen| {
+                seen.installation = Installation::Unreadable;
+                seen.claimed = false;
+            },
+            false,
+        ),
+        (
+            |seen| {
+                seen.installation = Installation::Unreadable;
+                seen.session_active = false;
+            },
+            false,
+        ),
+    ];
+    for (change, goes_on) in not_ours {
+        let mut bench = Bench::new();
+        bench.world().block = None;
+        change(bench.world().seen());
+        bench.effect.start(None, &settings(3.0));
+        let begun = bench.world().now;
+        bench.effect.leave(Leaving::Asked);
+        assert_eq!(bench.world().now, begun);
+        let logged = LOGGED.take();
+        assert_eq!(logged.len(), usize::from(goes_on), "{logged:?}");
+    }
+    // Without a block the effect leaves the voice alone.
+    let mut bench = Bench::new();
+    bench.world().block = Some(Err(ErrorKind::NotFound));
+    bench.effect.start(None, &settings(3.0));
+    let begun = bench.world().now;
+    bench.effect.leave(Leaving::Asked);
+    assert_eq!(bench.world().now, begun);
+    // And the end of the session waits for nothing at all. What was set last
+    // may not have reached the block then, which the log says.
+    type Case = (fn(&mut World), bool);
+    let cases: [Case; 4] = [
+        (|_| {}, false),
+        (|world| world.block = None, true),
+        (|world| world.block = Some(Err(ErrorKind::NotFound)), false),
+        (|world| world.seen().claimed = false, false),
+    ];
+    for (change, told) in cases {
+        for original in [false, true] {
+            let mut bench = Bench::new();
+            change(&mut bench.world());
+            bench.effect.start(None, &settings(3.0));
+            bench.effect.set_bypass(original);
+            let begun = bench.world().now;
+            bench.effect.leave(Leaving::SessionEnds);
+            assert_eq!(bench.world().now, begun);
+            let logged = LOGGED.take();
+            assert_eq!(logged.len(), usize::from(told), "{logged:?}");
+        }
     }
 }
 

@@ -6,6 +6,7 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use crate::audio::Audio;
+use crate::client::Notify;
 use crate::host;
 use crate::hub::{ClientId, Hub};
 use crate::proto::{AudioState, Event, Lifetime, Request, Role};
@@ -152,6 +153,12 @@ impl<A: Audio> Local<A> {
         self.shared.borrow_mut().hub.set_tray(there);
     }
 
+    /// Has the audio side wake the window when sound begins
+    /// ([`Audio::wake_with`]).
+    pub fn wake_with(&self, wake: Notify) {
+        self.shared.borrow_mut().hub.wake_with(wake);
+    }
+
     /// Another window on the same hub. It leaves the time to the first.
     pub fn guest(&self) -> Self {
         let client = self.shared.borrow_mut().hub.connect(Role::Window);
@@ -194,12 +201,16 @@ impl<A: Audio> Link for Local<A> {
 
     fn close(&mut self) {
         let mut shared = self.shared.borrow_mut();
-        shared.hub.disconnect(self.client);
-        shared.waiting.remove(&self.client);
+        // First the last word of the audio side, which it tries again if it
+        // does not get through, and which ends the original. Were the window
+        // disconnected before, that would end the original by itself, with one
+        // try, and process the voice for a moment that is to go out untouched.
         if self.drives {
             let why = shared.hub.leaving_with_the_window();
             shared.hub.close(why);
         }
+        shared.hub.disconnect(self.client);
+        shared.waiting.remove(&self.client);
     }
 
     fn line(&self) -> Line {
@@ -275,6 +286,25 @@ mod tests {
         assert_eq!(audio.script().leavings, []);
         first.close();
         assert_eq!(audio.script().leavings, [Leaving::SessionEnds]);
+    }
+
+    #[test]
+    fn closing_the_last_window_ends_the_original_whatever_closing_does() {
+        for on_close in [OnClose::Background, OnClose::Quit] {
+            let (mut first, audio) = local();
+            first.send(Request::SetConfig(Box::new(Config {
+                on_close,
+                ..Config::default()
+            })));
+            first.send(Request::SetBypass(true));
+            // Somebody still sees that it is on, and can switch it off.
+            first.guest().close();
+            assert!(audio.script().bypass, "{on_close:?}");
+            first.close();
+            assert!(!audio.script().bypass, "{on_close:?}");
+            // The audio side was still to end it itself, with its last word.
+            assert_eq!(audio.script().bypass_at_leaving, Some(true));
+        }
     }
 
     #[test]

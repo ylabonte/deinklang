@@ -14,6 +14,7 @@ use deinklang_apo_setup::registry::Value;
 use deinklang_apo_setup::replace::build_name;
 use deinklang_apo_setup::selftest::{Reached, Reaches};
 use deinklang_dsp::Settings;
+use deinklang_service::client::Notify;
 use deinklang_windows::block::VERSION;
 use deinklang_windows::identity::{CLSID, guid_string};
 use deinklang_windows::instance::Stream;
@@ -129,6 +130,8 @@ impl Mapped for Open {
 pub struct World {
     pub now: Duration,
     pub seen: Option<Seen>,
+    /// The one that is there from the beginning, whatever becomes of it.
+    pub shared: Block<'static>,
     /// None while it takes its time to open.
     pub block: Option<Result<Block<'static>, io::ErrorKind>>,
     open: Rc<()>,
@@ -138,6 +141,10 @@ pub struct World {
     /// Everything that was wanted of the recording.
     pub recorded: Vec<Option<Recording>>,
     pub samples: Vec<f32>,
+    /// What it was given to say that sound has begun.
+    pub wake: Option<Notify>,
+    /// What happens while somebody waits, each time.
+    pub meanwhile: Option<fn(&mut World)>,
 }
 
 impl World {
@@ -157,14 +164,18 @@ pub struct Scripted(pub Rc<RefCell<World>>);
 
 impl Scripted {
     pub fn new() -> Self {
+        let shared = block();
         Self(Rc::new(RefCell::new(World {
             now: Duration::from_secs(1_000),
             seen: Some(healthy()),
-            block: Some(Ok(block())),
+            shared,
+            block: Some(Ok(shared)),
             open: Rc::new(()),
             mapped: Vec::new(),
             recorded: Vec::new(),
             samples: Vec::new(),
+            wake: None,
+            meanwhile: None,
         })))
     }
 }
@@ -184,6 +195,10 @@ impl Senses for Scripted {
         into.append(&mut self.0.borrow_mut().samples);
     }
 
+    fn wake_with(&mut self, wake: Notify) {
+        self.0.borrow_mut().wake = Some(wake);
+    }
+
     fn map_block(&mut self, installation: u32, control: &Control) -> Poll<io::Result<Open>> {
         let world = &mut *self.0.borrow_mut();
         world.mapped.push((installation, *control));
@@ -199,5 +214,13 @@ impl Senses for Scripted {
 
     fn now(&self) -> Duration {
         self.0.borrow().now
+    }
+
+    fn wait(&mut self, time: Duration) {
+        let world = &mut *self.0.borrow_mut();
+        world.now += time;
+        if let Some(meanwhile) = world.meanwhile {
+            meanwhile(world);
+        }
     }
 }

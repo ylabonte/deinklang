@@ -82,17 +82,18 @@ pub const SWITCH_RESTORED: &str = "\
 DisableProtectedAudioDG was put back to what it was before the installation. \
 Another unsigned audio effect that was installed since may need it.";
 
-pub fn undo_incomplete(older_kept: bool) -> String {
+/// `way_on` is what to do about it: [`PUT_BACK`] where `uninstall` says this,
+/// and [`finish`] where `install` does.
+pub fn undo_incomplete(way_on: &str) -> String {
     format!(
         "Not everything could be put back, so nothing else was removed: the effect stays \
          registered and its library stays where it is, because a microphone that still names an \
          effect Windows cannot find loses all its effects. The backup was kept: it lists what is \
-         left. {}",
-        way_on(older_kept)
+         left. {way_on}"
     )
 }
 
-/// What to do about a backup of something that did not finish.
+/// What to do about a removal that did not get through.
 pub const PUT_BACK: &str = "Run `uninstall`: it puts back what was changed.";
 
 /// The same if the backup names an installation that was to be replaced
@@ -101,6 +102,19 @@ pub const OLDER_KEPT: &str = "\
 The installation that was there before is kept. Run `install`: it tries the \
 new build once more and, if that does not stay, brings the one before back if \
 it still can. `uninstall` removes that one too.";
+
+/// What to do about an installation or a removal that did not finish. The
+/// window gives the same advice (`ProcessorIncomplete` and
+/// `ProcessorHalfReplaced` in `deinklang-text`):
+/// `install` is right whatever was interrupted, and `uninstall` is for whoever
+/// wants it gone.
+pub const FINISH: &str = "\
+Run `install`: it puts back what was changed and then installs anew. \
+`uninstall` only puts it back.";
+
+pub fn finish(older_kept: bool) -> &'static str {
+    if older_kept { OLDER_KEPT } else { FINISH }
+}
 
 /// What to do if the setup ended before it was done, and the backup tells of
 /// nothing unfinished: it had changed nothing yet, or was done but for the
@@ -114,18 +128,16 @@ pub const OPEN_UNKNOWN: &str = "\
 Whether anything has to be put back cannot be told, because the backup cannot \
 be read. `status` says more.";
 
-fn way_on(older_kept: bool) -> &'static str {
-    if older_kept { OLDER_KEPT } else { PUT_BACK }
-}
-
 /// Said before the audio services stop for the first time. `watched` is
-/// whether there is a window in which somebody reads it.
-pub fn sound_pauses(watched: bool, older_kept: bool) -> String {
-    let closed = if older_kept {
-        "run `install` again: until this is done the installation that was there before is kept, \
-         and `uninstall` would remove it too. A"
+/// whether there is a window in which somebody reads it, and `way_on` what to
+/// do if this ends in the middle, as in [`undo_incomplete`].
+pub fn sound_pauses(watched: bool, way_on: &str) -> String {
+    // It is not kept for good: only until the new one is whole.
+    let way_on = if way_on == OLDER_KEPT {
+        "Run `install` again then: until this is done the installation that was there before is \
+         kept, and `uninstall` would remove it too."
     } else {
-        "`uninstall` puts everything back, and a"
+        way_on
     };
     let early = if watched {
         "Keep this window open until it says what came of it. If it is closed before that"
@@ -134,8 +146,8 @@ pub fn sound_pauses(watched: bool, older_kept: bool) -> String {
     };
     format!(
         "The Windows audio services are stopped and started while this runs: sound pauses for a \
-         moment, more than once. {early}, {closed} restart of the computer brings the sound back \
-         in any case."
+         moment, more than once. {early}, the work is left half done. {way_on} A restart of the \
+         computer brings the sound back in any case."
     )
 }
 
@@ -288,16 +300,14 @@ are written before every change.";
 /// installation that is whole. `status` cannot tell whether another setup
 /// is at work: that takes administrator rights.
 pub fn unfinished(older_kept: bool) -> String {
-    let or_install = if older_kept {
-        ""
-    } else {
-        " Or run `install`: it does the same and then installs anew."
-    };
+    unfinished_with(finish(older_kept))
+}
+
+fn unfinished_with(way_on: &str) -> String {
     format!(
         "An installation or a removal of Deinklang did not finish: it was interrupted, or \
-         something could not be put back, or another window of the setup is still at work. \
-         {}{or_install} {WITHOUT_SOUND}",
-        way_on(older_kept)
+         something could not be put back, or another setup is still at work. \
+         {way_on} {WITHOUT_SOUND}"
     )
 }
 
@@ -310,16 +320,10 @@ then puts back what was changed and installs anew.";
 /// Said by `install` in that case when it does not go ahead, after the
 /// reason.
 pub fn still_unfinished(older_kept: bool) -> String {
-    let or_install = if older_kept {
-        ""
-    } else {
-        " `install` does the same and then installs, once nothing is in its way."
-    };
     format!(
         "So nothing was installed and nothing put back, and what did not finish is still \
-         unfinished. \
-         {}{or_install} {WITHOUT_SOUND}",
-        way_on(older_kept)
+         unfinished. Once nothing is in the way: {} {WITHOUT_SOUND}",
+        finish(older_kept)
     )
 }
 
@@ -635,16 +639,16 @@ pub fn came_to(outcome: Outcome) -> &'static str {
 }
 
 /// The same with what else there is to know: `installation` is what the
-/// backup says, and `older_kept` whether it
-/// names an installation that was to be replaced. An outcome that says so by
-/// itself only needs what to do about it, and nothing is to be done while
+/// backup says, and `way_on` what to do if something did not finish: [`PUT_BACK`]
+/// for whoever wants everything gone, and [`finish`] otherwise. An outcome that
+/// says so by itself only needs that, and nothing is to be done while
 /// another setup is at work. `none_left` is whether
 /// an installation that was to be replaced is gone too, which no exit code
 /// says ([`crate::journal::none_left`]).
 pub fn in_the_first_terminal(
     outcome: Outcome,
     installation: Installation,
-    older_kept: bool,
+    way_on: &'static str,
     none_left: bool,
 ) -> impl Iterator<Item = String> {
     let unfinished = installation == Installation::Unfinished;
@@ -657,8 +661,8 @@ pub fn in_the_first_terminal(
             }
             .to_owned(),
         ),
-        Outcome::UndoIncomplete | Outcome::Stopped => Some(way_on(older_kept).to_owned()),
-        _ => unfinished.then(|| self::unfinished(older_kept)),
+        Outcome::UndoIncomplete | Outcome::Stopped => Some(way_on.to_owned()),
+        _ => unfinished.then(|| unfinished_with(way_on)),
     };
     std::iter::once(came_to(outcome).to_owned())
         .chain(none_left.then(|| NONE_LEFT.to_owned()))
@@ -841,17 +845,21 @@ mod tests {
 
     #[test]
     fn what_goes_wrong_comes_with_a_way_out() {
-        for older_kept in [false, true] {
-            assert!(undo_incomplete(older_kept).contains("backup was kept"));
-            for way_out in ["Keep this window open", "`uninstall`", "restart"] {
-                let watched = sound_pauses(true, older_kept);
-                assert!(watched.contains(way_out), "{way_out}");
-                let unseen = sound_pauses(false, older_kept);
-                assert_eq!(unseen.contains(way_out), !way_out.contains("window"));
+        for way_on in [PUT_BACK, FINISH, OLDER_KEPT] {
+            let left = undo_incomplete(way_on);
+            assert!(left.contains("backup was kept") && left.ends_with(way_on));
+            for said in ["Keep this window open", "`uninstall`", "restart"] {
+                assert!(sound_pauses(true, way_on).contains(said), "{said}");
+                let unseen = sound_pauses(false, way_on);
+                assert_eq!(unseen.contains(said), !said.contains("window"));
             }
+        }
+        for older_kept in [false, true] {
             for text in [unfinished(older_kept), still_unfinished(older_kept)] {
                 assert!(text.contains("start-audio"), "{text}");
                 assert!(text.contains("`uninstall`") && text.contains("`install`"));
+                // The other setup may work out of sight.
+                assert!(!text.contains("window"), "{text}");
             }
         }
         let error = io::Error::other("no console");
@@ -946,16 +954,16 @@ mod tests {
     #[test]
     fn the_first_terminal_hears_of_what_is_unfinished_once() {
         let told = |outcome, installation| -> Vec<_> {
-            in_the_first_terminal(outcome, installation, false, false).collect()
+            in_the_first_terminal(outcome, installation, FINISH, false).collect()
         };
         let (whole, open) = (Installation::Whole, Installation::Unfinished);
         let newer = Outcome::NewerInstalled;
         assert_eq!(told(newer, whole), [came_to(newer)]);
         assert_eq!(told(newer, open), [came_to(newer), &unfinished(false)]);
-        for enough in [Outcome::UndoIncomplete, Outcome::Stopped] {
-            assert_eq!(told(enough, open), [came_to(enough), PUT_BACK]);
-        }
+        let undone = Outcome::UndoIncomplete;
+        assert_eq!(told(undone, open), [came_to(undone), FINISH]);
         let stopped = Outcome::Stopped;
+        assert_eq!(told(stopped, open), [came_to(stopped), FINISH]);
         for certain in [whole, Installation::Nothing] {
             assert_eq!(told(stopped, certain), [came_to(stopped), NOTHING_OPEN]);
         }
@@ -971,7 +979,7 @@ mod tests {
             Outcome::Failed,
             Outcome::SoundNotStarted,
         ] {
-            let lines: Vec<_> = in_the_first_terminal(outcome, whole, false, true).collect();
+            let lines: Vec<_> = in_the_first_terminal(outcome, whole, FINISH, true).collect();
             assert_eq!(lines, [came_to(outcome), NONE_LEFT]);
         }
     }
@@ -986,7 +994,8 @@ mod tests {
             Outcome::MicrophoneUnavailable,
         ] {
             let lines: Vec<_> =
-                in_the_first_terminal(outcome, Installation::Unfinished, true, false).collect();
+                in_the_first_terminal(outcome, Installation::Unfinished, OLDER_KEPT, false)
+                    .collect();
             let said = lines.join("\n");
             assert!(said.contains(OLDER_KEPT), "{said}");
             assert!(!said.contains(PUT_BACK), "{said}");
@@ -996,13 +1005,16 @@ mod tests {
         for text in [
             unfinished(true),
             still_unfinished(true),
-            undo_incomplete(true),
+            undo_incomplete(OLDER_KEPT),
         ] {
             assert!(text.contains(OLDER_KEPT), "{text}");
             assert_eq!(text.matches("`uninstall`").count(), 1, "{text}");
         }
-        assert!(sound_pauses(true, true).contains("run `install` again"));
-        assert!(!sound_pauses(true, true).contains("puts everything back"));
+        for watched in [true, false] {
+            let pauses = sound_pauses(watched, OLDER_KEPT);
+            assert!(pauses.contains("Run `install` again"), "{pauses}");
+            assert!(!pauses.contains(PUT_BACK), "{pauses}");
+        }
         assert!(OLDER_KEPT.contains("is kept") && OLDER_KEPT.contains("Run `install`"));
     }
 

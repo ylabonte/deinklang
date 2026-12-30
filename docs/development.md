@@ -167,17 +167,33 @@ prints the stages and the outcome. It changes the machine, as the setup does.
 **The audio side for Windows** (`crates/deinklang-effect`) is tested everywhere
 as well, on a machine the tests make up and a shared block in memory: every row
 of the table that says how it is doing, everything the setup's backup can say,
-who may write, and what is written at the end. The backups are written by the
-setup's own code. Nothing of it has met a real Windows, for which it has no
-implementation yet.
+who may write, what is written at the end, and on which thread what is asked.
+The backups are written by the setup's own code. What Windows itself answers
+(`win.rs`) is tested on Windows only: that a thread like the window's gets to
+know the machine, and that the audio API refuses a microphone that is not there
+with words. The computers of the CI have no microphone, so no recording is
+opened there.
+
+**What only a machine with a microphone shows** is in
+`ci/vm/windows-trial.ps1`, for a virtual machine: attaching, the window with its
+controls and a calibration, replacing the effect under it, a second start, what
+closing, quitting and logging off leave behind, and removing. No job runs it.
+Run it with the files of the package before a change to any of that is merged.
+Its head says how, why never on a computer somebody uses, and what it leaves to
+be tried by hand, among others what the window costs in silence and behind a
+locked screen, and quick turns of the controls. The words it looks for
+are held against the window's (`explain.rs`) and those of the setup's `status`
+(`report.rs`) by a test in each.
 
 **The sheet for a trial**, `docs/windows-trial.md`, is held against the
 setup's own words by `crates/deinklang-apo-setup/tests/trial_sheet.rs`: the
 commands, the self-test's output, the names of slots, registry values and
 directories, and how most of the messages it quotes begin. A test in
 `install.rs` holds what the sheet says follows when an ordinary recording
-fails the self-test. No test holds what it quotes of `status`, nor the
-advice it gives with a message.
+fails the self-test. Of what it quotes of `status` the tests hold only a part,
+and nothing of the advice it gives with a message. That the window and the setup
+give the same advice about an installation that is not whole is held by
+`advice.rs` next to it.
 
 **The language.** Windows has no variables for the language as Linux has.
 So that a test, or you, can run the program in another one than the

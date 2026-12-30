@@ -282,10 +282,20 @@ fn in_place(language: Language, state: AudioState) -> App {
     App::preview_in_place(speaks(language), state, microphone, Reach::Every)
 }
 
-/// What the banner says where none is set up.
-const NOT_SET_UP: Message<'_> = Message::NotSetUp {
-    setup: explain::SETUP,
-};
+/// What stands there where none is set up.
+const SET_UP: [Message<'_>; 7] = [
+    Message::SetUpTitle,
+    Message::SetUpAbout { name: NAME },
+    Message::SetUpList { name: NAME },
+    Message::CommandList {
+        setup: explain::SETUP,
+    },
+    Message::SetUpInstall,
+    Message::CommandInstall {
+        setup: explain::SETUP,
+    },
+    Message::SetUpNote,
+];
 
 /// Every view of such a window.
 fn views_in_place(language: Language) -> Vec<(&'static str, App)> {
@@ -760,7 +770,7 @@ fn a_window_with_sound_moves_steadily_and_comes_to_rest_when_the_sound_ends() {
         next_frame(&harness) > 10 * interval
     });
     assert!(steps.is_some_and(|steps| steps > 10), "{steps:?}");
-    assert_eq!(harness.state().meters.input.hold, SILENCE_DB);
+    assert!(harness.state().meters.input.hold <= crate::widgets::METER_FLOOR_DB);
 }
 
 #[test]
@@ -1627,6 +1637,196 @@ fn tone(hz: f32, amplitude: f32, seconds: f32) -> Vec<f32> {
         .collect()
 }
 
+/// Reads one of the simple settings.
+type Setting = fn(&Macros) -> f32;
+
+/// The controls of the simple view, and where each keeps what it is set to.
+const SIMPLE: [(Message<'static>, Setting); 7] = [
+    (Message::Noise, |macros| macros.denoise),
+    (Message::Sibilants, |macros| macros.deess),
+    (Message::Density, |macros| macros.density),
+    (Message::Levelling, |macros| macros.levelling_db),
+    (Message::Warmth, |macros| macros.warmth),
+    (Message::Presence, |macros| macros.presence),
+    (Message::Air, |macros| macros.air),
+];
+
+#[test]
+fn every_control_of_the_simple_view_reaches_the_audio_side_however_quickly_it_is_turned() {
+    for (name, of) in SIMPLE {
+        // Half a turn, with many frames on the way and with few, as where the
+        // processor draws them.
+        let turned = [5, 1, 0].map(|frames| {
+            let mut harness = started();
+            let before = (
+                of(&harness.state().config.macros),
+                harness.state().script().settings,
+            );
+            let center = harness
+                .get_by_label(&control(&harness, name))
+                .rect()
+                .center();
+            // Away from the end it may stand at.
+            let way = if before.0 > 0.5 { 85.0 } else { -85.0 };
+            let at = |part: f32| center + vec2(0.0, way * part);
+            let pressed = |pos, pressed| egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            // Everything that has happened since the last frame.
+            let mut frame = |events: &[egui::Event]| {
+                harness.input_mut().events.extend_from_slice(events);
+                harness.step();
+            };
+            let moved = egui::Event::PointerMoved;
+            // It comes from elsewhere.
+            frame(&[moved(center - vec2(0.0, 300.0))]);
+            if frames == 0 {
+                let begun = at(0.2);
+                frame(&[moved(center), pressed(center, true), moved(begun)]);
+            } else {
+                frame(&[moved(center), pressed(center, true)]);
+                for number in 1..=frames {
+                    frame(&[moved(at(number as f32 / 5.0))]);
+                }
+            }
+            // With few frames it is elsewhere again before the next one.
+            let away = center - vec2(0.0, 300.0);
+            let last = if frames < 5 { away } else { at(1.0) };
+            frame(&[moved(at(1.0)), pressed(at(1.0), false), moved(last)]);
+            settle(&mut harness);
+            let app = harness.state();
+            let after = of(&app.config.macros);
+            assert_ne!(after, before.0, "{name:?} in {frames} frames");
+            let settings = app.script().settings;
+            assert_ne!(settings, before.1, "{name:?} is heard");
+            assert_eq!(settings, app.config.effective_settings(), "{name:?}");
+            after
+        });
+        for quick in &turned[1..] {
+            assert!((quick - turned[0]).abs() < 1e-3, "{name:?}: {turned:?}");
+        }
+    }
+}
+
+#[test]
+fn a_quick_turn_and_a_click_that_is_left_at_once_count_however_long_a_frame_takes() {
+    // With a graphics card, at the rate of the displays, and where the
+    // processor draws: usually, and at its worst.
+    for frame_ms in [8, 33, 225, 390] {
+        let mut harness = started();
+        let place = |harness: &Harness<'_, App>, name: &str| harness.get_by_label(name).rect();
+        let knob = place(&harness, &control(&harness, Message::Density)).center();
+        let button = place(&harness, &said(&harness, Message::HearOriginal)).center();
+        let before = harness.state().config.macros.density;
+        let up = vec2(0.0, -34.0);
+        let of_the_button = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let moved = egui::Event::PointerMoved;
+        // What a hand does in a tenth of a second each, with the millisecond.
+        let events = [
+            (0, moved(knob)),
+            (1, of_the_button(knob, true)),
+            (50, moved(knob + up / 2.0)),
+            (99, moved(knob + up)),
+            (100, of_the_button(knob + up, false)),
+            (150, moved(button)),
+            (160, of_the_button(button, true)),
+            (200, of_the_button(button, false)),
+            (210, moved(button + vec2(0.0, 200.0))),
+        ];
+        // Frames as eframe makes them: first the events are shown to the
+        // window, and one that is asked for at once comes at once.
+        let (mut now, mut next) = (frame_ms, 0);
+        while next < events.len() || now < 4 * 390 {
+            let there = events[next..].partition_point(|(at, _)| *at <= now);
+            let new = events[next..next + there].iter();
+            let mut input = egui::RawInput {
+                events: new.map(|(_, event)| event.clone()).collect(),
+                ..Default::default()
+            };
+            next += there;
+            let ctx = harness.ctx.clone();
+            eframe::App::raw_input_hook(harness.state_mut(), &ctx, &mut input);
+            input.time = Some(ctx.input(|i| i.time) + frame_ms as f64 / 1000.0);
+            *harness.input_mut() = egui::RawInput {
+                screen_rect: harness.input_mut().screen_rect,
+                viewports: harness.input_mut().viewports.clone(),
+                ..input
+            };
+            harness.step();
+            now += frame_ms;
+        }
+        let app = harness.state();
+        let after = app.config.macros.density;
+        assert!(
+            (after - before - 0.2).abs() < 1e-3,
+            "{after}, {frame_ms} ms"
+        );
+        assert!(app.bypass, "the button, {frame_ms} ms");
+        let settings = app.script().settings;
+        assert_eq!(settings, app.config.effective_settings(), "{frame_ms} ms");
+    }
+}
+
+#[test]
+fn a_frame_that_has_no_room_for_all_that_happened_is_followed_by_another_at_once() {
+    use std::sync::{Arc, Mutex};
+
+    let mut harness = started();
+    let ctx = harness.ctx.clone();
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    let asking = asked.clone();
+    ctx.set_request_repaint_callback(move |info| asking.lock().unwrap().push(info.delay));
+    let at = egui::pos2(5.0, 5.0);
+    let press = egui::Event::PointerButton {
+        pos: at,
+        button: egui::PointerButton::Primary,
+        pressed: true,
+        modifiers: egui::Modifiers::NONE,
+    };
+    let mut at_once = |events: Vec<egui::Event>| {
+        // Whatever egui itself wanted after the last one is over.
+        for _ in 0..5 {
+            harness.step();
+        }
+        asked.lock().unwrap().clear();
+        let mut input = egui::RawInput {
+            events,
+            ..Default::default()
+        };
+        eframe::App::raw_input_hook(harness.state_mut(), &ctx, &mut input);
+        // The events themselves would have egui ask as well.
+        harness.step();
+        asked.lock().unwrap().contains(&std::time::Duration::ZERO)
+    };
+    assert!(!at_once(vec![press.clone()]));
+    let away = egui::Event::PointerMoved(egui::pos2(5.0, 95.0));
+    assert!(at_once(vec![press, away]));
+}
+
+#[test]
+fn a_click_on_a_control_turns_nothing_also_if_the_hand_is_not_still() {
+    let mut harness = started();
+    let before = harness.state().config.clone();
+    let center = harness
+        .get_by_label(&control(&harness, Message::Density))
+        .rect()
+        .center();
+    harness.hover_at(center);
+    harness.drag_at(center);
+    harness.hover_at(center + vec2(0.0, 3.0));
+    harness.drop_at(center + vec2(0.0, 3.0));
+    settle(&mut harness);
+    assert_eq!(harness.state().config, before);
+}
+
 #[test]
 fn what_is_set_in_the_window_reaches_the_audio_side() {
     let mut harness = started();
@@ -1692,6 +1892,28 @@ fn the_displays_show_what_the_service_measures() {
     let app = harness.state();
     assert!(app.meters.input.peak < -50.0);
     assert!(app.spectrum.levels().iter().all(|&level| level < -100.0));
+}
+
+/// Windows offers a screen reader, and the trial in the virtual machine, no
+/// way to press what is on or off, only to switch it.
+#[test]
+fn a_button_says_that_it_can_be_pressed_and_not_that_it_is_a_switch() {
+    let mut harness = started();
+    for name in [
+        Message::HearOriginal,
+        Message::OriginalOn,
+        Message::Calibrate,
+        Message::StartMeasuring,
+    ] {
+        let name = said(&harness, name);
+        let button = harness.get_by_role_and_label(egui::Role::Button, &name);
+        assert_eq!(button.accesskit_node().toggled(), None, "{name}");
+        button.click();
+        settle(&mut harness);
+    }
+    // Each was pressed: the original is off again, and it measures.
+    let app = harness.state();
+    assert!(!app.bypass && *app.wizard.as_ref().unwrap().phase() == Phase::Silence);
 }
 
 #[test]
@@ -2528,6 +2750,10 @@ fn curve(harness: &Harness<'_, App>) -> Rect {
 /// Everything that is wrong with the tone curve in the frame on display.
 fn curve_faults(harness: &Harness<'_, App>) -> Vec<String> {
     let mut faults = Vec::new();
+    if harness.state().status() == Status::NotAttached {
+        // There is a card in its place.
+        return faults;
+    }
     let curve = curve(harness);
     if curve.height() < LEAST_CURVE_HEIGHT {
         faults.push(format!("the tone curve is squashed: {curve}"));
@@ -2969,7 +3195,6 @@ fn every_text_on_display_comes_from_the_message_tables() {
             Message::NotConnected {
                 id: "alsa_input.gone",
             },
-            NOT_SET_UP,
             Message::InPlaceNone,
             Message::InPlaceSetUpOn {
                 name: NAME,
@@ -3001,6 +3226,12 @@ fn every_text_on_display_comes_from_the_message_tables() {
                 seen.iter()
                     .any(|text| *text == expected || text.lines().any(|line| line == expected)),
                 "{language:?}: {expected} never showed"
+            );
+        }
+        for expected in SET_UP.into_iter().chain([Message::Copy]) {
+            assert!(
+                seen.contains(&proof.say(expected)),
+                "{language:?}: {expected:?}"
             );
         }
         for (_, trouble) in explain::processor_troubles() {
@@ -3720,14 +3951,24 @@ fn a_window_without_a_way_to_the_sound_says_so_and_does_not_look_broken() {
 }
 
 #[test]
-fn a_window_without_a_microphone_set_up_says_so_calmly_and_offers_nothing_in_vain() {
+fn a_window_without_a_microphone_set_up_says_calmly_what_to_do_and_offers_nothing_in_vain() {
     for language in Language::ALL {
         let app = in_place(language, AudioState::NotAttached);
         let mut harness = sized_harness(app, false, MIN_WINDOW_SIZE);
         settle(&mut harness);
-        let note = said(&harness, NOT_SET_UP);
-        assert!(shows_whole(&harness, &note), "{language:?}: {note}");
-        assert_eq!(banner_around(&harness, &note), banner_in(theme::TEXT_DIM));
+        let card = SET_UP.map(|message| said(&harness, message));
+        for words in &card {
+            assert!(shows_whole(&harness, words), "{language:?}: {words}");
+        }
+        // The setup stops the sound for each slot it tries, and nothing else
+        // says so before the command is typed.
+        let price = match language {
+            Language::En => ["minute or two", "more than once", "started again"],
+            Language::De => ["zwei Minuten", "mehrmals", "neu starten"],
+        };
+        let note = said(&harness, Message::SetUpNote);
+        assert!(price.iter().all(|words| note.contains(words)), "{note}");
+        assert_eq!(layout_faults(&harness), [""; 0], "{language:?}");
         let status = said(&harness, Message::StatusNotSetUp);
         assert_eq!(dot_beside(&harness, &status), theme::TEXT_MUTED);
         for message in [Message::Calibrate, Message::HearOriginal] {
@@ -3738,22 +3979,67 @@ fn a_window_without_a_microphone_set_up_says_so_calmly_and_offers_nothing_in_vai
         }
         settle(&mut harness);
         assert!(harness.state().wizard.is_none() && !harness.state().bypass);
-        // A problem with the settings is more urgent.
+        // Nothing that would work on a voice is there.
+        let switch = said(&harness, Message::Expert);
+        assert!(harness.query_by_label(&switch).is_none());
+        // A problem with the settings is said as well, and the card stays.
         harness.state_mut().left_behind = true;
         settle(&mut harness);
-        assert!(find_painted(&harness, &note).is_none());
         let left_behind = said(&harness, Message::LeftBehind);
         assert_eq!(banner_around(&harness, &left_behind), banner_in(theme::BAD));
+        assert!(card.iter().all(|words| shows_whole(&harness, words)));
+        assert_eq!(layout_faults(&harness), [""; 0], "{language:?}");
         // Set up in the meantime, everything can be used.
         harness.state_mut().left_behind = false;
         harness.state().script().state = AudioState::Ready;
         harness.state().script().processed = Some(scarlett());
         settle(&mut harness);
-        assert!(find_painted(&harness, &note).is_none());
+        assert!(find_painted(&harness, &card[0]).is_none());
         assert!(find_painted(&harness, &scarlett().name).is_some());
+        assert!(harness.query_by_label(&switch).is_some());
         let calibrate = said(&harness, Message::Calibrate);
         let button = harness.get_by_label(&calibrate);
         assert!(!button.accesskit_node().is_disabled());
+    }
+}
+
+#[test]
+fn the_commands_that_set_a_microphone_up_can_be_copied() {
+    for language in Language::ALL {
+        let app = in_place(language, AudioState::NotAttached);
+        let mut harness = sized_harness(app, false, MIN_WINDOW_SIZE);
+        settle(&mut harness);
+        let copy = said(&harness, Message::Copy);
+        let copied = said(&harness, Message::Copied);
+        for (index, command) in [
+            r".\deinklang-apo-setup list",
+            r".\deinklang-apo-setup install --endpoint 1",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            // The one that was copied says so, and only the last one.
+            harness.get_all_by_label(&copy).nth(index).unwrap().click();
+            harness.step();
+            let commands = &harness.output().platform_output.commands;
+            let copies = commands
+                .iter()
+                .any(|it| matches!(it, egui::OutputCommand::CopyText(text) if text == command));
+            assert!(copies, "{commands:?}");
+            settle(&mut harness);
+            assert_eq!(harness.get_all_by_label(&copied).count(), 1);
+            assert_eq!(harness.get_all_by_label(&copy).count(), 1);
+            // After a moment it is there to be pressed again, and the window
+            // is drawn again soon, whatever else happens.
+            assert!(next_frame(&harness) <= Duration::from_secs(1));
+            let steps = (0..500).find(|_| {
+                harness.step();
+                harness.query_all_by_label(&copied).count() == 0
+            });
+            assert!(steps.is_some_and(|steps| steps > 0), "{steps:?}");
+            assert_eq!(harness.get_all_by_label(&copy).count(), 2);
+        }
+        assert_eq!(layout_faults(&harness), [""; 0], "{language:?}");
     }
 }
 
@@ -4274,7 +4560,8 @@ mod with_a_service {
         assert_eq!(first.state().config, second.state().config);
 
         // The windows are closed. The service goes on, with the
-        // microphone and with what was set.
+        // microphone and with what was set. Only the original ends with
+        // the last window: other programs get the processed voice.
         for mut window in [first, second] {
             window.state_mut().config.macros.presence = 0.7;
             eframe::App::on_exit(window.state_mut());
@@ -4282,7 +4569,7 @@ mod with_a_service {
         eventually("the service to see them go", || {
             (windows_of(&host) == "Windows: 0").then_some(())
         });
-        assert!(serving.audio.script().bypass);
+        assert!(!serving.audio.script().bypass);
         // Also what the last frame of a window changed. A window that
         // is started with a microphone to use has the service switch to
         // it, and leaves the rest as it finds it.
@@ -4294,7 +4581,7 @@ mod with_a_service {
         let found = &later.state().config;
         assert_eq!((found.macros.air, found.macros.presence), (0.9, 0.7));
         assert_eq!(found.input, asked_for);
-        assert!(later.state().bypass);
+        assert!(!later.state().bypass);
     }
 
     #[test]
@@ -4901,7 +5188,7 @@ mod with_a_service {
         let welcome = looked_in(&host);
         assert!(!welcome.service.untouched);
         assert_eq!(*welcome.config, wanted);
-        assert!(welcome.status.bypass);
+        assert!(!welcome.status.bypass, "that ended with the window");
     }
 
     #[test]

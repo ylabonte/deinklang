@@ -772,8 +772,7 @@ pub fn install(system: &mut dyn System, backup: &Path, request: &Request) -> Out
         job.endpoint_name,
         journal::guid_of(&job.endpoint)
     ));
-    let older_kept = journal.backup.keeps_older();
-    system.say(&text::sound_pauses(system.is_watched(), older_kept));
+    system.say(&text::sound_pauses(system.is_watched(), way_on(&journal)));
 
     let stopped = system.stop_audio();
     if found {
@@ -785,7 +784,7 @@ pub fn install(system: &mut dyn System, backup: &Path, request: &Request) -> Out
             journal.backup.endpoint_name
         ));
         if !take_back(system, &mut journal, Undo::Untouched) {
-            return left_incomplete(system, &journal);
+            return left_incomplete(system, way_on(&journal));
         }
     }
 
@@ -934,7 +933,7 @@ fn go_back(
             system.say(text::NO_WAY_BACK);
             Err(false)
         }
-        Ok(Back::Incomplete) => Ok(left_incomplete(system, journal)),
+        Ok(Back::Incomplete) => Ok(left_incomplete(system, way_on(journal))),
         Err(error) => {
             system.say(&format!("Putting it back failed again: {error}."));
             Ok(leave_unfinished(system, journal))
@@ -975,7 +974,7 @@ fn put_back(
 /// backup stay, from which the next `install` can put it back.
 fn leave_unfinished(system: &mut dyn System, journal: &mut Journal) -> Outcome {
     if !detach(system, journal) {
-        return left_incomplete(system, journal);
+        return left_incomplete(system, way_on(journal));
     }
     let started = start_audio(system);
     system.say(text::NOT_PUT_BACK);
@@ -1352,7 +1351,7 @@ fn roll_back(
     replaced: bool,
 ) -> Option<Outcome> {
     if !detach(system, &mut journal) {
-        return Some(left_incomplete(system, &journal));
+        return Some(left_incomplete(system, way_on(&journal)));
     }
     // Its files go next, and nothing may say then that it is kept. If that
     // cannot be noted down, they stay.
@@ -1405,11 +1404,16 @@ fn roll_back(
     (!started).then_some(Outcome::SoundNotStarted)
 }
 
+/// What helps if `install` does not get through, by what the backup says.
+fn way_on(journal: &Journal) -> &'static str {
+    text::finish(journal.backup.keeps_older())
+}
+
 /// What is left if a value could not be put back: the effect stays whole,
 /// and the sound comes back.
-fn left_incomplete(system: &mut dyn System, journal: &Journal) -> Outcome {
+fn left_incomplete(system: &mut dyn System, way_on: &str) -> Outcome {
     let started = start_audio(system);
-    system.say(&text::undo_incomplete(journal.backup.keeps_older()));
+    system.say(&text::undo_incomplete(way_on));
     if started {
         Outcome::UndoIncomplete
     } else {
@@ -1501,7 +1505,7 @@ pub fn uninstall(system: &mut dyn System, backup: &Path) -> Outcome {
         // be stopped: the removal is what helps, also without that note.
         journal.backup.previous = None;
     }
-    system.say(&text::sound_pauses(system.is_watched(), false));
+    system.say(&text::sound_pauses(system.is_watched(), text::PUT_BACK));
     system.stage(Stage::PuttingBack);
     let stopped = system.stop_audio();
     report(system, "Stopping the audio services", stopped);
@@ -1522,7 +1526,7 @@ pub fn uninstall(system: &mut dyn System, backup: &Path) -> Outcome {
                 .any(|change| change.name == names::SWITCH);
             if !take_back(system, journal, Undo::Untouched) {
                 // The effect stays whole: no sweeping, no removing.
-                return left_incomplete(system, journal);
+                return left_incomplete(system, text::PUT_BACK);
             }
             if switch_restored {
                 system.say(text::SWITCH_RESTORED);
@@ -2584,10 +2588,12 @@ pub(crate) mod tests {
             &scratch.file(),
             &request(&microphone)
         ));
-        assert!(system.said("Keep this window open"));
+        // Each with the advice that `status` and the window give if it is
+        // closed all the same; only who removes is sent back to that.
+        assert!(system.said(&text::sound_pauses(true, text::FINISH)));
         system.fresh();
         assert!(removed(&mut system, &scratch.file()));
-        assert!(system.said("Keep this window open"));
+        assert!(system.said(&text::sound_pauses(true, text::PUT_BACK)));
     }
 
     #[test]
@@ -2851,7 +2857,7 @@ pub(crate) mod tests {
         system.fresh();
         assert!(!removed(&mut system, &scratch.file()));
         assert!(system.said("Could not put back"));
-        assert!(system.said("backup was kept"));
+        assert!(system.said(&text::undo_incomplete(text::PUT_BACK)));
         assert!(!system.said("is removed"));
         assert!(!system.said("leftover"));
         assert!(scratch.file().exists());
@@ -2922,7 +2928,7 @@ pub(crate) mod tests {
         assert!(!installed(&mut system, &scratch.file(), &request));
         assert!(system.said("The installation failed"));
         assert!(system.said("Could not put back"));
-        assert!(system.said("backup was kept"));
+        assert!(system.said(&text::undo_incomplete(text::FINISH)));
         assert!(!system.said("as it was before"));
         assert_eq!(slot_value(&system, pid::ENDPOINT).as_deref(), Some(OURS));
         assert!(
@@ -2933,6 +2939,13 @@ pub(crate) mod tests {
         assert!(system.key_exists(&names::apo_key()).unwrap());
         assert!(scratch.file().exists());
         assert!(system.audio_running);
+
+        // Who follows that advice while it still cannot be put back is told
+        // the same again, before the sound stops and at the end.
+        system.fresh();
+        assert!(!installed(&mut system, &scratch.file(), &request));
+        assert!(system.said(&text::sound_pauses(true, text::FINISH)));
+        assert!(system.said(&text::undo_incomplete(text::FINISH)));
 
         system.registry.refuse.clear();
         system.fresh();

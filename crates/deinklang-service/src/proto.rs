@@ -78,6 +78,9 @@ pub enum ProcessorTrouble {
     Outdated,
     /// Only a part of what was set up is still there.
     Incomplete,
+    /// Another version was being put in the place of what was set up, and that
+    /// did not get to its end. The one before is kept.
+    HalfReplaced,
     /// The record of what was set up cannot be read.
     Unreadable,
     /// The system was told to run no processing on this microphone.
@@ -97,6 +100,9 @@ pub enum ProcessorTrouble {
     /// Somebody else is using this computer right now, and the processing
     /// follows their settings.
     OtherUser,
+    /// The settings do not get to the processing, because the file they go
+    /// through cannot be opened; why, in the words of the system.
+    OutOfReach(String),
     /// Anything else, in the words of the system; empty if it had none.
     System(String),
 }
@@ -313,7 +319,9 @@ pub enum Event {
     /// A problem that came up, or the news that it is gone.
     Notice(Option<Notice>),
     Inputs(Vec<InputDevice>),
-    /// Reported at every tick while watched.
+    /// Reported at the rate of the displays while watched, and once a second
+    /// while one moment looks like the last ([`crate::still`]). Until the
+    /// next, everything is as this says.
     Live(Live),
     /// Where the calibration with this `id` stands, whenever that
     /// changes. [`Phase::Intro`] means it is over without a result:

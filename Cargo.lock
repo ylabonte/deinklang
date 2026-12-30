@@ -818,6 +818,7 @@ name = "deinklang"
 version = "0.1.0"
 dependencies = [
  "deinklang-dsp",
+ "deinklang-effect",
  "deinklang-engine",
  "deinklang-service",
  "deinklang-text",
@@ -850,6 +851,7 @@ version = "0.1.0"
 dependencies = [
  "deinklang-dsp",
  "deinklang-service",
+ "deinklang-text",
  "deinklang-windows",
  "serde",
  "toml",
@@ -875,6 +877,8 @@ dependencies = [
  "deinklang-engine",
  "deinklang-service",
  "deinklang-windows",
+ "log",
+ "windows 0.101.0",
 ]
 
 [[package]]

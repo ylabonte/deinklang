@@ -71,7 +71,11 @@ pub enum Installation {
     /// A setup is at work, or it is too early to say that none is.
     Changing,
     /// An installation or a removal that did not get to its end.
-    Unfinished,
+    Unfinished {
+        /// Whether the installation that was to be replaced is kept, so that
+        /// the setup can bring it back.
+        older_kept: bool,
+    },
     /// The backup is damaged, was written by a newer version, or cannot be
     /// opened.
     Unreadable,
@@ -84,6 +88,15 @@ type Stamp = (Option<SystemTime>, u64);
 fn stamp(path: &Path) -> Option<Stamp> {
     let file = std::fs::metadata(path).ok()?;
     Some((file.modified().ok(), file.len()))
+}
+
+/// What the backup said.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Known {
+    kind: Kind,
+    /// What it says of an installation that is whole.
+    whole: Option<Whole>,
+    older_kept: bool,
 }
 
 /// Follows the backup. To be asked every half a second or so.
@@ -100,7 +113,7 @@ pub struct Records {
     /// When either of the two last changed, or this began.
     moved_at: Option<Duration>,
     /// What the backup said, once it could be read.
-    known: Option<(Kind, Option<Whole>)>,
+    known: Option<Known>,
     changes: u32,
 }
 
@@ -155,13 +168,22 @@ impl Records {
             self.read(backup, load(&self.backup));
         }
         let quiet = now.saturating_sub(self.moved_at.unwrap_or(now)) >= SETUP_PATIENCE;
-        match &self.known {
-            Some((Kind::Whole, Some(whole))) => Installation::Whole(whole.clone()),
-            Some((Kind::Nothing, _)) => Installation::Nothing,
+        let Some(known) = &self.known else {
             // Another program keeps it closed and nothing is known from
             // before: that may be over in a moment, or never.
-            None | Some((Kind::Unfinished, _)) if !quiet => Installation::Changing,
-            Some((Kind::Unfinished, _)) => Installation::Unfinished,
+            return if quiet {
+                Installation::Unreadable
+            } else {
+                Installation::Changing
+            };
+        };
+        match (known.kind, &known.whole) {
+            (Kind::Whole, Some(whole)) => Installation::Whole(whole.clone()),
+            (Kind::Nothing, _) => Installation::Nothing,
+            (Kind::Unfinished, _) if !quiet => Installation::Changing,
+            (Kind::Unfinished, _) => Installation::Unfinished {
+                older_kept: known.older_kept,
+            },
             _ => Installation::Unreadable,
         }
     }
@@ -184,11 +206,15 @@ impl Records {
             self.changes = self.changes.wrapping_add(u32::from(changed));
             return;
         }
-        let whole = loaded.ok().flatten().and_then(|journal| {
-            let slot = journal.backup.slot.as_deref()?;
-            Some(Whole::of(&journal.backup, slot))
+        let backup = loaded.ok().flatten().map(|journal| journal.backup);
+        let known = Some(Known {
+            kind,
+            whole: backup.as_ref().and_then(|backup| {
+                let slot = backup.slot.as_deref()?;
+                Some(Whole::of(backup, slot))
+            }),
+            older_kept: backup.as_ref().is_some_and(Backup::keeps_older),
         });
-        let known = Some((kind, whole));
         if changed || self.known != known {
             self.changes = self.changes.wrapping_add(1);
         }
@@ -197,7 +223,7 @@ impl Records {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::cell::Cell;
     use std::fs::File;
     use std::sync::atomic::{AtomicU32, Ordering};
@@ -207,15 +233,19 @@ mod tests {
     use deinklang_apo_setup::selftest::Reached;
     use deinklang_service::attach::Stage;
     use deinklang_windows::block::VERSION;
+    use deinklang_windows::identity::BLOCK_FILE;
 
     use super::*;
     use crate::scripted::ENDPOINT;
 
+    /// With no earlier installation that the setup could bring back.
+    const LEFT_BEHIND: Installation = Installation::Unfinished { older_kept: false };
+
     /// The setup's directory, for one test.
-    struct Directory(PathBuf);
+    pub(crate) struct Directory(pub(crate) PathBuf);
 
     impl Directory {
-        fn new() -> Self {
+        pub(crate) fn new() -> Self {
             static NEXT: AtomicU32 = AtomicU32::new(0);
             let name = format!(
                 "deinklang-effect-test-{}-{}",
@@ -232,7 +262,7 @@ mod tests {
         }
 
         /// The backup of an installation, whole or not.
-        fn install(&self, slot: Option<&str>) -> Journal {
+        pub(crate) fn install(&self, slot: Option<&str>) -> Journal {
             let mut journal = Journal::create(&self.backup(), ENDPOINT, "Scarlett", None).unwrap();
             journal.backup.slot = slot.map(str::to_owned);
             journal.backup.build = Some("00000000000000ab".to_owned());
@@ -324,6 +354,73 @@ mod tests {
         assert_eq!(records.look(at(2.0)), Installation::Whole(whole));
     }
 
+    /// An installation that is being replaced.
+    fn older() -> Previous {
+        Previous {
+            endpoint: ENDPOINT.to_owned(),
+            endpoint_name: "Scarlett".to_owned(),
+            slot: "efx".to_owned(),
+            library: None,
+            build: None,
+            program: None,
+            block: BLOCK_FILE.to_owned(),
+            mode: None,
+            unsigned: false,
+            reaches: None,
+        }
+    }
+
+    #[test]
+    fn a_replacement_at_work_is_not_said_to_be_left_half_done() {
+        let directory = Directory::new();
+        let mut journal = directory.install(None);
+        journal.backup.previous = Some(older());
+        journal.save().unwrap();
+        let mut records = Records::new(&directory.0);
+        records.look(at(0.0));
+        // The backup stays as it is while one way after the other is tested,
+        // and while the older one is put back.
+        let setup = directory.setup();
+        for second in 1..=30 {
+            setup.stage(match second {
+                1..=20 => Stage::Testing,
+                _ => Stage::PuttingBack,
+            });
+            let now = at(f64::from(second));
+            assert_eq!(records.look(now), Installation::Changing, "{second}");
+        }
+        // Ended in the middle, it leaves its file behind.
+        let left = std::fs::read(directory.progress()).unwrap();
+        drop(setup);
+        std::fs::write(directory.progress(), left).unwrap();
+        assert_eq!(records.look(at(34.9)), Installation::Changing);
+        let kept = Installation::Unfinished { older_kept: true };
+        assert_eq!(records.look(at(35.0)), kept);
+        // The next one brings the older one back.
+        journal.backup.previous = None;
+        journal.backup.slot = Some("efx".to_owned());
+        journal.save().unwrap();
+        assert!(matches!(records.look(at(36.0)), Installation::Whole(_)));
+    }
+
+    #[test]
+    fn a_replacement_that_did_not_finish_says_that_the_older_one_is_kept() {
+        let directory = Directory::new();
+        let mut journal = directory.install(None);
+        journal.backup.previous = Some(older());
+        journal.save().unwrap();
+        let mut records = Records::new(&directory.0);
+        assert_eq!(records.look(at(0.0)), Installation::Changing);
+        let kept = Installation::Unfinished { older_kept: true };
+        assert_eq!(records.look(at(5.0)), kept);
+        // It could not be brought back, and is gone.
+        journal.backup.previous = None;
+        journal.save().unwrap();
+        assert_eq!(records.look(at(6.0)), Installation::Changing);
+        let gone = Installation::Unfinished { older_kept: false };
+        assert_eq!(records.look(at(11.0)), gone);
+    }
+
     #[test]
     fn an_installation_that_is_not_whole_is_being_changed_while_the_setup_moves() {
         let directory = Directory::new();
@@ -332,7 +429,7 @@ mod tests {
         // It may have been left behind long ago, but that is not known yet.
         assert_eq!(records.look(at(10.0)), Installation::Changing);
         assert_eq!(records.look(at(14.9)), Installation::Changing);
-        assert_eq!(records.look(at(15.0)), Installation::Unfinished);
+        assert_eq!(records.look(at(15.0)), LEFT_BEHIND);
         // The setup begins to beat, and stops. Windows leaves the file's date
         // as it is while the setup has it open.
         let setup = directory.setup();
@@ -346,25 +443,25 @@ mod tests {
             assert_eq!(records.look(now), Installation::Changing, "{second}");
         }
         assert_eq!(records.look(at(44.9)), Installation::Changing);
-        assert_eq!(records.look(at(45.0)), Installation::Unfinished);
+        assert_eq!(records.look(at(45.0)), LEFT_BEHIND);
         // It takes its file away: that is no sign of life. Nor is one that
         // was left behind, whatever its date, or one that makes no sense.
         let left = std::fs::read(directory.progress()).unwrap();
         drop(setup);
         assert!(!directory.progress().exists());
-        assert_eq!(records.look(at(46.0)), Installation::Unfinished);
+        assert_eq!(records.look(at(46.0)), LEFT_BEHIND);
         for text in [&left[..], b"beat = 1", &left[..]] {
             std::fs::write(directory.progress(), text).unwrap();
-            assert_eq!(records.look(at(47.0)), Installation::Unfinished);
+            assert_eq!(records.look(at(47.0)), LEFT_BEHIND);
         }
         directory.date(2000);
-        assert_eq!(records.look(at(48.0)), Installation::Unfinished);
+        assert_eq!(records.look(at(48.0)), LEFT_BEHIND);
         // One from before there was a beat notes its changes.
         journal.backup.previous = None::<Previous>;
         journal.backup.endpoint_name.push_str(" (2nd)");
         journal.save().unwrap();
         assert_eq!(records.look(at(50.0)), Installation::Changing);
-        assert_eq!(records.look(at(55.0)), Installation::Unfinished);
+        assert_eq!(records.look(at(55.0)), LEFT_BEHIND);
         journal.backup.slot = Some("lfx".to_owned());
         journal.save().unwrap();
         assert!(matches!(records.look(at(56.0)), Installation::Whole(_)));
@@ -379,7 +476,7 @@ mod tests {
         directory.install(None);
         let mut records = Records::new(&directory.0);
         records.look(at(0.0));
-        assert_eq!(records.look(at(5.0)), Installation::Unfinished);
+        assert_eq!(records.look(at(5.0)), LEFT_BEHIND);
         let _setup = Progress::begin(&directory.progress(), Duration::from_millis(1)).unwrap();
         assert_eq!(records.look(at(10.0)), Installation::Changing);
         let begun = std::time::Instant::now();

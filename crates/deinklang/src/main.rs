@@ -20,6 +20,7 @@ mod panels;
 #[cfg(test)]
 mod preview;
 mod spectrum;
+mod strokes;
 mod theme;
 mod widgets;
 mod wizard;
@@ -46,9 +47,20 @@ const NO_SERVICE: u8 = 3;
 /// made from. The script that builds the package says so.
 const BUILD: Option<&str> = option_env!("DEINKLANG_BUILD");
 
-/// The help text.
-fn usage(texts: Texts) -> String {
-    texts.say(Message::Usage { program: ID })
+/// The help text, where the microphone is chosen with the setup
+/// (`elsewhere`) or here.
+fn usage(texts: Texts, elsewhere: bool) -> String {
+    let setup = explain::SETUP;
+    let (processing, input) = if elsewhere {
+        (Message::UsageByEffect { setup }, String::new())
+    } else {
+        (Message::UsageByService, texts.say(Message::UsageInput))
+    };
+    texts.say(Message::Usage {
+        program: ID,
+        processing: &texts.say(processing),
+        input: &input,
+    })
 }
 
 struct Arguments {
@@ -190,11 +202,35 @@ fn settled(path: PathBuf) -> PathBuf {
     }
 }
 
-/// Opens the window, on a line to the service of this user.
-fn window(start: line::Start, input: Option<String>) -> Result<(), String> {
+/// The configuration in `file`, or the one there is without any.
+fn configuration(file: Option<&Path>) -> Result<Config, config::Error> {
+    file.map_or_else(|| Ok(Config::default()), Config::load)
+}
+
+/// What `claim` gives, and what is `read` once that is held. A claim is waited
+/// for, and until then the settings are another program's, which saves them
+/// when it ends: what was read before would take the place of those.
+fn claimed_then_read<C, T>(
+    claim: impl FnOnce() -> Result<C, String>,
+    read: impl FnOnce() -> Result<T, String>,
+) -> Result<(C, T), String> {
+    let claim = claim()?;
+    Ok((claim, read()?))
+}
+
+/// Opens the window, on a line to the service of this user. `start` reads what
+/// it is started with, and `texts` are for what goes wrong before.
+fn window(
+    texts: Texts,
+    start: impl FnOnce() -> Result<line::Start, String>,
+    input: Option<String>,
+) -> Result<(), String> {
+    let place = Native::for_this_user().and_then(|host| host.dialer());
+    // Before there is a window, so that a second one never shows.
+    let claim = || explain::claimed(texts, line::arranged(place, native::claim));
+    let (place, start) = claimed_then_read(claim, start)?;
     let texts = start.texts;
     let (config, wanted) = (start.config.clone(), start.wanted.clone());
-    let place = Native::for_this_user().and_then(|host| host.dialer());
     // The file the window has read, by the name a service would give it.
     let read = start.path.as_ref().map(|path| path.display().to_string());
     let launcher = NativeLauncher::new(line::starting(this_program, &start));
@@ -205,26 +241,40 @@ fn window(start: line::Start, input: Option<String>) -> Result<(), String> {
         .map_err(|detail| texts.say(Message::NoWindow { detail: &detail }))
 }
 
+/// What is wrong with choosing a microphone here, where that is done with the
+/// setup (`elsewhere`). It would be done without, and the user would talk
+/// into the wrong one.
+fn check_input(texts: Texts, input: Option<&str>, elsewhere: bool) -> Result<(), String> {
+    let setup = explain::SETUP;
+    if input.is_some() && elsewhere {
+        return Err(texts.say(Message::InputBySetup { setup }));
+    }
+    Ok(())
+}
+
 /// Does what the arguments ask for, and says what the program ends with.
 /// A failure comes back as what to tell the user about it.
 fn run(arguments: Arguments, wanted: Vec<String>) -> Result<ExitCode, Complaint> {
     let told = arguments.config.is_some();
-    let path = arguments.config.or_else(Config::path);
-    let mut config = match &path {
-        Some(path) => Config::load(path).map_err(|error| {
-            let texts = language_so_far(&wanted);
-            Complaint::new(
-                texts,
-                Failure::Failed(explain::configuration(texts, &error)),
-            )
-        })?,
-        None => Config::default(),
-    };
-    // What went wrong with the file was said under the name the user
-    // gave it. From here on it goes by one name.
-    let path = path.map(settled);
+    let file = arguments.config.or_else(Config::path);
+    let file = file.as_deref();
+    // For the language, and for a command that needs no claim. Whoever does
+    // reads the file again when nobody else can be about to write it.
+    let config = configuration(file).map_err(|error| {
+        let texts = language_so_far(&wanted);
+        Complaint::new(
+            texts,
+            Failure::Failed(explain::configuration(texts, &error)),
+        )
+    })?;
     let texts = Texts::new(config.language.resolve(&wanted));
+    let read = || configuration(file).map_err(|error| explain::configuration(texts, &error));
+    // What is wrong with the file is said under the name the user gave it.
+    // For everything else it goes by one name.
+    let path = file.map(|file| settled(file.to_owned()));
     let failed = |problem: String| Complaint::new(texts, Failure::Failed(problem));
+    let input = arguments.input.as_deref();
+    check_input(texts, input, native::SET_UP_ELSEWHERE).map_err(failed)?;
     if let Some(input) = &arguments.input {
         // Nothing that could not name a microphone gets as far as the
         // audio system.
@@ -238,6 +288,7 @@ fn run(arguments: Arguments, wanted: Vec<String>) -> Result<ExitCode, Complaint>
     }
     let out = &mut std::io::stdout();
     let native = || Native::for_this_user().map_err(|fault| explain::place(texts, &fault));
+    let claim = || explain::claimed(texts, native::claim());
     let command = arguments.command.as_deref();
     if arguments.for_window && command != Some("service") {
         let mistake = Mistake::UnexpectedArgument("--for-window".into());
@@ -247,38 +298,47 @@ fn run(arguments: Arguments, wanted: Vec<String>) -> Result<ExitCode, Complaint>
         // Whatever comes first that is no option is the command, so
         // without a command there is nothing else either. The microphone
         // that was asked for is the service's to switch to.
-        let start = line::Start {
-            texts,
-            config,
-            path,
-            told,
-            wanted,
+        let start = || {
+            read().map(|config| line::Start {
+                texts: Texts::new(config.language.resolve(&wanted)),
+                config,
+                path,
+                told,
+                wanted,
+            })
         };
-        return window(start, arguments.input)
+        return window(texts, start, arguments.input)
             .map(|()| ExitCode::SUCCESS)
             .map_err(failed);
     }
-    if arguments.input.is_some() {
-        config.input = arguments.input;
-    }
+    let read_with_input = || {
+        read().map(|config| Config {
+            input: arguments.input.or(config.input),
+            ..config
+        })
+    };
 
     let outcome = match (command, arguments.positional.as_slice()) {
         (Some("service"), []) => {
             let names = names::in_the_language_of_the_system(&wanted);
-            let start = cli::ServiceStart {
-                config,
-                path,
-                lifetime: if arguments.for_window {
-                    Lifetime::WithWindows
-                } else {
-                    Lifetime::Stays
-                },
+            let lifetime = if arguments.for_window {
+                Lifetime::WithWindows
+            } else {
+                Lifetime::Stays
             };
             // What a service has to say goes where its complaints go:
             // nothing reads what it prints.
             let log = &mut logbook::pen();
-            native()
-                .and_then(|host| cli::service(texts, &host, || native::audio(names), start, log))
+            native().and_then(|host| {
+                let (claim, config) = claimed_then_read(claim, read_with_input)?;
+                let start = cli::ServiceStart {
+                    config,
+                    path,
+                    lifetime,
+                };
+                let audio = || native::audio(names, claim);
+                cli::service(texts, &host, audio, start, log)
+            })
         }
         (Some("status"), []) => {
             let running = native().and_then(|host| cli::status(texts, &host, out));
@@ -292,7 +352,10 @@ fn run(arguments: Arguments, wanted: Vec<String>) -> Result<ExitCode, Complaint>
         (Some("devices"), []) => cli::devices(texts, out),
         (Some("headless"), []) => {
             let names = names::in_the_language_of_the_system(&wanted);
-            cli::headless(texts, names, &config, arguments.seconds, out)
+            claimed_then_read(claim, read_with_input).and_then(|(claim, config)| {
+                let audio = native::audio(names, claim);
+                cli::headless(texts, audio, &config, arguments.seconds, out)
+            })
         }
         (Some("process"), [input, output]) => {
             cli::process(texts, &config, input.as_ref(), output.as_ref())
@@ -340,15 +403,21 @@ impl Complaint {
             problem,
         });
         match self.failure {
-            Failure::Misused(_) => format!("{complaint}\n\n{}", usage(self.texts)),
+            Failure::Misused(_) => {
+                let help = usage(self.texts, native::SET_UP_ELSEWHERE);
+                format!("{complaint}\n\n{help}")
+            }
             Failure::Failed(_) => complaint,
         }
     }
 
     /// For a dialog, whose title says who is speaking: what is wrong, and
-    /// where there is more to read about it, if there is.
+    /// where there is more to read about it, if there is. About a program that
+    /// is open already the log knows no more.
     fn shown(&self, log: Option<&Path>) -> String {
         let problem = self.problem();
+        let open = self.texts.say(Message::AlreadyOpen { name: NAME });
+        let log = log.filter(|_| problem != open);
         match log.map(|log| log.display().to_string()) {
             Some(log) => {
                 let details = self.texts.say(Message::Details { log: &log });
@@ -441,7 +510,7 @@ fn main() -> ExitCode {
             }
         }
         Ok(None) => {
-            let help = usage(language_so_far(&wanted));
+            let help = usage(language_so_far(&wanted), native::SET_UP_ELSEWHERE);
             // If nobody reads the help there is nothing to do about it.
             let _ = std::io::stdout().write_all(help.as_bytes());
             Ok(ExitCode::SUCCESS)
@@ -500,6 +569,23 @@ mod tests {
     }
 
     #[test]
+    fn a_microphone_is_not_chosen_in_vain_where_the_setup_does_that() {
+        for language in Language::ALL {
+            let texts = Texts::new(language);
+            assert_eq!(check_input(texts, Some("usb"), false), Ok(()));
+            assert_eq!(check_input(texts, None, true), Ok(()));
+            let refused = check_input(texts, Some("usb"), true).unwrap_err();
+            assert!(refused.contains("--input") && refused.contains(explain::SETUP));
+            // So the help does not offer it there, nor speak of a service.
+            for elsewhere in [false, true] {
+                let help = usage(texts, elsewhere);
+                assert_eq!(help.contains("--input"), !elsewhere, "{help}");
+                assert_eq!(help.contains(explain::SETUP), elsewhere, "{help}");
+            }
+        }
+    }
+
+    #[test]
     fn arguments_are_told_apart_without_a_word_being_said() {
         let mistake = |line: &str| parse(arguments(line)).err();
         assert_eq!(
@@ -548,6 +634,30 @@ mod tests {
         assert_eq!(settled(nowhere.clone()), nowhere);
         let root = std::path::absolute("/").unwrap();
         assert_eq!(settled("/".into()), root);
+        std::fs::remove_dir_all(&directory).unwrap();
+    }
+
+    #[test]
+    fn whoever_waited_for_the_claim_works_with_the_settings_of_the_one_before() {
+        let directory = std::env::temp_dir().join(format!("{ID}-claim-{}", std::process::id()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let file = directory.join("config.toml");
+        let read = || configuration(Some(&file)).map_err(|error| error.path.display().to_string());
+        // The one before saves as it ends, and only then is the claim free.
+        let ends = || {
+            std::fs::write(&file, "input = \"theirs\"").unwrap();
+            Ok("claim")
+        };
+        let (claim, config) = claimed_then_read(ends, read).unwrap();
+        assert_eq!((claim, config.input.as_deref()), ("claim", Some("theirs")));
+        // A broken file ends it there. Without the claim it is not even read.
+        std::fs::write(&file, "input = 3").unwrap();
+        let refused = claimed_then_read(|| Err::<(), _>("taken".to_owned()), read).unwrap_err();
+        assert_eq!(refused, "taken");
+        let broken = claimed_then_read(|| Ok(()), read).unwrap_err();
+        assert_eq!(broken, file.display().to_string());
+        // Without a file there are the defaults.
+        assert_eq!(configuration(None).unwrap().input, None);
         std::fs::remove_dir_all(&directory).unwrap();
     }
 
@@ -602,9 +712,9 @@ mod tests {
         let complaint = printed(misused);
         let (first, help) = complaint.split_once("\n\n").unwrap();
         assert_eq!(first, "deinklang: unbekannter Befehl tanzen");
-        assert_eq!(help, usage(german));
+        assert_eq!(help, usage(german, native::SET_UP_ELSEWHERE));
         assert!(help.starts_with("Aufruf: deinklang [BEFEHL]\n"), "{help}");
-        let english = usage(Texts::new(Language::En));
+        let english = usage(Texts::new(Language::En), false);
         assert!(english.starts_with("Usage: deinklang [COMMAND]\n"));
         // What a terminal gets that says nothing about itself.
         assert!(english.is_ascii());
@@ -751,15 +861,20 @@ mod tests {
         for language in Language::ALL {
             let texts = Texts::proof(language);
             // The name of the program is what is typed to start it.
-            assert_eq!(proof::stray_besides(&usage(texts), &[ID]), None);
+            for elsewhere in [false, true] {
+                let help = usage(texts, elsewhere);
+                assert_eq!(proof::stray_besides(&help, &[ID, explain::SETUP]), None);
+            }
             for mistake in mistakes() {
                 let typed = mistake.typed().to_owned();
                 let complaint = Complaint::new(texts, Failure::Misused(mistake)).printed();
-                let stray = proof::stray_besides(&complaint, &[ID, &typed]);
+                // On Windows the help that follows names the setup as well.
+                let names = [ID, explain::SETUP];
+                let stray = proof::stray_besides(&complaint, &[ID, explain::SETUP, &typed]);
                 assert_eq!(stray, None, "{complaint}");
                 // What was typed is all that is excused.
                 if !typed.is_empty() {
-                    assert!(proof::stray_besides(&complaint, &[ID]).is_some());
+                    assert!(proof::stray_besides(&complaint, &names).is_some());
                 }
             }
             let failed = Complaint::new(texts, Failure::Failed(String::new()));
