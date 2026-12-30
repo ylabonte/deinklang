@@ -69,12 +69,19 @@ pub enum Outcome {
     AlreadyThere,
     /// The user or the system did not grant the rights; nothing changed.
     Declined,
-    /// The system did not run the processing, or only in ways that keep some
-    /// programs from recording; everything was put back.
-    /// `consent` is whether it was allowed to go without a signature. Not
-    /// every way need have been tried: a helper that takes too long begins no
-    /// further one, which only its log says.
+    /// Every way to attach was tried, and the system ran the processing in
+    /// none; everything was put back. `consent` is whether it was allowed to
+    /// go without a signature.
     NothingLoaded {
+        consent: bool,
+    },
+    /// The system ran the processing, or the version there was before, but
+    /// only in ways that keep some programs from recording; everything was put
+    /// back. Not every way need have been tried.
+    ShutsOut,
+    /// The helper took too long and began no further way. The system ran the
+    /// processing in none of those that were tried; everything was put back.
+    OutOfTime {
         consent: bool,
     },
     /// The new version did not run or could not be installed; the one before
@@ -96,6 +103,9 @@ pub enum Outcome {
     NewerInstalled,
     /// The helper is missing, or came without what it is to attach.
     PartMissing,
+    /// The system did not let the helper start, by a rule of its own and not
+    /// because the user said no; nothing changed.
+    Blocked,
     /// Another helper is at work.
     AlreadyWorking,
     /// The record of an installation cannot be read.

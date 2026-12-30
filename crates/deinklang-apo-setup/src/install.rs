@@ -789,9 +789,8 @@ pub fn install(system: &mut dyn System, backup: &Path, request: &Request) -> Out
     }
 
     let mut original = None;
-    let mut ran = false;
     let attempt = stopped.and_then(|()| attach(system, &mut journal, &job, &mut original));
-    let ended = match attempt {
+    let mut ended = match attempt {
         Ok(Attempt::Installed { slot, .. }) => {
             tidy(system, &journal.backup);
             system.say(&format!("Installed as {}.", slot.title()));
@@ -805,11 +804,16 @@ pub fn install(system: &mut dyn System, backup: &Path, request: &Request) -> Out
                 tested: request.verify,
             };
         }
-        Ok(Attempt::NotLoaded { locks_out }) => {
-            ran = locks_out;
-            system.say(text::no_slot(ran, job.only.is_some()));
-            Outcome::NothingLoaded {
-                consent: switch_is_set(system),
+        Ok(Attempt::NotLoaded {
+            locks_out,
+            out_of_time,
+        }) => {
+            system.say(text::no_slot(locks_out, job.only.is_some()));
+            let consent = switch_is_set(system);
+            match (locks_out, out_of_time) {
+                (true, _) => Outcome::ShutsOut,
+                (false, true) => Outcome::OutOfTime { consent },
+                (false, false) => Outcome::NothingLoaded { consent },
             }
         }
         Ok(Attempt::Untestable) => {
@@ -830,13 +834,19 @@ pub fn install(system: &mut dyn System, backup: &Path, request: &Request) -> Out
     if replaced {
         match go_back(system, &mut journal, before, &mut original, ended) {
             Ok(outcome) => return outcome,
-            Err(older_ran) => ran |= older_ran,
+            // Windows runs an effect of ours here: that is not what is in the
+            // way.
+            Err(older_ran) => {
+                if older_ran
+                    && let Outcome::NothingLoaded { .. } | Outcome::OutOfTime { .. } = ended
+                {
+                    ended = Outcome::ShutsOut;
+                }
+            }
         }
     }
     let back = roll_back(system, journal, original.as_ref(), replaced);
-    if let Outcome::NothingLoaded { consent } = ended
-        && !ran
-    {
+    if let Outcome::NothingLoaded { consent } | Outcome::OutOfTime { consent } = ended {
         system.say(text::nothing_loaded(consent));
     }
     back.unwrap_or(ended)
@@ -964,7 +974,13 @@ fn put_back(
     Ok(match attach(system, journal, &job, original)? {
         Attempt::Installed { settings, .. } => Back::InPlace { settings },
         other => Back::Shut {
-            ran: matches!(other, Attempt::NotLoaded { locks_out: true }),
+            ran: matches!(
+                other,
+                Attempt::NotLoaded {
+                    locks_out: true,
+                    ..
+                }
+            ),
         },
     })
 }
@@ -1080,8 +1096,9 @@ enum Attempt {
         settings: Result<(), NotPrepared>,
     },
     /// No slot works. The audio services are stopped. `locks_out` is whether
-    /// the object ran in one, but some kind of recording did not open there.
-    NotLoaded { locks_out: bool },
+    /// the object ran in one, but some kind of recording did not open there,
+    /// and `out_of_time` whether some were left out because it took too long.
+    NotLoaded { locks_out: bool, out_of_time: bool },
     /// The microphone did not open for the test, or hardly delivered.
     Untestable,
     /// It did not open, and that may be the effect's fault or its own.
@@ -1171,7 +1188,7 @@ fn attach(
     let fx_key = names::fx_key(guid);
     let slots = slots(job, original);
     let of = slots.len() as u32;
-    let mut locks_out = false;
+    let (mut locks_out, mut out_of_time) = (false, false);
     for (n, slot) in (1..).zip(slots) {
         // The one that is put back is not tried: until it is there again, the
         // work goes back.
@@ -1206,10 +1223,14 @@ fn attach(
         journal.undo_to(system, mark)?;
         if n < of && system.time_is_up() {
             system.say(text::TIME_IS_UP);
+            out_of_time = true;
             break;
         }
     }
-    Ok(Attempt::NotLoaded { locks_out })
+    Ok(Attempt::NotLoaded {
+        locks_out,
+        out_of_time,
+    })
 }
 
 /// Runs the self-test, if the job asks for it, and notes down what it saw.
@@ -3418,7 +3439,7 @@ pub(crate) mod tests {
             request.allow_unsigned = consent;
             assert_eq!(
                 install(&mut system, &scratch.file(), &request),
-                Outcome::NothingLoaded { consent }
+                Outcome::ShutsOut
             );
             assert_eq!(system.tests, 4, "every slot was tried");
             assert!(system.said(text::ONLY_LOCKS_OUT));
@@ -3447,7 +3468,10 @@ pub(crate) mod tests {
             asked.slot = Some(Slot::Endpoint);
             assert_eq!(
                 install(&mut system, &scratch.file(), &asked),
-                Outcome::NothingLoaded { consent: false }
+                match locks_out {
+                    true => Outcome::ShutsOut,
+                    false => Outcome::NothingLoaded { consent: false },
+                }
             );
             assert_eq!(system.tests, 1);
             assert!(system.said(text::no_slot(locks_out, true)));
@@ -3467,7 +3491,7 @@ pub(crate) mod tests {
         system.slow_from_test = Some(2);
         let microphone = microphone();
         let outcome = install(&mut system, &scratch.file(), &request(&microphone));
-        assert_eq!(outcome, Outcome::NothingLoaded { consent: false });
+        assert_eq!(outcome, Outcome::OutOfTime { consent: false });
         assert_eq!(system.tests, 2);
         assert!(system.said(text::TIME_IS_UP));
         assert_eq!(system.registry.contents(), original);
@@ -3476,7 +3500,8 @@ pub(crate) mod tests {
         // After the last slot there is nothing left out to speak of.
         let mut system = FakeSystem::new(vendor_machine(), &[]);
         system.slow_from_test = Some(4);
-        install(&mut system, &scratch.file(), &request(&microphone));
+        let outcome = install(&mut system, &scratch.file(), &request(&microphone));
+        assert_eq!(outcome, Outcome::NothingLoaded { consent: false });
         assert_eq!(system.tests, 4);
         assert!(!system.said(text::TIME_IS_UP));
     }
@@ -3491,7 +3516,7 @@ pub(crate) mod tests {
         system.slow_from_test = Some(1);
         let microphone = microphone();
         let outcome = install(&mut system, &scratch.file(), &request(&microphone));
-        assert_eq!(outcome, Outcome::NothingLoaded { consent: false });
+        assert_eq!(outcome, Outcome::ShutsOut);
         assert_eq!(system.tests, 1);
         let said = |text| system.said.iter().position(|line| line == text);
         assert!(said(text::TIME_IS_UP).unwrap() < said(text::ONLY_LOCKS_OUT).unwrap());
@@ -3601,6 +3626,12 @@ pub(crate) mod tests {
         for consent in [false, true] {
             let nothing = Outcome::NothingLoaded { consent };
             assert_eq!(run(&[], consent, false), nothing);
+            let mut slow = FakeSystem::new(bare_machine(), &[]);
+            slow.slow_from_test = Some(1);
+            let mut asked = request(&microphone);
+            asked.allow_unsigned = consent;
+            let outcome = install(&mut slow, &Scratch::new().file(), &asked);
+            assert_eq!(outcome, Outcome::OutOfTime { consent });
         }
         assert_eq!(run(every, false, true), Outcome::SoundNotStarted);
     }

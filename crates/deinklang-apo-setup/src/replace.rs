@@ -1158,7 +1158,7 @@ mod tests {
                 assert!(!system.said(text::BACK_UNTESTED));
                 assert_installed(&system, &scratch.file(), OLDER, "back");
             } else {
-                assert_eq!(outcome, Outcome::NothingLoaded { consent: true });
+                assert_eq!(outcome, Outcome::ShutsOut);
                 assert_original(&system, "locked out");
             }
         }
@@ -2391,7 +2391,7 @@ mod tests {
 
     #[test]
     fn nothing_loaded_is_not_said_if_the_one_before_was_seen_to_run() {
-        for some_run in [false, true] {
+        for (some_run, slow) in [(false, false), (true, false), (false, true), (true, true)] {
             let (mut system, scratch) = Older::new(BlockOf::This).another();
             if some_run {
                 system.broken.push(BUILD);
@@ -2400,8 +2400,15 @@ mod tests {
             } else {
                 refuse_both(&mut system);
             }
+            // Then the new one is tried in one slot only.
+            system.slow_from_test = slow.then_some(1);
             let outcome = install(&mut system, &scratch.file(), &plain());
-            assert_eq!(outcome, Outcome::NothingLoaded { consent: true });
+            let came_to = match (some_run, slow) {
+                (true, _) => Outcome::ShutsOut,
+                (false, true) => Outcome::OutOfTime { consent: true },
+                (false, false) => Outcome::NothingLoaded { consent: true },
+            };
+            assert_eq!(outcome, came_to);
             assert!(system.said(text::BACK_SHUT) && system.said(text::NONE_LEFT));
             assert_eq!(system.said(text::nothing_loaded(true)), !some_run);
             assert_original(&system, "neither");

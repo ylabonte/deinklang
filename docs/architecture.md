@@ -351,7 +351,8 @@ keeps the window waiting. For Windows that is `Setup` in
 
 With `--for-window` the setup shows nothing and waits for no key, takes a
 microphone by its GUID only and no library but its own, and begins no further
-slot after three minutes. That is looked at between two slots only, so the
+slot after three minutes. What it then comes to is `OutOfTime`, or `ShutsOut`
+if the effect ran in one of those that were tried. That is looked at between two slots only, so the
 whole can take longer: five minutes were seen with a library that was slow to
 load. While the older effect is put back, the stage is `putting-back`
 throughout, its test included.

@@ -366,7 +366,13 @@ The exit codes of the setup
 (`crates/deinklang-apo-setup/src/exit_code.rs`) are read by the setup that
 started itself anew with administrator rights, and by what is to start it for
 the window (`helper.rs` next to it): they never change, and new ones are added
-at the end. A code says what came of the new installation only. Whether an
+at the end. 4 and 5 (the effect ran in no slot) have become narrower instead:
+until 21 to 23 were added, they also stood for an effect that ran and shut some
+programs out, and for a search that was given up because it took too long. The
+window and the setup come in one package, so nobody reads the codes of another
+version; a reader that did would take the new ones for a setup that was ended,
+and look at the machine. 24 is for a setup that Windows did not let start. The
+setup itself never ends with it. A code says what came of the new installation only. Whether an
 older one is gone or kept is in the backup: see `in_the_first_terminal` in
 `report.rs`.
 

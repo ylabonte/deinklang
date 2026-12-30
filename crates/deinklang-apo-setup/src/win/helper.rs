@@ -6,7 +6,15 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use deinklang_service::attach::{Attacher, Attaching, Job, Reach, on_a_thread};
-use windows::Win32::Foundation::HWND;
+use windows::Win32::Foundation::{
+    ERROR_ACCESS_DISABLED_BY_POLICY, ERROR_CANCELLED, ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND,
+    ERROR_SYSTEM_INTEGRITY_POLICY_VIOLATION, ERROR_SYSTEM_INTEGRITY_REPUTATION_DANGEROUS_EXT,
+    ERROR_SYSTEM_INTEGRITY_REPUTATION_EXPLICIT_DENY_FILE,
+    ERROR_SYSTEM_INTEGRITY_REPUTATION_MALICIOUS, ERROR_SYSTEM_INTEGRITY_REPUTATION_OFFLINE,
+    ERROR_SYSTEM_INTEGRITY_REPUTATION_PUA, ERROR_SYSTEM_INTEGRITY_REPUTATION_UNATTAINABLE,
+    ERROR_SYSTEM_INTEGRITY_REPUTATION_UNFRIENDLY_FILE, ERROR_VIRUS_DELETED, ERROR_VIRUS_INFECTED,
+    HWND, WIN32_ERROR,
+};
 use windows::Win32::System::Com::{
     COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoUninitialize,
 };
@@ -15,7 +23,7 @@ use super::Paths;
 use super::elevation::{self, Process, Shown};
 use super::services::ServiceManager;
 use crate::args;
-use crate::helper::{self, Starter};
+use crate::helper::{self, Starter, windows_codes};
 use crate::place::Place;
 use crate::progress::Seen;
 use crate::services::Sound;
@@ -69,6 +77,34 @@ impl Attacher for Setup {
         })
     }
 }
+
+/// The numbers that [`crate::helper`] knows by heart are Windows' own.
+const _: () = {
+    const fn same(ours: i32, theirs: WIN32_ERROR) {
+        assert!(ours as u32 == theirs.0);
+    }
+    same(windows_codes::ERROR_FILE_NOT_FOUND, ERROR_FILE_NOT_FOUND);
+    same(windows_codes::ERROR_PATH_NOT_FOUND, ERROR_PATH_NOT_FOUND);
+    same(windows_codes::ERROR_CANCELLED, ERROR_CANCELLED);
+    let blocked = [
+        ERROR_VIRUS_INFECTED,
+        ERROR_VIRUS_DELETED,
+        ERROR_ACCESS_DISABLED_BY_POLICY,
+        ERROR_SYSTEM_INTEGRITY_POLICY_VIOLATION,
+        ERROR_SYSTEM_INTEGRITY_REPUTATION_MALICIOUS,
+        ERROR_SYSTEM_INTEGRITY_REPUTATION_PUA,
+        ERROR_SYSTEM_INTEGRITY_REPUTATION_DANGEROUS_EXT,
+        ERROR_SYSTEM_INTEGRITY_REPUTATION_OFFLINE,
+        ERROR_SYSTEM_INTEGRITY_REPUTATION_UNFRIENDLY_FILE,
+        ERROR_SYSTEM_INTEGRITY_REPUTATION_UNATTAINABLE,
+        ERROR_SYSTEM_INTEGRITY_REPUTATION_EXPLICIT_DENY_FILE,
+    ];
+    let mut at = 0;
+    while at < windows_codes::BLOCKED.len() {
+        same(windows_codes::BLOCKED[at], blocked[at]);
+        at += 1;
+    }
+};
 
 struct Windows {
     program: PathBuf,

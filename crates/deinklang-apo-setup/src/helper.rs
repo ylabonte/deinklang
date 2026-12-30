@@ -16,7 +16,7 @@
 use std::io;
 
 use deinklang_service::attach::{Job, Outcome, Reach, Stage};
-use windows_codes::{ERROR_CANCELLED, ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND};
+use windows_codes::{BLOCKED, ERROR_CANCELLED, ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND};
 
 use crate::args::FOR_WINDOW;
 use crate::endpoint::is_guid;
@@ -27,11 +27,24 @@ use crate::services::Sound;
 use crate::text;
 
 /// Numbers of Windows, by its names. Here, so that what they mean is tested
-/// everywhere.
-mod windows_codes {
+/// everywhere; `crate::win::helper` holds them against Windows' own.
+pub(crate) mod windows_codes {
     pub const ERROR_FILE_NOT_FOUND: i32 = 2;
     pub const ERROR_PATH_NOT_FOUND: i32 = 3;
     pub const ERROR_CANCELLED: i32 = 1223;
+
+    /// What Windows says if it is a rule that keeps a program from starting:
+    pub const BLOCKED: [i32; 11] = [
+        // a virus scanner (ERROR_VIRUS_INFECTED, ERROR_VIRUS_DELETED),
+        225, 226, // the administrator (ERROR_ACCESS_DISABLED_BY_POLICY),
+        1260,
+        // Smart App Control and whatever else goes by the integrity of code
+        // (ERROR_SYSTEM_INTEGRITY_POLICY_VIOLATION), and by what is known of a
+        // file: ERROR_SYSTEM_INTEGRITY_REPUTATION_ and MALICIOUS, PUA,
+        // DANGEROUS_EXT, OFFLINE, UNFRIENDLY_FILE, UNATTAINABLE and
+        // EXPLICIT_DENY_FILE.
+        4551, 4556, 4557, 4558, 4559, 4580, 4581, 4582,
+    ];
 }
 
 /// How often to look again while the audio services are on their way up or
@@ -106,6 +119,7 @@ fn not_started(error: &io::Error) -> Outcome {
     match error.raw_os_error() {
         Some(ERROR_CANCELLED) => Outcome::Declined,
         Some(ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND) => Outcome::PartMissing,
+        Some(code) if BLOCKED.contains(&code) => Outcome::Blocked,
         _ => Outcome::Failed,
     }
 }
@@ -419,8 +433,13 @@ mod tests {
             (1223, Outcome::Declined),
             (2, Outcome::PartMissing),
             (3, Outcome::PartMissing),
-            // Blocked by a rule of the system.
-            (1260, Outcome::Failed),
+            // A virus scanner, a rule of the administrator, Smart App Control.
+            (225, Outcome::Blocked),
+            (1260, Outcome::Blocked),
+            (4551, Outcome::Blocked),
+            (4556, Outcome::Blocked),
+            // Access denied, which is no word on who denies it.
+            (5, Outcome::Failed),
         ] {
             let mut script = Script::ending_with(0);
             script.refused = Some(code);
