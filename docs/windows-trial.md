@@ -7,8 +7,9 @@ the first trial with real hardware. It is to answer two questions:
 2. Do your voice chat and your games get the processed voice?
 
 "No" is as useful an answer as "yes". Everything here is typed into a
-terminal: the window that is in the package too does not work with the
-effect yet, and is not needed. Half an hour is enough. **Not during a call,
+terminal. The window that is in the package too comes last, in section 8: it
+writes its own settings into the effect, so leave it closed until then. Half an
+hour is enough. **Not during a call,
 a recording or a game**: setting up and removing interrupt all sound.
 
 ## 1. Look up first
@@ -49,7 +50,7 @@ on a Windows server.
 | File | What it is |
 | --- | --- |
 | `deinklang-apo-setup.exe` | The setup, a program for the terminal, with the effect inside |
-| `deinklang.exe` | The window, to look at: it has no sound on Windows yet |
+| `deinklang.exe` | The window, for section 8 |
 | `windows-trial.txt` | This sheet; its last line names the source |
 | `LICENSE.txt` | The licence of Deinklang |
 | `third-party-licences.txt` | Those of what is built into it |
@@ -175,7 +176,7 @@ backup was kept, run `uninstall` too.
 If it says `The audio engine ran the effect, but in no slot that leaves every
 kind of recording working` instead, everything was taken back as well, but the
 rest of this section does not help: the effect did load. The driver's own
-effects may be the cause. Send `setup.log` (section 9).
+effects may be the cause. Send `setup.log` (section 10).
 
 Unless Windows named another reason in the lines above, the likely one is
 that it refuses effects that are not signed by Microsoft. There is a switch
@@ -207,7 +208,7 @@ Restart the PC, then see whether it runs:
 .\deinklang-apo-setup selftest
 ```
 
-If it still did not run anywhere, remove it (section 8).
+If it still did not run anywhere, remove it (section 9).
 
 ## 6. Who gets the effect?
 
@@ -276,9 +277,34 @@ moment after it was closed, and with everything closed.
 You may leave the effect installed for a few days, also across restarts of
 the PC. It goes on in the mode and with the settings it was given last.
 
-## 8. Take everything back
+## 8. The window
 
-Close what uses the microphone. All sound stops once more for a few seconds.
+Start `deinklang.exe`. It takes over at once: the effect runs the voice chain
+with the window's settings, whatever `mode` said before, and `mode` cannot
+change that while the window is open. Look at these:
+
+* Next to the status is the name of your microphone. The status says
+  `Active` while another program records, and `Ready` otherwise.
+* The levels and the spectrum move when you speak, also while your voice chat
+  is using the microphone. For that the window records by itself for as long
+  as it is open; Windows shows that the microphone is in use. It stops while the
+  window is minimised or the screen is locked, unless it calibrates, and not
+  while others cover it.
+* `Calibrate` measures your room and your voice. Then listen to a recording of
+  yourself once more.
+* `Hear original` lets every program hear the untreated microphone until you
+  switch it off or close the window. Closing it ends that at once: whoever
+  listens hears the processed voice again.
+* Start the program a second time: it should say that it is already open.
+
+Closing the window leaves the voice processed, with the settings it has then.
+
+If something of this is different, `%LOCALAPPDATA%\deinklang\window.log` may
+say why.
+
+## 9. Take everything back
+
+Close the window and what uses the microphone. All sound stops once more for a few seconds.
 
 ```
 .\deinklang-apo-setup uninstall
@@ -307,6 +333,7 @@ What the installation changes, and what `uninstall` does with it:
 | `%ProgramFiles%\Deinklang\deinklang_apo-….dll` (the effect; the name says which build) | removed |
 | `%ProgramData%\Deinklang\shared-3.bin` (mode, settings, levels) | removed |
 | `%ProgramData%\Deinklang\backup.toml`, `backup.toml.old` (the values before, and a copy of them) | removed |
+| `%ProgramData%\Deinklang\progress.toml` (how far the setup is) | removed; there only while it works |
 | `%ProgramData%\Deinklang\setup.log` | **stays**, see below |
 | `%ProgramData%\Deinklang\setup.lock` (empty) | **stays** |
 | Registry: the effects of this one microphone (`FxProperties`) | as before |
@@ -336,10 +363,12 @@ trial, switch it on again.
 ```
 
 * **The window was closed in the middle, or the PC went down.** Run `status`.
-  If its first line says `did not finish`, it also says what to run:
-  `uninstall` puts back what was changed up to then, and `install` if an
-  earlier package was being replaced. If it says `The backup cannot be read`,
-  it cannot be told whether anything has to be put back; it names the reason.
+  If its first line says `did not finish`, run `install`; the window says the
+  same. It puts back what was changed up to then and installs anew. If an
+  earlier package was being replaced, it brings that back should the new one
+  not stay; `uninstall` would remove both. If it says
+  `The backup cannot be read`, it cannot be told whether anything has to be
+  put back; it names the reason.
   If it says neither, nothing has to be put back.
 * **The microphone is silent or sounds wrong.** `mode bypass` takes the
   processing out at once, `uninstall` the whole effect.
@@ -388,9 +417,9 @@ trial, switch it on again.
   After `Whether anything has to be put back cannot be told`, run `status`: it
   says why the backup cannot be read.
 * **`An installation or a removal of Deinklang did not finish`.** If no other
-  window of the setup is open, run `uninstall`; it puts back what was
-  changed. `install` does the same and then installs anew. If there is no
-  sound, run `start-audio`.
+  window of the setup is open, run `install`; it puts back what was changed and
+  then installs anew. `uninstall` only puts it back. If there is no sound, run
+  `start-audio`.
 * **`The installation that was there before is kept`.** An earlier package
   was being replaced. Run `install`: it brings the earlier one back if the
   new one does not stay. `uninstall` removes both. Once you have run that, the
@@ -403,17 +432,18 @@ trial, switch it on again.
 * **Windows says that it blocked the program.** Smart App Control is on, or
   the zip file was not unblocked (sections 1 and 2). Nothing was changed.
 
-## 9. What to send back
+## 10. What to send back
 
 * The version of Windows, and whether Smart App Control was on.
 * The microphone or interface, the format from section 1, and the last line
   of `windows-trial.txt`, which names the build.
-* The text of `list` and `status` from sections 3, 6, 7 and 8, and of
+* The text of `list` and `status` from sections 3, 6, 7 and 9, and of
   `selftest` if you ran it.
 * `setup.log`: type `%ProgramData%\Deinklang` into the address bar of the
   Explorer. It holds everything `install` and `uninstall` said and did.
 * For each program you tried: did it get quieter in probe mode?
 * How it sounded, in your own words.
+* What in the window was not as section 8 says, with `window.log`.
 
 **Before you send it**, look through the text; issues on GitHub are public.
 

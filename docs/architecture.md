@@ -18,7 +18,7 @@ this document names the file instead of repeating it.
 | `deinklang-windows` | What the Windows effect and its setup share: names, and the block of memory through which settings go in and meters and measured frames come out; and, for the service as well, who may use a file or a pipe |
 | `deinklang-apo` | The Windows effect: the chain as a library for the Windows audio engine |
 | `deinklang-apo-setup` | Attaches the effect to a microphone and removes it again |
-| `deinklang-effect` | The service's audio side on Windows: looks after the effect in place of an engine of its own. Its decisions only so far; no program uses it yet |
+| `deinklang-effect` | The service's audio side on Windows: looks after the effect in place of an engine of its own |
 
 Two ideas run through all of them:
 
@@ -57,13 +57,18 @@ microphone -> Windows audio engine (audiodg.exe) -> voice chat
                  deinklang-apo (VoiceChain, the microphone's rate)
                                  |
               %ProgramData%\Deinklang\shared-N.bin, mapped memory
-                                 |
-                        deinklang-apo-setup
+                    |                          |
+    deinklang (Effect, Core, window)   deinklang-apo-setup
 ```
 
-The window opens on Windows as well, but has neither a service nor sound
-there yet, and does not talk to the effect. The steps to that are the
-checklist in
+There is no service on Windows yet: the window does its work in its own
+process, on the [audio side for Windows](#the-audio-side-for-windows). Because
+two of them would write each other's settings over, it takes the lock of the
+service first (`arranged` in `crates/deinklang/src/line.rs`), and a second one
+says that the program is open already and ends. The settings are read once the
+lock is held (`claimed_then_read` in `crates/deinklang/src/main.rs`), because
+until then another one may still save them. It cannot attach the effect
+either; that is the setup's. The steps to both are the checklist in
 [a comment on issue 9](https://github.com/ylabonte/deinklang/issues/9#issuecomment-8139740682).
 
 **The two ways of delivery.** A virtual microphone does not need a driver
@@ -75,8 +80,7 @@ chain on the real microphone instead of offering a second one. The service
 and the window know both ways: the audio side says which one it goes
 (`Delivery` in `crates/deinklang-service/src/proto.rs`), and with it changes
 what the window asks the user to select. The second one, `Direct`, is that of
-the [audio side for Windows](#the-audio-side-for-windows), and runs only in
-the tests so far, because that one has no way to Windows yet.
+the [audio side for Windows](#the-audio-side-for-windows).
 
 ## The voice chain
 
@@ -152,10 +156,10 @@ that was set; the limits (`limits` in
 
 From there, on Linux, the settings go to the audio thread by value through a
 queue without locks, and the newest is applied at the start of the next
-block. For the Windows effect the setup (`install` and `mode`) writes them
-into the [shared block](#the-windows-effect-and-its-setup), always the whole
-set together with the mode, and the effect takes them over at its next block
-of audio.
+block. For the Windows effect the audio side for Windows writes them into the
+[shared block](#the-windows-effect-and-its-setup), as does the setup (`install`
+and `mode`), always the whole set together with the mode, and the effect takes
+them over at its next block of audio.
 
 **The way back.** The engine publishes its meters in atomics
 (`crates/deinklang-engine/src/shared.rs`), and copies the raw and the
@@ -171,7 +175,7 @@ The Windows effect measures meters and frames as well and leaves them in the
 shared block, the frames from in front of the chain and in every mode. The
 setup's `status` shows the meters. The audio side for Windows hands both to
 the service (`FrameReader` in `crates/deinklang-windows/src/block.rs` follows
-the frames), but no program uses it yet.
+the frames).
 
 ## The service
 
@@ -298,8 +302,8 @@ words that all sides map into memory. The number in its name,
   settings within the limits again and bounds what it puts out.
 * There is a place in it for the wish to hear the microphone as it is
   (`original`), and one for the beat of a service that looks after the
-  settings. The effect goes by both. The audio side for Windows sets them, but
-  no program uses it yet.
+  settings. The effect goes by both. The audio side for Windows sets them, and
+  with it the window.
 
 | File | Has |
 | --- | --- |
@@ -327,6 +331,101 @@ calls Windows. What to do in what order is therefore tested everywhere, against
 a machine in memory. The backup and the effect's library are written by plain
 code outside `src/win`, which the tests run on directories of their own.
 
+**The setup as a helper of the window.** The window has no administrator
+rights and gets none: it is to start the setup with them, out of sight, and to
+watch it. What the two say to each other fits every platform and is in
+`crates/deinklang-service/src/attach.rs`: a `Job`, the `Stage` it is at, and
+the `Outcome`. An `Attacher` begins a job, on a thread of its own, and never
+keeps the window waiting. For Windows that is `Setup` in
+`crates/deinklang-apo-setup`, which is a library as well, for this and for the
+[audio side for Windows](#the-audio-side-for-windows). The parts:
+
+| File | Has |
+| --- | --- |
+| `helper.rs` | The order of it: the command line, waiting, the stages, what the exit code means, what is in the way if the setup refuses its directory, and at the end whether Windows' sound runs |
+| `exit_code.rs` | The number for each outcome |
+| `progress.rs` | The file `progress.toml`, which a setup at work keeps up to date, at least once a second. A setup in a terminal does that too |
+| `win/helper.rs` | Starting the setup, its process, and the audio services, asked without special rights |
+| `services.rs` | Stopping and starting the audio services, and getting them going in the last moments of the setup |
+| `ending.rs` | What the setup does not begin any more once those have begun |
+| `win/session.rs` | The window nobody sees through which Windows tells the setup that the user logs off |
+
+With `--for-window` the setup shows nothing and waits for no key, takes a
+microphone by its GUID only and no library but its own, and begins no further
+slot after three minutes. That is looked at between two slots only, so the
+whole can take longer: five minutes were seen with a library that was slow to
+load. While the older effect is put back, the stage is `putting-back`
+throughout, its test included.
+
+If the user logs off meanwhile, the setup asks Windows to wait. On Windows 11
+that was seen to work for logging off, restarting and shutting down: Windows
+shows the reason with "Sign out anyway" and "Cancel", waits without ending
+anything, and goes on by itself when the setup is done. If the user goes all
+the same, Windows leaves the setup about one second, and about five if the end
+is forced. It uses them for the sound alone (`Work::rescue`), and the thread
+that changes the machine stops before its next change (`UntilTheEnd`), so that
+nothing is cut off half-way that need not be; the backup has the rest. Nor
+does that thread wait any more for a service to stop that has taken the request
+up: the other one starts it as soon as it is down. If the service hangs while it
+takes the request up, the request itself does not return before that. The sound
+does not suffer, but the line in the log that nothing more is begun comes late,
+or not at all. A service that was just asked to stop still says that it runs, so
+it is not believed until it was seen to stop. The same goes for a console window
+that is closed, for which Windows leaves about five seconds. What cannot be helped: if
+an audio service takes longer to stop than Windows waits, it stays stopped,
+also after the next sign-in, until `start-audio`, the next `install` or
+`uninstall`, or a restart. Services of the sound card's maker that were stopped
+along with the audio services stay stopped until Windows is restarted if the
+setup is ended in the middle, because only that process knew of them.
+
+A second trial on Windows 11, with the audio service held up on purpose, saw
+this: let go 0.5 and 0.8 seconds after "Sign out anyway", the service was asked
+to start about 25 milliseconds after it had stopped, and there was sound after
+the next sign-in; let go after 2.5 seconds, it stayed stopped, and `start-audio`,
+`install` and `uninstall` each brought it back. The line that nothing more is
+begun was in the log 40 to 120 milliseconds after the click, if the request was
+not held up. With a console window that was closed, the sound came back from a
+service that was 2 and 4 seconds late, and not from one that was 7. If the
+session goes on after all, the setup ends by itself about ten seconds after the
+sound is seen to, for which it looks for up to thirty. That it waits for the
+sound there came after the trial and is tested in memory only.
+
+What the setup says is in `setup.log`, also what it said before it could open
+that (`log.rs`), if it gets as far as writing there. It does not if the
+directory is not its own or another setup is at work, nor if it ends before
+there is a log it may write, for instance without administrator rights. Where
+the exit code leaves the reason open, the log of the window says how to learn
+it. Nothing in the window begins a job yet.
+`crates/deinklang-apo-setup/examples/for_window.rs` does what the window will,
+from a terminal.
+
+For whoever has the window begin jobs, this was seen in a trial on Windows 11
+with that program and is still open:
+
+* **After "Cancel" nobody hears the outcome.** The program that had started the
+  setup was ended about 0.2 seconds after the sign-out began, before the user
+  had chosen, while the setup went on. That was a console program; how the
+  window fares has to be tried. When it starts and finds `progress.toml`
+  with a beat that goes up, a setup is at work that it did not begin, and the
+  backup says afterwards what is installed. The audio side goes by both
+  already: it is connecting while the backup names no slot and the beat goes
+  up, and then says how the installation is. It does not say what came of the
+  job, nor that it was a setup it waited for. The file can be empty for a
+  moment just after it is made. `progress::read` then returns nothing, as if
+  there were no file, so one look is not enough to say that no setup is at work.
+* **The question for administrator rights may open behind other windows**, as
+  a button in the taskbar only. It then has no time-out (six minutes were
+  seen), and the job stays at `Asking`. In front it is taken for declined
+  after about two minutes. Whether it comes in front with the window as its
+  owner (`Setup::new`) has to be tried.
+* **`MicrophoneUnavailable` can also mean that the older effect is back**,
+  because the new one could not be tested. Only the backup tells that from a
+  microphone without the effect. The audio side goes by it, so its state is
+  another one in each of the two.
+* **`Done` after a removal does not say that a file is left**, because some
+  program has the library open. It does no harm, the log says so, and the
+  next `uninstall` removes it.
+
 ## The audio side for Windows
 
 `Effect` in `crates/deinklang-effect` is to the service what the engine is on
@@ -336,18 +435,23 @@ user's settings in the shared block, says how the effect is doing, and hands
 out the meters and frames that are in there.
 
 Everything it wants to know of Windows it asks of `Senses` (`senses.rs`), which
-never waits. So far only the tests have one, on a machine they make up; the one
-for the real Windows is the next step, and until then the program does not use
-this crate.
+does not keep the window waiting. Behind it are threads (`threads.rs`): one looks
+at the machine twice a second (`looking.rs`), one records (`recorder.rs`), and
+the shared block is opened on one of its own each time, because another
+program can hold that up. What they ask of Windows, and nothing else, is in
+`win.rs`, most of it with the code of the setup; the tests put a machine they
+make up in its place. None of it runs on the window's thread, which is lent to
+the part of Windows that the clipboard and dragging need (`OleInitialize`) and
+is refused the audio API.
 
 * **Who may write.** Only the process that has the claim, for the user who is in
   front of the machine, and only while the installation is whole. Everybody
   else holds neither the block nor a recording. What somebody else wrote there
   is put right within a second or so.
 * **What is installed** is read from the setup's backup (`installation.rs`).
-  One that names no slot is being changed as long as that file, or
-  `progress.toml` next to it, has changed within five seconds, and was left
-  behind otherwise. No setup writes `progress.toml` yet.
+  One that names no slot is being changed as long as that file has changed, or
+  the beat in `progress.toml` next to it has gone up, within five seconds, and
+  was left behind otherwise.
 * **Its own recording** runs only while somebody looks or calibrates, because
   the effect works only while a program records. It is of a kind the self-test
   saw go through the effect (`recording.rs`), and the spectrum is made of it.
@@ -363,19 +467,36 @@ this crate.
   own among them: while the window records, it can stay that way however many
   calls begin.
 * **At the end** it switches the effect to bypass if somebody asked the program
-  to end, which gives the microphone back. It can do so only if the shared
-  block is open at that moment: it does not wait for one that is still being
-  opened or that failed to open, and the voice then stays processed. So it does
-  if other programs write to the block through all of its last tries. If only
-  the session ends it writes nothing, and the voice stays processed too.
+  to end, which gives the microphone back. If the shared block is still being
+  opened at that moment, or failed to open, it goes on trying for 15 seconds;
+  the window stands still for that long. If the block cannot be had by then, or
+  other programs write to it all the time, the voice stays processed, and the
+  log says so. It says so at once if the installation is damaged, unfinished,
+  of another version of the block or being changed by a setup, because it can
+  tell that one nothing. It writes nothing where there is nothing of its user's
+  to give back. If the window is closed with `on_close = "background"`, the
+  voice stays processed, and it writes only if the original was to be heard:
+  then that this has ended. The hub does the same on every system when its last
+  window goes (`Hub::disconnect`). If the block was not open yet, the effect
+  goes on as it was told before, which the log says. Logging off ends the
+  process without any of this: nothing is written, and an original that was to
+  be heard ends when the effect has missed the beat for some five seconds.
+* **At rest.** While one measurement looks like the last (`still.rs` in
+  `crates/deinklang-service`), whoever watches is told once a second. The window
+  on Windows is the clock of its own hub, and eframe draws a frame for each time
+  it looks. So it looks once a second then, too, and the thread that records
+  wakes it when the sound becomes louder or quieter. What the effect holds back
+  is not in that recording and shows with the next look.
 
 ## The platform layers
 
 | What | Where | Linux | Windows | Others |
 | --- | --- | --- | --- | --- |
 | Microphone in, virtual microphone out | `crates/deinklang-engine/src/backend` | PipeWire | none: the effect takes its place, see [above](#the-audio-side-for-windows) | none |
-| One service per user, the way to it, starting and ending it | `crates/deinklang-service/src/host` | lock file, Unix socket, signals | lock file, named pipe; not told to end yet, and not in use | none |
-| Console, dialog, window options, graphics adapter, showing the folder with the logs | `crates/deinklang/src/native` | shared `other.rs` | `windows.rs` | shared `other.rs` |
+| One service per user, the way to it, starting and ending it | `crates/deinklang-service/src/host` | lock file, Unix socket, signals | lock file, named pipe; not told to end yet, and only the lock in use | none |
+| Attaching to a microphone, where that is a step of its own (`Attacher`) | `crates/deinklang-apo-setup` | nothing to attach | the setup, started with administrator rights; not in use yet | none |
+| Console, dialog, window options, graphics adapter, showing the folder with the logs, whether the screen is locked; which audio side it is, and what makes a program without a service the only one | `crates/deinklang/src/native` | shared `other.rs` | `windows.rs` | shared `other.rs` |
+| What Windows says of its microphones, its sessions and its user | `crates/deinklang-effect/src/threads.rs` (`Platform`) | none | `win.rs` | none |
 | Language the user wants | `crates/deinklang-text/src/locale.rs` | variables | Windows' list | variables on Unix, not macOS |
 | Place of the files | `crates/deinklang-service/src/paths.rs` | XDG directories | `%APPDATA%`, `%LOCALAPPDATA%` | macOS its own, else XDG |
 
@@ -395,9 +516,9 @@ is described in the same terms as for the files of the shared block
 (`security.rs` in `deinklang-windows`), and both ends check it before a word
 is said.
 
-The Windows layer is tested, but the program still takes `unsupported.rs`
-there: a service that nobody tells of the end of the session would lose what
-was changed last.
+The Windows layer is tested. But for its lock, though, the program still takes
+`unsupported.rs` there: a service that nobody tells of the end of the session
+would lose what was changed last.
 
 ## Where a change belongs
 

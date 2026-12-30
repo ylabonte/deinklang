@@ -82,6 +82,10 @@ fn what_the_setup_made_is_taken_again() {
     // It is there now, it is the administrators', and it is accepted.
     mapping::secure_directory(&directory).unwrap();
 
+    // Looking takes no rights.
+    as_an_ordinary_user(|| mapping::verify_directory(&directory)).unwrap();
+    mapping::verify_directory(&directory.join("nothing")).unwrap();
+
     let file = directory.join("backup.toml");
     mapping::verify_file(&file).unwrap();
     std::fs::write(&file, "version = 1\n").unwrap();
@@ -107,10 +111,9 @@ fn what_somebody_without_administrator_rights_made_is_refused() {
     let directory = scratch("foreign");
     std::fs::create_dir(&directory).unwrap();
     give_to_this_account(&directory);
-    assert_refused(
-        mapping::secure_directory(&directory),
-        "without administrator rights",
-    );
+    for look in [mapping::secure_directory, mapping::verify_directory] {
+        assert_refused(look(&directory), "without administrator rights");
+    }
 
     // The same for a file in a directory that is in order.
     let directory = scratch("foreign-file");

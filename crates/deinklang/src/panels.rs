@@ -16,7 +16,8 @@ use eframe::egui::{
 };
 
 use crate::app::{App, GAP, Level, place};
-use crate::spectrum::{self, MAX_HZ, MIN_HZ};
+use crate::explain;
+use crate::spectrum::{self, MAX_HZ, MIN_HZ, SPECTRUM_FLOOR_DB};
 use crate::theme;
 use crate::widgets::{self, ButtonKind, Knob, Slider};
 use crate::wizard::{Phase, SILENCE_S, SPEECH_S};
@@ -32,6 +33,91 @@ fn card_caption(ui: &Ui, rect: Rect, text: &str) {
         Align2::LEFT_TOP,
         text,
     );
+}
+
+// --- No microphone yet ----------------------------------------------------
+
+/// How long a button says that it has copied something, in seconds: after
+/// that it says again what it does.
+const COPIED_S: f64 = 2.0;
+
+/// What stands in place of everything that works on the voice while no
+/// microphone is set up: what that means, and what to do about it. Until the
+/// window can do it itself, that is two commands.
+pub fn set_up(app: &App, ui: &mut Ui) {
+    /// How wide the lines are at the most, and how high it all is in the
+    /// language that takes more room.
+    const SIZE: egui::Vec2 = vec2(600.0, 340.0);
+    /// Where the steps begin, behind their numbers.
+    const INDENT: f32 = 40.0;
+    let rect = ui.max_rect();
+    widgets::card(ui, rect);
+    let texts = app.texts;
+    let say = |message: Message<'_>| texts.say(message);
+    let words = |ui: &mut Ui, text: String, size: f32, color: Color32| {
+        ui.label(RichText::new(text).font(theme::regular(size)).color(color));
+    };
+    let setup = explain::SETUP;
+    let steps = [
+        (
+            say(Message::SetUpList { name: NAME }),
+            say(Message::CommandList { setup }),
+        ),
+        (
+            say(Message::SetUpInstall),
+            say(Message::CommandInstall { setup }),
+        ),
+    ];
+    // Which command was copied last, and when.
+    let copied = egui::Id::unique("copied");
+    let now = ui.input(|i| i.time);
+    let column = Rect::from_center_size(rect.center(), SIZE);
+    place(ui, column, |ui| {
+        ui.spacing_mut().item_spacing.y = 10.0;
+        ui.label(
+            RichText::new(say(Message::SetUpTitle))
+                .font(theme::semibold(22.0))
+                .color(theme::TEXT),
+        );
+        words(
+            ui,
+            say(Message::SetUpAbout { name: NAME }),
+            13.5,
+            theme::TEXT_DIM,
+        );
+        for (index, (what, command)) in steps.into_iter().enumerate() {
+            ui.add_space(8.0);
+            let top = ui.cursor().min;
+            let badge = top + vec2(13.0, 13.0);
+            ui.painter()
+                .circle_filled(badge, 13.0, theme::fade(theme::ACCENT, 0.16));
+            ui.painter().text(
+                badge,
+                Align2::CENTER_CENTER,
+                texts.amount(Amount::new(index as f32 + 1.0, 0, Unit::None)),
+                theme::semibold(13.0),
+                theme::ACCENT,
+            );
+            let step = Rect::from_min_size(top + vec2(INDENT, 4.0), vec2(SIZE.x - INDENT, 74.0));
+            let pressed = place(ui, step, |ui| {
+                words(ui, what, 13.5, theme::TEXT);
+                // No picture is asked for at the end of it: the window draws one
+                // a second even at rest.
+                let copy = match ui.data(|data| data.get_temp::<(usize, f64)>(copied)) {
+                    Some((last, at)) if last == index && now < at + COPIED_S => Message::Copied,
+                    _ => Message::Copy,
+                };
+                let line = vec2(ui.available_width(), 40.0);
+                let (line, _) = ui.allocate_exact_size(line, Sense::hover());
+                widgets::command(ui, line, &command, &say(copy))
+            });
+            if pressed {
+                ui.data_mut(|data| data.insert_temp(copied, (index, now)));
+            }
+        }
+        ui.add_space(8.0);
+        words(ui, say(Message::SetUpNote), 12.5, theme::TEXT_DIM);
+    });
 }
 
 // --- Levels ---------------------------------------------------------------
@@ -140,7 +226,7 @@ fn level_color(db: f32) -> Color32 {
 /// The tone curve spans this many dB up and down.
 const CURVE_RANGE_DB: f32 = 15.0;
 /// Levels at the bottom and top edge of the spectrum.
-const SPECTRUM_RANGE_DB: (f32, f32) = (-100.0, -10.0);
+const SPECTRUM_RANGE_DB: (f32, f32) = (SPECTRUM_FLOOR_DB, -10.0);
 
 pub fn tone(app: &App, ui: &mut Ui, settings: &Settings) {
     let rect = ui.max_rect();

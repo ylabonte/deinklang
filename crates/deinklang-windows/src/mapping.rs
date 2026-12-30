@@ -259,6 +259,16 @@ pub fn secure_directory(path: &Path) -> io::Result<()> {
 /// there is something at `path`, [`trust::judge`] has to accept it as a
 /// file. Nothing there is fine.
 pub fn verify_file(path: &Path) -> io::Result<()> {
+    verify(path, Expected::File)
+}
+
+/// The look of [`secure_directory`] without its changes, for a program that
+/// has no administrator rights. Nothing there is fine.
+pub fn verify_directory(path: &Path) -> io::Result<()> {
+    verify(path, Expected::Directory)
+}
+
+fn verify(path: &Path, expected: Expected) -> io::Result<()> {
     let handle = match open_itself(path, (READ_CONTROL | FILE_READ_ATTRIBUTES).0) {
         Ok(handle) => handle,
         Err(error)
@@ -269,7 +279,7 @@ pub fn verify_file(path: &Path) -> io::Result<()> {
         }
         Err(error) => return Err(error.into()),
     };
-    trust::judge(Expected::File, &inspect(&handle)?).map_err(|refusal| refused(path, refusal))
+    trust::judge(expected, &inspect(&handle)?).map_err(|refusal| refused(path, refusal))
 }
 
 /// Opens the file at `path`, and creates it if it is missing, so that only
@@ -311,6 +321,10 @@ struct View {
     /// How much of the file is mapped.
     bytes: usize,
 }
+
+// SAFETY: a view belongs to the process and not to the thread that mapped it.
+// Any thread may read, write and unmap it, and what is in it is atomic.
+unsafe impl Send for View {}
 
 impl View {
     /// The words, for as long as the view may be borrowed.

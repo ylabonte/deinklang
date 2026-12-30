@@ -2,13 +2,17 @@
 //! for it, and gives it no output to print to unless the prompt it was
 //! started at redirects that.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 
+use deinklang_effect::win::{self, OnWindows};
 use deinklang_engine::identity::NAME;
+use deinklang_engine::{Error, InputDevice, Names};
+use deinklang_service::host::windows::{Lock, Windows};
+use deinklang_service::host::{Fault, Host};
 use deinklang_text::Texts;
 use eframe::egui::IconData;
 use eframe::egui_wgpu::WgpuSetupCreateNew;
@@ -18,7 +22,7 @@ use windows::Wdk::System::SystemServices::RtlGetVersion;
 use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory1};
 use windows::Win32::Graphics::Gdi::{
-    GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
+    GetMonitorInfoW, InvalidateRect, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
 };
 use windows::Win32::Storage::FileSystem::{FILE_TYPE_UNKNOWN, GetFileType};
 use windows::Win32::System::Com::{
@@ -29,7 +33,10 @@ use windows::Win32::System::Console::{
     STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, SetStdHandle,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::System::SystemInformation::OSVERSIONINFOW;
+use windows::Win32::System::RemoteDesktop::{
+    NOTIFY_FOR_THIS_SESSION, WTSRegisterSessionNotification, WTSUnRegisterSessionNotification,
+};
+use windows::Win32::System::SystemInformation::{GetTickCount, OSVERSIONINFOW};
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi};
 use windows::Win32::UI::Shell::{
@@ -37,17 +44,19 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CallWindowProcW, DefWindowProcW, GCLP_HICON, GCLP_HICONSM, GUI_INMOVESIZE, GUITHREADINFO,
-    GWLP_WNDPROC, GetGUIThreadInfo, GetWindowLongPtrW, GetWindowPlacement, GetWindowRect, ICON_BIG,
-    ICON_SMALL, IMAGE_ICON, IsIconic, IsWindowVisible, IsZoomed, LR_DEFAULTCOLOR, LoadImageW,
-    MB_ICONERROR, MB_OK, MB_SETFOREGROUND, MB_SYSTEMMODAL, MB_TOPMOST, MessageBoxW, PostMessageW,
-    PostThreadMessageW, SIZE_MINIMIZED, SM_CXICON, SM_CXSMICON, SPI_SETWORKAREA, SW_HIDE,
-    SW_SHOWMAXIMIZED, SW_SHOWMINNOACTIVE, SW_SHOWNA, SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOZORDER,
-    SendMessageW, SetClassLongPtrW, SetWindowLongPtrW, SetWindowPlacement, SetWindowPos,
-    WINDOWPLACEMENT, WM_APP, WM_DPICHANGED, WM_NULL, WM_SETICON, WM_SETTINGCHANGE, WM_SIZE,
-    WNDPROC,
+    GWLP_WNDPROC, GetGUIThreadInfo, GetMessageTime, GetWindowLongPtrW, GetWindowPlacement,
+    GetWindowRect, ICON_BIG, ICON_SMALL, IMAGE_ICON, IsIconic, IsWindowVisible, IsZoomed,
+    LR_DEFAULTCOLOR, LoadImageW, MB_ICONERROR, MB_OK, MB_SETFOREGROUND, MB_SYSTEMMODAL, MB_TOPMOST,
+    MessageBoxW, PostMessageW, PostThreadMessageW, SIZE_MINIMIZED, SM_CXICON, SM_CXSMICON,
+    SPI_SETWORKAREA, SW_HIDE, SW_SHOWMAXIMIZED, SW_SHOWMINNOACTIVE, SW_SHOWNA, SW_SHOWNORMAL,
+    SWP_NOACTIVATE, SWP_NOZORDER, SendMessageW, SetClassLongPtrW, SetWindowLongPtrW,
+    SetWindowPlacement, SetWindowPos, WINDOWPLACEMENT, WM_APP, WM_DESTROY, WM_DPICHANGED,
+    WM_MOUSEMOVE, WM_NULL, WM_PAINT, WM_SETICON, WM_SETTINGCHANGE, WM_SIZE, WM_WTSSESSION_CHANGE,
+    WNDPROC, WTS_SESSION_LOCK, WTS_SESSION_UNLOCK,
 };
 use windows::core::{HSTRING, PCWSTR, w};
 
+use super::messages::{self, Way, somebody_is_there, way};
 use super::placement::{Edges, Refit, Shown, within};
 use super::{Dialog, NotShown, ShowFolder, graphics, paths};
 use crate::logbook;
@@ -157,6 +166,7 @@ pub fn opened(context: &eframe::CreationContext<'_>) {
     let window = HWND(handle.hwnd.get() as *mut c_void);
     put_icons(window);
     mind_the_settings(window);
+    hear_of_the_lock(window);
     fit(window);
     wake_after_a_crash();
 }
@@ -189,13 +199,34 @@ fn put_icons(window: HWND) {
     }
 }
 
-/// What handled the window's messages before [`minding_settings`] did.
-static BEFORE: AtomicIsize = AtomicIsize::new(0);
+/// Whether this user's screen is locked, from what the window was told.
+static LOCKED: AtomicBool = AtomicBool::new(false);
 
+pub fn locked() -> bool {
+    LOCKED.load(Ordering::Relaxed)
+}
+
+/// Has Windows tell the window when the user locks the screen, and when they
+/// are back. If it is refused, the window goes on as if somebody looked.
+fn hear_of_the_lock(window: HWND) {
+    // SAFETY: The window is this thread's own and there. That it goes is
+    // said to Windows in `minding_settings`.
+    if let Err(error) = unsafe { WTSRegisterSessionNotification(window, NOTIFY_FOR_THIS_SESSION) } {
+        log::warn!("Windows does not say when the screen is locked: {error}");
+    }
+}
+
+// All messages of the window arrive on the thread it belongs to.
 thread_local! {
-    /// What changes of the scale have left to be done about the window. All
-    /// its messages arrive on the thread it belongs to.
+    /// What handled the window's messages before [`minding_settings`] did.
+    static BEFORE: Cell<WNDPROC> = const { Cell::new(None) };
+
+    /// What changes of the scale have left to be done about the window.
     static REFIT: RefCell<Refit> = const { RefCell::new(Refit::new()) };
+
+    /// When the window was told last that the screen is locked, in the
+    /// milliseconds that messages have as their time.
+    static LOCKED_AT: Cell<u32> = const { Cell::new(0) };
 }
 
 /// A message of this program to its own window: to see whether there is
@@ -215,18 +246,26 @@ const LOOK: u32 = WM_APP + 1;
 /// minimised one it would leave without a size.
 fn mind_the_settings(window: HWND) {
     let ours = minding_settings as *const c_void as isize;
-    // SAFETY: The window is this thread's own, and the function is one for
-    // messages. Nothing is handled between the two calls: messages arrive
-    // on this thread.
+    // SAFETY: The window is this thread's own, and both functions are for
+    // messages: what Windows names is one, or nothing. Nothing is handled
+    // between the two calls: messages arrive on this thread.
     unsafe {
-        BEFORE.store(GetWindowLongPtrW(window, GWLP_WNDPROC), Ordering::Relaxed);
+        let before = GetWindowLongPtrW(window, GWLP_WNDPROC);
+        BEFORE.set(std::mem::transmute::<isize, WNDPROC>(before));
         SetWindowLongPtrW(window, GWLP_WNDPROC, ours);
     }
 }
 
-/// Handles the window's messages: the news of a changed setting the way
-/// Windows does for any window, and all others as before. What they say
-/// about the scale and the window's size is noted, and acted upon.
+// They are named without the binding, which is not there on other systems.
+const _: () = assert!(
+    messages::PAINT == WM_PAINT
+        && messages::SETTING_CHANGE == WM_SETTINGCHANGE
+        && messages::MOUSE_MOVE == WM_MOUSEMOVE
+);
+
+/// Handles the window's messages: as before, but for those that [`way`]
+/// tells of. What they say about the scale and the window's size is noted,
+/// and acted upon.
 unsafe extern "system" fn minding_settings(
     window: HWND,
     message: u32,
@@ -237,6 +276,13 @@ unsafe extern "system" fn minding_settings(
         put_right(window);
         return LRESULT(0);
     }
+    if locked() {
+        // SAFETY: It only says when the message that is being handled was sent.
+        let at = unsafe { GetMessageTime() } as u32;
+        if somebody_is_there(message, at, LOCKED_AT.get()) {
+            unlocked(window);
+        }
+    }
     let mut later = false;
     if message == WM_DPICHANGED {
         // Before the toolkit hears of it, which gives the window a size at
@@ -244,14 +290,22 @@ unsafe extern "system" fn minding_settings(
         let (dpi, shown) = (w.0 as u32 & 0xFFFF, shown(window));
         later = REFIT.with_borrow_mut(|refit| refit.scale(dpi, shown));
     }
+    let way = way(message, locked());
+    let before = BEFORE.get();
+    if way == Way::ToolkitAfterTheMove {
+        // SAFETY: It goes to what the window had for this before. A move has
+        // its place where that of a button is, and in the lower half of the
+        // other number which buttons are held.
+        unsafe { CallWindowProcW(before, window, WM_MOUSEMOVE, WPARAM(w.0 & 0xFFFF), l) };
+    }
     // SAFETY: The arguments are passed on as they came, to what the window
-    // had for this before.
+    // had for this before or to Windows.
     let answer = unsafe {
-        if message == WM_SETTINGCHANGE {
-            DefWindowProcW(window, message, w, l)
-        } else {
-            let before = std::mem::transmute::<isize, WNDPROC>(BEFORE.load(Ordering::Relaxed));
-            CallWindowProcW(before, window, message, w, l)
+        match way {
+            Way::Windows => DefWindowProcW(window, message, w, l),
+            Way::Toolkit | Way::ToolkitAfterTheMove => {
+                CallWindowProcW(before, window, message, w, l)
+            }
         }
     };
     match message {
@@ -269,6 +323,20 @@ unsafe extern "system" fn minding_settings(
                 REFIT.with_borrow_mut(|refit| refit.minimised(place, dpi));
             }
         }
+        WM_WTSSESSION_CHANGE => match w.0 as u32 {
+            WTS_SESSION_LOCK => {
+                // SAFETY: It takes nothing and cannot fail.
+                LOCKED_AT.set(unsafe { GetTickCount() });
+                LOCKED.store(true, Ordering::Relaxed);
+            }
+            WTS_SESSION_UNLOCK => unlocked(window),
+            _ => {}
+        },
+        WM_DESTROY => {
+            // SAFETY: The window is there until this has returned. It says so
+            // if nothing was to be told to it, which is no harm.
+            let _ = unsafe { WTSUnRegisterSessionNotification(window) };
+        }
         // The toolkit can give a size to a window that still is minimised.
         WM_SIZE if shown(window) != Shown::Minimised && REFIT.with_borrow_mut(Refit::back) => {
             look_later(window);
@@ -276,6 +344,15 @@ unsafe extern "system" fn minding_settings(
         _ => {}
     }
     answer
+}
+
+/// The user is back. The window is drawn at once: nothing was behind the
+/// lock, and its next look after itself can be more than a second away.
+fn unlocked(window: HWND) {
+    LOCKED.store(false, Ordering::Relaxed);
+    // SAFETY: The window is there. If it is not to be had, that next look
+    // does it.
+    let _ = unsafe { InvalidateRect(Some(window), None, false) };
 }
 
 /// Has the window looked after once what is going on with it is over.
@@ -512,9 +589,38 @@ pub fn version() -> String {
     )
 }
 
+/// The audio side, which holds the lock of a service for as long as it is
+/// there, and has begun to look at the machine.
+///
+/// A service of the program's own takes that lock itself
+/// ([`Host::claim`]). Once there is one here it must not ask for this as
+/// well: it would find the lock taken, by itself.
+pub fn claim() -> Result<OnWindows<Lock>, Fault> {
+    let lock = Windows::for_this_user()?.claim()?;
+    win::effect(Some(lock)).map_err(|error| Fault::System {
+        // It is about no file.
+        path: PathBuf::new(),
+        words: error.to_string(),
+    })
+}
+
+/// Other programs go on seeing the real microphone under its own name.
+pub fn audio(_names: Names, claimed: OnWindows<Lock>) -> OnWindows<Lock> {
+    claimed
+}
+
+pub fn inputs() -> Result<Vec<InputDevice>, Error> {
+    win::inputs().map_err(Error::Backend)
+}
+
+pub const SET_UP_ELSEWHERE: bool = true;
+
 #[cfg(test)]
 mod tests {
+    use std::sync::{Mutex, MutexGuard, PoisonError};
+
     use windows::Win32::Globalization::GetACP;
+    use windows::Win32::Graphics::Gdi::{GetUpdateRect, UpdateWindow, ValidateRect};
     use windows::Win32::UI::HiDpi::{
         AreDpiAwarenessContextsEqual, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
         GetThreadDpiAwarenessContext,
@@ -522,7 +628,8 @@ mod tests {
     use windows::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DestroyWindow, DispatchMessageW, GWL_STYLE, GetClassLongPtrW, MSG,
         PM_REMOVE, PeekMessageW, SPI_GETWORKAREA, SW_SHOWNOACTIVATE, ShowWindow,
-        SystemParametersInfoW, WINDOW_EX_STYLE, WM_GETTEXTLENGTH, WS_MAXIMIZE, WS_OVERLAPPEDWINDOW,
+        SystemParametersInfoW, WINDOW_EX_STYLE, WM_GETTEXTLENGTH, WM_LBUTTONDOWN, WM_LBUTTONUP,
+        WM_XBUTTONUP, WS_MAXIMIZE, WS_OVERLAPPEDWINDOW, WTS_CONSOLE_CONNECT,
     };
     use windows::core::w;
 
@@ -592,6 +699,135 @@ mod tests {
             SendMessageW(window, WM_SETTINGCHANGE, None, None);
             DestroyWindow(window).unwrap();
         }
+    }
+
+    thread_local! {
+        /// The messages the toolkit would have got from [`toolkit`]'s window.
+        static GOT: RefCell<Vec<(u32, usize, isize)>> = const { RefCell::new(Vec::new()) };
+    }
+
+    /// Whether the screen is locked is one for all threads, and a button that
+    /// is pressed ends it: tests of the two are not to run at once.
+    fn alone() -> MutexGuard<'static, ()> {
+        static ONE: Mutex<()> = Mutex::new(());
+        ONE.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Stands for the toolkit: notes what it gets, and leaves it to Windows.
+    unsafe extern "system" fn toolkit(window: HWND, message: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+        GOT.with_borrow_mut(|got| got.push((message, w.0, l.0)));
+        // SAFETY: Passed on as it came.
+        unsafe { DefWindowProcW(window, message, w, l) }
+    }
+
+    /// Has [`toolkit`] handle what the window does not handle itself.
+    fn listen_in(window: HWND) {
+        // SAFETY: The window is this thread's own, and the function is one
+        // for messages.
+        unsafe { SetWindowLongPtrW(window, GWLP_WNDPROC, toolkit as *const c_void as isize) };
+        mind_the_settings(window);
+    }
+
+    #[test]
+    fn a_button_is_pressed_and_let_go_where_windows_says_it_was() {
+        let _alone = alone();
+        let window = hidden_window(200, 100);
+        listen_in(window);
+        GOT.take();
+        // The place is in the two halves of the last number.
+        let (begun, ended) = (30 | 40 << 16, 30 | 6 << 16);
+        let messages = [
+            (WM_LBUTTONDOWN, 0x0001, begun),
+            (WM_LBUTTONUP, 0, ended),
+            // Which of the two extra buttons it is, no move says.
+            (WM_XBUTTONUP, 0x0002_0001, ended),
+        ];
+        for (message, w, l) in messages {
+            // SAFETY: The window is this thread's own and there.
+            unsafe { SendMessageW(window, message, Some(WPARAM(w)), Some(LPARAM(l))) };
+        }
+        let expected =
+            messages.map(|(message, w, l)| [(WM_MOUSEMOVE, w & 0xFFFF, l), (message, w, l)]);
+        let mut got = GOT.take();
+        // Windows makes further messages of some of them.
+        let of_the_mouse = WM_MOUSEMOVE..=WM_XBUTTONUP;
+        got.retain(|(message, ..)| of_the_mouse.contains(message));
+        assert_eq!(got, expected.concat());
+        // SAFETY: As above.
+        unsafe { DestroyWindow(window) }.unwrap();
+    }
+
+    #[test]
+    fn the_window_hears_that_the_screen_is_locked_and_that_the_user_is_back() {
+        let _alone = alone();
+        let window = hidden_window(200, 100);
+        listen_in(window);
+        hear_of_the_lock(window);
+        assert!(!locked());
+        // One that is not shown is never to be drawn.
+        // SAFETY: The window is this thread's own and there.
+        let _ = unsafe { ShowWindow(window, SW_SHOWNOACTIVATE) };
+        // SAFETY: As above.
+        let to_be_drawn = || unsafe { GetUpdateRect(window, None, false) }.as_bool();
+        // SAFETY: As above.
+        unsafe { ValidateRect(Some(window), None) }.unwrap();
+        let tell = |what: u32| {
+            // SAFETY: The window is this thread's own and there.
+            unsafe {
+                let what = Some(WPARAM(what as usize));
+                SendMessageW(window, WM_WTSSESSION_CHANGE, what, None);
+            }
+        };
+        tell(WTS_SESSION_LOCK);
+        assert!(locked());
+        // Anything else that happens to the session changes nothing.
+        tell(WTS_CONSOLE_CONNECT);
+        assert!(locked());
+        assert!(!to_be_drawn());
+        // Whether the toolkit is asked to draw the window, which then counts
+        // as drawn either way: Windows would ask without end otherwise.
+        let draws = || {
+            GOT.take();
+            // SAFETY: As above.
+            unsafe {
+                let _ = InvalidateRect(Some(window), None, false);
+                let _ = UpdateWindow(window);
+            }
+            assert!(!to_be_drawn());
+            GOT.take().iter().any(|(message, ..)| *message == WM_PAINT)
+        };
+        assert!(!draws(), "nobody sees it");
+        tell(WTS_SESSION_UNLOCK);
+        assert!(!locked());
+        assert!(to_be_drawn(), "at once");
+        assert!(draws());
+        // If the news of that does not come, a click will do, but not one that
+        // has waited since before the lock. Only a message that waits has a time
+        // of its own, in steps of some 16 milliseconds.
+        let press = || {
+            // SAFETY: As above.
+            unsafe { PostMessageW(Some(window), WM_LBUTTONDOWN, WPARAM(0), LPARAM(0)) }.unwrap();
+        };
+        let hand_out = || {
+            let mut message = MSG::default();
+            let (first, last) = (WM_LBUTTONDOWN, WM_LBUTTONDOWN);
+            // SAFETY: As above, and the message is a structure of ours.
+            unsafe {
+                assert!(PeekMessageW(&mut message, Some(window), first, last, PM_REMOVE).as_bool());
+                DispatchMessageW(&message);
+            }
+        };
+        press();
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        tell(WTS_SESSION_LOCK);
+        hand_out();
+        assert!(locked() && !draws());
+        press();
+        hand_out();
+        assert!(!locked());
+        assert!(to_be_drawn() && draws());
+        // SAFETY: As above.
+        unsafe { DestroyWindow(window) }.unwrap();
     }
 
     /// Where the window is.

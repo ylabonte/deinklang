@@ -16,5 +16,6 @@ pub mod mailbox;
 pub mod paths;
 pub mod proto;
 pub mod server;
+pub mod still;
 pub mod wire;
 pub mod wizard;

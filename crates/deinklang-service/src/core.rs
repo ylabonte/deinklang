@@ -11,6 +11,7 @@ use deinklang_engine::{Error as AudioError, InputDevice};
 
 use crate::analysis::Analyzer;
 use crate::audio::{Audio, Leaving};
+use crate::client::Notify;
 use crate::config::{Config, Error};
 use crate::proto::{AudioState, Delivery, Live, Notice, Status, Trouble};
 use crate::wizard::{Phase, Wizard};
@@ -186,6 +187,16 @@ impl<A: Audio> Core<A> {
             self.changed_at
                 .map_or(0.0, |at| (at + SAVE_DELAY_S - self.now).max(0.0))
         })
+    }
+
+    /// Hands the audio side what wakes whoever looks ([`Audio::wake_with`]).
+    pub fn wake_with(&mut self, wake: Notify) {
+        self.audio.wake_with(wake);
+    }
+
+    /// Whether the audio side says so by itself when sound begins.
+    pub fn wakes(&self) -> bool {
+        self.audio.wakes()
     }
 
     /// Whether a calibration is recording.

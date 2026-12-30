@@ -81,7 +81,11 @@ use crate::wizard::Phase;
 ///    `microphone` in the welcome.
 /// 5. `on_close` in the configuration, `tray` in the status, and `goes_on`
 ///    in the welcome.
-pub const PROTOCOL: u32 = 5;
+/// 6. `live` is not reported at every tick any more: it stands until the next
+///    one, and while the displays are still that comes a second later. An older
+///    window would let them fall in between. And `half_replaced` among what
+///    can be wrong with a microphone that is processed in place.
+pub const PROTOCOL: u32 = 6;
 /// The longest line, in bytes, the line feed included.
 pub const MAX_LINE: usize = 65_536;
 /// The version of the program, as it is told to the other side.
@@ -504,6 +508,7 @@ fn processor_shape(trouble: &ProcessorTrouble, limit: usize) -> ReasonShape {
     let kind = match trouble {
         ProcessorTrouble::Outdated => "outdated",
         ProcessorTrouble::Incomplete => "incomplete",
+        ProcessorTrouble::HalfReplaced => "half_replaced",
         ProcessorTrouble::Unreadable => "unreadable",
         ProcessorTrouble::SwitchedOff => "switched_off",
         ProcessorTrouble::NotRunning => "not_running",
@@ -518,6 +523,9 @@ fn processor_shape(trouble: &ProcessorTrouble, limit: usize) -> ReasonShape {
         ProcessorTrouble::ExclusiveUse => "exclusive_use",
         ProcessorTrouble::MicrophoneGone => "microphone_gone",
         ProcessorTrouble::OtherUser => "other_user",
+        ProcessorTrouble::OutOfReach(words) => {
+            return reason_shape("out_of_reach", Some(words), None, limit);
+        }
         ProcessorTrouble::System(words) => {
             return reason_shape("system", Some(words), None, limit);
         }
@@ -839,6 +847,7 @@ fn processor_trouble(reason: ReasonShape) -> Result<ProcessorTrouble, Violation>
     Ok(match reason.kind.as_str() {
         "outdated" => ProcessorTrouble::Outdated,
         "incomplete" => ProcessorTrouble::Incomplete,
+        "half_replaced" => ProcessorTrouble::HalfReplaced,
         "unreadable" => ProcessorTrouble::Unreadable,
         "switched_off" => ProcessorTrouble::SwitchedOff,
         "not_running" => ProcessorTrouble::NotRunning,
@@ -848,6 +857,7 @@ fn processor_trouble(reason: ReasonShape) -> Result<ProcessorTrouble, Violation>
         "exclusive_use" => ProcessorTrouble::ExclusiveUse,
         "microphone_gone" => ProcessorTrouble::MicrophoneGone,
         "other_user" => ProcessorTrouble::OtherUser,
+        "out_of_reach" => ProcessorTrouble::OutOfReach(reason.words.unwrap_or_default()),
         // One that is not known here is said to be there, and no more: the
         // name of its kind would tell nobody anything.
         _ => ProcessorTrouble::System(reason.words.unwrap_or_default()),
@@ -1263,6 +1273,7 @@ mod tests {
         let listed = |trouble: &ProcessorTrouble| match trouble {
             ProcessorTrouble::Outdated
             | ProcessorTrouble::Incomplete
+            | ProcessorTrouble::HalfReplaced
             | ProcessorTrouble::Unreadable
             | ProcessorTrouble::SwitchedOff
             | ProcessorTrouble::NotRunning
@@ -1272,11 +1283,13 @@ mod tests {
             | ProcessorTrouble::ExclusiveUse
             | ProcessorTrouble::MicrophoneGone
             | ProcessorTrouble::OtherUser
+            | ProcessorTrouble::OutOfReach(_)
             | ProcessorTrouble::System(_) => (),
         };
         let troubles = vec![
             ProcessorTrouble::Outdated,
             ProcessorTrouble::Incomplete,
+            ProcessorTrouble::HalfReplaced,
             ProcessorTrouble::Unreadable,
             ProcessorTrouble::SwitchedOff,
             ProcessorTrouble::NotRunning,
@@ -1286,6 +1299,7 @@ mod tests {
             ProcessorTrouble::ExclusiveUse,
             ProcessorTrouble::MicrophoneGone,
             ProcessorTrouble::OtherUser,
+            ProcessorTrouble::OutOfReach("Access is denied.".into()),
             ProcessorTrouble::System("Element not found.".into()),
             ProcessorTrouble::System(String::new()),
         ];
@@ -1553,7 +1567,7 @@ mod tests {
         );
 
         let line = encode_service(&FromService::Event(Event::Welcome(Box::new(welcome()))));
-        let start = "{\"type\":\"welcome\",\"protocol\":5,\"program\":\"0.1.0\",\"process\":4242,";
+        let start = "{\"type\":\"welcome\",\"protocol\":6,\"program\":\"0.1.0\",\"process\":4242,";
         assert!(text(&line).starts_with(start), "{}", text(&line));
 
         for (closing, line) in [
@@ -1739,7 +1753,7 @@ mod tests {
             r#"{"type":"calibration","id":1,"phase":{"at":"intro"},"progress":0.0}"#
         );
         let welcome = reported(Event::Welcome(Box::new(welcome())));
-        let start = r#"{"type":"welcome","protocol":5,"program":"0.1.0","process":4242,"lifetime":"windows","goes_on":false,"windows":1,"untouched":true,"delivery":{"as":"virtual","name":"Deinklang Mikrofon"},"config_file":"/home/u/.config/deinklang/config.toml","config":{"#;
+        let start = r#"{"type":"welcome","protocol":6,"program":"0.1.0","process":4242,"lifetime":"windows","goes_on":false,"windows":1,"untouched":true,"delivery":{"as":"virtual","name":"Deinklang Mikrofon"},"config_file":"/home/u/.config/deinklang/config.toml","config":{"#;
         assert!(welcome.starts_with(start), "{welcome}");
         let end = r#"},"status":{"audio":{"state":"running"},"bypass":false,"rate":48000,"processed":null,"reach":"every","tray":false},"notice":null}"#;
         assert!(welcome.ends_with(end), "{welcome}");
@@ -1803,7 +1817,7 @@ stages.highpass stages.leveller stages.limiter";
                 PROTOCOL,
                 found.iter().map(String::as_str).collect::<Vec<_>>()
             ),
-            (5, known),
+            (6, known),
             "the keys of the configuration have changed: raise PROTOCOL in \
              wire.rs and bring this list and the number next to it up to date"
         );
@@ -2047,7 +2061,7 @@ stages.highpass stages.leveller stages.limiter";
             b"{\"type\":\"closing\"}".to_vec(),
             b"[\"closing\",\"asked\"]".to_vec(),
             welcome_with("\"lifetime\":\"windows\"", "\"lifetime\":\"forever\""),
-            welcome_with("\"protocol\":5,", ""),
+            welcome_with("\"protocol\":6,", ""),
             welcome_with("\"goes_on\":false,", ""),
             welcome_with("\"windows\":1,", "\"windows\":-1,"),
         ];

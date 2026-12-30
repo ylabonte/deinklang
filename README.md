@@ -378,28 +378,32 @@ configuration file of the one before, and offers it the settings it shows;
 if that one ends as well, the window says so and waits to be told to try
 again. Where there is no place for a service (no `XDG_RUNTIME_DIR`, or an
 operating system other than Linux), the window does the processing
-itself and says so on its error output. On Windows it cannot do that yet
-(see [below](#the-window)), and what it says goes into its log.
+itself. Without `XDG_RUNTIME_DIR` it says so on its error output. On Windows
+every window does it (see [below](#the-window)).
 
-A window that is minimised or covered goes on like any other: it follows
+A window that nobody sees goes on like any other: it follows
 what the service does, comes to the next one if that one ends, and hands
 on what was set. Only the displays rest, where the window can know that
 nobody sees them, and the service does not measure for them:
 
 * Minimised, on Windows and on Linux with X11.
+* While the screen is locked, on Windows.
 * Covered completely, on X11, if the X server reports it. With a
   compositor, as most desktops have one, it may not.
 * On Wayland no program is told either of the two. A desktop may stop
   asking for new pictures of a window that it does not show; after about a
   second of that, the displays rest. If it goes on asking, they go on.
 
-A window on Windows that is covered and not minimised is drawn as before.
+A window on Windows that others cover counts as seen: it is drawn, and
+[records](#the-window), as before. Minimise it if it is in the way.
 What is set is saved whether the window can be seen or not.
 
-While there is sound, the window is drawn some thirty times a second, and
-ten times if the processor has to draw it for want of a graphics card.
-Without sound it is drawn when something changes, and once a second while
-the microphone has failed: by that it knows that the service still works.
+While the levels or the spectrum move, the window is drawn some thirty times
+a second, and twice a second if the processor has to draw it for want of a
+graphics card. While they stand still, as in complete silence, it is drawn
+about once a second, and when something else changes. A microphone is seldom
+that silent: what little noise reaches the spectrum moves it. A window on Linux
+that does the processing itself is drawn at the full rate in silence, too.
 
 A window that comes to another service than the one it was on shows what
 that service has: a service knows best what is in its file. In two cases
@@ -450,7 +454,8 @@ file, and says so if the one that is running keeps another. A window
 that is given none takes the service as it finds it, whichever file that
 keeps, and shows what is in it. It never hands the settings of one file
 to a service that keeps another, not even one control. `--input ID` on a
-window switches the service to that microphone.
+window switches the service to that microphone. On Windows the option is
+refused: there the setup chooses the microphone.
 
 The language is one of the settings: `language = "system"` follows the
 system (on Linux the variables `LANGUAGE`, `LC_ALL`, `LC_MESSAGES` and
@@ -462,7 +467,8 @@ service speaks the language that was set when it started.
 
 `on_close` in the configuration says what becomes of the program when its
 last window is closed. A service looks at it three seconds after that, so
-that a window that is opened again at once finds everything as it was:
+that a window that is opened again at once finds it still there, with
+everything that was set. Only *Hear original* is off by then, see below.
 
 | `on_close` | What happens |
 | --- | --- |
@@ -472,23 +478,33 @@ that a window that is opened again at once finds everything as it was:
 A service that no window has connected to does not ask what is set here. Nor
 does it matter to it how a window went: one that crashed is gone like one
 that was closed. A window that does the processing itself, for want of a
-service, takes the program with it in either case.
+service, takes the program with it in either case. On Windows, where that is
+every window, the voice is processed without the program, and the choice is
+about that: with `"background"` it stays processed, with `"quit"` the microphone
+is given back. *Hear original* ends with the last window in every case: with
+`"background"` what goes on is the processing, never the original. Giving the
+microphone back can take up to 15 seconds, in which the window stands
+still, if something keeps the program from its file; if that is in the way for
+longer, the voice stays processed and the log says so. It does that at once if
+the installation is damaged, unfinished, of another version or being changed by
+a setup: the program can tell such an effect nothing. Logging off with the
+window open leaves the voice processed in either case.
 
 The settings in the window will offer this choice as soon as there is an
 icon in the tray. Until then only the file has it, and the window does not
 show that `"quit"` is set: without the icon the choice makes a difference
-only to a service that was started with `deinklang service`. `deinklang
-status` says what ends the service that is running. To change it, end the
+only on Windows, and to a service that was started with `deinklang service`.
+`deinklang status` says what ends the service that is running. To change it, end the
 service first (`deinklang quit`), which writes the file and does not read
 it again.
 
 ## Windows (experimental)
 
-On Windows there are two parts that do not work together yet. The voice
-chain runs as an audio effect on the real microphone, and the window opens
-but has no sound (see [below](#the-window)). With the effect, every program
-that records from that microphone gets the processed voice, and nothing has
-to be selected in the voice chat. The effect is what Equalizer APO does for
+On Windows the voice chain runs as an audio effect on the real microphone.
+A setup for the command line attaches it, and the [window](#the-window) shows
+and controls it. With the effect, every program that records from that
+microphone gets the processed voice, and nothing has to be selected in the
+voice chat. The effect is what Equalizer APO does for
 loudspeakers: a library (an "audio processing object") that the Windows
 audio engine loads into its own process, and registry entries that attach it
 to one microphone. No driver is involved.
@@ -503,6 +519,14 @@ and the decisions of the setup. Try it on a machine where a silent
 microphone for a few minutes is no disaster, and read what the setup
 prints.
 
+**The window has been tried only in a virtual machine**, too: with Windows 11,
+drawn on the processor, and with nobody speaking into a real microphone. It
+showed the effect, switched it, noticed when it was replaced or removed, and
+left it as it should when it was closed and when the user logged off. How it
+looks and what it costs with a real graphics card, and what it shows of a
+real voice, is not known. What was changed since because of that trial is only
+covered by the tests.
+
 [docs/windows-trial.md](docs/windows-trial.md) leads through a first trial
 on a PC: what to look up before, what happens to the sound, what is
 changed and how it is taken back, and what to report.
@@ -510,10 +534,35 @@ changed and how it is taken back, and what to report.
 ### The window
 
 `deinklang.exe` is the window and the command line in one program, as on
-Linux. It cannot process sound yet: it says so, and what has to do with the
-microphone cannot be used. Everything else can be tried, and settings are
-kept in `%APPDATA%\deinklang\config\config.toml`.
+Linux. Its settings are kept in `%APPDATA%\deinklang\config\config.toml`.
 
+* As long as no microphone is set up, it shows the two commands that do it.
+  They are for `deinklang-apo-setup.exe`, which is in the same folder; the
+  window cannot do it itself yet. It notices by itself when it is done, and
+  also when the effect is replaced or removed.
+* From then on it looks after the effect: levels, spectrum, all controls,
+  *Hear original* and *Calibrate* work as on Linux. What it sets counts for
+  every program that records. If `deinklang-apo-setup mode` or another
+  program changes the effect's settings while the window is open, the window
+  puts its own back within a second or so.
+* The effect works only while something records. So the window records from
+  the microphone by itself while it is open, also behind other windows, and
+  Windows shows that the microphone is in use. It stops while the window is
+  minimised or the screen is locked, unless it calibrates. That recording is
+  for the spectrum and is not kept. If Windows refuses it, or it is not in
+  the format of the audio engine (32-bit float), there is no spectrum. If
+  another program has the microphone in exclusive mode, the window says so.
+* The voice stays processed when the window is closed, with the settings it
+  had, and after a restart of the computer. `on_close = "quit"` changes that
+  (see [above](#what-closing-the-window-does)). A window that is closed before
+  it has reached the effect, normally within a second of its start, leaves that
+  as it was before, and the log says so. *Hear original* ends at once when the
+  window is closed. If the program ends without closing it, by a crash or by
+  logging off, that takes the effect some five seconds to notice.
+* There can be one for each user. A second start says that Deinklang is
+  already open, and `headless` says the same while a window is.
+* While somebody else is in front of the computer (fast user switching), the
+  window of the user in the background leaves the effect alone.
 * Started from Explorer it opens no console. Started with a command at a
   prompt it prints there. The prompt does not wait for a program with a
   window, though, so its next line can come before the output;
@@ -531,13 +580,22 @@ kept in `%APPDATA%\deinklang\config\config.toml`.
 * It is drawn through Direct3D 12, or OpenGL where there is no adapter for
   that, and on the processor if there is no graphics card. The environment
   variable `WGPU_BACKEND` (`dx12`, `gl`, `vulkan`) picks one. Without a
-  graphics card the log has a warning about that at every start.
+  graphics card the log has a warning about that at every start, and each
+  picture is expensive: in the virtual machine about one second of processor
+  time, spread over several cores. The window therefore draws two pictures a
+  second there while the levels move, and one while they do not, which keeps
+  about one core busy even in silence. Minimised, or while the screen is
+  locked, it draws nothing. There are two exceptions behind the lock: a window
+  that is opened while the screen is locked already draws and records until the
+  next time it is locked, and one whose size changes draws one picture. What
+  this means for the controls is under [Known limits](#known-limits).
 * It opens inside what the taskbar leaves of the screen, and stays inside
   when the scale of the screen changes. If it is minimised or maximised at
   that moment, it is fitted in as soon as it has its own size again. All
   controls of the simple view fit on a screen of 1920x1080 at 150 %.
 * `service`, `status` and `quit` say that there is no service on Windows
-  yet.
+  yet. `devices` lists the microphones; which one is processed is chosen with
+  the setup, and `--input` is refused.
 
 ### The package
 
@@ -639,7 +697,8 @@ The setup starts with the one Windows applies to every stream and says
 which one it ended up with and which programs that leaves out. `uninstall`
 restores exactly what the backup recorded; a value that something else
 changed in the meantime is left alone and named. Everything either command
-does is written to `%ProgramData%\Deinklang\setup.log`, which stays.
+does is written to `%ProgramData%\Deinklang\setup.log`, which stays. While
+one works, `progress.toml` next to it says how far it is.
 
 **Updating** is `install` with the new setup. The effect stays on its
 microphone; its mode, its settings and the switch for unsigned effects are
@@ -671,9 +730,11 @@ If something goes wrong on the way:
 
 * **The window was closed, or the machine went down, in the middle.** The
   audio services are stopped and started several times while `install`
-  runs. Closing the window starts them before the program goes; logging
-  off does not. `uninstall` puts back whatever was changed up to then;
-  `install` does that too and then installs anew, on the same microphone.
+  runs. Closing the window starts them before the program goes, except in a
+  rare case (see [Known limits](#known-limits)); logging off does not. Run
+  `install`, as the window and `status` say: it puts back whatever was changed
+  up to then and installs anew, on the same microphone. `uninstall` only puts
+  it back.
   If it was an update, the older installation is kept until the new one is
   whole: `install` brings it back if the new build does not stay, and
   `uninstall` removes it too. It gives the older one up before its first
@@ -683,11 +744,12 @@ If something goes wrong on the way:
   is in the way, and leaves the rest as it is.
   `start-audio` starts the sound (as does `net start audiosrv` at an
   administrator's command prompt), and a restart of the computer brings
-  the sound back in any case. Until then `status` says that something did
-  not finish, and not that Deinklang is installed. Ctrl-C is
-  ignored while the machine is being changed. Once the setup asks for
-  Enter it is done, and its window can be closed in any way: the terminal
-  it was started from still says what came of it, and the exit code does.
+  the sound back in any case. Until `install` or `uninstall` has run again,
+  `status` says that something did not finish, and not that Deinklang is
+  installed, even if an update had not changed anything yet. Ctrl-C is
+  ignored while the machine is being changed. Once the setup asks for Enter
+  it is done, and its window can be closed in any way: the terminal it was
+  started from still says what came of it, and the exit code does.
 * **The backup is damaged.** The file and a copy of it, `backup.toml.old`,
   are on the disk before the registry is changed, and they are only
   shortened or removed once the registry with the original values is on
@@ -713,8 +775,8 @@ If something goes wrong on the way:
 * **A value cannot be put back.** Then nothing else is removed either:
   the effect stays registered and its library stays in place, because a
   microphone that names an effect Windows cannot find loses all its
-  effects. The backup is kept, and `uninstall` can be run again. In an
-  update the older installation is kept as well: then run `install`.
+  effects. The backup is kept. After `install`, also as an update, run
+  `install` again; after `uninstall`, run `uninstall` again.
 * **The older effect cannot be put back.** If that fails twice, because a
   file is in use or the sound does not start, the microphone is left
   without Deinklang, but the older library and the note of what was
@@ -850,6 +912,16 @@ was; `uninstall` puts that back.
   whatever the settings are. If the chain ever produces something that is
   not a number, it is not passed on: that stream gets the microphone
   unprocessed from then on, and `status` counts a fault.
+* Without a graphics card the window follows the hand slowly: with some four
+  pictures a second, at times two or three. A control turns in jumps, and shows
+  where it was let go up to about a second later, after several quick turns
+  later still. In the last trial, in a virtual machine, quick turns were lost
+  as well: of eight that took a tenth of a second three to all eight, in a
+  fifth of a second one to seven, in half a second up to three, and in a whole
+  second none. A few stopped short of where the button was let go. The window
+  has been changed so that neither should happen, but that is only covered by
+  tests, on simulated frames, and has not been tried on Windows. If a control
+  has not followed, turn it again and take a second for it.
 * The first channel is processed and written to all channels.
 * One microphone at a time.
 * Programs that open the microphone in exclusive mode bypass every effect
@@ -890,12 +962,10 @@ was; `uninstall` puts that back.
   a machine in memory and not on Windows yet.
 * A driver update or a larger Windows update can rewrite the microphone's
   effects; then run `install` again.
-* There are no meters, no calibration and no switch for hearing the original
-  for the effect yet, although it measures for the first two and could do the
-  third. `deinklang-apo-setup status` shows the highest levels since
-  the recording began. If several programs record at once, they are those of
-  one of the streams; `status` also says how many of the streams it sees
-  running have failed (it sees up to 16 at a time).
+* If several programs record at once, the levels in the window and in
+  `deinklang-apo-setup status` are those of one of the streams; `status` shows
+  the highest since the recording began, and says how many of the streams it
+  sees running have failed (it sees up to 16 at a time).
 * Everybody who is logged on to the computer may write the file through which
   the settings go, so that a second user can use the effect as well. They can
   change the sound within the limits above. They can also read numbers about
@@ -919,6 +989,16 @@ was; `uninstall` puts that back.
   the file is damaged. Until
   `install` replaces it, the installed effect goes on as it was, also after
   a restart, in the mode and with the settings it has.
+* If the window of the setup is closed while it has the audio services
+  stopped, it starts them in the five seconds or so Windows leaves it. (Once it works
+  for Deinklang's window, it will do so at a sign-out too, where Windows was
+  seen to leave about one second.) An audio service that is slow to stop at
+  that very moment, and takes longer than that, stays stopped: there is no
+  sound after the next sign-in either. `deinklang-apo-setup
+  start-audio` brings it back, as does the next `install` or `uninstall`, or a
+  restart of the computer. Services of the sound card's maker that were stopped
+  along with the audio services stay stopped until Windows is restarted if the
+  setup is ended in the middle.
 * Only 64-bit Intel/AMD is built and tested.
 
 ## Working on the code
@@ -982,8 +1062,8 @@ was; `uninstall` puts that back.
   `deinklang status` names, with `ps -L -o cls,rtprio,comm -p PROCESS`:
   the data loop (`pw-data-loop`, from PipeWire 1.2 on `data-loop.0`) has
   the class `RR` or `FF` when it worked.
-* There is one service per user, and one program at a time has the
-  virtual microphone: `headless` cannot run next to a service or a window.
+* There is one service per user, and one program at a time does the
+  processing: `headless` cannot run next to a service or a window.
 * A service takes sixteen clients at a time, windows and commands that
   look in, and attends to eight connections more that have not said
   hello or were refused. Whoever comes beyond that is told that it takes

@@ -7,7 +7,7 @@ use std::ops::RangeInclusive;
 use deinklang_text::{Amount, Message, Texts, Unit};
 use eframe::egui::{
     self, Align2, Color32, CursorIcon, Pos2, Rect, Response, Role, Sense, Shape, Stroke,
-    StrokeKind, Ui, WidgetInfo, pos2, vec2,
+    StrokeKind, Ui, Vec2, WidgetInfo, pos2, vec2,
 };
 
 use crate::theme;
@@ -227,13 +227,91 @@ const HINT_SIZE: f32 = 10.5;
 const KNOB_WIDTH: f32 = 104.0;
 
 /// The place a rotary control takes with a name of that many lines.
-pub fn knob_size(label_lines: usize) -> egui::Vec2 {
+pub fn knob_size(label_lines: usize) -> Vec2 {
     vec2(KNOB_WIDTH, 132.0 + more_lines(label_lines))
 }
 
 /// The room that names of `label_lines` lines take beyond a single line.
 pub fn more_lines(label_lines: usize) -> f32 {
     LABEL_LINE_HEIGHT * label_lines.saturating_sub(1) as f32
+}
+
+/// By how much the pointer has moved a control since it was asked last.
+///
+/// egui says so only of a drag it knows of, and leaves out how far the pointer
+/// went before it took the movement for one, and what lies between the last
+/// frame and the release. At sixty frames a second that is nothing. Where the
+/// processor draws the window a frame takes a fifth of a second, and a quick
+/// turn went by without setting anything.
+///
+/// What counts is where the button was pressed and let go, not where the pointer
+/// is by the time of the frame. That a pull is not over, or has not left the
+/// control, by the end of the frame it began in is for
+/// [`Strokes`](crate::strokes::Strokes) to see to: egui would not find it.
+fn turned(ui: &Ui, response: &Response) -> Option<Vec2> {
+    // Where the pointer was when that was last taken into account, and in
+    // which frame: what is from before a pause belongs to another turn.
+    let place = response.id.with("turned to");
+    let frame = ui.ctx().cumulative_pass_nr();
+    let before = ui
+        .data_mut(|data| data.remove_temp::<(u64, Pos2)>(place))
+        .and_then(|(then, before)| (then + 1 == frame).then_some(before));
+    // A control that cannot be used any more is still held, and is not to catch
+    // up with the pointer when it can be used again.
+    let usable = response.enabled() && response.sense.senses_drag();
+
+    // egui ends a drag with the first button that is let go, whichever it is.
+    let released = ui.input(|i| {
+        i.events.iter().find_map(|event| match event {
+            egui::Event::PointerButton {
+                pos,
+                button,
+                pressed: false,
+                ..
+            } => Some((*pos, *button)),
+            _ => None,
+        })
+    });
+    if let Some((released_at, button)) = released {
+        // What was pressed again since is let go in the next frame, maybe,
+        // and egui does not say yet that it is held.
+        let again = ui.input(|i| i.pointer.press_origin());
+        if let Some(again) = again.filter(|at| response.interact_rect.contains(*at))
+            && usable
+            && response.contains_pointer()
+        {
+            ui.data_mut(|data| data.insert_temp(place, (frame, again)));
+        }
+        // A click is no turn, with whichever button, however little the hand
+        // holds still in it.
+        let turns = usable && !response.clicked_by(button);
+        return before.filter(|_| turns).map(|before| released_at - before);
+    }
+
+    let (pressed_at, at, down) = ui.input(|i| {
+        let pointer = &i.pointer;
+        (
+            pointer.press_origin(),
+            pointer.interact_pos(),
+            pointer.any_down(),
+        )
+    });
+    // While the pointer is outside of the window, egui only says that the
+    // control is dragged, and of one that is disabled nothing.
+    let held = response.is_pointer_button_down_on()
+        || response.dragged()
+        || (!usable && before.is_some() && down);
+    if !held {
+        return None;
+    }
+    // egui may say that of a control the pointer has only come to since. As it
+    // does, a little beside a control counts as on it.
+    let beside = ui.style().interaction.interact_radius;
+    let on_it = |at: &Pos2| response.interact_rect.expand(beside).contains(*at);
+    let before = before.or(pressed_at.filter(on_it))?;
+    let at = at.filter(|_| response.dragged() || !usable);
+    ui.data_mut(|data| data.insert_temp(place, (frame, at.unwrap_or(before))));
+    at.filter(|_| usable).map(|at| at - before)
 }
 
 /// A rotary control. Drag up and down to turn (Shift for fine steps),
@@ -246,13 +324,13 @@ pub fn knob(ui: &mut Ui, rect: Rect, value: &mut f32, knob: &Knob, texts: Texts)
         Sense::hover()
     };
     let mut response = ui.allocate_rect(rect, sense);
-    if response.dragged() {
+    if let Some(way) = turned(ui, &response) {
         let fine = if ui.input(|i| i.modifiers.shift) {
             0.2
         } else {
             1.0
         };
-        let delta = -response.drag_delta().y / 170.0 * (max - min) * fine;
+        let delta = -way.y / 170.0 * (max - min) * fine;
         if delta != 0.0 {
             *value = (*value + delta).clamp(min, max);
             response.mark_changed();
@@ -409,7 +487,7 @@ pub fn knob(ui: &mut Ui, rect: Rect, value: &mut f32, knob: &Knob, texts: Texts)
 }
 
 /// Lowest level the meters show.
-pub const METER_FLOOR_DB: f32 = -60.0;
+pub use deinklang_service::still::METER_FLOOR_DB;
 
 /// Colour zones of a level meter: plenty of room, getting loud, close to
 /// clipping.
@@ -536,9 +614,9 @@ pub fn button(ui: &mut Ui, rect: Rect, text: &str, kind: ButtonKind) -> Response
     let response = ui
         .allocate_rect(rect, Sense::click())
         .on_hover_cursor(CursorIcon::PointingHand);
-    response.widget_info(|| {
-        WidgetInfo::selected(Role::Button, true, kind == ButtonKind::Engaged, text)
-    });
+    // Not as a switch, not even while it is engaged: the text says that, and
+    // Windows offers no way to press what is on or off.
+    response.widget_info(|| WidgetInfo::labeled(Role::Button, true, text));
     let hovered = response.hovered();
     let (fill, stroke, color) = match kind {
         ButtonKind::Primary => (
@@ -584,6 +662,42 @@ pub fn button_width(ui: &Ui, text: &str) -> f32 {
         .size()
         .x
         + 30.0
+}
+
+/// A command to be typed somewhere else, with a button named `copy` at its
+/// end that puts it into the clipboard. Says whether it was pressed.
+pub fn command(ui: &mut Ui, rect: Rect, command: &str, copy: &str) -> bool {
+    ui.painter().rect(
+        rect,
+        10.0,
+        theme::WELL,
+        Stroke::new(1.0, theme::BORDER),
+        StrokeKind::Inside,
+    );
+    let inside = rect.shrink(5.0);
+    let width = button_width(ui, copy).max(96.0);
+    let button_rect = Rect::from_min_max(pos2(inside.right() - width, inside.top()), inside.max);
+    let line = egui::Label::new(
+        egui::RichText::new(command)
+            .font(theme::medium(13.5))
+            .color(theme::TEXT),
+    );
+    let place = Rect::from_min_max(
+        pos2(rect.left() + 14.0, rect.top()),
+        pos2(button_rect.left() - 10.0, rect.bottom()),
+    );
+    let layout = egui::Layout::left_to_right(egui::Align::Center);
+    ui.scope_builder(
+        egui::UiBuilder::new().max_rect(place).layout(layout),
+        |ui| {
+            ui.add(line.truncate());
+        },
+    );
+    let pressed = button(ui, button_rect, copy, ButtonKind::Secondary).clicked();
+    if pressed {
+        ui.ctx().copy_text(command.to_owned());
+    }
+    pressed
 }
 
 pub const SWITCH_SIZE: egui::Vec2 = egui::Vec2::new(32.0, 18.0);
@@ -670,13 +784,13 @@ pub fn slider(
         Sense::hover()
     };
     let mut response = ui.allocate_rect(track.expand2(vec2(6.0, 0.0)), sense);
-    if response.dragged() {
+    if let Some(way) = turned(ui, &response) {
         let fine = if ui.input(|i| i.modifiers.shift) {
             0.2
         } else {
             1.0
         };
-        let delta = response.drag_delta().x / track.width() * fine;
+        let delta = way.x / track.width() * fine;
         // Without a movement along the track the value stays exactly what
         // it is: going to its place on the track and back rounds it.
         if delta != 0.0 {
@@ -753,4 +867,556 @@ pub fn slider(
         theme::fade(theme::TEXT, dim.max(0.5)),
     );
     response
+}
+
+#[cfg(test)]
+mod tests {
+    use deinklang_text::Language;
+    use eframe::egui::{Event, Key, Modifiers, PointerButton, RawInput};
+
+    use super::*;
+
+    /// How long a frame takes where the processor draws it.
+    const SLOW_FRAME_S: f64 = 0.2;
+
+    /// The dials of two rotary controls side by side, and the track of a
+    /// slider below them.
+    const LEFT: Pos2 = pos2(52.0, 42.0);
+    const RIGHT: Pos2 = pos2(156.0, 42.0);
+    const TRACK: Pos2 = pos2(300.0, 200.0);
+
+    /// Two rotary controls and a slider, all in the middle of their range.
+    struct Board {
+        ctx: egui::Context,
+        values: [f32; 3],
+        /// Whether the board as a whole can be used, and whether each
+        /// control on it has something to set.
+        usable: bool,
+        enabled: bool,
+        drawn: bool,
+        time: f64,
+    }
+
+    impl Board {
+        fn new() -> Self {
+            let ctx = egui::Context::default();
+            theme::install(&ctx);
+            let mut board = Self {
+                ctx,
+                values: [0.5; 3],
+                usable: true,
+                enabled: true,
+                drawn: true,
+                time: 0.0,
+            };
+            board.frame(&[]);
+            board.frame(&[]);
+            board
+        }
+
+        /// Draws a frame of all that has happened since the last one.
+        fn frame(&mut self, events: &[Event]) -> [f32; 3] {
+            self.frame_after(SLOW_FRAME_S, events)
+        }
+
+        /// The same if that was `seconds` ago.
+        fn frame_after(&mut self, seconds: f64, events: &[Event]) -> [f32; 3] {
+            self.time += seconds;
+            let input = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(600.0, 300.0))),
+                time: Some(self.time),
+                events: events.to_vec(),
+                ..RawInput::default()
+            };
+            let (ctx, texts) = (self.ctx.clone(), Texts::new(Language::En));
+            let mut output = ctx.run_ui(input, |ui| {
+                if !self.drawn {
+                    return;
+                }
+                if !self.usable {
+                    ui.disable();
+                }
+                let [left, right, below] = &mut self.values;
+                for (at, value) in [(0.0, left), (KNOB_WIDTH, right)] {
+                    let dial = Knob {
+                        label: "Knob".into(),
+                        hint: String::new(),
+                        range: 0.0..=1.0,
+                        default: 0.5,
+                        bipolar: false,
+                        reading: |_, _| String::new(),
+                        enabled: self.enabled,
+                        label_lines: 1,
+                    };
+                    let rect = Rect::from_min_size(pos2(at, 0.0), knob_size(1));
+                    knob(ui, rect, value, &dial, texts);
+                }
+                let line = Slider {
+                    group: "Group",
+                    label: "Slider",
+                    range: 0.0..=1.0,
+                    default: 0.5,
+                    unit: Unit::Decibels,
+                    decimals: 1,
+                    logarithmic: false,
+                    from_zero: false,
+                    enabled: self.enabled,
+                };
+                let rect = Rect::from_min_size(pos2(0.0, 187.0), vec2(600.0, SLIDER_HEIGHT));
+                slider(ui, rect, below, &line, texts);
+            });
+            // Nobody paints it.
+            output.textures_delta.clear();
+            self.values
+        }
+    }
+
+    fn moved(pos: Pos2) -> Event {
+        Event::PointerMoved(pos)
+    }
+
+    fn button(pos: Pos2, button: PointerButton, pressed: bool) -> Event {
+        Event::PointerButton {
+            pos,
+            button,
+            pressed,
+            modifiers: Modifiers::NONE,
+        }
+    }
+
+    fn press(pos: Pos2) -> Event {
+        button(pos, PointerButton::Primary, true)
+    }
+
+    fn release(pos: Pos2) -> Event {
+        button(pos, PointerButton::Primary, false)
+    }
+
+    /// What a board shows after these frames, and one more in which nothing
+    /// happens.
+    fn after(frames: &[&[Event]]) -> [f32; 3] {
+        let mut board = Board::new();
+        for events in frames {
+            board.frame(events);
+        }
+        board.frame(&[])
+    }
+
+    #[track_caller]
+    fn assert_shows(shown: [f32; 3], expected: [f32; 3]) {
+        let near = |(one, other): (&f32, &f32)| (one - other).abs() < 1e-4;
+        let same = shown.iter().zip(&expected).all(near);
+        assert!(same, "{shown:?} instead of {expected:?}");
+    }
+
+    /// All at rest but the left one, which was turned up by `pixels`.
+    fn turned_by(pixels: f32) -> [f32; 3] {
+        [0.5 + pixels / 170.0, 0.5, 0.5]
+    }
+
+    const UP: Vec2 = vec2(0.0, -34.0);
+
+    /// How long a frame takes with a graphics card, at the rate the displays
+    /// have, and where the processor draws it: usually, and at its worst.
+    const FRAMES_MS: [usize; 4] = [8, 33, 225, 390];
+
+    /// What `board` shows after `events`, each with the millisecond it comes
+    /// at, in frames that take `frame` each and of which the first begins at
+    /// `phase`. egui is handed them the way the window does it.
+    fn played(mut board: Board, events: &[(usize, Event)], frame: usize, phase: usize) -> [f32; 3] {
+        let mut strokes = crate::strokes::Strokes::default();
+        let (mut now, mut next) = (phase, 0);
+        loop {
+            let there = events[next..].partition_point(|(at, _)| *at <= now);
+            let new = events[next..next + there].iter();
+            let seconds = frame as f64 / 1000.0;
+            let mut input = RawInput {
+                time: Some(board.time + seconds),
+                events: new.map(|(_, event)| event.clone()).collect(),
+                ..RawInput::default()
+            };
+            next += there;
+            strokes.portion(&board.ctx, &mut input);
+            board.frame_after(seconds, &input.events);
+            now += frame;
+            if !strokes.drawn() && next == events.len() {
+                return board.frame(&[]);
+            }
+        }
+    }
+
+    /// A pull from `from` by `by` that begins at `at` and takes `long`, with
+    /// the pointer elsewhere before and right after it. A mouse says some
+    /// hundred times a second where it is.
+    fn pull(from: Pos2, by: Vec2, at: usize, long: usize) -> Vec<(usize, Event)> {
+        const STEP: usize = 9;
+        let elsewhere = pos2(400.0, 100.0);
+        let mut events = vec![(at, moved(elsewhere)), (at, moved(from)), (at, press(from))];
+        events.extend((STEP..long).step_by(STEP).map(|passed| {
+            let part = passed as f32 / long as f32;
+            (at + passed, moved(from + by * part))
+        }));
+        let end = from + by;
+        events.extend([(at + long, moved(end)), (at + long, release(end))]);
+        events.push((at + long + STEP, moved(end + (elsewhere - end) * 0.3)));
+        events.push((at + long + 2 * STEP, moved(elsewhere)));
+        events
+    }
+
+    #[test]
+    fn a_quick_pull_counts_in_full_however_long_a_frame_takes() {
+        for frame in FRAMES_MS {
+            // Wherever in a frame it begins.
+            for phase in (0..frame).step_by(frame.div_ceil(40)) {
+                for long in [50, 100, 200, 500, 1000] {
+                    let case = format!("{long} ms, frames of {frame} ms from {phase} ms on");
+                    for by in [34.0, 100.0] {
+                        let mut board = Board::new();
+                        board.values = [0.2; 3];
+                        let up = vec2(0.0, -by);
+                        let shown = played(board, &pull(LEFT, up, 0, long), frame, phase);
+                        let [left, others @ ..] = shown;
+                        assert!(
+                            (left - 0.2 - by / 170.0).abs() < 1e-4,
+                            "{by}: {left}, {case}"
+                        );
+                        assert_eq!(others, [0.2; 2], "{by}, {case}");
+                    }
+                    // Over the neighbour and past it, which stays as it is.
+                    let across = vec2(130.0, -34.0);
+                    let shown = played(Board::new(), &pull(LEFT, across, 0, long), frame, phase);
+                    assert!((shown[0] - 0.7).abs() < 1e-4, "{shown:?}, {case}");
+                    assert_eq!(shown[1..], [0.5; 2], "{case}");
+                    // A slider goes the same way.
+                    let along = vec2(41.6, 0.0);
+                    let shown = played(Board::new(), &pull(TRACK, along, 0, long), frame, phase);
+                    assert!(
+                        (shown[2] - 0.5 - 41.6 / 424.0).abs() < 1e-4,
+                        "{shown:?}, {case}"
+                    );
+                }
+                // Two in quick succession, of one control and of two.
+                for (second, expected) in [(LEFT, [0.7, 0.5, 0.5]), (RIGHT, [0.6, 0.6, 0.5])] {
+                    let up = vec2(0.0, -17.0);
+                    let both = [pull(LEFT, up, 0, 100), pull(second, up, 180, 100)].concat();
+                    assert_shows(played(Board::new(), &both, frame, phase), expected);
+                }
+            }
+        }
+    }
+
+    /// So many clicks on `at`, the first of them at `begin`. Each takes 80 ms,
+    /// and the next one comes as soon after it.
+    fn clicks(at: Pos2, begin: usize, count: usize) -> Vec<(usize, Event)> {
+        let click = |number| {
+            let begin = begin + number * 160;
+            [
+                (begin, moved(at)),
+                (begin, press(at)),
+                (begin + 80, release(at)),
+            ]
+        };
+        (0..count).flat_map(click).collect()
+    }
+
+    #[test]
+    fn a_turn_counts_in_full_also_if_the_control_is_clicked_right_after_it() {
+        let slid = vec2(41.6, 0.0);
+        for frame in FRAMES_MS {
+            for phase in (0..frame).step_by(frame.div_ceil(40)) {
+                for (long, gap) in [(50, 30), (200, 90), (470, 90), (1000, 300)] {
+                    let after = format!("{gap} ms after {long} ms");
+                    let case = format!("{after}, frames of {frame} ms from {phase} ms on");
+                    for (number, from, by, turned) in [
+                        (0, LEFT, UP, 0.2 + 34.0 / 170.0),
+                        (2, TRACK, slid, 0.2 + 41.6 / 424.0),
+                    ] {
+                        let shown = |count| {
+                            let mut board = Board::new();
+                            board.values = [0.2; 3];
+                            let mut events = pull(from, by, 0, long);
+                            events.extend(clicks(from, long + gap, count));
+                            played(board, &events, frame, phase)[number]
+                        };
+                        let near = |one: f32, other: f32| (one - other).abs() < 1e-4;
+                        let one = shown(1);
+                        assert!(near(one, turned), "{one}, {case}");
+                        // Two of three clicks are a double one, which resets it.
+                        // If a frame takes longer than the pause egui allows
+                        // between them, it depends on how they fall.
+                        let three = shown(3);
+                        let missed = frame > 300 && near(three, turned);
+                        assert!(near(three, 0.5) || missed, "{three}, {case}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_control_held_for_long_counts_a_few_pixels_also_if_it_is_clicked_right_after() {
+        // Too short a way for a drag, but held too long for a click.
+        let (long, up) = (1300, vec2(0.0, -5.0));
+        for frame in FRAMES_MS {
+            for phase in (0..frame).step_by(frame.div_ceil(40)) {
+                let mut events = pull(LEFT, up, 0, long);
+                events.extend(clicks(LEFT, long + 30, 1));
+                assert_shows(played(Board::new(), &events, frame, phase), turned_by(5.0));
+            }
+        }
+    }
+
+    #[test]
+    fn a_control_ends_up_the_same_in_few_frames_and_in_many() {
+        let end = LEFT + UP;
+        let many: Vec<_> = (1..=20)
+            .map(|step| moved(LEFT + UP * (step as f32 / 20.0)))
+            .collect();
+        let mut frames = vec![vec![moved(LEFT), press(LEFT)]];
+        frames.extend(many.iter().map(|event| vec![event.clone()]));
+        frames.push(vec![release(end)]);
+        let frames: Vec<_> = frames.iter().map(Vec::as_slice).collect();
+        assert_shows(after(&frames), turned_by(34.0));
+
+        let few: [&[&[Event]]; 4] = [
+            &[&[press(LEFT)], &[moved(end)], &[release(end)]],
+            &[&[press(LEFT)], &[moved(end), release(end)]],
+            &[&[press(LEFT), moved(end)], &[release(end)]],
+            &[&[press(LEFT), moved(LEFT + UP / 2.0)], &[release(end)]],
+        ];
+        for frames in few {
+            assert_shows(after(frames), turned_by(34.0));
+        }
+        // egui takes a press a little below a control for one on it.
+        let below = pos2(LEFT.x, knob_size(1).y + 3.0);
+        let beside: &[&[Event]] = &[&[press(below), moved(end)], &[release(below + UP)]];
+        assert_shows(after(beside), turned_by(34.0));
+        // Back to where it began is no turn.
+        let there_and_back: &[&[Event]] =
+            &[&[press(LEFT)], &[moved(end)], &[moved(LEFT), release(LEFT)]];
+        assert_shows(after(there_and_back), turned_by(0.0));
+    }
+
+    #[test]
+    fn what_the_pointer_does_after_the_release_turns_nothing() {
+        let (end, away) = (LEFT + UP, pos2(400.0, 290.0));
+        for frames in [
+            [
+                &[press(LEFT)][..],
+                &[moved(end)],
+                &[release(end), moved(away)],
+            ],
+            [
+                &[press(LEFT)],
+                &[],
+                &[moved(end), release(end), moved(away)],
+            ],
+            // And if it presses something else, or the same again, at once.
+            [&[press(LEFT)], &[moved(end)], &[release(end), press(away)]],
+            [&[press(LEFT)], &[moved(end)], &[release(end), press(LEFT)]],
+        ] {
+            assert_shows(after(&frames), turned_by(34.0));
+        }
+        // A finger is gone with the release.
+        let gone: &[&[Event]] = &[
+            &[moved(LEFT), press(LEFT)],
+            &[moved(end), release(end), Event::PointerGone],
+        ];
+        assert_shows(after(gone), turned_by(34.0));
+
+        let (end, away) = (TRACK + vec2(41.6, 0.0), pos2(590.0, 10.0));
+        let slid: &[&[Event]] = &[&[press(TRACK)], &[moved(end), release(end), moved(away)]];
+        // The track is 600 - 98 - 58 - 2 * 10 pixels long.
+        assert_shows(after(slid), [0.5, 0.5, 0.5 + 41.6 / 424.0]);
+    }
+
+    #[test]
+    fn a_second_turn_that_begins_in_the_frame_the_first_one_ends_in_counts_too() {
+        let end = LEFT + UP;
+        let frames: &[&[Event]] = &[
+            &[press(LEFT)],
+            &[moved(end), release(end), moved(LEFT), press(LEFT)],
+            &[moved(end)],
+            &[release(end)],
+        ];
+        assert_shows(after(frames), turned_by(68.0));
+
+        // Also if it is over by the next frame, and after a click.
+        let again = [moved(end), release(end), moved(LEFT), press(LEFT)];
+        let at_once: &[&[Event]] = &[&[press(LEFT)], &again, &[moved(end), release(end)]];
+        assert_shows(after(at_once), turned_by(68.0));
+        let clicked: &[&[Event]] = &[
+            &[press(LEFT)],
+            &[release(LEFT), press(LEFT)],
+            &[moved(end), release(end)],
+        ];
+        assert_shows(after(clicked), turned_by(34.0));
+        // And of two controls each gets its own.
+        let mut elsewhere = again.clone();
+        elsewhere[2..].clone_from_slice(&[moved(RIGHT), press(RIGHT)]);
+        let end = RIGHT + UP;
+        let other: &[&[Event]] = &[&[press(LEFT)], &elsewhere, &[moved(end), release(end)]];
+        let [left, _, below] = turned_by(34.0);
+        assert_shows(after(other), [left, left, below]);
+        // Nor does one get what was pressed beside it, or left at once.
+        let beside = pos2(400.0, 100.0);
+        for (pressed, then) in [(beside, LEFT), (LEFT, beside)] {
+            let second = [release(LEFT), press(pressed), moved(then)];
+            let last = [moved(LEFT + UP), release(LEFT + UP)];
+            assert_shows(after(&[&[press(LEFT)], &second, &last]), turned_by(0.0));
+        }
+    }
+
+    #[test]
+    fn a_control_that_was_not_pressed_is_not_turned() {
+        // The pointer has left the pressed one before the frame was drawn,
+        // and egui takes the one it is on by then for pressed.
+        let over = RIGHT + vec2(0.0, -20.0);
+        let end = over + UP;
+        for frames in [
+            &[
+                &[press(LEFT), moved(over)][..],
+                &[moved(end)],
+                &[release(end)],
+            ][..],
+            &[&[press(LEFT), moved(over)], &[moved(end), release(end)]],
+            &[
+                &[press(pos2(400.0, 100.0)), moved(over)],
+                &[moved(end)],
+                &[release(end)],
+            ],
+        ] {
+            assert_shows(after(frames), turned_by(0.0));
+        }
+        // Once pressed, one is turned from anywhere, and nothing else is.
+        let frames: &[&[Event]] = &[
+            &[press(LEFT)],
+            &[moved(LEFT + UP)],
+            &[moved(RIGHT + UP / 2.0)],
+            &[release(RIGHT + UP)],
+        ];
+        assert_shows(after(frames), turned_by(34.0));
+    }
+
+    #[test]
+    fn what_begins_and_ends_within_one_frame_turns_nothing_then_or_later() {
+        let end = LEFT + UP;
+        let frames: &[&[Event]] = &[
+            &[press(LEFT), moved(end), release(end)],
+            &[moved(RIGHT)],
+            &[press(RIGHT), release(RIGHT), moved(end)],
+        ];
+        assert_shows(after(frames), turned_by(0.0));
+    }
+
+    #[test]
+    fn a_control_that_is_disabled_in_the_middle_of_a_drag_stays_where_it_is() {
+        // The board as a whole, or only what the control is for.
+        let ways: [fn(&mut Board, bool); 2] = [
+            |board, on| board.usable = on,
+            |board, on| board.enabled = on,
+        ];
+        for switch in ways {
+            let mut board = Board::new();
+            board.frame(&[press(LEFT)]);
+            board.frame(&[moved(LEFT + UP)]);
+            switch(&mut board, false);
+            assert_shows(board.frame(&[moved(LEFT + UP * 2.0)]), turned_by(34.0));
+            board.frame(&[release(LEFT + UP * 3.0)]);
+            switch(&mut board, true);
+            assert_shows(board.frame(&[]), turned_by(34.0));
+
+            // Nor does it take what was pressed while it was disabled.
+            switch(&mut board, false);
+            board.frame(&[press(LEFT), release(LEFT), press(LEFT)]);
+            switch(&mut board, true);
+            let pulled = [moved(LEFT + UP), release(LEFT + UP)];
+            assert_shows(board.frame(&pulled), turned_by(34.0));
+
+            // Enabled again before the release, it goes on from there, also
+            // if the pointer was outside of the window meanwhile.
+            for gone in [&[][..], &[Event::PointerGone]] {
+                let mut board = Board::new();
+                board.frame(&[press(LEFT)]);
+                board.frame(&[moved(LEFT + UP)]);
+                switch(&mut board, false);
+                board.frame(&[moved(LEFT + UP * 2.0)]);
+                board.frame(gone);
+                switch(&mut board, true);
+                assert_shows(board.frame(&[]), turned_by(34.0));
+                board.frame(&[moved(LEFT + UP * 2.5)]);
+                assert_shows(board.frame(&[release(LEFT + UP * 2.5)]), turned_by(51.0));
+            }
+        }
+    }
+
+    #[test]
+    fn a_pointer_that_leaves_the_window_and_comes_back_still_holds_the_control() {
+        let end = LEFT + UP;
+        let mut board = Board::new();
+        board.frame(&[press(LEFT)]);
+        board.frame(&[moved(LEFT + UP / 2.0), Event::PointerGone]);
+        assert_shows(board.frame(&[]), turned_by(17.0));
+        board.frame(&[moved(end)]);
+        assert_shows(board.values, turned_by(34.0));
+        board.frame(&[release(end)]);
+        // Let go of, it is.
+        assert_shows(board.frame(&[moved(LEFT)]), turned_by(34.0));
+    }
+
+    #[test]
+    fn a_turn_that_was_broken_off_is_not_finished_by_a_later_release() {
+        let end = LEFT + UP;
+        let escape = Event::Key {
+            key: Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        };
+        let mut board = Board::new();
+        board.frame(&[press(LEFT)]);
+        board.frame(&[moved(end)]);
+        board.frame(&[escape]);
+        board.frame(&[moved(LEFT)]);
+        assert_shows(board.frame(&[release(LEFT)]), turned_by(34.0));
+
+        // Nor by one long after another view took the place of this one.
+        let mut board = Board::new();
+        board.frame(&[press(LEFT)]);
+        board.frame(&[moved(end)]);
+        board.drawn = false;
+        board.frame(&[release(end)]);
+        board.frame(&[press(TRACK)]);
+        board.drawn = true;
+        assert_shows(board.frame(&[release(TRACK)]), turned_by(34.0));
+    }
+
+    #[test]
+    fn a_click_turns_nothing_also_if_the_pointer_leaves_right_after_it() {
+        let shaken = LEFT + vec2(0.0, 3.0);
+        let away = pos2(400.0, 290.0);
+        for with in [
+            PointerButton::Primary,
+            PointerButton::Secondary,
+            PointerButton::Middle,
+            PointerButton::Extra1,
+            PointerButton::Extra2,
+        ] {
+            let press = |pos| button(pos, with, true);
+            let release = |pos| button(pos, with, false);
+            for frames in [
+                &[&[press(LEFT)][..], &[moved(shaken)], &[release(shaken)]][..],
+                &[&[press(LEFT)], &[moved(shaken), release(shaken)]],
+                &[&[press(LEFT)], &[release(shaken), moved(away)]],
+                &[&[press(LEFT), release(LEFT)]],
+            ] {
+                // Not even the few pixels the hand moved.
+                assert_eq!(after(frames), [0.5; 3], "{with:?}");
+            }
+            // Pulled, a control follows any of them.
+            let pulled: &[&[Event]] = &[&[press(LEFT)], &[moved(LEFT + UP), release(LEFT + UP)]];
+            assert_shows(after(pulled), turned_by(34.0));
+        }
+    }
 }

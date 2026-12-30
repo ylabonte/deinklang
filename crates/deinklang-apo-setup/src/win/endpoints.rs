@@ -16,9 +16,13 @@ use windows::Win32::System::Variant::VT_LPWSTR;
 use crate::endpoint::{Endpoint, NO_NAME, Presence};
 
 /// Makes COM usable on this thread; needed before anything else in here.
+///
+/// Nothing takes it back, and a thread that ends leaves it behind in the
+/// process. So it is for the few threads a program has for this, and not for
+/// one that is made anew with every question.
 pub fn initialize_com() -> io::Result<()> {
-    // SAFETY: nothing is passed. The thread keeps COM for its lifetime,
-    // which is that of the program.
+    // SAFETY: nothing is passed, and nothing that was made with it can
+    // outlive it, because it is never taken back.
     unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.ok()?;
     Ok(())
 }

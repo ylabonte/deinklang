@@ -1,5 +1,5 @@
-//! The self-test's streams: opens a microphone the way programs do and
-//! watches whether the processing object runs meanwhile.
+//! Opens a microphone the way programs do. The self-test watches whether the
+//! processing object runs meanwhile, and the program's window listens.
 
 use std::time::{Duration, Instant};
 
@@ -8,7 +8,8 @@ use windows::Win32::Foundation::E_ACCESSDENIED;
 use windows::Win32::Media::Audio::{
     AUDCLNT_E_RAW_MODE_UNSUPPORTED, AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMOPTIONS_NONE,
     AUDCLNT_STREAMOPTIONS_RAW, AudioCategory_Communications, AudioCategory_Other,
-    AudioClientProperties, DEVICE_STATE_ACTIVE, IAudioCaptureClient, IAudioClient2,
+    AudioClientProperties, DEVICE_STATE_ACTIVE, IAudioCaptureClient, IAudioClient2, WAVEFORMATEX,
+    WAVEFORMATEXTENSIBLE,
 };
 use windows::Win32::System::Com::{CLSCTX_ALL, CoTaskMemFree};
 use windows::core::HSTRING;
@@ -57,16 +58,59 @@ pub fn wait_until_active(endpoint: &HSTRING) -> Result<(), String> {
     }
 }
 
-/// Records from the endpoint until `enough` says so, which is asked every
-/// 20 ms with the time that passed and the number of packets that arrived,
-/// and returns that number. `started` is called right before the stream
-/// starts.
-fn record(
-    endpoint: &HSTRING,
-    mode: StreamMode,
-    started: impl FnOnce(),
-    enough: impl Fn(Duration, u32) -> bool,
-) -> windows::core::Result<u32> {
+/// How the samples of a stream lie: what of Windows' description of it
+/// counts for somebody who reads them.
+#[derive(Clone, Copy, Debug)]
+pub struct MixFormat {
+    pub tag: u16,
+    /// What names the format if there is more to the description than fits
+    /// into the short form of it.
+    pub identifier: Option<u128>,
+    pub bits: u16,
+    pub channels: u16,
+    /// The bytes of one moment, over all channels.
+    pub frame: u16,
+    pub rate: u32,
+}
+
+impl MixFormat {
+    /// # Safety
+    ///
+    /// `format` has to point to a description that is as long as it says
+    /// itself (`cbSize`), as the audio API hands them out.
+    unsafe fn read(format: *const WAVEFORMATEX) -> Self {
+        // SAFETY: by the contract above. The longer form is only read where
+        // the shorter one says that it is there; neither is aligned.
+        unsafe {
+            let short = format.read_unaligned();
+            let more = usize::from(short.cbSize);
+            let long = more >= size_of::<WAVEFORMATEXTENSIBLE>() - size_of::<WAVEFORMATEX>();
+            let long = long.then(|| format.cast::<WAVEFORMATEXTENSIBLE>().read_unaligned());
+            Self {
+                tag: short.wFormatTag,
+                identifier: long.map(|long| {
+                    let identifier = long.SubFormat;
+                    identifier.to_u128()
+                }),
+                bits: short.wBitsPerSample,
+                channels: short.nChannels,
+                frame: short.nBlockAlign,
+                rate: short.nSamplesPerSec,
+            }
+        }
+    }
+}
+
+/// A microphone that is open for recording in shared mode, and not started.
+pub struct Opened {
+    pub client: IAudioClient2,
+    pub capture: IAudioCaptureClient,
+    pub format: MixFormat,
+}
+
+/// Opens the endpoint for a stream of this kind. COM has to be usable on the
+/// thread ([`super::endpoints::initialize_com`]).
+pub fn open(endpoint: &HSTRING, mode: StreamMode) -> windows::core::Result<Opened> {
     // SAFETY: plain COM calls on live interfaces, in the order the audio
     // API asks for; the mix format is freed as it asks.
     unsafe {
@@ -88,12 +132,37 @@ fn record(
                 AUDCLNT_STREAMOPTIONS_NONE
             },
         })?;
-        let format = client.GetMixFormat()?;
-        let initialized = client.Initialize(AUDCLNT_SHAREMODE_SHARED, 0, BUFFER, 0, format, None);
-        CoTaskMemFree(Some(format.cast_const().cast()));
+        let described = client.GetMixFormat()?;
+        let format = MixFormat::read(described);
+        let initialized =
+            client.Initialize(AUDCLNT_SHAREMODE_SHARED, 0, BUFFER, 0, described, None);
+        CoTaskMemFree(Some(described.cast_const().cast()));
         initialized?;
-        let capture: IAudioCaptureClient = client.GetService()?;
+        let capture = client.GetService()?;
+        Ok(Opened {
+            client,
+            capture,
+            format,
+        })
+    }
+}
 
+/// Records from the endpoint until `enough` says so, which is asked every
+/// 20 ms with the time that passed and the number of packets that arrived,
+/// and returns that number. `started` is called right before the stream
+/// starts.
+fn record(
+    endpoint: &HSTRING,
+    mode: StreamMode,
+    started: impl FnOnce(),
+    enough: impl Fn(Duration, u32) -> bool,
+) -> windows::core::Result<u32> {
+    let Opened {
+        client, capture, ..
+    } = open(endpoint, mode)?;
+    // SAFETY: plain COM calls on live interfaces, in the order the audio
+    // API asks for.
+    unsafe {
         started();
         client.Start()?;
         let start = Instant::now();
@@ -147,7 +216,8 @@ fn watch(endpoint: &HSTRING, mode: StreamMode, pulse: &Pulse) -> windows::core::
     Ok((pulse.calls().wrapping_sub(before), packets))
 }
 
-fn reason(error: &windows::core::Error) -> String {
+/// An error of the audio API for the user, in English.
+pub fn reason(error: &windows::core::Error) -> String {
     if error.code() == E_ACCESSDENIED {
         format!(
             "Windows denies access ({}); see Settings > Privacy & security > \

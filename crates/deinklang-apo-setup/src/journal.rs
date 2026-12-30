@@ -96,10 +96,10 @@ use crate::win::rename_through as rename;
 /// What the file is called, in the directory below `%ProgramData%`.
 pub const BACKUP_FILE: &str = "backup.toml";
 
-/// A file next to it that a setup at work renews once a second, so that
-/// whoever finds an installation that is not whole can tell one that is being
-/// changed from one that was left behind. Nothing writes it yet: it comes with
-/// the setup as a helper of the window.
+/// A file next to it with a beat that goes up once a second while a setup is
+/// at work, so that whoever finds an installation that is not whole can tell
+/// one that is being changed from one that was left behind
+/// ([`crate::progress`]).
 pub const PROGRESS_FILE: &str = "progress.toml";
 
 /// Version of the file format.

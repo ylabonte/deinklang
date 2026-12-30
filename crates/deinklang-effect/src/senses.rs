@@ -1,6 +1,7 @@
 //! Everything the audio side asks of Windows. What is behind it runs on
 //! threads of its own, because Windows can take its time with any of this, and
-//! the caller draws a window; so nothing here may wait.
+//! the caller draws a window; so nothing here may wait, but for the one that is
+//! there to wait.
 
 use std::io;
 use std::sync::Arc;
@@ -8,6 +9,7 @@ use std::task::Poll;
 use std::time::Duration;
 
 use deinklang_apo_setup::endpoint::{Endpoint, FxState};
+use deinklang_service::client::Notify;
 use deinklang_windows::{Block, Control};
 
 use crate::installation::Installation;
@@ -35,6 +37,10 @@ pub trait Senses {
     /// what came at another rate as soon as the rate changes.
     fn take_samples(&mut self, into: &mut Vec<f32>);
 
+    /// What to call when the recording becomes louder or quieter by enough to
+    /// be seen, from whichever thread notices.
+    fn wake_with(&mut self, wake: Notify);
+
     /// The block of the installation with this number
     /// ([`Seen::changes`]). A damaged one is made anew and then holds
     /// `control` (`deinklang_windows::mapping::mend`).
@@ -47,6 +53,10 @@ pub trait Senses {
 
     /// The time since some moment, on a clock that never goes back.
     fn now(&self) -> Duration;
+
+    /// Lets this much time pass, while the threads behind this go on. Only for
+    /// the end, when no window has to be drawn any more.
+    fn wait(&mut self, time: Duration);
 }
 
 /// The machine as it was a moment ago.

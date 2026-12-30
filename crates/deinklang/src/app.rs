@@ -21,7 +21,8 @@ use eframe::egui_wgpu::WgpuError;
 
 use crate::config::Config;
 use crate::spectrum::Spectrum;
-use crate::widgets::{self, ButtonKind};
+use crate::strokes::Strokes;
+use crate::widgets::{self, ButtonKind, METER_FLOOR_DB};
 use crate::wizard::{Phase, Wizard};
 use crate::{explain, icon, logbook, menu, names, native, panels, theme};
 
@@ -49,13 +50,13 @@ const TAGLINE_CLEARANCE: f32 = 24.0;
 /// How wide the name of the microphone in the top bar is.
 const INPUT_WIDTH: f32 = 310.0;
 
-/// How long after one frame the next one comes while there is sound: meters
-/// and spectrum move all the time then.
+/// How long after one frame the next one comes while meters or spectrum move.
 const FRAME_INTERVAL: Duration = Duration::from_millis(33);
 /// The same where the processor draws the window, for want of a graphics
-/// adapter: a frame takes it many times as long, and the voice chain and
-/// whatever the user is playing need it more.
-const SLOW_FRAME_INTERVAL: Duration = Duration::from_millis(100);
+/// adapter. In the virtual machine this was tried in, one frame took a second
+/// of processor time, spread over several processors, and the voice chain and
+/// whatever the user is playing need that more.
+const SLOW_FRAME_INTERVAL: Duration = Duration::from_millis(500);
 /// How soon a window that nobody can see looks after itself again, at the
 /// soonest. eframe lets a minimised one do so no more often than this.
 const UNSEEN_INTERVAL: Duration = Duration::from_millis(100);
@@ -64,8 +65,9 @@ const UNSEEN_INTERVAL: Duration = Duration::from_millis(100);
 /// not say so. After a hitch there is one such pass; two in a row mean
 /// that no frame was wanted for half a second.
 const PASSES_WITHOUT_A_FRAME: u32 = 2;
-/// The longest step of time the displays move by at once. After a longer
-/// pause they go on from where they were, and do not jump.
+/// The longest step of time the displays move by at once, unless the frames
+/// are further apart than that. After a longer pause they go on from where
+/// they were, and do not jump.
 const LONGEST_STEP_S: f64 = 0.1;
 
 /// How long the window may be looking for the service before its controls
@@ -142,6 +144,25 @@ impl Pace {
     }
 }
 
+/// What there is to show while no audio arrives.
+const NOTHING: MeterSnapshot = MeterSnapshot {
+    input_peak_db: SILENCE_DB,
+    input_rms_db: SILENCE_DB,
+    output_peak_db: SILENCE_DB,
+    output_rms_db: SILENCE_DB,
+    gate_db: 0.0,
+    compressor_db: 0.0,
+    deesser_db: 0.0,
+    limiter_db: 0.0,
+    leveller_db: 0.0,
+    voice: 0.0,
+    active: false,
+};
+
+/// How close to what was measured a display has to be to have arrived there:
+/// less than a pixel.
+const ARRIVED_DB: f32 = 0.1;
+
 /// One level meter with the usual ballistics: quick up, slow down, and a
 /// line that remembers the highest peak for a moment.
 #[derive(Clone, Copy)]
@@ -167,11 +188,11 @@ impl Level {
     const HOLD_S: f32 = 1.2;
     const FALL_DB_PER_S: f32 = 36.0;
 
-    /// Whether it shows nothing.
-    fn at_rest(&self) -> bool {
-        [self.rms, self.peak, self.hold]
-            .iter()
-            .all(|level| *level <= SILENCE_DB)
+    /// Whether what is seen of it has arrived at these levels.
+    fn shows(&self, rms_db: f32, peak_db: f32) -> bool {
+        let seen = |level: f32| level.max(METER_FLOOR_DB);
+        let there = |level, goal| (seen(level) - seen(goal)).abs() < ARRIVED_DB;
+        there(self.rms, rms_db) && there(self.peak, peak_db) && there(self.hold, peak_db)
     }
 
     fn update(&mut self, rms_db: f32, peak_db: f32, dt: f32) {
@@ -228,37 +249,18 @@ impl MeterView {
         }
     }
 
-    /// Whether everything has fallen back: then one moment looks like the
-    /// next.
-    fn at_rest(&self) -> bool {
-        let idle = [
-            self.gate_db,
-            self.compressor_db,
-            self.deesser_db,
-            self.limiter_db,
-            self.leveller_db,
-        ];
-        self.input.at_rest() && self.output.at_rest() && idle.iter().all(|shown| *shown <= 0.0)
-    }
-
-    /// Lets everything fall back while no audio arrives.
-    fn decay(&mut self, dt: f32) {
-        self.update(
-            &MeterSnapshot {
-                input_peak_db: SILENCE_DB,
-                input_rms_db: SILENCE_DB,
-                output_peak_db: SILENCE_DB,
-                output_rms_db: SILENCE_DB,
-                gate_db: 0.0,
-                compressor_db: 0.0,
-                deesser_db: 0.0,
-                limiter_db: 0.0,
-                leveller_db: 0.0,
-                voice: 0.0,
-                active: false,
-            },
-            dt,
-        );
+    /// Whether everything that is seen has arrived at `goal`: then the next
+    /// moment looks like this one, unless something else is measured.
+    fn shows(&self, goal: &MeterSnapshot) -> bool {
+        // They are on display as numbers with a tenth of a decibel.
+        let there = |shown: f32, goal: f32| (shown - goal).abs() < ARRIVED_DB / 2.0;
+        self.input.shows(goal.input_rms_db, goal.input_peak_db)
+            && self.output.shows(goal.output_rms_db, goal.output_peak_db)
+            && there(self.gate_db, goal.gate_db)
+            && there(self.compressor_db, goal.compressor_db)
+            && there(self.deesser_db, goal.deesser_db)
+            && there(self.limiter_db, goal.limiter_db)
+            && there(self.leveller_db, goal.leveller_db)
     }
 }
 
@@ -374,11 +376,15 @@ pub struct App {
     link: Box<dyn Link>,
     pub clock: Clock,
     pace: Pace,
+    /// Whether the user has locked the screen ([`native::locked`]).
+    locked: fn() -> bool,
     /// When the window last looked after itself ([`Self::pass`]).
     passed_at: Option<f64>,
     /// How many passes there have been since the last frame was drawn,
     /// while the system did not say that the window cannot be seen.
     without_a_frame: u32,
+    /// Sees to it that no press is missed where frames are slow.
+    strokes: Strokes,
     /// Whether the service was told that somebody looks at the displays.
     watching: bool,
     /// How the line was doing when this frame began. Everything a frame
@@ -410,6 +416,9 @@ pub struct App {
     /// Where the logs are, if this program keeps any.
     pub logs: Option<native::Logs>,
     pub devices: Vec<InputDevice>,
+    /// What the service has measured last. It stands until the service says
+    /// something else: of what does not change it says little.
+    measured: MeterSnapshot,
     pub meters: MeterView,
     pub spectrum: Spectrum,
     pub wizard: Option<Wizard>,
@@ -475,8 +484,10 @@ impl App {
             link,
             clock: Box::new(move || opened.elapsed().as_secs_f64()),
             pace: Pace::new(false),
+            locked: native::locked,
             passed_at: None,
             without_a_frame: 0,
+            strokes: Strokes::default(),
             watching: false,
             welcomed: false,
             offer: Offer::Held,
@@ -491,6 +502,7 @@ impl App {
             tray: false,
             logs: None,
             devices: Vec::new(),
+            measured: NOTHING,
             meters: MeterView::default(),
             spectrum: Spectrum::new(),
             wizard: None,
@@ -977,7 +989,13 @@ impl App {
     /// after this pass, seen or not, unless it is told to stay, and
     /// [`Self::leave`] hands over what is left.
     fn tick(&mut self, ctx: &egui::Context) {
-        let seen = self.can_be_seen(ctx.input(|i| i.viewport().visible()));
+        // Windows does not call a window hidden that is behind the lock.
+        let visible = if (self.locked)() {
+            Some(false)
+        } else {
+            ctx.input(|i| i.viewport().visible())
+        };
+        let seen = self.can_be_seen(visible);
         self.pace.pass();
         let offered = self.offer == Offer::Usable;
         self.pass(seen, (self.clock)());
@@ -1017,12 +1035,11 @@ impl App {
         self.without_a_frame = 0;
     }
 
-    /// Whether the displays show, or may show in a moment, something else
-    /// than now.
+    /// Whether the displays are on their way to what was measured last. Once
+    /// they are there, it takes another measurement to move them, however
+    /// good the sound is, and whoever has one wakes the window.
     fn moving(&self) -> bool {
-        matches!(self.status(), Status::Running | Status::Ready)
-            || !self.meters.at_rest()
-            || !self.spectrum.at_rest()
+        !self.meters.shows(&self.measured) || self.spectrum.moves()
     }
 
     /// How long the window can wait until it looks after itself again, if
@@ -1061,14 +1078,16 @@ impl App {
     /// not it can be `seen`.
     fn pass(&mut self, seen: bool, now: f64) {
         let since = self.passed_at.replace(now).map_or(0.0, |then| now - then);
-        let dt = since.clamp(0.0, LONGEST_STEP_S) as f32;
+        let longest = LONGEST_STEP_S.max(self.pace.interval.as_secs_f64());
+        let dt = since.clamp(0.0, longest) as f32;
         // Looked at before what has arrived is taken in: a line that is
         // up has said its welcome, so a frame that shows the line as up
         // shows what that service has.
         self.line = self.link.line();
         self.link.advance(now);
 
-        let mut measured: Option<MeterSnapshot> = None;
+        // The extremes of all measurements that are shown as one.
+        let mut extremes: Option<MeterSnapshot> = None;
         while let Some(event) = self.link.next_event() {
             match event {
                 Event::Welcome(welcome) => {
@@ -1111,12 +1130,10 @@ impl App {
                 }
                 Event::Inputs(devices) => self.devices = devices,
                 Event::Live(live) => {
-                    if let Some(new) = live.meters {
-                        measured = Some(measured.map_or(new, |before| both(&before, &new)));
-                    }
-                    if let Some(bands) = live.bands {
-                        self.spectrum.set_bands(*bands);
-                    }
+                    self.measured = live.meters.unwrap_or(NOTHING);
+                    let new = self.measured;
+                    extremes = Some(extremes.map_or(new, |before| both(&before, &new)));
+                    self.spectrum.set_bands(live.bands.as_deref());
                 }
                 Event::Calibration {
                     id,
@@ -1150,11 +1167,20 @@ impl App {
             Offer::Held if dimmed => Offer::Dimmed,
             offer => offer,
         };
-        match &measured {
-            Some(snapshot) => self.meters.update(snapshot, dt),
-            None => self.meters.decay(dt),
+        // Nobody measures for this window, so what was measured last does not
+        // hold any more.
+        if self.line != Line::Up || !self.watching || !self.audio.has_sound() {
+            self.measured = NOTHING;
+            self.spectrum.set_bands(None);
         }
-        self.spectrum.update(dt);
+        if seen {
+            self.meters.update(&extremes.unwrap_or(self.measured), dt);
+            self.spectrum.update(dt);
+        } else {
+            // Whoever comes back is not shown how loud it was before.
+            self.meters = MeterView::default();
+            self.spectrum = Spectrum::new();
+        }
 
         // The setting may have changed, in this window or in what the
         // service reported. What is drawn from here on is in the language
@@ -1184,6 +1210,12 @@ impl App {
         // The displays are no controls; the one button among them sees
         // to itself.
         place(ui, meters, |ui| panels::meters(self, ui));
+
+        // The controls would work on nothing, and say nothing about why.
+        if self.status() == Status::NotAttached {
+            place(ui, main, |ui| panels::set_up(self, ui));
+            return;
+        }
 
         let controls_height = if self.config.expert {
             let others = CHAIN_HEIGHT + 2.0 * GAP + MIN_TONE_HEIGHT;
@@ -1257,16 +1289,12 @@ impl App {
                 let words = texts.say(Message::LeftBehind);
                 (theme::BAD, words, Help::PutAway(Read::LeftBehind))
             }
-            (Status::NotAttached, None) => {
-                let words = texts.say(Message::NotSetUp {
-                    setup: explain::SETUP,
-                });
-                (theme::TEXT_DIM, words, Help::Nothing)
-            }
             (Status::Failed(_), None) => {
                 let words = texts.say(Message::NoSoundYet);
                 (theme::TEXT_DIM, words, Help::Nothing)
             }
+            // A card says what there is to do about it.
+            (Status::NotAttached, None) => return None,
             (Status::Running | Status::Ready | Status::Connecting, None) => return None,
         };
         Some(Problem { words, color, help })
@@ -1595,8 +1623,16 @@ impl eframe::App for App {
         self.tick(ctx);
     }
 
+    // Before both, with what has happened since the last frame.
+    fn raw_input_hook(&mut self, ctx: &egui::Context, input: &mut egui::RawInput) {
+        self.strokes.portion(ctx, input);
+    }
+
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         self.is_drawn(ui.ctx());
+        if self.strokes.drawn() {
+            ui.ctx().request_repaint();
+        }
         self.draw(ui);
         // What was set in this frame is handed on by the pass before the
         // next one, which nothing else may ask for.
@@ -1991,7 +2027,8 @@ mod tests {
         // Nothing was drawn yet, so nothing is due that could be waited for.
         assert_eq!(news(), Some(Duration::ZERO));
         app.tick(&ctx);
-        // The window has sound: its next frame is due by its own pace ...
+        // Something moves in the window: its next frame is due by its own
+        // pace ...
         let due = asked.lock().unwrap().take();
         assert_eq!(due, Some(Duration::from_secs(3600)));
         // ... and the news comes with that frame, not on top of it.
@@ -2084,27 +2121,135 @@ mod tests {
         let (mut app, _line) = window_on(&Config::default(), None);
         app.audio = AudioState::Failed(deinklang_engine::Error::Backend("gone".into()).into());
         assert_ne!(app.due_in(true), FRAME_INTERVAL);
-        app.spectrum
-            .set_bands([-20.0; deinklang_service::analysis::POINTS]);
+        let bands = [-20.0; deinklang_service::analysis::POINTS];
+        app.spectrum.set_bands(Some(&bands));
         app.spectrum.update(0.1);
-        assert!(app.meters.at_rest());
+        app.spectrum.set_bands(None);
+        assert!(app.meters.shows(&NOTHING));
         assert_eq!(app.due_in(true), FRAME_INTERVAL);
         app.spectrum.update(60.0);
         assert_ne!(app.due_in(true), FRAME_INTERVAL);
     }
 
+    /// A moment with this level at the microphone and in what goes out, where
+    /// the gate holds back a little.
+    fn moment(level: f32) -> MeterSnapshot {
+        MeterSnapshot {
+            input_peak_db: level,
+            input_rms_db: level - 10.0,
+            output_peak_db: level,
+            output_rms_db: level - 10.0,
+            gate_db: 6.0,
+            active: true,
+            ..NOTHING
+        }
+    }
+
+    /// How many frames a window draws in ten seconds, if nobody touches it, on
+    /// a microphone that delivers `meters`. It has had some time to settle.
+    fn frames_in_ten_seconds(
+        (by_the_processor, sound_wakes): (bool, bool),
+        audio: AudioState,
+        mut meters: impl FnMut(f64) -> Option<MeterSnapshot>,
+    ) -> usize {
+        let mut app = App::preview(Config::default(), Status::Running);
+        app.pace = Pace::new(by_the_processor);
+        app.script().state = audio;
+        app.script().wakes = sound_wakes;
+        let (mut now, mut frames) = (0.0, 0);
+        while now < 15.0 {
+            app.script().meters = meters(now);
+            app.pass(true, now);
+            frames += usize::from(now >= 5.0);
+            now += app.due_in(true).as_secs_f64();
+        }
+        frames
+    }
+
     #[test]
-    fn a_window_looks_for_sound_at_the_rate_of_the_displays_while_there_can_be_some() {
-        let (mut app, _line) = window_on(&Config::default(), None);
-        for (audio, moves) in [
-            (AudioState::Running, true),
-            // Also in a silence: the first sound shows at once.
-            (AudioState::Ready, true),
-            (AudioState::NotAttached, false),
-        ] {
-            app.audio = audio;
-            assert!(app.meters.at_rest() && app.spectrum.at_rest());
-            assert_eq!(app.due_in(true) == FRAME_INTERVAL, moves, "{:?}", app.audio);
+    fn a_window_is_drawn_often_only_while_what_it_shows_moves() {
+        let silence = |_| Some(moment(-90.0));
+        let tone = |_| Some(moment(-20.0));
+        let voice = |now: f64| Some(moment(-20.0 - (now * 10.0 % 20.0) as f32));
+        for audio in [AudioState::Running, AudioState::Ready] {
+            // Whatever draws it: what is still costs one frame a second, on
+            // which the window looks after the effect and its settings.
+            for by_the_processor in [false, true] {
+                let kind = (by_the_processor, true);
+                let still = [
+                    frames_in_ten_seconds(kind, audio.clone(), silence),
+                    frames_in_ten_seconds(kind, audio.clone(), tone),
+                    frames_in_ten_seconds(kind, audio.clone(), |_| None),
+                ];
+                assert!(still.iter().all(|frames| *frames <= 11), "{still:?}");
+            }
+            // With a voice about thirty a second, and two if the processor has
+            // to draw them.
+            let quick = frames_in_ten_seconds((false, true), audio.clone(), voice);
+            assert!((290..=305).contains(&quick), "{quick}");
+            let slow = frames_in_ten_seconds((true, true), audio.clone(), voice);
+            assert!((19..=21).contains(&slow), "{slow}");
+            // An audio side that does not say when sound begins is asked.
+            let asked = frames_in_ten_seconds((false, false), audio.clone(), silence);
+            assert!((290..=305).contains(&asked), "{asked}");
+        }
+    }
+
+    #[test]
+    fn what_a_service_has_measured_last_stands_until_it_says_something_else() {
+        let (mut app, line) = window_on(&Config::default(), None);
+        let live = |meters: Option<MeterSnapshot>| {
+            let bands = meters.map(|_| Box::new([-40.0; deinklang_service::analysis::POINTS]));
+            Event::Live(proto::Live { meters, bands })
+        };
+        let mut now = 0.0;
+        app.pass(true, now);
+        let mut pass = |app: &mut App, seconds: f64| {
+            let until = now + seconds;
+            while now < until {
+                now += 0.03;
+                app.pass(true, now);
+            }
+        };
+        line.say(live(Some(moment(-20.0))));
+        pass(&mut app, 0.03);
+        assert_eq!(app.due_in(true), FRAME_INTERVAL);
+        // It says no more, because the tone goes on; also while the user moves
+        // the mouse and has frames drawn. Once all of it is on display, the
+        // window waits for news.
+        pass(&mut app, 5.0);
+        assert!(app.meters.shows(&moment(-20.0)) && !app.spectrum.moves());
+        assert_eq!(app.due_in(true), deinklang_service::link::NOTHING_DUE);
+        // No audio is something else, and so is a microphone that has failed.
+        for ends in 0..2 {
+            line.say(live(Some(moment(-20.0))));
+            pass(&mut app, 5.0);
+            if ends == 0 {
+                line.say(live(None));
+            } else {
+                line.set_line(Line::Down(Outage::Ended));
+            }
+            pass(&mut app, 0.03);
+            assert_eq!(app.due_in(true), FRAME_INTERVAL);
+            pass(&mut app, 5.0);
+            assert!(app.meters.shows(&NOTHING) && !app.spectrum.moves());
+        }
+    }
+
+    #[test]
+    fn frames_that_are_far_apart_let_nothing_fall_more_slowly() {
+        for by_the_processor in [false, true] {
+            let (mut app, _line) = window_on(&Config::default(), None);
+            app.pace = Pace::new(by_the_processor);
+            app.pass(true, 0.0);
+            app.meters.input.peak = 0.0;
+            let mut now = 0.0;
+            while now < 1.0 {
+                now += app.pace.interval.as_secs_f64();
+                app.pass(true, now);
+            }
+            let fallen = Level::FALL_DB_PER_S * now as f32;
+            assert!((app.meters.input.peak + fallen).abs() < 0.1);
         }
     }
 
@@ -2691,6 +2836,28 @@ mod tests {
     }
 
     #[test]
+    fn nothing_is_recorded_for_a_window_behind_a_locked_screen() {
+        let ctx = egui::Context::default();
+        let mut app = App::preview(Config::default(), Status::Running);
+        app.locked = || false;
+        app.tick(&ctx);
+        assert_eq!(app.script().listens, [true]);
+        // It is still open, and as large as it was.
+        app.locked = || true;
+        app.tick(&ctx);
+        assert_eq!(app.script().listens, [true, false]);
+        // Its own work goes on once a second.
+        for _ in 0..5 {
+            app.tick(&ctx);
+        }
+        assert_eq!(app.due_in(false), Duration::from_secs(1));
+        // And with the first look of somebody who is back it is as before.
+        app.locked = || false;
+        app.tick(&ctx);
+        assert_eq!(app.script().listens, [true, false, true]);
+    }
+
+    #[test]
     fn the_displays_are_measured_only_while_the_window_can_be_seen() {
         let (mut app, line) = window(&Config::default());
         let ctx = egui::Context::default();
@@ -2877,7 +3044,6 @@ mod tests {
         // nothing to do it takes its time.
         assert_eq!(readings(&app), before);
         assert_eq!(app.due_in(false), Duration::from_secs(1));
-        assert_eq!(app.due_in(true), FRAME_INTERVAL);
 
         // What becomes of the microphone is noticed all the same.
         let gone = deinklang_engine::Error::Backend("gone".into());
@@ -2932,12 +3098,13 @@ mod tests {
         // Nothing changes by itself any more. Whoever has news wakes it.
         assert_eq!(app.due_in(true), deinklang_service::link::NOTHING_DUE);
         arrive(&mut app, &line, welcome(&warmer(0.3), Some(USUAL), true));
-        assert_eq!(app.due_in(true), FRAME_INTERVAL);
+        assert_eq!(app.offer, Offer::Usable);
     }
 
     #[test]
     fn a_window_the_processor_draws_is_drawn_less_often_and_loses_no_peak() {
         let (mut app, line) = window_on(&Config::default(), None);
+        app.meters.output.peak = -10.0;
         assert_eq!(app.due_in(true), FRAME_INTERVAL);
         app.pace = Pace::new(true);
         assert_eq!(app.due_in(true), SLOW_FRAME_INTERVAL);
@@ -3004,6 +3171,52 @@ mod tests {
         app.pass(true, 60.0);
         let fallen = Level::FALL_DB_PER_S * LONGEST_STEP_S as f32;
         assert!((app.meters.input.peak - (-10.0 - fallen)).abs() < 1e-3);
+    }
+
+    #[test]
+    fn whoever_comes_back_does_not_see_how_loud_it_was_before() {
+        let (mut app, line) = window_on(&Config::default(), None);
+        let bands = Some(Box::new([-20.0; deinklang_service::analysis::POINTS]));
+        let meters = Some(MeterSnapshot {
+            input_peak_db: -10.0,
+            compressor_db: 12.0,
+            ..NOTHING
+        });
+        line.say(Event::Live(deinklang_service::proto::Live {
+            meters,
+            bands,
+        }));
+        app.passed_at = Some(0.9);
+        app.pass(true, 1.0);
+        let spectrum = |app: &App| app.spectrum.levels()[0];
+        assert!(!app.meters.shows(&NOTHING) && spectrum(&app) > -30.0);
+        app.pass(false, 1.1);
+        assert!(app.meters.shows(&NOTHING) && spectrum(&app) < -100.0);
+    }
+
+    #[test]
+    fn the_displays_have_arrived_only_when_the_last_of_them_has() {
+        type Measured = fn(&mut MeterSnapshot) -> &mut f32;
+        let gains: [Measured; 5] = [
+            |goal| &mut goal.gate_db,
+            |goal| &mut goal.compressor_db,
+            |goal| &mut goal.deesser_db,
+            |goal| &mut goal.limiter_db,
+            |goal| &mut goal.leveller_db,
+        ];
+        for (number, gain) in gains.into_iter().enumerate() {
+            let mut goal = NOTHING;
+            *gain(&mut goal) = 6.0;
+            let mut meters = MeterView::default();
+            assert!(!meters.shows(&goal), "{number}");
+            meters.update(&goal, 0.1);
+            assert!(meters.shows(&goal), "{number}");
+            // On its way back it is still seen to move.
+            meters.update(&NOTHING, 0.1);
+            assert!(!meters.shows(&NOTHING), "{number}");
+            meters.update(&NOTHING, 1.0);
+            assert!(meters.shows(&NOTHING), "{number}");
+        }
     }
 
     #[test]
@@ -3356,7 +3569,7 @@ mod tests {
         snapshot.compressor_db = 0.0;
         view.update(&snapshot, 0.1);
         assert!((view.compressor_db - 3.6).abs() < 1e-3);
-        view.decay(10.0);
+        view.update(&NOTHING, 10.0);
         assert_eq!(view.compressor_db, 0.0);
         assert_eq!(view.leveller_db, 0.0);
         assert_eq!(view.input.peak, SILENCE_DB);

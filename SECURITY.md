@@ -86,11 +86,26 @@ on Windows part of it runs inside the audio engine. So these matter most:
     below the ordinary level, which is enough to lock it or to shut others out
     of it. While no service runs, such a program can do that as well, and that
     too keeps the service from starting for as long as it goes on and gets the
-    program nothing else: there is nothing in the file;
+    program nothing else: there is nothing in the file. The lock is in use
+    already: until there is a service the window takes it, and whoever holds it
+    keeps the window from opening, which then says that Deinklang is open;
 * memory safety of the Windows effect, which Windows loads into its audio
   engine, and of everything else that uses `unsafe`;
 * the Windows setup tool, which runs with administrator rights: what it
-  writes, what it trusts when it runs again, and what it leaves behind;
+  writes, what it trusts when it runs again, and what it leaves behind. The
+  window is to start it later, after Windows has asked the user. It then takes
+  the identifier of a microphone and a few switches, and no path, and everybody
+  may read how far it is (`%ProgramData%\Deinklang\progress.toml`). What
+  starts it does not follow a file there that belongs to neither the
+  administrators nor the system. It looks at that before it reads, and at the
+  file only: as long as the directory is not the setup's own, as before the
+  first installation, another user can exchange the file in between. What it
+  reads is never more than something to show.
+  The window already reads that file and the setup's backup to know what is
+  installed, and does not look at whose they are. So as long as the directory
+  is not the setup's own, another user can have it show an installation that
+  is not there, record from the microphone named in it for its displays, and
+  write its settings into a file of the shared block in there;
 * files the program reads: a recording given to `deinklang process` or a
   configuration file that makes it crash, hang or do worse;
 * the way the project is built: the workflows in `.github/workflows` and the
