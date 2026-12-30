@@ -55,7 +55,7 @@ first four have to be green before anything gets to `main`:
 
 As a rough measure, on a fast machine the whole test run takes one to two
 minutes and the coverage about four. In the CI the Windows audio effect usually
-takes longest, between ten and forty minutes.
+takes longest.
 
 A last job, which checks nothing, leaves a summary as a comment on the pull
 request and keeps it up to date: how many tests passed and failed on Linux,
@@ -94,6 +94,10 @@ Some tests do not run everywhere:
   `crates/deinklang-dsp/src/leveller_in_chain.rs`, are left out on Windows,
   where they would hear the same code as on Linux. `ci.yml` names them, so
   a new name has to be entered there too.
+* The setup's own tests run once on Windows, without a library inside. With
+  the optimised one inside, the CI runs only the test that looks at it, in
+  `crates/deinklang-apo-setup/src/library.rs`. `ci.yml` names that one too,
+  and fails if it did not run.
 
 ### What the tests cover
 
