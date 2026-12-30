@@ -60,8 +60,9 @@
 //! back in the same run, the switch goes back to what the run found. If they are
 //! off when a removal begins, or when an older installation is replaced, they
 //! are not switched on by the way back: somebody may have done that for a
-//! microphone that does not open with the driver's. The user is told
-//! ([`text::enhancements_off`]).
+//! microphone that does not open with the driver's. An older one that is put
+//! back after a run that was ended does not get them on either: that run may
+//! have switched them on. The user is told ([`text::enhancements_off`]).
 //!
 //! Every registry change goes through the [`Journal`], which writes it to
 //! the backup file first. The file is there before the sound stops for the
@@ -805,6 +806,7 @@ fn install_and_look(
     let unfinished = there
         .as_ref()
         .is_some_and(|journal| journal.backup.slot.is_none() && !journal.backup.removed);
+    seen.unfinished = unfinished;
     let older_kept = there
         .as_ref()
         .is_some_and(|journal| journal.backup.keeps_older());
@@ -1247,12 +1249,13 @@ fn attach(
     let fx_key = names::fx_key(guid);
     let slots = slots(job, original);
     // An installation needs the effects on. The one that is put back only gets
-    // them as they were when the run began.
+    // them as they were when the run began, or as they are without Deinklang if
+    // an earlier run was ended: that may be what switched them on.
     let mut wanted = original.clone();
+    let unfinished = seen.unfinished;
     let first = seen.of(&job.endpoint).at_first.as_ref();
-    if job.previous.is_some()
-        && first.is_some_and(|first| first.effects == BeforeTheMix::switched_off())
-    {
+    let were_off = first.is_some_and(|first| first.effects == BeforeTheMix::switched_off());
+    if job.previous.is_some() && (unfinished || were_off) {
         let is_the_switch = |name: &str| same_name(name, names::DISABLE_EFFECTS);
         wanted.values.retain(|(name, _)| !is_the_switch(name));
     }

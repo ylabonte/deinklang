@@ -113,6 +113,8 @@ pub struct Seen {
     /// Whether the audio services went on running while the effects were put
     /// back: then Windows has not read them anew, whatever a look shows.
     pub not_stopped: bool,
+    /// Whether an earlier run was ended half-way, and this one goes on from there.
+    pub unfinished: bool,
     /// Whether a microphone was to get values back, which the user was told.
     pub gave_back: bool,
     /// Whether the run got past its checks, and changes what is on a microphone.

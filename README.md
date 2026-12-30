@@ -797,18 +797,19 @@ If something goes wrong on the way:
   that. If the same build is installed and nothing else is to be done,
   `install` leaves the switch alone if its test sees the effect run. If the
   installation is taken back in the same run, the switch goes back to what
-  that run found.
+  that run found. If Windows switches the effects off after that, because
+  recordings go on failing, they stay off, and the setup says so.
 
   In every other case effects that are switched off stay off: when `uninstall`
   begins, when an older effect is put back, and on a microphone the effect
   moves away from. Somebody may have switched them off because programs do not
   get the microphone with an effect of the driver that fails, as the setup
   itself advises, and nobody can tell that from what Windows did. The setup
-  says so of each such microphone at the end (`and this setup leaves them
-  so`). An older effect that is put back does not run then in three of the
-  four slots. To have the effects, switch them on in the microphone's Windows
-  sound settings. If programs do not get the microphone then, switch them off
-  again.
+  says of each such microphone at the end that `"Audio enhancements" are
+  switched off for` it now. An older effect that is put back does not run then
+  in three of the four slots. To have the effects, switch them on in the
+  microphone's Windows sound settings. If programs do not get the microphone
+  then, switch them off again.
 
   The backup has what the switch was when the installation that is there
   began. If the installation switched the effects on, `uninstall` switches
@@ -816,7 +817,9 @@ If something goes wrong on the way:
   *first* installation: if an update found the effects switched off, they are
   off after a later `uninstall`, also if they were on before Deinklang came.
   If a run is ended while it tries the slots, and Windows has switched the
-  effects off by then, they stay off too.
+  effects off by then, they stay off too. If a run is ended that was to replace
+  an older effect, the next one cannot tell whether the effects were on with
+  that one. If it puts the older one back, it does not switch them on.
 * **Windows lost its notes on the microphone's audio formats.** Windows notes
   down which formats a microphone works with, and programs need these notes to
   record. It drops them when it starts with other effects, and makes them anew

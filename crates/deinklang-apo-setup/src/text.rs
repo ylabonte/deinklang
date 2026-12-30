@@ -428,8 +428,8 @@ pub fn back_not_run(switched_off: bool, switch_set: bool) -> String {
          --allow-unsigned (read above what that means)."
     };
     let why = if switched_off {
-        "\"Audio enhancements\" are switched off for the microphone, as they were before, and \
-         most effects do not run then."
+        "\"Audio enhancements\" are switched off for the microphone, and most effects do not run \
+         then."
             .to_owned()
     } else {
         format!(
@@ -943,10 +943,10 @@ pub fn audio_runs_all_the_same(error: &io::Error) -> String {
 /// switches them on for an installation.
 pub fn enhancements_off(name: &str) -> String {
     format!(
-        "\"Audio enhancements\" are switched off for {name}, and this setup leaves them so. Until \
-         they are on, most effects do not run on it, neither the driver's nor Deinklang's. You \
-         can switch them on in the microphone's Windows sound settings; if programs do not get \
-         the microphone then, switch them off again."
+        "\"Audio enhancements\" are switched off for {name} now. Until they are on, most \
+         effects do not run on it, neither the driver's nor Deinklang's. You can switch them on \
+         in the microphone's Windows sound settings; if programs do not get the microphone then, \
+         switch them off again."
     )
 }
 

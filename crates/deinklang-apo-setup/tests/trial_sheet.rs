@@ -241,7 +241,10 @@ fn the_sheet_names_what_the_setup_names() {
         ),
         ("Windows had lost", text::formats_put_back("", 1)),
         ("may stop at the next voice chat", text::fragile("")),
-        ("and this setup leaves them so", text::enhancements_off("")),
+        (
+            "\"Audio enhancements\" are switched off for",
+            text::enhancements_off(""),
+        ),
     ] {
         assert!(sheet.contains(&format!("`{quoted}`")), "{quoted}");
         assert!(said.contains(quoted), "{said}");

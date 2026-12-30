@@ -390,8 +390,8 @@ trial, switch it on again.
   yours was seen to run. If it does not run, `install` switches the
   enhancements on again. Installing another build or with `--replace` does
   that in any case. If the effects are off when `uninstall` begins, or when an
-  earlier package is put back, they stay off, and the setup says so at the end
-  (`and this setup leaves them so`), with what to do.
+  earlier package is put back, they stay off, and the setup says at the end that
+  `"Audio enhancements" are switched off for` the microphone, with what to do.
 * **The microphone does not open any more in any program.** If Windows cannot
   load the installed effect, for instance after an update of Windows,
   `install` notices that and installs it anew. `uninstall` removes it.
