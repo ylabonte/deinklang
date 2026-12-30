@@ -638,7 +638,8 @@ The setup starts with the one Windows applies to every stream and says
 which one it ended up with and which programs that leaves out. `uninstall`
 restores exactly what the backup recorded; a value that something else
 changed in the meantime is left alone and named. Everything either command
-does is written to `%ProgramData%\Deinklang\setup.log`, which stays.
+does is written to `%ProgramData%\Deinklang\setup.log`, which stays. While
+one works, `progress.toml` next to it says how far it is.
 
 **Updating** is `install` with the new setup. The effect stays on its
 microphone; its mode, its settings and the switch for unsigned effects are
@@ -670,8 +671,9 @@ If something goes wrong on the way:
 
 * **The window was closed, or the machine went down, in the middle.** The
   audio services are stopped and started several times while `install`
-  runs. Closing the window starts them before the program goes; logging
-  off does not. `uninstall` puts back whatever was changed up to then;
+  runs. Closing the window starts them before the program goes, except in a
+  rare case (see [Known limits](#known-limits)); logging off does not.
+  `uninstall` puts back whatever was changed up to then;
   `install` does that too and then installs anew, on the same microphone.
   If it was an update, the older installation is kept until the new one is
   whole: `install` brings it back if the new build does not stay, and
@@ -682,11 +684,12 @@ If something goes wrong on the way:
   is in the way, and leaves the rest as it is.
   `start-audio` starts the sound (as does `net start audiosrv` at an
   administrator's command prompt), and a restart of the computer brings
-  the sound back in any case. Until then `status` says that something did
-  not finish, and not that Deinklang is installed. Ctrl-C is
-  ignored while the machine is being changed. Once the setup asks for
-  Enter it is done, and its window can be closed in any way: the terminal
-  it was started from still says what came of it, and the exit code does.
+  the sound back in any case. Until `install` or `uninstall` has run again,
+  `status` says that something did not finish, and not that Deinklang is
+  installed, even if an update had not changed anything yet. Ctrl-C is
+  ignored while the machine is being changed. Once the setup asks for Enter
+  it is done, and its window can be closed in any way: the terminal it was
+  started from still says what came of it, and the exit code does.
 * **The backup is damaged.** The file and a copy of it, `backup.toml.old`,
   are on the disk before the registry is changed, and they are only
   shortened or removed once the registry with the original values is on
@@ -825,6 +828,16 @@ was; `uninstall` puts that back.
   the file is damaged. Until
   `install` replaces it, the installed effect goes on as it was, also after
   a restart, in the mode and with the settings it has.
+* If the window of the setup is closed while it has the audio services
+  stopped, it starts them in the five seconds or so Windows leaves it. (Once it works
+  for Deinklang's window, it will do so at a sign-out too, where Windows was
+  seen to leave about one second.) An audio service that is slow to stop at
+  that very moment, and takes longer than that, stays stopped: there is no
+  sound after the next sign-in either. `deinklang-apo-setup
+  start-audio` brings it back, as does the next `install` or `uninstall`, or a
+  restart of the computer. Services of the sound card's maker that were stopped
+  along with the audio services stay stopped until Windows is restarted if the
+  setup is ended in the middle.
 * Only 64-bit Intel/AMD is built and tested.
 
 ## Working on the code

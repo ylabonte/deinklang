@@ -1,11 +1,11 @@
 //! The Windows service manager behind [`crate::services::Manager`], and
-//! what happens when the console window is closed while the audio services
-//! are stopped.
+//! how the program hears that its console window is closed. What is done about
+//! that, and in which order, is in [`crate::services`] and [`crate::ending`].
 
 use std::io::{self, Write};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+use deinklang_service::attach::Outcome;
 use windows::Win32::Foundation::{
     ERROR_MORE_DATA, ERROR_SERVICE_ALREADY_RUNNING, ERROR_SERVICE_NOT_ACTIVE,
 };
@@ -20,17 +20,27 @@ use windows::Win32::System::Services::{
 };
 use windows::core::{BOOL, HSTRING, PCWSTR};
 
-use crate::services::{AUDIO, Answer, BUILDER, Manager, Work, console_event};
+use crate::exit_code;
+use crate::services::{
+    AUDIO, Answer, BUILDER, ConsoleEvent, Manager, NEXT_LOOK, PATIENCE, Sound, State, Work,
+    console_event,
+};
 use crate::text;
 use crate::wrap::Wrapped;
 
-/// How long a service gets to stop or start.
-const PATIENCE: Duration = Duration::from_secs(30);
-
-/// How long a closing program has to get the audio services going. Windows
-/// ends it five seconds after the window was closed (Learn, "HandlerRoutine
-/// callback function").
-const LAST_MOMENTS: Duration = Duration::from_secs(4);
+/// After how long a program whose last moments have begun ends by itself,
+/// counted from where its main thread has come to its next change and the
+/// other one is through with the sound ([`crate::ending`]). What the main
+/// thread is in the middle of comes first: a service that is starting has up to
+/// [`PATIENCE`], a recording goes on to its end, and a service that hangs while
+/// it takes up a stop holds the request for it (`request_stop`).
+///
+/// A closed console window ends the program within five seconds (Learn,
+/// "HandlerRoutine callback function"), the end of the session as
+/// `super::session` says. But a message that says that the session ends can
+/// come from a program that does not go through with it, and then nobody would
+/// release the setup's lock.
+const LONGER_THAN_THE_LAST_MOMENTS: Duration = Duration::from_secs(10);
 
 /// A handle of the service manager, closed when dropped.
 struct Handle(SC_HANDLE);
@@ -42,8 +52,13 @@ impl Drop for Handle {
     }
 }
 
+/// Opens a service to stop and to start it.
 fn open(manager: &Handle, name: &str) -> io::Result<Handle> {
     let access = SERVICE_STOP | SERVICE_START | SERVICE_QUERY_STATUS | SERVICE_ENUMERATE_DEPENDENTS;
+    open_for(manager, name, access)
+}
+
+fn open_for(manager: &Handle, name: &str, access: u32) -> io::Result<Handle> {
     // SAFETY: the name is valid for the duration of the call.
     let service = unsafe { OpenServiceW(manager.0, &HSTRING::from(name), access) }
         .map_err(|error| io::Error::other(format!("service {name}: {error}")))?;
@@ -57,31 +72,27 @@ fn state(service: &Handle) -> io::Result<SERVICE_STATUS_CURRENT_STATE> {
     Ok(status.dwCurrentState)
 }
 
-fn wait_for(
-    service: &Handle,
-    name: &str,
-    wanted: SERVICE_STATUS_CURRENT_STATE,
-    what: &str,
-) -> io::Result<()> {
+fn wait_until_running(service: &Handle, name: &str) -> io::Result<()> {
     let start = Instant::now();
-    while state(service)? != wanted {
+    while state(service)? != SERVICE_RUNNING {
         if start.elapsed() > PATIENCE {
             return Err(io::Error::new(
                 io::ErrorKind::TimedOut,
-                format!("service {name} did not {what} within {PATIENCE:?}"),
+                format!("service {name} did not start within {PATIENCE:?}"),
             ));
         }
-        std::thread::sleep(Duration::from_millis(100));
+        std::thread::sleep(NEXT_LOOK);
     }
     Ok(())
 }
 
-/// Asks a service to start, without waiting for it.
-fn request_start(service: &Handle, name: &str) -> io::Result<()> {
+/// Asks a service to start, without waiting for it. Returns whether it was
+/// down: one that is still stopping counts as running for Windows.
+fn request_start(service: &Handle, name: &str) -> io::Result<bool> {
     // SAFETY: no arguments for the service.
     match unsafe { StartServiceW(service.0, None) } {
-        Ok(()) => Ok(()),
-        Err(error) if error.code() == ERROR_SERVICE_ALREADY_RUNNING.to_hresult() => Ok(()),
+        Ok(()) => Ok(true),
+        Err(error) if error.code() == ERROR_SERVICE_ALREADY_RUNNING.to_hresult() => Ok(false),
         Err(error) => Err(io::Error::other(format!("starting {name}: {error}"))),
     }
 }
@@ -96,11 +107,31 @@ impl ServiceManager {
             unsafe { OpenSCManagerW(PCWSTR::null(), PCWSTR::null(), SC_MANAGER_CONNECT) }?;
         Ok(Self(Handle(manager)))
     }
+
+    /// Whether the machine has sound. Every user may ask that.
+    pub fn sound(&self) -> io::Result<Sound> {
+        let look = |name| -> io::Result<Option<bool>> {
+            let service = open_for(&self.0, name, SERVICE_QUERY_STATUS)?;
+            Ok(match state(&service)? {
+                SERVICE_RUNNING => Some(true),
+                SERVICE_STOPPED => Some(false),
+                _ => None,
+            })
+        };
+        Ok(Sound::of([look(BUILDER)?, look(AUDIO)?]))
+    }
 }
 
 impl Manager for ServiceManager {
-    fn is_stopped(&mut self, name: &str) -> io::Result<bool> {
-        Ok(state(&open(&self.0, name)?)? == SERVICE_STOPPED)
+    fn state(&mut self, name: &str) -> io::Result<State> {
+        Ok(match state(&open(&self.0, name)?)? {
+            SERVICE_STOPPED => State::Stopped,
+            SERVICE_START_PENDING => State::Starting,
+            SERVICE_RUNNING => State::Running,
+            // Or on its way to or from a pause, which neither of the audio
+            // services knows. It does not run either.
+            _ => State::Stopping,
+        })
     }
 
     fn active_dependents(&mut self, name: &str) -> io::Result<Vec<String>> {
@@ -138,99 +169,63 @@ impl Manager for ServiceManager {
         }
     }
 
-    fn stop(&mut self, name: &str) -> io::Result<()> {
-        if closing() {
-            return Err(io::Error::other("the program is being closed"));
-        }
+    fn request_stop(&mut self, name: &str) -> io::Result<()> {
         let service = open(&self.0, name)?;
-        STOPPED_SOMETHING.store(true, Ordering::SeqCst);
         // One that is stopping already (stopping what it depends on can
         // do that) takes no second request.
-        if state(&service)? != SERVICE_STOP_PENDING {
-            let mut status = SERVICE_STATUS::default();
-            // SAFETY: a place for the status.
-            match unsafe { ControlService(service.0, SERVICE_CONTROL_STOP, &mut status) } {
-                Ok(()) => {}
-                Err(error) if error.code() == ERROR_SERVICE_NOT_ACTIVE.to_hresult() => {}
-                Err(error) => return Err(io::Error::other(format!("stopping {name}: {error}"))),
-            }
+        if state(&service)? == SERVICE_STOP_PENDING {
+            return Ok(());
         }
-        wait_for(&service, name, SERVICE_STOPPED, "stop")
+        let mut status = SERVICE_STATUS::default();
+        // Returns only once the service has taken the request up. With one that
+        // was held in the middle of that, it took the 2 to 20 seconds until the
+        // service was let go. The sound does not depend on it: the thread that
+        // starts it is another.
+        // SAFETY: a place for the status.
+        match unsafe { ControlService(service.0, SERVICE_CONTROL_STOP, &mut status) } {
+            Ok(()) => Ok(()),
+            Err(error) if error.code() == ERROR_SERVICE_NOT_ACTIVE.to_hresult() => Ok(()),
+            Err(error) => Err(io::Error::other(format!("stopping {name}: {error}"))),
+        }
     }
 
     fn start(&mut self, name: &str) -> io::Result<()> {
         let service = open(&self.0, name)?;
         request_start(&service, name)?;
-        wait_for(&service, name, SERVICE_RUNNING, "start")
+        wait_until_running(&service, name)
+    }
+
+    fn request_start(&mut self, name: &str) -> io::Result<bool> {
+        request_start(&open(&self.0, name)?, name)
+    }
+
+    fn pause(&mut self, time: Duration) {
+        std::thread::sleep(time);
     }
 }
 
-/// What the handler goes by.
-static WORK: Work = Work::new();
-
-/// Set when the console window is closing: nothing may stop the audio
-/// services any more.
-static CLOSING: AtomicBool = AtomicBool::new(false);
-
-/// Set once this program asked a service to stop. Before that, services
-/// that do not run are not this program's doing, and not its business.
-static STOPPED_SOMETHING: AtomicBool = AtomicBool::new(false);
-
-/// Whether the console window is closing and the program about to be
-/// ended.
-pub fn closing() -> bool {
-    CLOSING.load(Ordering::SeqCst)
-}
-
-/// Gets the audio services going again in the moments a closing program
-/// has left: asks for the audio service, which makes the service manager
-/// start the endpoint builder it depends on first, and asks again while a
-/// service is still on its way down.
-fn start_audio_at_once() {
-    let Ok(manager) = ServiceManager::connect() else {
-        return;
-    };
-    let begun = Instant::now();
-    while begun.elapsed() < LAST_MOMENTS {
-        let asked = open(&manager.0, AUDIO).and_then(|service| {
-            request_start(&service, AUDIO)?;
-            state(&service)
-        });
-        let builder = open(&manager.0, BUILDER).and_then(|service| state(&service));
-        let coming = |state: SERVICE_STATUS_CURRENT_STATE| {
-            state == SERVICE_RUNNING || state == SERVICE_START_PENDING
-        };
-        if asked.is_ok_and(coming) && builder.is_ok_and(coming) {
-            return;
-        }
-        std::thread::sleep(Duration::from_millis(200));
-    }
-}
+/// What the handler goes by, and the thread that works.
+pub static WORK: Work = Work::new();
 
 /// Called by Windows, on a thread of its own, when something happens to
 /// the console window. What to do about it is [`Work::answer`]'s to say.
 ///
-/// The work on the main thread goes on meanwhile. It asks [`closing`]
-/// before it stops a service; a stop that was asked for a moment before
-/// the window closed is waited out by [`start_audio_at_once`].
+/// The main thread begins nothing more meanwhile ([`crate::ending`]). A stop
+/// that it asked for a moment before is waited out by [`Work::rescue`], and by
+/// nobody else.
 ///
 /// Logging off and shutting down do not get here in a program that loads
 /// `user32.dll`, as this one does through the shell (Learn,
-/// "SetConsoleCtrlHandler", remarks). A shutdown starts the services with
-/// the next boot; after a logoff in the middle of the work it takes a
-/// restart or `net start audiosrv`, which is what the setup says before
-/// it begins.
+/// "SetConsoleCtrlHandler", remarks). A setup that works for the window
+/// learns of them all the same (`super::session`). For any other, a shutdown
+/// starts the services with the next boot; after a logoff in the middle of
+/// the work it takes a restart or `net start audiosrv`, which is what the
+/// setup says before it begins.
 unsafe extern "system" fn on_console_event(code: u32) -> BOOL {
     let Some(event) = console_event(code) else {
         return false.into();
     };
-    let answer = WORK.answer(event, || {
-        CLOSING.store(true, Ordering::SeqCst);
-        if STOPPED_SOMETHING.load(Ordering::SeqCst) {
-            start_audio_at_once();
-        }
-    });
-    match answer {
+    match answer(event) {
         Answer::GoOn => {
             // A console that is gone cannot be told.
             let mut errors = io::stderr();
@@ -249,17 +244,46 @@ unsafe extern "system" fn on_console_event(code: u32) -> BOOL {
     }
 }
 
+fn answer(event: ConsoleEvent) -> Answer {
+    WORK.answer(event, || {
+        if let Ok(mut manager) = ServiceManager::connect() {
+            WORK.rescue(&mut manager);
+        }
+    })
+}
+
+/// For the main thread, once the last moments of the program have begun: waits
+/// for Windows, or the other thread, to end it.
+pub fn wait_for_the_end() -> ! {
+    std::thread::sleep(LONGER_THAN_THE_LAST_MOMENTS);
+    let stopped = exit_code::exit_code(Outcome::Stopped);
+    std::process::exit(WORK.code().unwrap_or(stopped).into());
+}
+
+/// The user logs off or the machine goes down, now: the same as a console
+/// window that is closed. Windows ends the program when this returns.
+pub fn session_ends() {
+    if let Answer::End(code) = answer(ConsoleEvent::Closing) {
+        std::process::exit(code.into());
+    }
+}
+
 /// From here on Ctrl-C does not end the program, and closing its window
-/// starts the audio services first. Until [`done`] is called: then either
-/// ends it at once.
+/// starts the audio services first. Until [`Work::done`]: then either ends it
+/// at once.
 pub fn guard_console() -> io::Result<()> {
     // SAFETY: the handler is a function that lives as long as the program.
     unsafe { SetConsoleCtrlHandler(Some(on_console_event), true) }?;
     Ok(())
 }
 
-/// The work is done. However the program ends from here on, it ends with
-/// this exit code.
-pub fn done(code: u8) {
-    WORK.done(code);
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn whoever_uses_the_machine_may_ask_whether_it_has_sound() {
+        // A server may have the services and not run them.
+        ServiceManager::connect().unwrap().sound().unwrap();
+    }
 }

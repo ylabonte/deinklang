@@ -17,18 +17,25 @@
 //! [`registry::Registry`] trait, so that all of it is tested on any
 //! platform against a registry in memory. Only the `win` module, which
 //! exists on Windows alone, touches the real machine.
+//!
+//! The crate is a library as well, for the window: it has the setup work
+//! for it through [`helper`].
 
 pub mod args;
+pub mod ending;
 pub mod endpoint;
 pub mod exit_code;
 mod fnv;
+pub mod helper;
 pub mod install;
 pub mod journal;
 pub mod library;
 pub mod lock;
+pub mod log;
 pub mod mode;
 pub mod names;
 pub mod plan;
+pub mod progress;
 pub mod registry;
 pub mod replace;
 pub mod report;
@@ -40,6 +47,9 @@ pub mod text;
 #[cfg(windows)]
 mod win;
 pub mod wrap;
+
+#[cfg(windows)]
+pub use win::helper::Setup;
 
 use std::io::Write;
 use std::path::Path;

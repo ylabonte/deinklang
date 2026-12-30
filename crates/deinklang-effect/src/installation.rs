@@ -4,8 +4,9 @@
 //!
 //! It names a slot only while an installation is whole, so one without a slot
 //! is being changed or was left behind. The two are told apart by whether
-//! anything has moved lately: the backup itself, or the file a setup at work
-//! renews once a second. No lock and no process is asked for that.
+//! anything has moved lately: the backup itself, or the beat of a setup at work
+//! ([`deinklang_apo_setup::progress`]). No lock and no process is asked for
+//! that.
 
 use std::io;
 use std::path::{Path, PathBuf};
@@ -13,6 +14,7 @@ use std::time::{Duration, SystemTime};
 
 use deinklang_apo_setup::journal::{BACKUP_FILE, Backup, Journal, PROGRESS_FILE};
 use deinklang_apo_setup::plan::Slot;
+use deinklang_apo_setup::progress::{self, Seen};
 use deinklang_apo_setup::selftest::Reaches;
 use deinklang_apo_setup::shared_block::Installation as Kind;
 use deinklang_service::attach::Reach;
@@ -88,11 +90,14 @@ fn stamp(path: &Path) -> Option<Stamp> {
 pub struct Records {
     backup: PathBuf,
     progress: PathBuf,
-    /// What the files looked like the last time.
-    stamps: [Option<Stamp>; 2],
-    /// Whether what was read is certain to belong to the first of those.
+    /// What the backup looked like the last time.
+    stamp: Option<Stamp>,
+    /// Whether what was read is certain to belong to that.
     settled: bool,
-    /// When either of them last changed, or this began.
+    /// The last word of a setup on how far it is. Not the date of its file:
+    /// Windows may bring that up to date only when the setup closes it.
+    seen: Option<Seen>,
+    /// When either of the two last changed, or this began.
     moved_at: Option<Duration>,
     /// What the backup said, once it could be read.
     known: Option<(Kind, Option<Whole>)>,
@@ -105,8 +110,9 @@ impl Records {
         Self {
             backup: directory.join(BACKUP_FILE),
             progress: directory.join(PROGRESS_FILE),
-            stamps: [None; 2],
+            stamp: None,
             settled: false,
+            seen: None,
             moved_at: None,
             known: None,
             changes: 0,
@@ -130,10 +136,15 @@ impl Records {
         now: Duration,
         load: impl Fn(&Path) -> io::Result<Option<Journal>>,
     ) -> Installation {
-        let stamps = [stamp(&self.backup), stamp(&self.progress)];
-        let [backup, progress] = [0, 1].map(|file| stamps[file] != self.stamps[file]);
-        self.stamps = stamps;
-        if self.moved_at.is_none() || backup || progress && stamps[1].is_some() {
+        let stamp = stamp(&self.backup);
+        let backup = stamp != self.stamp;
+        self.stamp = stamp;
+        // No news is no change: the file may be gone, or be read in the middle
+        // of a write.
+        let seen = progress::read(&self.progress).or(self.seen);
+        let beats = seen != self.seen;
+        self.seen = seen;
+        if self.moved_at.is_none() || backup || beats {
             self.moved_at = Some(now);
         }
         if backup || !self.settled {
@@ -188,10 +199,13 @@ impl Records {
 #[cfg(test)]
 mod tests {
     use std::cell::Cell;
+    use std::fs::File;
     use std::sync::atomic::{AtomicU32, Ordering};
 
     use deinklang_apo_setup::journal::Previous;
+    use deinklang_apo_setup::progress::Progress;
     use deinklang_apo_setup::selftest::Reached;
+    use deinklang_service::attach::Stage;
     use deinklang_windows::block::VERSION;
 
     use super::*;
@@ -227,9 +241,21 @@ mod tests {
             journal
         }
 
-        /// The setup says that it is still there.
-        fn beat(&self, number: usize) {
-            std::fs::write(self.0.join(PROGRESS_FILE), "x".repeat(number)).unwrap();
+        fn progress(&self) -> PathBuf {
+            self.0.join(PROGRESS_FILE)
+        }
+
+        /// A setup at work, as it says so itself, whose beat goes up only
+        /// when a test wants it to.
+        fn setup(&self) -> Progress {
+            Progress::begin(&self.progress(), Duration::from_secs(3600)).unwrap()
+        }
+
+        /// Gives its file this date, whatever was written since.
+        fn date(&self, seconds: u64) {
+            let file = File::options().write(true).open(self.progress()).unwrap();
+            let date = SystemTime::UNIX_EPOCH + Duration::from_secs(seconds);
+            file.set_modified(date).unwrap();
         }
     }
 
@@ -307,18 +333,33 @@ mod tests {
         assert_eq!(records.look(at(10.0)), Installation::Changing);
         assert_eq!(records.look(at(14.9)), Installation::Changing);
         assert_eq!(records.look(at(15.0)), Installation::Unfinished);
-        // The setup begins to beat, and stops.
+        // The setup begins to beat, and stops. Windows leaves the file's date
+        // as it is while the setup has it open.
+        let setup = directory.setup();
         for second in 1..=20 {
-            directory.beat(second);
+            // One stage may take that long, as putting an older one back does.
+            setup.stage(Stage::PuttingBack);
+            let said = progress::read(&directory.progress()).unwrap();
+            assert_eq!(said.stage, Stage::PuttingBack);
+            directory.date(1000);
             let now = at(20.0 + second as f64);
             assert_eq!(records.look(now), Installation::Changing, "{second}");
         }
         assert_eq!(records.look(at(44.9)), Installation::Changing);
         assert_eq!(records.look(at(45.0)), Installation::Unfinished);
-        // It takes its file away: that is no sign of life.
-        std::fs::remove_file(directory.0.join(PROGRESS_FILE)).unwrap();
+        // It takes its file away: that is no sign of life. Nor is one that
+        // was left behind, whatever its date, or one that makes no sense.
+        let left = std::fs::read(directory.progress()).unwrap();
+        drop(setup);
+        assert!(!directory.progress().exists());
         assert_eq!(records.look(at(46.0)), Installation::Unfinished);
-        // One that does not beat, which are all so far, notes its changes.
+        for text in [&left[..], b"beat = 1", &left[..]] {
+            std::fs::write(directory.progress(), text).unwrap();
+            assert_eq!(records.look(at(47.0)), Installation::Unfinished);
+        }
+        directory.date(2000);
+        assert_eq!(records.look(at(48.0)), Installation::Unfinished);
+        // One from before there was a beat notes its changes.
         journal.backup.previous = None::<Previous>;
         journal.backup.endpoint_name.push_str(" (2nd)");
         journal.save().unwrap();
@@ -327,6 +368,26 @@ mod tests {
         journal.backup.slot = Some("lfx".to_owned());
         journal.save().unwrap();
         assert!(matches!(records.look(at(56.0)), Installation::Whole(_)));
+    }
+
+    #[test]
+    fn the_beat_of_a_setup_at_work_is_seen_before_it_is_given_up() {
+        // One may be missed, because the file was read in the middle of a
+        // write.
+        assert!(progress::BEAT * 3 <= SETUP_PATIENCE);
+        let directory = Directory::new();
+        directory.install(None);
+        let mut records = Records::new(&directory.0);
+        records.look(at(0.0));
+        assert_eq!(records.look(at(5.0)), Installation::Unfinished);
+        let _setup = Progress::begin(&directory.progress(), Duration::from_millis(1)).unwrap();
+        assert_eq!(records.look(at(10.0)), Installation::Changing);
+        let begun = std::time::Instant::now();
+        // By itself, with no stage to tell.
+        while records.look(at(15.0)) != Installation::Changing {
+            assert!(begun.elapsed() < Duration::from_secs(60), "no beat");
+            std::thread::yield_now();
+        }
     }
 
     #[test]
@@ -466,8 +527,9 @@ mod tests {
         };
         let first = records.look_with(at(0.0), load);
         assert_eq!((records.changes(), opened.get()), (1, 1));
+        let setup = directory.setup();
         for second in 1..10 {
-            directory.beat(second);
+            setup.stage(Stage::Testing);
             assert_eq!(records.look_with(at(second as f64), load), first);
         }
         assert_eq!((records.changes(), opened.get()), (1, 2));

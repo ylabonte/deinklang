@@ -803,13 +803,21 @@ mod tests {
                 };
                 let outcome = install(&mut system, &scratch.file(), &asked);
                 assert_eq!(outcome, Outcome::WentBack, "{when}");
-                assert!(system.said(&text::keep_open(true)), "{when}");
+                assert!(system.said(&text::sound_pauses(true, true)), "{when}");
                 assert_eq!(system.registry.contents(), there, "{when}");
                 assert_eq!(system.blocks, blocks, "{when}");
                 assert_eq!(system.libraries, [library_of(OLDER)].into(), "{when}");
                 assert_installed(&system, &scratch.file(), OLDER, &when);
                 assert!(system.audio_running);
-                assert!(system.stages.contains(&Stage::PuttingBack));
+                // Until it is there again and tested, nothing else is told.
+                let back = system
+                    .stages
+                    .iter()
+                    .position(|stage| *stage == Stage::PuttingBack)
+                    .expect(&when);
+                assert_eq!(system.stages[back..], [Stage::PuttingBack], "{when}");
+                let tried = [Stage::Trying { n: 4, of: 4 }, Stage::Testing];
+                assert!(system.stages[..back].ends_with(&tried), "{when}");
                 // It is still an older one, and what it reaches is known.
                 let journal = Journal::load(&scratch.file()).unwrap().unwrap();
                 assert_eq!(journal.backup.program, None);
@@ -2479,6 +2487,21 @@ mod tests {
             assert_eq!(system.registry.contents(), there);
             assert_installed(&system, &scratch.file(), OLDER, "not stopped");
         }
+
+        // If that cannot be noted, it counts as unfinished, and nothing else
+        // is different. The first change is starting the sound.
+        let (mut system, scratch) = Older::new(BlockOf::This).another();
+        let there = system.registry.contents();
+        system.failing.push("stop audio");
+        system.fail_at = Some(2);
+        assert_eq!(
+            install(&mut system, &scratch.file(), &plain()),
+            Outcome::Failed
+        );
+        assert!(system.said("The backup cannot be updated"));
+        assert_eq!(system.registry.contents(), there);
+        let journal = Journal::load(&scratch.file()).unwrap().unwrap();
+        assert!(journal.backup.slot.is_none() && journal.backup.keeps_older());
 
         // One that was interrupted before stays what it is.
         let (mut system, scratch) = Older::new(BlockOf::This).another();
