@@ -18,7 +18,7 @@ use deinklang_engine::{InputDevice, MeterSnapshot, SAMPLE_RATE};
 use deinklang_service::attach::Reach;
 use deinklang_service::audio::{Audio, Leaving};
 use deinklang_service::client::Notify;
-use deinklang_service::proto::{AudioState, Delivery};
+use deinklang_service::proto::{AudioState, Delivery, ProcessorTrouble};
 use deinklang_windows::block::{Counter, FrameReader, Levels, Trouble, VERSION};
 use deinklang_windows::{Block, Control, Mode};
 
@@ -47,6 +47,12 @@ const LAST_PATIENCE: Duration = Duration::from_secs(15);
 
 /// How often it is looked meanwhile.
 const LAST_PAUSE: Duration = Duration::from_millis(20);
+
+/// How long after our own recording was begun anew that is done again if the
+/// effect still does not run in it, at first and at most: the time doubles.
+/// Each time Windows shows that the microphone is let go and taken again.
+const RENEW_FIRST: Duration = Duration::from_secs(10);
+const RENEW_LONGEST: Duration = Duration::from_secs(300);
 
 /// How much of its own recording is kept for the spectrum, in seconds.
 const KEPT_S: usize = 2;
@@ -119,6 +125,10 @@ pub struct Effect<S: Senses> {
     open_at: Duration,
     /// The recording that was asked for last.
     recording: Option<Recording>,
+    /// When it is to be begun anew if the effect does not run in it, and how
+    /// long after that once more.
+    renew_at: Duration,
+    renew_after: Duration,
     /// What it brought, for the spectrum, and the rate of that.
     samples: Vec<f32>,
     samples_rate: u32,
@@ -149,6 +159,8 @@ impl<S: Senses> Effect<S> {
             way: Way::Opening,
             open_at: Duration::ZERO,
             recording: None,
+            renew_at: Duration::ZERO,
+            renew_after: RENEW_FIRST,
             samples: Vec::new(),
             samples_rate: 0,
             heard_at: None,
@@ -321,6 +333,30 @@ impl<S: Senses> Effect<S> {
             still_while_we_hear,
             still_while_others_record,
         });
+        if moves {
+            self.renew_at = now;
+            self.renew_after = RENEW_FIRST;
+        } else if still_while_we_hear && now >= self.renew_at {
+            self.renew(now);
+        }
+    }
+
+    /// Begins our own recording anew if the effect should run in it and does
+    /// not. It opens the block only when a stream begins. If another program
+    /// had that to itself just then, the effect passes the microphone on
+    /// untouched for as long as the stream goes on, and the window would
+    /// complain until it is minimised.
+    ///
+    /// This is no help where Windows leaves the effect out for good, or keeps
+    /// the instance for another program's stream. So it is done less and less
+    /// often.
+    fn renew(&mut self, now: Duration) {
+        let not_running = AudioState::Failed(ProcessorTrouble::NotRunning.into());
+        if self.recording.is_some() && self.state == not_running {
+            self.senses.record(self.recording.as_ref());
+            self.renew_at = now + self.renew_after;
+            self.renew_after = (2 * self.renew_after).min(RENEW_LONGEST);
+        }
     }
 
     /// Gives other programs the microphone as it is, and waits for the block
@@ -373,9 +409,9 @@ impl<S: Senses> Effect<S> {
                 Installation::Nothing => false,
                 // A setup at work keeps the mode there was. And one that was
                 // left unfinished counts as at work in the first seconds.
-                Installation::Changing | Installation::Unfinished | Installation::Unreadable => {
-                    true
-                }
+                Installation::Changing
+                | Installation::Unfinished
+                | Installation::Unreadable => true,
                 Installation::Whole(whole) => whole.block != Some(VERSION),
             };
             there && seen.claimed && seen.session_active

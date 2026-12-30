@@ -10,7 +10,7 @@ use deinklang_service::config::{Config, OnClose};
 use deinklang_service::core::{Core, Report};
 use deinklang_service::hub::Hub;
 use deinklang_service::link::{Link, Local};
-use deinklang_service::proto::{Lifetime, ProcessorTrouble, Request};
+use deinklang_service::proto::{self, Lifetime, ProcessorTrouble, Request};
 use deinklang_service::wizard::Phase;
 use deinklang_windows::block::{State, zeroed};
 use deinklang_windows::instance::{Instance, Stream};
@@ -661,6 +661,107 @@ fn an_effect_that_windows_leaves_out_is_noticed_after_two_seconds() {
     assert_eq!(bench.pass(1, |_| {}), not_running);
 }
 
+/// A tenth of a second in which our own recording delivers. The effect runs in
+/// it if the block could be opened when it was asked for, as the effect's object
+/// does it. `joined` is the instance, and for how many recordings that was done.
+fn deliver(world: &mut World, joined: &mut (Option<Instance<'static>>, usize)) {
+    let asked = world.recorded.len();
+    if asked != joined.1 {
+        let block = world.block.and_then(Result::ok);
+        *joined = (block.map(|block| Instance::join(block, stream(1))), asked);
+    }
+    world.samples = vec![0.1; 4_800];
+    if let Some(instance) = &mut joined.0 {
+        run(instance, State::Chain);
+    }
+}
+
+#[test]
+fn a_recording_that_began_while_another_program_held_the_block_is_begun_anew() {
+    let mut bench = Bench::new();
+    let block = bench.world().block.take();
+    bench.world().block = Some(Err(ErrorKind::PermissionDenied));
+    bench.world().seen().recording = Hearing::Open { rate: 48_000 };
+    bench.effect.start(None, &settings(3.0));
+    bench.effect.listen(true);
+    let mut joined = (None, 0);
+    let state = bench.pass(450, |world| deliver(world, &mut joined));
+    let out_of_reach = |state: &AudioState| {
+        matches!(
+            state,
+            AudioState::Failed(proto::Trouble::Processor(ProcessorTrouble::OutOfReach(_)))
+        )
+    };
+    assert!(out_of_reach(&state), "{state:?}");
+    assert_eq!(bench.world().recorded.len(), 1, "nothing would come of it");
+
+    // The other program lets go of it.
+    bench.world().block = block;
+    let mut complained = 0;
+    for _ in 0..600 {
+        let state = bench.pass(1, |world| deliver(world, &mut joined));
+        complained += usize::from(state == failed(ProcessorTrouble::NotRunning));
+    }
+    assert_eq!(bench.effect.state(), AudioState::Ready);
+    assert!(complained <= 2, "{complained}");
+    let recorded = bench.world().recorded.clone();
+    assert_eq!(recorded.len(), 2);
+    assert_eq!(recorded[0], recorded[1]);
+}
+
+#[test]
+fn a_recording_that_the_effect_is_left_out_of_for_good_is_begun_anew_less_and_less_often() {
+    let mut bench = Bench::started();
+    bench.world().seen().recording = Hearing::Open { rate: 48_000 };
+    bench.effect.listen(true);
+    let silent = |world: &mut World| world.samples = vec![0.1; 4_800];
+    let not_running = failed(ProcessorTrouble::NotRunning);
+    let mut begun = Vec::new();
+    let mut known = bench.world().recorded.len();
+    for tenth in 1..=12_000 {
+        let state = bench.pass(1, silent);
+        assert_eq!(state == not_running, tenth > 20, "{tenth}: {state:?}");
+        let recorded = bench.world().recorded.len();
+        if recorded != known {
+            begun.push(tenth);
+            known = recorded;
+        }
+    }
+    let pauses: Vec<_> = begun.windows(2).map(|pair| pair[1] - pair[0]).collect();
+    assert_eq!(begun[0], 21, "when it is noticed");
+    assert_eq!(pauses, [100, 200, 400, 800, 1_600, 3_000, 3_000]);
+
+    // It runs, and is left out once more: that is noticed as if it was new.
+    let mut instance = Instance::join(bench.block(), stream(1));
+    bench.pass(5, |world| {
+        silent(world);
+        run(&mut instance, State::Chain);
+    });
+    for expected in [1, 1] {
+        let before = bench.world().recorded.len();
+        bench.pass(100, silent);
+        assert_eq!(bench.world().recorded.len() - before, expected);
+    }
+}
+
+#[test]
+fn nothing_is_begun_anew_where_that_would_not_help() {
+    // Windows was told to run no effects.
+    let mut bench = Bench::started();
+    bench.world().seen().recording = Hearing::Open { rate: 48_000 };
+    bench.world().seen().effects = Some(slots(&[(OURS, true)], true));
+    bench.effect.listen(true);
+    let state = bench.pass(300, |world| world.samples = vec![0.1; 4_800]);
+    assert_eq!(state, failed(ProcessorTrouble::SwitchedOff));
+    assert_eq!(bench.world().recorded.len(), 1);
+    // Only another program records.
+    let mut bench = Bench::started();
+    bench.world().seen().others_recording = Some(true);
+    let state = bench.pass(300, |_| {});
+    assert_eq!(state, failed(ProcessorTrouble::NotRunning));
+    assert!(bench.world().recorded.is_empty());
+}
+
 #[test]
 fn a_computer_that_slept_is_not_taken_for_an_effect_that_does_not_run() {
     let mut bench = Bench::started();
@@ -1023,7 +1124,10 @@ fn nothing_is_waited_for_at_the_end_that_is_not_ours_to_tell() {
         (|seen| seen.session_active = false, false),
         (|seen| seen.installation = Installation::Nothing, false),
         (|seen| seen.installation = Installation::Changing, true),
-        (|seen| seen.installation = Installation::Unfinished, true),
+        (
+            |seen| seen.installation = Installation::Unfinished,
+            true,
+        ),
         (|seen| seen.installation = Installation::Unreadable, true),
         (|seen| seen.installation = of_another_block(), true),
         (

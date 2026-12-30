@@ -157,6 +157,7 @@ pub struct Recorder<M: Microphones> {
     microphones: M,
     /// The wish that is being fulfilled.
     number: u32,
+    wanted: Option<Recording>,
     stream: Option<M::Stream>,
     /// When it is to be opened, and whether that has failed before.
     open_at: Duration,
@@ -173,6 +174,7 @@ impl<M: Microphones> Recorder<M> {
         Self {
             microphones,
             number: 0,
+            wanted: None,
             stream: None,
             open_at: Duration::ZERO,
             failed: false,
@@ -208,9 +210,13 @@ impl<M: Microphones> Recorder<M> {
             // Closed before anything else is opened: the setup's self-test
             // needs the microphone to itself, and it is what the user sees in
             // the taskbar.
-            self.stream = None;
+            let running = self.stream.take().is_some();
             self.number = number;
-            self.open_at = Duration::ZERO;
+            // The same once more is asked for so that the effect joins in as
+            // for a new stream. Windows gets a moment to let go of the old one.
+            let anew = running && wanted.is_some() && wanted == self.wanted;
+            self.open_at = if anew { now() + SOON } else { Duration::ZERO };
+            self.wanted.clone_from(&wanted);
             self.failed = false;
         }
         let wanted = wanted?;
@@ -443,6 +449,26 @@ mod tests {
             endpoint: "a microphone".to_owned(),
             mode: StreamMode::Raw,
         }
+    }
+
+    #[test]
+    fn the_same_recording_asked_for_once_more_is_begun_anew_after_a_moment() {
+        let mut bench = Bench::new();
+        let start = bench.script.now.get();
+        bench.want(1);
+        bench.turn();
+        bench.want(1);
+        assert_eq!(bench.turn(), Some(SOON));
+        assert_eq!(bench.script.streams.get(), 0, "Windows can let go of it");
+        assert_eq!(*locked(&bench.heard).hearing(), Hearing::Closed);
+        bench.pass(SOON);
+        assert_eq!(bench.script.streams.get(), 1);
+        // Another one waits for nothing.
+        bench.want(2);
+        bench.turn();
+        let opened = bench.script.opened.borrow();
+        let times: Vec<_> = opened.iter().map(|(at, _)| *at - start).collect();
+        assert_eq!(times, [Duration::ZERO, SOON, SOON]);
     }
 
     #[test]
