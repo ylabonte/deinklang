@@ -705,8 +705,9 @@ impl<'m> Block<'m> {
         self.read_control().is_some()
     }
 
-    /// Says that the service is there. To be called at least once a second: if
-    /// it stops for [`SERVICE_PATIENCE_S`], streams go back from the original
+    /// Says that the service is there. To be called about once a second (behind
+    /// a locked screen the window takes a quarter of a second longer): if it
+    /// stops for [`SERVICE_PATIENCE_S`], streams go back from the original
     /// ([`Control::original`]) to the chain.
     pub fn beat_as_service(&self) {
         self.words[AT_SERVICE_BEAT].fetch_add(1, Ordering::Relaxed);

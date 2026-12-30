@@ -40,6 +40,8 @@ use crate::logbook;
 #[cfg(any(windows, test))]
 mod graphics;
 #[cfg(any(windows, test))]
+mod messages;
+#[cfg(any(windows, test))]
 mod paths;
 #[cfg(any(windows, test))]
 mod placement;

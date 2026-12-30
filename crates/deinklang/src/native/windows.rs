@@ -2,11 +2,11 @@
 //! for it, and gives it no output to print to unless the prompt it was
 //! started at redirects that.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use deinklang_effect::win::{self, OnWindows};
 use deinklang_engine::identity::NAME;
@@ -50,11 +50,13 @@ use windows::Win32::UI::WindowsAndMessaging::{
     PostThreadMessageW, SIZE_MINIMIZED, SM_CXICON, SM_CXSMICON, SPI_SETWORKAREA, SW_HIDE,
     SW_SHOWMAXIMIZED, SW_SHOWMINNOACTIVE, SW_SHOWNA, SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOZORDER,
     SendMessageW, SetClassLongPtrW, SetWindowLongPtrW, SetWindowPlacement, SetWindowPos,
-    WINDOWPLACEMENT, WM_APP, WM_DESTROY, WM_DPICHANGED, WM_NULL, WM_SETICON, WM_SETTINGCHANGE,
-    WM_SIZE, WM_WTSSESSION_CHANGE, WNDPROC, WTS_SESSION_LOCK, WTS_SESSION_UNLOCK,
+    WINDOWPLACEMENT, WM_APP, WM_DESTROY, WM_DPICHANGED, WM_MOUSEMOVE, WM_NULL, WM_PAINT,
+    WM_SETICON, WM_SETTINGCHANGE, WM_SIZE, WM_WTSSESSION_CHANGE, WNDPROC, WTS_SESSION_LOCK,
+    WTS_SESSION_UNLOCK,
 };
 use windows::core::{HSTRING, PCWSTR, w};
 
+use super::messages::{self, Way, somebody_is_there, way};
 use super::placement::{Edges, Refit, Shown, within};
 use super::{Dialog, NotShown, ShowFolder, graphics, paths};
 use crate::logbook;
@@ -214,12 +216,12 @@ fn hear_of_the_lock(window: HWND) {
     }
 }
 
-/// What handled the window's messages before [`minding_settings`] did.
-static BEFORE: AtomicIsize = AtomicIsize::new(0);
-
+// All messages of the window arrive on the thread it belongs to.
 thread_local! {
-    /// What changes of the scale have left to be done about the window. All
-    /// its messages arrive on the thread it belongs to.
+    /// What handled the window's messages before [`minding_settings`] did.
+    static BEFORE: Cell<WNDPROC> = const { Cell::new(None) };
+
+    /// What changes of the scale have left to be done about the window.
     static REFIT: RefCell<Refit> = const { RefCell::new(Refit::new()) };
 }
 
@@ -240,18 +242,26 @@ const LOOK: u32 = WM_APP + 1;
 /// minimised one it would leave without a size.
 fn mind_the_settings(window: HWND) {
     let ours = minding_settings as *const c_void as isize;
-    // SAFETY: The window is this thread's own, and the function is one for
-    // messages. Nothing is handled between the two calls: messages arrive
+    // SAFETY: The window is this thread's own, and both functions are for
+    // messages: what Windows names is one, or nothing. Nothing is handled between the two calls: messages arrive
     // on this thread.
     unsafe {
-        BEFORE.store(GetWindowLongPtrW(window, GWLP_WNDPROC), Ordering::Relaxed);
+        let before = GetWindowLongPtrW(window, GWLP_WNDPROC);
+        BEFORE.set(std::mem::transmute::<isize, WNDPROC>(before));
         SetWindowLongPtrW(window, GWLP_WNDPROC, ours);
     }
 }
 
-/// Handles the window's messages: the news of a changed setting the way
-/// Windows does for any window, and all others as before. What they say
-/// about the scale and the window's size is noted, and acted upon.
+// They are named without the binding, which is not there on other systems.
+const _: () = assert!(
+    messages::PAINT == WM_PAINT
+        && messages::SETTING_CHANGE == WM_SETTINGCHANGE
+        && messages::MOUSE_MOVE == WM_MOUSEMOVE
+);
+
+/// Handles the window's messages: as before, but for those that [`way`]
+/// tells of. What they say about the scale and the window's size is noted,
+/// and acted upon.
 unsafe extern "system" fn minding_settings(
     window: HWND,
     message: u32,
@@ -262,6 +272,9 @@ unsafe extern "system" fn minding_settings(
         put_right(window);
         return LRESULT(0);
     }
+    if somebody_is_there(message) && locked() {
+        unlocked(window);
+    }
     let mut later = false;
     if message == WM_DPICHANGED {
         // Before the toolkit hears of it, which gives the window a size at
@@ -269,14 +282,22 @@ unsafe extern "system" fn minding_settings(
         let (dpi, shown) = (w.0 as u32 & 0xFFFF, shown(window));
         later = REFIT.with_borrow_mut(|refit| refit.scale(dpi, shown));
     }
+    let way = way(message, locked());
+    let before = BEFORE.get();
+    if way == Way::ToolkitAfterTheMove {
+        // SAFETY: It goes to what the window had for this before. A move has
+        // its place where that of a button is, and in the lower half of the
+        // other number which buttons are held.
+        unsafe { CallWindowProcW(before, window, WM_MOUSEMOVE, WPARAM(w.0 & 0xFFFF), l) };
+    }
     // SAFETY: The arguments are passed on as they came, to what the window
-    // had for this before.
+    // had for this before or to Windows.
     let answer = unsafe {
-        if message == WM_SETTINGCHANGE {
-            DefWindowProcW(window, message, w, l)
-        } else {
-            let before = std::mem::transmute::<isize, WNDPROC>(BEFORE.load(Ordering::Relaxed));
-            CallWindowProcW(before, window, message, w, l)
+        match way {
+            Way::Windows => DefWindowProcW(window, message, w, l),
+            Way::Toolkit | Way::ToolkitAfterTheMove => {
+                CallWindowProcW(before, window, message, w, l)
+            }
         }
     };
     match message {
@@ -296,14 +317,7 @@ unsafe extern "system" fn minding_settings(
         }
         WM_WTSSESSION_CHANGE => match w.0 as u32 {
             WTS_SESSION_LOCK => LOCKED.store(true, Ordering::Relaxed),
-            WTS_SESSION_UNLOCK => {
-                LOCKED.store(false, Ordering::Relaxed);
-                // Drawn at once: behind the lock it looks only once a second
-                // whether the user is back.
-                // SAFETY: The window is there. If it is not to be had, that
-                // next look does it.
-                let _ = unsafe { InvalidateRect(Some(window), None, false) };
-            }
+            WTS_SESSION_UNLOCK => unlocked(window),
             _ => {}
         },
         WM_DESTROY => {
@@ -318,6 +332,15 @@ unsafe extern "system" fn minding_settings(
         _ => {}
     }
     answer
+}
+
+/// The user is back. The window is drawn at once: nothing was behind the
+/// lock, and its next look after itself can be more than a second away.
+fn unlocked(window: HWND) {
+    LOCKED.store(false, Ordering::Relaxed);
+    // SAFETY: The window is there. If it is not to be had, that next look
+    // does it.
+    let _ = unsafe { InvalidateRect(Some(window), None, false) };
 }
 
 /// Has the window looked after once what is going on with it is over.
@@ -582,8 +605,10 @@ pub const SET_UP_ELSEWHERE: bool = true;
 
 #[cfg(test)]
 mod tests {
+    use std::sync::{Mutex, MutexGuard, PoisonError};
+
     use windows::Win32::Globalization::GetACP;
-    use windows::Win32::Graphics::Gdi::{GetUpdateRect, ValidateRect};
+    use windows::Win32::Graphics::Gdi::{GetUpdateRect, UpdateWindow, ValidateRect};
     use windows::Win32::UI::HiDpi::{
         AreDpiAwarenessContextsEqual, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
         GetThreadDpiAwarenessContext,
@@ -591,8 +616,8 @@ mod tests {
     use windows::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DestroyWindow, DispatchMessageW, GWL_STYLE, GetClassLongPtrW, MSG,
         PM_REMOVE, PeekMessageW, SPI_GETWORKAREA, SW_SHOWNOACTIVATE, ShowWindow,
-        SystemParametersInfoW, WINDOW_EX_STYLE, WM_GETTEXTLENGTH, WS_MAXIMIZE, WS_OVERLAPPEDWINDOW,
-        WTS_CONSOLE_CONNECT,
+        SystemParametersInfoW, WINDOW_EX_STYLE, WM_GETTEXTLENGTH, WM_LBUTTONDOWN, WM_LBUTTONUP,
+        WM_XBUTTONUP, WS_MAXIMIZE, WS_OVERLAPPEDWINDOW, WTS_CONSOLE_CONNECT,
     };
     use windows::core::w;
 
@@ -664,10 +689,67 @@ mod tests {
         }
     }
 
+    thread_local! {
+        /// The messages the toolkit would have got from [`toolkit`]'s window.
+        static GOT: RefCell<Vec<(u32, usize, isize)>> = const { RefCell::new(Vec::new()) };
+    }
+
+    /// Whether the screen is locked is one for all threads, and a button that
+    /// is pressed ends it: tests of the two are not to run at once.
+    fn alone() -> MutexGuard<'static, ()> {
+        static ONE: Mutex<()> = Mutex::new(());
+        ONE.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Stands for the toolkit: notes what it gets, and leaves it to Windows.
+    unsafe extern "system" fn toolkit(window: HWND, message: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+        GOT.with_borrow_mut(|got| got.push((message, w.0, l.0)));
+        // SAFETY: Passed on as it came.
+        unsafe { DefWindowProcW(window, message, w, l) }
+    }
+
+    /// Has [`toolkit`] handle what the window does not handle itself.
+    fn listen_in(window: HWND) {
+        // SAFETY: The window is this thread's own, and the function is one
+        // for messages.
+        unsafe { SetWindowLongPtrW(window, GWLP_WNDPROC, toolkit as *const c_void as isize) };
+        mind_the_settings(window);
+    }
+
+    #[test]
+    fn a_button_is_pressed_and_let_go_where_windows_says_it_was() {
+        let _alone = alone();
+        let window = hidden_window(200, 100);
+        listen_in(window);
+        GOT.take();
+        // The place is in the two halves of the last number.
+        let (begun, ended) = (30 | 40 << 16, 30 | 6 << 16);
+        let messages = [
+            (WM_LBUTTONDOWN, 0x0001, begun),
+            (WM_LBUTTONUP, 0, ended),
+            // Which of the two extra buttons it is, no move says.
+            (WM_XBUTTONUP, 0x0002_0001, ended),
+        ];
+        for (message, w, l) in messages {
+            // SAFETY: The window is this thread's own and there.
+            unsafe { SendMessageW(window, message, Some(WPARAM(w)), Some(LPARAM(l))) };
+        }
+        let expected =
+            messages.map(|(message, w, l)| [(WM_MOUSEMOVE, w & 0xFFFF, l), (message, w, l)]);
+        let mut got = GOT.take();
+        // Windows makes further messages of some of them.
+        let of_the_mouse = WM_MOUSEMOVE..=WM_XBUTTONUP;
+        got.retain(|(message, ..)| of_the_mouse.contains(message));
+        assert_eq!(got, expected.concat());
+        // SAFETY: As above.
+        unsafe { DestroyWindow(window) }.unwrap();
+    }
+
     #[test]
     fn the_window_hears_that_the_screen_is_locked_and_that_the_user_is_back() {
+        let _alone = alone();
         let window = hidden_window(200, 100);
-        mind_the_settings(window);
+        listen_in(window);
         hear_of_the_lock(window);
         assert!(!locked());
         // One that is not shown is never to be drawn.
@@ -690,9 +772,30 @@ mod tests {
         tell(WTS_CONSOLE_CONNECT);
         assert!(locked());
         assert!(!to_be_drawn());
+        // Whether the toolkit is asked to draw the window, which then counts
+        // as drawn either way: Windows would ask without end otherwise.
+        let draws = || {
+            GOT.take();
+            // SAFETY: As above.
+            unsafe {
+                let _ = InvalidateRect(Some(window), None, false);
+                let _ = UpdateWindow(window);
+            }
+            assert!(!to_be_drawn());
+            GOT.take().iter().any(|(message, ..)| *message == WM_PAINT)
+        };
+        assert!(!draws(), "nobody sees it");
         tell(WTS_SESSION_UNLOCK);
         assert!(!locked());
         assert!(to_be_drawn(), "at once");
+        assert!(draws());
+        // If the news of that does not come, a click will do.
+        tell(WTS_SESSION_LOCK);
+        assert!(!draws());
+        // SAFETY: As above.
+        unsafe { SendMessageW(window, WM_LBUTTONDOWN, None, None) };
+        assert!(!locked());
+        assert!(to_be_drawn() && draws());
         // SAFETY: As above.
         unsafe { DestroyWindow(window) }.unwrap();
     }

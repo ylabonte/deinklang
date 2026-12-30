@@ -97,8 +97,8 @@ pub fn in_the_first_terminal(
 /// The time between the two readings of the block.
 const MOMENT: Duration = Duration::from_millis(300);
 
-/// For how many seconds the service's beat is waited for: twice as long as
-/// it may take, because a busy computer can be late.
+/// For how many seconds the service's beat is waited for. It takes about one,
+/// and a quarter more behind a locked screen; a busy computer can be late.
 const BEAT_WAIT_S: u32 = 2;
 
 /// The shared block, read twice a moment apart.
