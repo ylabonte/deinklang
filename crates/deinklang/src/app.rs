@@ -1226,44 +1226,52 @@ impl App {
         !self.meters.shows(&self.measured) || self.spectrum.moves()
     }
 
-    /// Whether a setup is at work, or what came of it is still to be seen.
+    /// Whether a setup is at work, or its page still looks for what came of it.
     fn has_a_setup(&self) -> bool {
         self.setting_up.as_ref().is_some_and(SettingUp::moves)
+    }
+
+    /// The same, or what a repair came to is to be seen without a page.
+    fn awaits_a_setup(&self) -> bool {
+        self.setting_up.as_ref().is_some_and(SettingUp::is_awaited)
     }
 
     /// How long the window can wait until it looks after itself again, if
     /// nothing arrives. What arrives wakes it, and so does the user.
     fn due_in(&self, seen: bool) -> Duration {
         let link = self.link.due_in();
-        let goes_on = self.has_a_setup();
         if !seen {
             let link = link.max(UNSEEN_INTERVAL);
-            return if goes_on {
+            return if self.awaits_a_setup() {
                 link.min(UNSEEN_SETUP_INTERVAL)
             } else {
                 link
             };
         }
-        // Before the displays: a removal does not stop the sound at once, and
-        // while Windows asks for the permission somebody can go on talking.
-        if self.moving() && !goes_on {
-            return self.pace.interval;
-        }
-        let setup = if goes_on {
+        let goes_on = if self.has_a_setup() {
+            // Instead of the displays and not beside them: a removal does not
+            // stop the sound at once, and while Windows asks for the permission
+            // somebody can go on talking. The service in this process would
+            // have its displays drawn as well for as long as there is sound.
+            // Whatever else it has to do can wait for so long.
             self.pace.of_a_setup()
+        } else if self.moving() {
+            return self.pace.interval;
+        } else if self.awaits_a_setup() {
+            link.min(self.pace.of_a_setup())
         } else if self.listed_at.is_some() {
-            Duration::from_secs_f64(LISTS_EVERY_S)
+            link.min(Duration::from_secs_f64(LISTS_EVERY_S))
         } else {
             link
         };
         // The controls of a window without a line are dimmed after a while.
-        let dimming = match (self.offer, self.without_line_since, self.passed_at) {
-            (Offer::Held, Some(since), Some(now)) => {
-                Duration::from_secs_f64((since + DIM_AFTER_S - now).max(0.0))
-            }
-            _ => link,
+        let next = match (self.offer, self.without_line_since, self.passed_at) {
+            (Offer::Held, Some(since), Some(now)) => goes_on.min(Duration::from_secs_f64(
+                (since + DIM_AFTER_S - now).max(0.0),
+            )),
+            _ => goes_on,
         };
-        link.min(dimming).min(setup).max(self.pace.interval)
+        next.max(self.pace.interval)
     }
 
     /// Tells the service whether to report what the displays show: only
@@ -2431,6 +2439,56 @@ mod tests {
         assert_eq!(app.due_in(true), FRAME_INTERVAL);
         app.spectrum.update(60.0);
         assert_ne!(app.due_in(true), FRAME_INTERVAL);
+    }
+
+    #[test]
+    fn a_window_with_a_job_under_way_is_drawn_for_that_and_not_for_the_sound() {
+        let silence = |_| Some(moment(-90.0));
+        let voice = |now: f64| Some(moment(-20.0 - (now * 10.0 % 20.0) as f32));
+        for audio in [
+            AudioState::Running,
+            AudioState::Ready,
+            AudioState::Connecting,
+            AudioState::SettingUp(deinklang_service::attach::Stage::Testing),
+        ] {
+            // Four a second, and one where the processor draws.
+            for (by_the_processor, wanted) in [(false, 40..=41), (true, 10..=11)] {
+                for wakes in [true, false] {
+                    let kind = (by_the_processor, wakes);
+                    let counted = [
+                        frames_beside_a_setup(kind, audio.clone(), voice),
+                        frames_beside_a_setup(kind, audio.clone(), silence),
+                        frames_beside_a_setup(kind, audio.clone(), |_| None),
+                    ];
+                    let right = counted.iter().all(|frames| wanted.contains(frames));
+                    assert!(right, "{audio:?} {kind:?}: {counted:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_displays_move_again_as_soon_as_the_page_of_a_repair_is_closed() {
+        use crate::attach::testing::Bench;
+        use deinklang_service::attach::{Outcome, State, offer::Errand};
+
+        let broken = || AudioState::Failed(ProcessorTrouble::Incomplete.into());
+        let mut bench = Bench::new(broken());
+        bench.begin(Errand::Repair);
+        bench.script().state = State::Over(Outcome::Failed);
+        bench.pass(0.1);
+        let mut app = App::preview(Config::default(), Status::Running);
+        app.measured = moment(-20.0);
+        app.setting_up = Some(bench.it);
+        assert_eq!(app.due_in(true), SETUP_INTERVAL);
+        let setting_up = app.setting_up.as_mut().unwrap();
+        setting_up.press(Press::Close, 0.0, &broken(), None);
+        assert!(setting_up.is_awaited() && app.page().is_none());
+        assert_eq!(app.due_in(true), FRAME_INTERVAL);
+        // What the repair came to is looked for all the same.
+        app.measured = NOTHING;
+        assert!(!app.moving() && app.due_in(true) <= SETUP_INTERVAL);
+        assert!(app.due_in(false) <= UNSEEN_SETUP_INTERVAL);
     }
 
     /// A moment with this level at the microphone and in what goes out, where

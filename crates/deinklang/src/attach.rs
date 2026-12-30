@@ -419,7 +419,14 @@ impl SettingUp {
             Some(Page::Over(over)) => !over.looked,
             _ => false,
         };
-        self.is_at_work() || looking || self.repaired.is_some()
+        self.is_at_work() || looking
+    }
+
+    /// Whether there is something to look after for as long as this lasts: a
+    /// page that moves, or what a repair has come to, also once its page is
+    /// closed.
+    pub fn is_awaited(&self) -> bool {
+        self.moves() || self.repaired.is_some()
     }
 
     /// What to offer in `state`, with what has turned out to be in vain, and
@@ -1893,9 +1900,11 @@ mod tests {
         bench.press(Press::Close);
         assert!(bench.view(TEXTS).is_none());
         // The window has to look after itself until then.
-        assert!(bench.it.moves());
+        assert!(bench.it.is_awaited());
+        // But nothing on display moves.
+        assert!(!bench.it.moves());
         bench.pass(LOOKS_AT_LEAST_S);
-        assert!(bench.it.is_in_vain(&broken) && !bench.it.moves());
+        assert!(bench.it.is_in_vain(&broken) && !bench.it.is_awaited());
     }
 
     #[test]
