@@ -11,7 +11,7 @@ use deinklang_dsp::util::SILENCE_DB;
 use deinklang_dsp::{Calibration, Macros, Settings, Stage};
 use deinklang_engine::identity::NAME;
 use deinklang_engine::{InputDevice, MeterSnapshot, SAMPLE_RATE};
-use deinklang_service::attach::Reach;
+use deinklang_service::attach::{self, Reach};
 use deinklang_service::audio::Leaving;
 use deinklang_service::config::{Error as ConfigError, Fault, OnClose};
 use deinklang_service::link::Outage;
@@ -330,6 +330,10 @@ fn views_in_place(language: Language) -> Vec<(&'static str, App)> {
             // Nothing is known of the microphone yet.
             "in-place-connecting",
             App::preview_in_place(speaks(language), AudioState::Connecting, None, Reach::Every),
+        ),
+        (
+            "in-place-setting-up",
+            in_place(language, AudioState::SettingUp(attach::Stage::Testing)),
         ),
         (
             "in-place-wizard-failed",
@@ -4092,6 +4096,17 @@ fn nothing_is_explained_on_the_status_of_a_virtual_microphone_that_nobody_record
         assert_eq!(harness.state().status(), status);
         assert_eq!(harness.state().status_hint(), None);
     }
+}
+
+#[test]
+fn a_setup_at_work_is_said_in_the_status_and_is_no_error() {
+    let status = Status::SettingUp(attach::Stage::Testing);
+    let mut harness = harness(App::preview(Config::default(), status.clone()), false);
+    settle(&mut harness);
+    assert_eq!(harness.state().status(), status);
+    let words = said(&harness, Message::StatusSettingUp);
+    let all = painted(&harness);
+    assert!(all.iter().any(|(text, _)| *text == words), "{all:?}");
 }
 
 #[test]

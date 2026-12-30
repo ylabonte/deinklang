@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use deinklang_dsp::util::SILENCE_DB;
 use deinklang_engine::identity::{ID, NAME};
 use deinklang_engine::{InputDevice, MeterSnapshot, SAMPLE_RATE};
-use deinklang_service::attach::Reach;
+use deinklang_service::attach::{Reach, Stage};
 use deinklang_service::client::Notify;
 use deinklang_service::link::{Line, Link, Outage};
 use deinklang_service::proto::{
@@ -292,6 +292,8 @@ pub enum Status {
     Connecting,
     /// No microphone has been set up yet.
     NotAttached,
+    /// A setup is at work on the microphone, whoever began it.
+    SettingUp(Stage),
     Failed(Trouble),
     /// There is no line to the service that does the processing.
     Offline(Outage),
@@ -565,6 +567,7 @@ impl App {
             Status::Ready => AudioState::Ready,
             Status::Connecting => AudioState::Connecting,
             Status::NotAttached => AudioState::NotAttached,
+            Status::SettingUp(stage) => AudioState::SettingUp(stage),
             Status::Failed(trouble) => AudioState::Failed(trouble),
             Status::Offline(outage) => return Self::offline(config, outage),
         };
@@ -677,6 +680,7 @@ impl App {
             (Line::Up, AudioState::Running) => Status::Running,
             (Line::Up, AudioState::Ready) => Status::Ready,
             (Line::Up, AudioState::NotAttached) => Status::NotAttached,
+            (Line::Up, AudioState::SettingUp(stage)) => Status::SettingUp(*stage),
             (Line::Up, AudioState::Failed(trouble)) => Status::Failed(trouble.clone()),
         }
     }
@@ -1128,7 +1132,7 @@ impl App {
                     self.unsaved = notice.is_some();
                     self.notice = notice;
                 }
-                Event::Inputs(devices) => self.devices = devices,
+                Event::Inputs { devices, .. } => self.devices = devices,
                 Event::Live(live) => {
                     self.measured = live.meters.unwrap_or(NOTHING);
                     let new = self.measured;
@@ -1295,7 +1299,9 @@ impl App {
             }
             // A card says what there is to do about it.
             (Status::NotAttached, None) => return None,
-            (Status::Running | Status::Ready | Status::Connecting, None) => return None,
+            (Status::Running | Status::Ready | Status::Connecting | Status::SettingUp(_), None) => {
+                return None;
+            }
         };
         Some(Problem { words, color, help })
     }
@@ -1472,6 +1478,7 @@ impl App {
             ),
             Status::Ready => (theme::GOOD, Message::StatusReady),
             Status::Connecting => (theme::WARN, Message::StatusConnecting),
+            Status::SettingUp(_) => (theme::WARN, Message::StatusSettingUp),
             Status::NotAttached => (theme::TEXT_MUTED, Message::StatusNotSetUp),
             Status::Failed(_) if self.without_sound() => {
                 (theme::TEXT_MUTED, Message::StatusNoSoundYet)

@@ -131,6 +131,11 @@ messages! {
         en: "Connecting …",
         de: "Verbinde …",
     }
+    /// A setup is at work on the microphone, whoever began it.
+    StatusSettingUp => {
+        en: "Being set up …",
+        de: "Wird eingerichtet …",
+    }
     StatusFailed => {
         en: "Error",
         de: "Fehler",
@@ -444,6 +449,14 @@ messages! {
              eingerichtet; Einstellungen wirken nicht. Führe {setup} install \
              aus, um sie zu ersetzen",
     }
+    /// The setup of this program would not replace it either.
+    ProcessorNewer { name: &'a str, setup: &'a str } => {
+        en: "A newer {name} is on this microphone, which your settings do \
+             not reach. Use that one, or run {setup} uninstall to remove it",
+        de: "Auf diesem Mikrofon ist ein neueres {name}; Einstellungen \
+             wirken nicht. Nimm dieses, oder entferne es mit {setup} \
+             uninstall",
+    }
     /// What the setup's `status` says of it as well. Not `uninstall`: if an
     /// earlier installation was being replaced, that would cost it.
     ProcessorIncomplete { name: &'a str, setup: &'a str } => {
@@ -471,6 +484,27 @@ messages! {
         de: "{name} kann nicht lesen, wie dieses Mikrofon eingerichtet wurde. \
              Führe {setup} uninstall aus: Das nimmt alles zurück oder nennt das \
              Hindernis",
+    }
+    /// The setup cannot do anything about these two either.
+    ProcessorUnreadableInUse => {
+        en: "Another program keeps the record of this microphone's setup \
+             open. Close that program, or restart the computer",
+        de: "Ein anderes Programm hält die Aufzeichnung zur Einrichtung \
+             dieses Mikrofons offen. Schließ es, oder starte den Computer \
+             neu",
+    }
+    ProcessorUnreadableNewer { name: &'a str } => {
+        en: "A newer {name} has set up this microphone. Use that one to \
+             change or remove it",
+        de: "Ein neueres {name} hat dieses Mikrofon eingerichtet. Ändern und \
+             entfernen kannst du es nur damit",
+    }
+    /// Not only for this microphone: no program has any sound.
+    ProcessorSoundOff { setup: &'a str } => {
+        en: "Windows' sound is not running. Run {setup} start-audio, or \
+             restart the computer",
+        de: "Der Ton von Windows läuft nicht. Führe {setup} start-audio aus, \
+             oder starte den Computer neu",
     }
     /// Undone by hand and not by the setup: that is one switch and leaves
     /// the sound running.
@@ -1482,6 +1516,11 @@ Optionen:
     StatusSoundConnecting => {
         en: "Sound: connecting to the audio system",
         de: "Ton: verbindet sich mit dem Audiosystem",
+    }
+    /// Also while the microphone gets its own sound back.
+    StatusSoundSettingUp => {
+        en: "Sound: a setup is at work on the microphone",
+        de: "Ton: ein Setup arbeitet gerade am Mikrofon",
     }
     /// `reason` is why there is no audio.
     StatusSoundFailed { reason: &'a str } => {

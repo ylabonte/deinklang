@@ -10,7 +10,7 @@ use deinklang_service::config::{Config, OnClose};
 use deinklang_service::core::{Core, Report};
 use deinklang_service::hub::Hub;
 use deinklang_service::link::{Link, Local};
-use deinklang_service::proto::{self, Lifetime, ProcessorTrouble, Request};
+use deinklang_service::proto::{self, Lifetime, ProcessorTrouble, Request, Unread};
 use deinklang_service::wizard::Phase;
 use deinklang_windows::block::{State, zeroed};
 use deinklang_windows::instance::{Instance, Stream};
@@ -309,7 +309,7 @@ fn whoever_is_not_in_charge_writes_nothing_and_holds_nothing() {
         ),
         (
             |seen| seen.installation = Installation::Unreadable,
-            failed(ProcessorTrouble::Unreadable),
+            failed(ProcessorTrouble::Unreadable(Unread::Damaged)),
         ),
         (
             |seen| {

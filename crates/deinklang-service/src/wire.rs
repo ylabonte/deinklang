@@ -48,11 +48,11 @@ use deinklang_engine::{Error as AudioError, InputDevice, MeterSnapshot};
 use serde::{Deserialize, Serialize};
 
 use crate::analysis::{FLOOR_DB, POINTS};
-use crate::attach::Reach;
+use crate::attach::{Reach, Stage};
 use crate::config::{self, Config, Fault};
 use crate::proto::{
     AudioState, Delivery, Event, Everything, HandOver, Lifetime, Live, Notice, ProcessorTrouble,
-    Request, Role, ServiceInfo, Status, Trouble, Welcome,
+    Request, Role, ServiceInfo, Status, Trouble, Unread, Welcome,
 };
 use crate::wizard::Phase;
 
@@ -85,7 +85,11 @@ use crate::wizard::Phase;
 ///    one, and while the displays are still that comes a second later. An older
 ///    window would let them fall in between. And `half_replaced` among what
 ///    can be wrong with a microphone that is processed in place.
-pub const PROTOCOL: u32 = 6;
+/// 7. A microphone can be set up from the window: the state `setting_up`, and
+///    `newer`, `sound_off` and `why` it is `unreadable` among what can be wrong.
+///    An older window would hang up at the first, and give the wrong advice for
+///    the others. And `default` in the list of the microphones.
+pub const PROTOCOL: u32 = 7;
 /// The longest line, in bytes, the line feed included.
 pub const MAX_LINE: usize = 65_536;
 /// The version of the program, as it is told to the other side.
@@ -97,6 +101,8 @@ const MAX_ID: u64 = 1 << 53;
 /// system, in bytes.
 const MAX_PROGRAM: usize = 64;
 const MAX_TEXT: usize = 4096;
+/// More ways to attach than any system has.
+const MAX_WAYS: u32 = 99;
 
 /// How a client introduces itself.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -260,6 +266,8 @@ enum ServiceLine {
     },
     Inputs {
         inputs: Vec<InputShape>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        default: Option<String>,
     },
     Live {
         meters: Option<MetersShape>,
@@ -309,7 +317,17 @@ enum AudioShape {
     Running,
     Ready,
     NotAttached,
-    Failed { trouble: TroubleShape },
+    SettingUp {
+        stage: String,
+        /// With the stage `trying` only: the `n`th of `of` ways.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        n: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        of: Option<u32>,
+    },
+    Failed {
+        trouble: TroubleShape,
+    },
 }
 
 /// A reason for there being no processing, by who gives it: each has kinds
@@ -331,6 +349,8 @@ struct ReasonShape {
     key: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     rate: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    why: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -473,6 +493,7 @@ fn reason_shape(kind: &str, words: Option<&str>, key: Option<&str>, limit: usize
         words: words.map(|words| cut(words, limit)),
         key: key.map(|key| cut(key, limit)),
         rate: None,
+        why: None,
     }
 }
 
@@ -482,6 +503,17 @@ fn audio_shape(state: &AudioState, limit: usize) -> AudioShape {
         AudioState::Running => AudioShape::Running,
         AudioState::Ready => AudioShape::Ready,
         AudioState::NotAttached => AudioShape::NotAttached,
+        AudioState::SettingUp(stage) => {
+            let (stage, n, of) = match *stage {
+                Stage::Asking => ("asking", None, None),
+                Stage::Preparing => ("preparing", None, None),
+                Stage::Trying { n, of } => ("trying", Some(n), Some(of)),
+                Stage::Testing => ("testing", None, None),
+                Stage::PuttingBack => ("putting_back", None, None),
+            };
+            let stage = stage.to_owned();
+            AudioShape::SettingUp { stage, n, of }
+        }
         AudioState::Failed(trouble) => AudioShape::Failed {
             trouble: match trouble {
                 Trouble::Engine(error) => TroubleShape::Engine(engine_shape(error, limit)),
@@ -507,9 +539,21 @@ fn engine_shape(error: &AudioError, limit: usize) -> ReasonShape {
 fn processor_shape(trouble: &ProcessorTrouble, limit: usize) -> ReasonShape {
     let kind = match trouble {
         ProcessorTrouble::Outdated => "outdated",
+        ProcessorTrouble::Newer => "newer",
         ProcessorTrouble::Incomplete => "incomplete",
         ProcessorTrouble::HalfReplaced => "half_replaced",
-        ProcessorTrouble::Unreadable => "unreadable",
+        ProcessorTrouble::Unreadable(why) => {
+            let why = match why {
+                Unread::InUse => "in_use",
+                Unread::Newer => "newer",
+                Unread::Damaged => "damaged",
+            };
+            return ReasonShape {
+                why: Some(why.to_owned()),
+                ..reason_shape("unreadable", None, None, limit)
+            };
+        }
+        ProcessorTrouble::SoundOff => "sound_off",
         ProcessorTrouble::SwitchedOff => "switched_off",
         ProcessorTrouble::NotRunning => "not_running",
         ProcessorTrouble::WrongRate(rate) => {
@@ -690,8 +734,11 @@ fn service_shape(said: &FromService, limit: usize, devices: usize) -> ServiceLin
         Event::Notice(notice) => ServiceLine::Notice {
             notice: notice.as_ref().map(|n| notice_shape(n, limit)),
         },
-        Event::Inputs(inputs) => ServiceLine::Inputs {
-            inputs: inputs
+        Event::Inputs {
+            devices: inputs,
+            default,
+        } => {
+            let inputs: Vec<InputShape> = inputs
                 .iter()
                 // One that could not be chosen is not offered.
                 .filter(|input| config::usable_input(&input.id).is_ok())
@@ -700,8 +747,11 @@ fn service_shape(said: &FromService, limit: usize, devices: usize) -> ServiceLin
                     id: input.id.clone(),
                     name: cut(&input.name, limit),
                 })
-                .collect(),
-        },
+                .collect();
+            let listed = |id: &String| inputs.iter().any(|input| input.id == *id);
+            let default = default.clone().filter(listed);
+            ServiceLine::Inputs { inputs, default }
+        }
         Event::Live(live) => ServiceLine::Live {
             meters: live.meters.as_ref().map(meters_shape),
             bands: live
@@ -726,7 +776,7 @@ fn service_shape(said: &FromService, limit: usize, devices: usize) -> ServiceLin
 /// Measurements that are not numbers go out as the nothing of their kind.
 pub fn encode_service(said: &FromService) -> Vec<u8> {
     let devices = match said {
-        FromService::Event(Event::Inputs(inputs)) => inputs.len(),
+        FromService::Event(Event::Inputs { devices, .. }) => devices.len(),
         _ => 0,
     };
     // Each step keeps a quarter of the texts and half of the list. With
@@ -824,6 +874,19 @@ fn audio_state(shape: AudioShape) -> Result<AudioState, Violation> {
         AudioShape::Running => AudioState::Running,
         AudioShape::Ready => AudioState::Ready,
         AudioShape::NotAttached => AudioState::NotAttached,
+        AudioShape::SettingUp { stage, n, of } => {
+            AudioState::SettingUp(match (stage.as_str(), n, of) {
+                ("asking", ..) => Stage::Asking,
+                ("trying", Some(n), Some(of)) if (1..=of).contains(&n) && of <= MAX_WAYS => {
+                    Stage::Trying { n, of }
+                }
+                ("testing", ..) => Stage::Testing,
+                ("putting_back", ..) => Stage::PuttingBack,
+                // One that is not known here is as good as the first: what
+                // matters is that a setup is at work.
+                _ => Stage::Preparing,
+            })
+        }
         AudioShape::Failed { trouble } => AudioState::Failed(match trouble {
             TroubleShape::Engine(reason) => engine_error(reason).into(),
             TroubleShape::Processor(reason) => processor_trouble(reason)?.into(),
@@ -846,9 +909,15 @@ fn engine_error(reason: ReasonShape) -> AudioError {
 fn processor_trouble(reason: ReasonShape) -> Result<ProcessorTrouble, Violation> {
     Ok(match reason.kind.as_str() {
         "outdated" => ProcessorTrouble::Outdated,
+        "newer" => ProcessorTrouble::Newer,
         "incomplete" => ProcessorTrouble::Incomplete,
         "half_replaced" => ProcessorTrouble::HalfReplaced,
-        "unreadable" => ProcessorTrouble::Unreadable,
+        "unreadable" => ProcessorTrouble::Unreadable(match reason.why.as_deref() {
+            Some("in_use") => Unread::InUse,
+            Some("newer") => Unread::Newer,
+            _ => Unread::Damaged,
+        }),
+        "sound_off" => ProcessorTrouble::SoundOff,
         "switched_off" => ProcessorTrouble::SwitchedOff,
         "not_running" => ProcessorTrouble::NotRunning,
         "wrong_rate" => ProcessorTrouble::WrongRate(reason.rate.ok_or(Violation::Malformed)?),
@@ -1065,7 +1134,12 @@ pub fn decode_service(line: &[u8]) -> Result<FromService, Violation> {
         },
         ServiceLine::Status(status) => Event::Status(status_of(status)?),
         ServiceLine::Notice { notice } => Event::Notice(notice.map(notice_of).transpose()?),
-        ServiceLine::Inputs { inputs } => Event::Inputs(inputs.into_iter().map(input_of).collect()),
+        ServiceLine::Inputs { inputs, default } => {
+            let devices: Vec<InputDevice> = inputs.into_iter().map(input_of).collect();
+            // One that is not in the list could not be chosen.
+            let default = default.filter(|id| devices.iter().any(|device| device.id == *id));
+            Event::Inputs { devices, default }
+        }
         ServiceLine::Live { meters, bands } => Event::Live(Live {
             meters: meters.as_ref().map(meters_of).transpose()?,
             bands: bands.map(bands_of).transpose()?,
@@ -1274,7 +1348,9 @@ mod tests {
             ProcessorTrouble::Outdated
             | ProcessorTrouble::Incomplete
             | ProcessorTrouble::HalfReplaced
-            | ProcessorTrouble::Unreadable
+            | ProcessorTrouble::Newer
+            | ProcessorTrouble::Unreadable(Unread::InUse | Unread::Newer | Unread::Damaged)
+            | ProcessorTrouble::SoundOff
             | ProcessorTrouble::SwitchedOff
             | ProcessorTrouble::NotRunning
             | ProcessorTrouble::WrongRate(_)
@@ -1290,7 +1366,11 @@ mod tests {
             ProcessorTrouble::Outdated,
             ProcessorTrouble::Incomplete,
             ProcessorTrouble::HalfReplaced,
-            ProcessorTrouble::Unreadable,
+            ProcessorTrouble::Newer,
+            ProcessorTrouble::Unreadable(Unread::InUse),
+            ProcessorTrouble::Unreadable(Unread::Newer),
+            ProcessorTrouble::Unreadable(Unread::Damaged),
+            ProcessorTrouble::SoundOff,
             ProcessorTrouble::SwitchedOff,
             ProcessorTrouble::NotRunning,
             ProcessorTrouble::WrongRate(384_000),
@@ -1322,7 +1402,7 @@ mod tests {
             | Event::Config { .. }
             | Event::Status(_)
             | Event::Notice(_)
-            | Event::Inputs(_)
+            | Event::Inputs { .. }
             | Event::Live(_)
             | Event::Calibration { .. } => (),
         };
@@ -1389,6 +1469,11 @@ mod tests {
             AudioState::Running,
             AudioState::Ready,
             AudioState::NotAttached,
+            AudioState::SettingUp(Stage::Asking),
+            AudioState::SettingUp(Stage::Preparing),
+            AudioState::SettingUp(Stage::Trying { n: 2, of: 4 }),
+            AudioState::SettingUp(Stage::Testing),
+            AudioState::SettingUp(Stage::PuttingBack),
         ];
         for audio in states {
             all.push(Event::Status(Status {
@@ -1412,11 +1497,19 @@ mod tests {
         all.extend(all_faults.map(|fault| Event::Notice(Some(not_saved(fault)))));
         all.push(Event::Notice(None));
 
-        all.push(Event::Inputs(vec![InputDevice {
-            id: "alsa_input.usb-X".into(),
-            name: "Scarlett 2i2".into(),
-        }]));
-        all.push(Event::Inputs(Vec::new()));
+        for default in [None, Some("alsa_input.usb-X".to_owned())] {
+            all.push(Event::Inputs {
+                devices: vec![InputDevice {
+                    id: "alsa_input.usb-X".into(),
+                    name: "Scarlett 2i2".into(),
+                }],
+                default,
+            });
+        }
+        all.push(Event::Inputs {
+            devices: Vec::new(),
+            default: None,
+        });
         let mut bands = Box::new([FLOOR_DB; POINTS]);
         bands[7] = -32.25;
         all.push(Event::Live(Live {
@@ -1567,7 +1660,7 @@ mod tests {
         );
 
         let line = encode_service(&FromService::Event(Event::Welcome(Box::new(welcome()))));
-        let start = "{\"type\":\"welcome\",\"protocol\":6,\"program\":\"0.1.0\",\"process\":4242,";
+        let start = "{\"type\":\"welcome\",\"protocol\":7,\"program\":\"0.1.0\",\"process\":4242,";
         assert!(text(&line).starts_with(start), "{}", text(&line));
 
         for (closing, line) in [
@@ -1693,11 +1786,29 @@ mod tests {
             r#"{"type":"notice","notice":null}"#
         );
         assert_eq!(
-            reported(Event::Inputs(vec![InputDevice {
-                id: "alsa_input.usb-X".into(),
-                name: "Scarlett 2i2".into()
-            }])),
-            r#"{"type":"inputs","inputs":[{"id":"alsa_input.usb-X","name":"Scarlett 2i2"}]}"#
+            reported(Event::Inputs {
+                devices: vec![InputDevice {
+                    id: "alsa_input.usb-X".into(),
+                    name: "Scarlett 2i2".into()
+                }],
+                default: Some("alsa_input.usb-X".into()),
+            }),
+            r#"{"type":"inputs","inputs":[{"id":"alsa_input.usb-X","name":"Scarlett 2i2"}],"default":"alsa_input.usb-X"}"#
+        );
+        let mut at_work = failed(ProcessorTrouble::Unreadable(Unread::InUse));
+        let rest = r#""bypass":false,"rate":44100,"processed":null,"reach":"every","tray":false}"#;
+        assert_eq!(
+            reported(Event::Status(at_work.clone())),
+            format!(
+                r#"{{"type":"status","audio":{{"state":"failed","trouble":{{"processor":{{"kind":"unreadable","why":"in_use"}}}}}},{rest}"#
+            )
+        );
+        at_work.audio = AudioState::SettingUp(Stage::Trying { n: 2, of: 4 });
+        assert_eq!(
+            reported(Event::Status(at_work)),
+            format!(
+                r#"{{"type":"status","audio":{{"state":"setting_up","stage":"trying","n":2,"of":4}},{rest}"#
+            )
         );
         assert_eq!(
             reported(Event::Live(Live {
@@ -1753,7 +1864,7 @@ mod tests {
             r#"{"type":"calibration","id":1,"phase":{"at":"intro"},"progress":0.0}"#
         );
         let welcome = reported(Event::Welcome(Box::new(welcome())));
-        let start = r#"{"type":"welcome","protocol":6,"program":"0.1.0","process":4242,"lifetime":"windows","goes_on":false,"windows":1,"untouched":true,"delivery":{"as":"virtual","name":"Deinklang Mikrofon"},"config_file":"/home/u/.config/deinklang/config.toml","config":{"#;
+        let start = r#"{"type":"welcome","protocol":7,"program":"0.1.0","process":4242,"lifetime":"windows","goes_on":false,"windows":1,"untouched":true,"delivery":{"as":"virtual","name":"Deinklang Mikrofon"},"config_file":"/home/u/.config/deinklang/config.toml","config":{"#;
         assert!(welcome.starts_with(start), "{welcome}");
         let end = r#"},"status":{"audio":{"state":"running"},"bypass":false,"rate":48000,"processed":null,"reach":"every","tray":false},"notice":null}"#;
         assert!(welcome.ends_with(end), "{welcome}");
@@ -1817,7 +1928,7 @@ stages.highpass stages.leveller stages.limiter";
                 PROTOCOL,
                 found.iter().map(String::as_str).collect::<Vec<_>>()
             ),
-            (6, known),
+            (7, known),
             "the keys of the configuration have changed: raise PROTOCOL in \
              wire.rs and bring this list and the number next to it up to date"
         );
@@ -2061,7 +2172,7 @@ stages.highpass stages.leveller stages.limiter";
             b"{\"type\":\"closing\"}".to_vec(),
             b"[\"closing\",\"asked\"]".to_vec(),
             welcome_with("\"lifetime\":\"windows\"", "\"lifetime\":\"forever\""),
-            welcome_with("\"protocol\":6,", ""),
+            welcome_with("\"protocol\":7,", ""),
             welcome_with("\"goes_on\":false,", ""),
             welcome_with("\"windows\":1,", "\"windows\":-1,"),
         ];
@@ -2304,16 +2415,69 @@ stages.highpass stages.leveller stages.limiter";
                 name: "Not a name".into(),
             },
         );
-        let line = encode_service(&FromService::Event(Event::Inputs(devices.clone())));
-        assert!(line.len() <= MAX_LINE, "{}", line.len());
-        let it = report_in(&line);
-        let Event::Inputs(arrived) = it else { panic!() };
+        let listed = |default: usize| {
+            let line = encode_service(&FromService::Event(Event::Inputs {
+                devices: devices.clone(),
+                default: Some(devices[default].id.clone()),
+            }));
+            assert!(line.len() <= MAX_LINE, "{}", line.len());
+            match report_in(&line) {
+                Event::Inputs { devices, default } => (devices, default),
+                other => panic!("{other:?}"),
+            }
+        };
+        let (arrived, default) = listed(0);
+        assert_eq!(default.as_ref(), Some(&devices[0].id));
+        // The default is one of those that got through, or none.
+        assert_eq!(listed(1).1, None);
+        assert_eq!(listed(500).1, None);
         assert!(arrived.len() > 30 && arrived.len() < devices.len());
         // The identifiers whole, of the names what there was room for.
         assert_eq!(arrived[0].id, devices[0].id);
         assert_eq!(arrived[1].id, devices[2].id);
         assert!(devices[0].name.starts_with(&arrived[0].name));
         assert!(arrived[0].name.starts_with("Microphone 0 yyy"));
+    }
+
+    #[test]
+    fn a_stage_or_a_reason_that_is_not_known_does_not_break_the_line() {
+        let said = |audio: &str| {
+            let line = format!(
+                r#"{{"type":"status","audio":{audio},"bypass":false,"rate":48000,"processed":null,"reach":"every","tray":false}}"#
+            );
+            match report_in(line.as_bytes()) {
+                Event::Status(status) => status.audio,
+                other => panic!("{other:?}"),
+            }
+        };
+        for stage in [
+            r#""stage":"rebooting""#,
+            r#""stage":"trying""#,
+            r#""stage":"trying","n":1"#,
+            r#""stage":"trying","n":0,"of":4"#,
+            r#""stage":"trying","n":5,"of":4"#,
+            r#""stage":"trying","n":1,"of":4000000000"#,
+        ] {
+            let state = said(&format!(r#"{{"state":"setting_up",{stage}}}"#));
+            assert_eq!(state, AudioState::SettingUp(Stage::Preparing), "{stage}");
+        }
+        for why in ["", r#","why":"stolen""#] {
+            let trouble = format!(r#"{{"processor":{{"kind":"unreadable"{why}}}}}"#);
+            let state = said(&format!(r#"{{"state":"failed","trouble":{trouble}}}"#));
+            let damaged = ProcessorTrouble::Unreadable(Unread::Damaged);
+            assert_eq!(state, AudioState::Failed(damaged.into()), "{why}");
+        }
+    }
+
+    #[test]
+    fn a_default_that_is_not_in_the_list_is_none() {
+        let line = br#"{"type":"inputs","inputs":[{"id":"a","name":"A"}],"default":"b"}"#;
+        let devices = vec![InputDevice {
+            id: "a".into(),
+            name: "A".into(),
+        }];
+        let default = None;
+        assert_eq!(report_in(line), Event::Inputs { devices, default });
     }
 
     /// A stream that hands out what it holds in pieces of the given size.

@@ -55,6 +55,10 @@ pub trait Audio {
     fn read_output(&mut self, into: &mut Vec<f32>);
     /// The microphones that can be used, if they can be listed right now.
     fn inputs(&self) -> Option<Vec<InputDevice>>;
+    /// Which of these a program gets that names none, if the system says so.
+    fn default_input(&self) -> Option<String> {
+        None
+    }
     /// How other programs get the processed voice. The same for as long as
     /// this audio side is there.
     fn delivery(&self) -> Delivery;
@@ -243,6 +247,7 @@ pub struct Script {
     pub input: Vec<f32>,
     pub output: Vec<f32>,
     pub inputs: Option<Vec<InputDevice>>,
+    pub default_input: Option<String>,
     pub delivery: Delivery,
     pub processed: Option<InputDevice>,
     pub reach: Reach,
@@ -304,6 +309,7 @@ impl Scripted {
             input: Vec::new(),
             output: Vec::new(),
             inputs: None,
+            default_input: None,
             delivery: Delivery::Virtual {
                 name: Self::MICROPHONE.to_owned(),
             },
@@ -401,6 +407,10 @@ impl Audio for Scripted {
         self.script().inputs.clone()
     }
 
+    fn default_input(&self) -> Option<String> {
+        self.script().default_input.clone()
+    }
+
     fn delivery(&self) -> Delivery {
         self.script().delivery.clone()
     }
@@ -482,6 +492,8 @@ mod tests {
         let name = "Deinklang Mikrofon".into();
         assert_eq!(audio.delivery(), Delivery::Virtual { name });
         assert_eq!((audio.processed(), audio.reach()), (None, Reach::Every));
+        // Which one the system hands out is not asked there.
+        assert_eq!(audio.default_input(), None);
         // It takes that microphone along, however it ends.
         audio.leave(Leaving::SessionEnds);
         assert_eq!(audio.state(), AudioState::Connecting);

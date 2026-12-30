@@ -7,7 +7,7 @@ use deinklang_apo_setup::registry::same_name;
 use deinklang_apo_setup::replace::build_name;
 use deinklang_engine::Error;
 use deinklang_service::attach::Reach;
-use deinklang_service::proto::{AudioState, ProcessorTrouble};
+use deinklang_service::proto::{AudioState, ProcessorTrouble, Unread};
 use deinklang_windows::block::{Entry, State, Trouble, VERSION};
 
 use crate::installation::{Installation, Whole};
@@ -52,7 +52,7 @@ pub fn state(facts: &Facts) -> AudioState {
     let whole = match &seen.installation {
         Installation::Nothing => return AudioState::NotAttached,
         Installation::Changing => return AudioState::Connecting,
-        Installation::Unreadable => return failed(ProcessorTrouble::Unreadable),
+        Installation::Unreadable => return failed(ProcessorTrouble::Unreadable(Unread::Damaged)),
         Installation::Unfinished { older_kept: true } => {
             return failed(ProcessorTrouble::HalfReplaced);
         }
@@ -359,7 +359,7 @@ mod tests {
             (Installation::Changing, AudioState::Connecting),
             (
                 Installation::Unreadable,
-                failed(ProcessorTrouble::Unreadable),
+                failed(ProcessorTrouble::Unreadable(Unread::Damaged)),
             ),
             (
                 Installation::Unfinished { older_kept: false },

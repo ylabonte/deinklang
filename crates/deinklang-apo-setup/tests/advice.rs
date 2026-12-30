@@ -40,5 +40,11 @@ fn the_window_and_the_setup_give_the_same_advice() {
             assert_eq!(advised(&said), Some("install"), "{said}");
             assert!(!said.contains("uninstall"), "{said}");
         }
+        // The setup puts nothing in the place of a newer one.
+        let newer = Texts::new(language).say(Message::ProcessorNewer { name, setup });
+        assert_eq!(advised(&newer), Some("uninstall"), "{newer}");
+        let silent = Texts::new(language).say(Message::ProcessorSoundOff { setup });
+        assert!(silent.contains("start-audio"), "{silent}");
     }
+    assert!(text::AUDIO_NOT_STARTED.contains("start-audio"));
 }

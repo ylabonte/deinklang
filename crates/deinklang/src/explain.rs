@@ -9,9 +9,9 @@ use deinklang_engine::{Error as AudioError, InputDevice};
 use deinklang_service::config::{Error as ConfigError, Fault};
 use deinklang_service::host::{Fault as HostFault, NoPlace};
 use deinklang_service::link::Outage;
-use deinklang_service::proto::ProcessorTrouble;
 #[cfg(test)]
 use deinklang_service::proto::Trouble;
+use deinklang_service::proto::{ProcessorTrouble, Unread};
 use deinklang_service::wire::PROTOCOL;
 use deinklang_text::{Amount, Message, Texts};
 
@@ -54,9 +54,17 @@ pub fn processor(
     let (name, setup) = (NAME, SETUP);
     match trouble {
         ProcessorTrouble::Outdated => texts.say(Message::ProcessorOutdated { name, setup }),
+        ProcessorTrouble::Newer => texts.say(Message::ProcessorNewer { name, setup }),
         ProcessorTrouble::Incomplete => texts.say(Message::ProcessorIncomplete { name, setup }),
         ProcessorTrouble::HalfReplaced => texts.say(Message::ProcessorHalfReplaced { name, setup }),
-        ProcessorTrouble::Unreadable => texts.say(Message::ProcessorUnreadable { name, setup }),
+        ProcessorTrouble::Unreadable(Unread::InUse) => texts.say(Message::ProcessorUnreadableInUse),
+        ProcessorTrouble::Unreadable(Unread::Newer) => {
+            texts.say(Message::ProcessorUnreadableNewer { name })
+        }
+        ProcessorTrouble::Unreadable(Unread::Damaged) => {
+            texts.say(Message::ProcessorUnreadable { name, setup })
+        }
+        ProcessorTrouble::SoundOff => texts.say(Message::ProcessorSoundOff { setup }),
         ProcessorTrouble::SwitchedOff => texts.say(Message::ProcessorSwitchedOff),
         ProcessorTrouble::NotRunning => texts.say(Message::ProcessorNotRunning { name, setup }),
         ProcessorTrouble::WrongRate(rate) => {
@@ -168,7 +176,20 @@ pub fn processor_troubles() -> Vec<(&'static str, ProcessorTrouble)> {
         ("trouble-outdated", ProcessorTrouble::Outdated),
         ("trouble-incomplete", ProcessorTrouble::Incomplete),
         ("trouble-half-replaced", ProcessorTrouble::HalfReplaced),
-        ("trouble-unreadable", ProcessorTrouble::Unreadable),
+        ("trouble-newer", ProcessorTrouble::Newer),
+        (
+            "trouble-unreadable-in-use",
+            ProcessorTrouble::Unreadable(Unread::InUse),
+        ),
+        (
+            "trouble-unreadable-newer",
+            ProcessorTrouble::Unreadable(Unread::Newer),
+        ),
+        (
+            "trouble-unreadable",
+            ProcessorTrouble::Unreadable(Unread::Damaged),
+        ),
+        ("trouble-sound-off", ProcessorTrouble::SoundOff),
         ("trouble-switched-off", ProcessorTrouble::SwitchedOff),
         ("trouble-not-running", ProcessorTrouble::NotRunning),
         ("trouble-wrong-rate", ProcessorTrouble::WrongRate(384_000)),
@@ -551,9 +572,16 @@ mod tests {
                  that",
                 "Replacing Deinklang did not finish, so others may hear you unprocessed. The \
                  version before is kept: run deinklang-apo-setup install to finish",
+                "A newer Deinklang is on this microphone, which your settings do not reach. Use that \
+                 one, or run deinklang-apo-setup uninstall to remove it",
+                "Another program keeps the record of this microphone's setup open. Close that program, \
+                 or restart the computer",
+                "A newer Deinklang has set up this microphone. Use that one to change or remove it",
                 "Deinklang cannot read how this microphone was set up. Run \
                  deinklang-apo-setup uninstall: it takes everything back or says what is in \
                  the way",
+                "Windows' sound is not running. Run deinklang-apo-setup start-audio, or restart the \
+                 computer",
                 "The audio enhancements of this microphone are off, so others hear you \
                  unprocessed. Switch them on in Windows' sound settings",
                 "Windows does not run Deinklang on this microphone, so others hear you \
@@ -582,7 +610,8 @@ mod tests {
             id: "{0.0.1}".into(),
             name: " ".into(),
         };
-        let nameless = |language| said(language, None).swap_remove(10);
+        let gone = ProcessorTrouble::MicrophoneGone;
+        let nameless = |language| processor(Texts::new(language), &gone, None);
         assert_eq!(said(Language::En, Some(&blank)), said(Language::En, None));
         assert_eq!(
             nameless(Language::En),

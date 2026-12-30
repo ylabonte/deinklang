@@ -8,7 +8,7 @@
 use deinklang_engine::{InputDevice, MeterSnapshot};
 
 use crate::analysis::POINTS;
-use crate::attach::Reach;
+use crate::attach::{Reach, Stage};
 use crate::config::{self, Config};
 use crate::wizard::Phase;
 
@@ -26,6 +26,11 @@ pub enum AudioState {
     /// The processing has not been put on any microphone yet. That is how
     /// everybody starts, and no fault.
     NotAttached,
+    /// The processing is being put on a microphone, or taken off it, right
+    /// now, whoever began that; how far that is. The sound of the machine
+    /// can be away meanwhile, which is no fault. Never at [`Stage::Asking`]:
+    /// before the permission nothing is at work.
+    SettingUp(Stage),
     /// Something keeps the voice from being processed; what.
     Failed(Trouble),
 }
@@ -41,7 +46,7 @@ impl AudioState {
             | Self::Running
             | Self::Ready
             | Self::Failed(Trouble::Processor(ProcessorTrouble::Faulted)) => true,
-            Self::NotAttached | Self::Failed(_) => false,
+            Self::NotAttached | Self::SettingUp(_) | Self::Failed(_) => false,
         }
     }
 }
@@ -76,13 +81,18 @@ pub enum ProcessorTrouble {
     /// What processes the microphone is of another version of this program,
     /// which this one cannot talk to.
     Outdated,
+    /// It is of a newer version, which this one can neither talk to nor
+    /// replace.
+    Newer,
     /// Only a part of what was set up is still there.
     Incomplete,
     /// Another version was being put in the place of what was set up, and that
     /// did not get to its end. The one before is kept.
     HalfReplaced,
-    /// The record of what was set up cannot be read.
-    Unreadable,
+    /// The record of what was set up cannot be read; why.
+    Unreadable(Unread),
+    /// The system's sound does not run at all, for any program.
+    SoundOff,
     /// The system was told to run no processing on this microphone.
     SwitchedOff,
     /// Everything is in place, and the system does not run it.
@@ -105,6 +115,19 @@ pub enum ProcessorTrouble {
     OutOfReach(String),
     /// Anything else, in the words of the system; empty if it had none.
     System(String),
+}
+
+/// Why the record of what was set up cannot be read, by what helps.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Unread {
+    /// Another program keeps it open. What was known before is not known
+    /// either, or that would hold.
+    InUse,
+    /// A newer version of this program has written it.
+    Newer,
+    /// Anything else: it is damaged, or somebody else can have put it there.
+    /// It takes a hand to put that right.
+    Damaged,
 }
 
 /// How other programs get the processed voice.
@@ -318,7 +341,13 @@ pub enum Event {
     Status(Status),
     /// A problem that came up, or the news that it is gone.
     Notice(Option<Notice>),
-    Inputs(Vec<InputDevice>),
+    /// The microphones that can be used.
+    Inputs {
+        devices: Vec<InputDevice>,
+        /// Which of them, by its identifier, a program gets that names none.
+        /// None if the system does not say.
+        default: Option<String>,
+    },
     /// Reported at the rate of the displays while watched, and once a second
     /// while one moment looks like the last ([`crate::still`]). Until the
     /// next, everything is as this says.
