@@ -624,9 +624,8 @@ messages! {
     }
     /// After a setup that began no further way because of the time.
     UnsignedNotEveryWay => {
-        en: "Not every other way was tried, because it took too long.",
-        de: "Nicht jeder andere Weg wurde probiert, weil es zu lange gedauert \
-             hat.",
+        en: "Not every way was tried, because it took too long.",
+        de: "Nicht jeder Weg wurde probiert, weil es zu lange gedauert hat.",
     }
     UnsignedPrice => {
         en: "This applies to the whole computer, for every user and also for \

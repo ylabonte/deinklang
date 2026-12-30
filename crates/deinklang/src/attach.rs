@@ -159,6 +159,17 @@ impl Question {
             Self::Remove => Errand::Remove,
         }
     }
+
+    /// Whether there still is in `state` what it asks about. A state that is
+    /// passing by says nothing on that.
+    fn stands_in(self, state: &AudioState) -> bool {
+        let offer = offer(state);
+        let offered = match self {
+            Self::Repair => offer.remedy == Some(Remedy::Repair),
+            Self::Remove => offer.removes,
+        };
+        offered || unsettled(state)
+    }
 }
 
 /// An errand with everything that is needed to do the same once more.
@@ -219,8 +230,10 @@ struct Over {
     attempt: Attempt,
     ended: Ended,
     at: f64,
-    /// Whether what is in place now has been looked at.
+    /// Whether what is in place now has been looked at, or need not be.
     looked: bool,
+    /// Whether the audio side can have seen the result.
+    seen: bool,
 }
 
 enum Page {
@@ -271,6 +284,14 @@ const fn has_tried(outcome: Outcome) -> bool {
         Outcome::MicrophoneUnavailable | Outcome::Unreadable | Outcome::Stopped
     );
     looks(Errand::Repair, outcome) && !cut_short
+}
+
+/// Whether something of an installation is there that has to be finished or
+/// taken off.
+fn half_done(state: &AudioState) -> bool {
+    [ProcessorTrouble::Incomplete, ProcessorTrouble::HalfReplaced]
+        .into_iter()
+        .any(|trouble| *state == AudioState::Failed(trouble.into()))
 }
 
 /// Whether what is seen in this state is not to be relied on: it will be
@@ -476,7 +497,24 @@ impl SettingUp {
             page => self.page = page,
         }
         if let Some(Page::Over(over)) = &mut self.page {
-            over.looked |= seen_by(now, over.at, state);
+            let seen = seen_by(now, over.at, state);
+            over.looked |= seen;
+            let first = seen && !over.seen;
+            over.seen |= seen;
+            // The setup has done with a removal also if its record could not be
+            // deleted. The banner then speaks of an installation that is not
+            // finished, and what helps is to remove it once more.
+            let removed = over.ended.errand == Errand::Remove
+                && matches!(over.ended.outcome, Outcome::Done { .. });
+            if first && removed && half_done(state) {
+                over.ended.outcome = Outcome::Failed;
+            }
+        }
+        // What was asked about can be gone, by the work of somebody else.
+        if let Some(Page::Ask(question)) = &self.page
+            && !question.stands_in(state)
+        {
+            self.turn_to(None);
         }
         if let Some((before, _)) = self
             .repaired
@@ -571,6 +609,7 @@ impl SettingUp {
             ended,
             at: now,
             looked: !looks(errand, outcome),
+            seen: false,
         };
         self.turn_to(Some(Page::Over(over)));
     }
@@ -861,12 +900,7 @@ impl SettingUp {
             _ => Message::OverNotSetUp,
         };
 
-        // Something of an installation is there and has to be finished or taken
-        // off.
-        let unfinished = |trouble| *state == AudioState::Failed(Trouble::Processor(trouble));
-        let stuck = over.looked
-            && (unfinished(ProcessorTrouble::Incomplete)
-                || unfinished(ProcessorTrouble::HalfReplaced));
+        let stuck = over.looked && half_done(state);
         let words = |message: Message<'_>| Line::Words(say(message));
         let mut lines = Vec::new();
         match outcome {
@@ -1038,11 +1072,13 @@ fn ask(question: Question, around: &Around<'_>) -> (String, Vec<Line>) {
 fn ask_for_consent(over: &Over, around: &Around<'_>) -> (String, Vec<Line>) {
     let texts = around.texts;
     let name = NAME;
-    let mut messages = vec![Message::UnsignedWhy { name }];
+    let mut messages = Vec::new();
+    // First, so that what follows on the switch is not torn apart.
     if matches!(over.ended.outcome, Outcome::OutOfTime { .. }) {
         messages.push(Message::UnsignedNotEveryWay);
     }
     messages.extend([
+        Message::UnsignedWhy { name },
         Message::UnsignedPrice,
         Message::UnsignedUndo { name },
         Message::UnsignedNext,
@@ -1649,8 +1685,13 @@ mod tests {
         for language in Language::ALL {
             let mut bench = Bench::first();
             bench.begin(Errand::SetUp);
-            let nothing = Outcome::NothingLoaded { consent: false };
-            bench.end(nothing, AudioState::NotAttached);
+            // Twice too long, after which there is the most to say.
+            let too_long = Outcome::OutOfTime { consent: false };
+            bench.end(too_long, AudioState::NotAttached);
+            bench.pass(LOOKS_AT_LEAST_S);
+            bench.press(Press::Close);
+            bench.begin(Errand::SetUp);
+            bench.end(too_long, AudioState::NotAttached);
             bench.pass(LOOKS_AT_LEAST_S);
             bench.press(Press::Step(Step::Unsigned));
             let texts = Texts::new(language);
@@ -1663,6 +1704,10 @@ mod tests {
                 Language::De => "Ton",
             };
             assert!(!undo.contains(sound), "{undo}");
+            // "This" is the switch, so nothing comes between the two.
+            let place = |message| words.iter().position(|it| *it == texts.say(message));
+            let why = place(Message::UnsignedWhy { name: NAME }).unwrap();
+            assert_eq!(place(Message::UnsignedPrice), Some(why + 1));
             // The price of this very button comes last.
             assert_eq!(words.last(), Some(&&*texts.say(Message::UnsignedNext)));
         }
@@ -1917,6 +1962,67 @@ mod tests {
     }
 
     #[test]
+    fn a_removal_that_left_its_record_behind_is_tried_again_and_not_called_done() {
+        for left in [ProcessorTrouble::Incomplete, ProcessorTrouble::HalfReplaced] {
+            let left = left.into_state();
+            let mut bench = Bench::new(left.clone());
+            bench.begin(Errand::Remove);
+            bench.end(Outcome::FINISHED, left.clone());
+            // That can still be how it was before.
+            assert!(says(&bench, Message::OverRemoved { name: NAME }));
+            assert_eq!(bench.presses(), [Press::Close]);
+            bench.pass(LOOKS_AT_LEAST_S);
+            assert!(says(&bench, Message::OverNotRemoved));
+            assert!(says(&bench, Message::OverFailedRemoving));
+            let again = Press::Step(Step::Again);
+            assert_eq!(bench.presses(), [Press::Close, again.clone()]);
+            bench.script().state = State::Working(Stage::Asking);
+            assert_eq!(bench.press(again), Some(Act::Begun));
+            assert_eq!(bench.script().begun, [Job::Remove, Job::Remove]);
+            // The second time it is something to look into.
+            bench.end(Outcome::FINISHED, left);
+            bench.pass(LOOKS_AT_LEAST_S);
+            assert!(says(&bench, Message::OverRepeated));
+        }
+        // What becomes of the microphone later is not the result of this one.
+        let mut bench = at(Errand::Remove);
+        bench.begin(Errand::Remove);
+        bench.end(Outcome::FINISHED, AudioState::NotAttached);
+        bench.pass(LOOKS_AT_LEAST_S);
+        bench.state = ProcessorTrouble::Incomplete.into_state();
+        bench.pass(60.0);
+        assert!(says(&bench, Message::OverRemoved { name: NAME }));
+    }
+
+    #[test]
+    fn a_question_goes_when_there_is_nothing_left_to_ask_about() {
+        let broken = ProcessorTrouble::Incomplete.into_state();
+        for (press, before, gone) in [
+            (
+                Press::Remedy(Remedy::Repair),
+                broken.clone(),
+                vec![AudioState::NotAttached, AudioState::Ready],
+            ),
+            (Press::Remove, broken, vec![AudioState::NotAttached]),
+        ] {
+            for after in gone {
+                let mut bench = Bench::new(before.clone());
+                bench.press(press.clone());
+                // What passes by is no answer.
+                bench.state = AudioState::Connecting;
+                bench.pass(0.1);
+                assert!(bench.view(TEXTS).is_some(), "{press:?}");
+                // It was removed or repaired in a terminal.
+                bench.state = after.clone();
+                bench.pass(0.1);
+                assert!(bench.view(TEXTS).is_none(), "{press:?} {after:?}");
+                assert_eq!(bench.press_now(Press::Confirm), None);
+                assert_eq!(begun(&bench), 0);
+            }
+        }
+    }
+
+    #[test]
     fn who_did_not_let_the_setup_start_the_sound_is_told_that_and_not_to_restart() {
         let silent = ProcessorTrouble::SoundOff.into_state();
         let mut bench = Bench::new(silent.clone());
@@ -1947,6 +2053,18 @@ mod tests {
                 assert_eq!(off, state == silent, "{errand:?} {outcome:?}");
             }
         }
+    }
+
+    #[test]
+    fn a_record_that_cannot_be_read_is_followed_by_what_is_in_place_now() {
+        let mut bench = at(Errand::Repair);
+        bench.begin(Errand::Repair);
+        bench.end(Outcome::Unreadable, AudioState::Ready);
+        assert!(says(&bench, Message::NowLooking));
+        bench.pass(LOOKS_AT_LEAST_S);
+        let microphone = "Mikrofon (in place)";
+        let name = NAME;
+        assert!(says(&bench, Message::NowOn { name, microphone }));
     }
 
     fn attach_to(microphone: Option<&str>, consent: bool) -> Job {

@@ -2525,6 +2525,56 @@ mod tests {
         assert!(app.due_in(false) <= UNSEEN_SETUP_INTERVAL);
     }
 
+    #[test]
+    fn beside_a_job_of_the_window_nothing_is_offered_and_no_fault_is_told_of() {
+        use crate::attach::testing::Bench;
+        use deinklang_service::attach::offer::Errand;
+
+        let window = |state: AudioState, errand| {
+            let mut app =
+                App::preview_in_place(Config::default(), state.clone(), None, Reach::Every);
+            app.pass(true, 0.0);
+            let mut bench = Bench::new(state);
+            let idle = Bench::new(AudioState::Ready).it;
+            bench.begin(errand);
+            app.setting_up = Some(idle);
+            (app, bench.it)
+        };
+        // Windows still asks, and the effect runs as before.
+        let (mut app, working) = window(AudioState::Ready, Errand::Remove);
+        assert!(!app.without_microphone());
+        app.setting_up = Some(working);
+        assert!(app.without_microphone());
+        // The dialog says what is going on.
+        for (trouble, errand) in [
+            (ProcessorTrouble::Incomplete, Errand::Repair),
+            (ProcessorTrouble::SoundOff, Errand::StartSound),
+        ] {
+            let (mut app, working) = window(AudioState::Failed(trouble.into()), errand);
+            assert!(app.problem().is_some());
+            app.setting_up = Some(working);
+            assert!(app.problem().is_none(), "{errand:?}");
+        }
+    }
+
+    #[test]
+    fn nothing_is_offered_by_a_state_from_before_the_line_went_down() {
+        let microphone = Some(crate::attach::testing::microphone("in place"));
+        let mut app = App::preview_in_place(
+            Config::default(),
+            AudioState::Ready,
+            microphone,
+            Reach::Every,
+        );
+        app.pass(true, 0.0);
+        app.setting_up = Some(crate::attach::testing::Bench::new(AudioState::Ready).it);
+        assert!(app.removal().is_some());
+        for line in [Line::Connecting, Line::Down(Outage::Ended)] {
+            app.line = line;
+            assert!(app.removal().is_none());
+        }
+    }
+
     /// A moment with this level at the microphone and in what goes out, where
     /// the gate holds back a little.
     fn moment(level: f32) -> MeterSnapshot {
