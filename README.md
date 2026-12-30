@@ -1009,6 +1009,11 @@ was; `uninstall` puts that back.
   in the backup, and the setup does not try whether it lasts over another start
   of Windows; in the trials such notes did. `uninstall` and then `install` makes
   a copy, if the microphone works in between.
+* If Windows' notes did not fit the driver's effects any more already before
+  Deinklang came, for instance after an update of the driver, and no recording
+  has shown it since, the setup cannot tell. If the microphone is unplugged at
+  `uninstall` then, the copy can go with the backup although it would have
+  helped.
 * A run knows only the microphones the backup names: the one the effect was on
   last, the one an unfinished update took it from, and those on record. So a
   microphone without a record can be forgotten in two ways: the setup is ended

@@ -674,8 +674,8 @@ pub fn look(
     // Unless what the recording cost is written back, there is nothing to warn
     // of.
     let fragile = cost && given.is_ok();
-    if !source.is_the_backup() {
-        // The backup need not stay for these.
+    if !source.is_the_backup() && journal.formats_of(endpoint).is_empty() {
+        // There is no copy that could help if these do not last.
         given = Ok(0);
     }
     // What went with its driver has no use for them any more.
@@ -3529,6 +3529,14 @@ pub(crate) mod tests {
                 .as_ref()
                 .is_some_and(|now| !now.formats_of(&endpoint).is_empty());
             let copy = before.formats_of(&endpoint);
+            // Recorded when they did not fit any more what was there before
+            // Deinklang ([`FakeSystem::make_formats_misfit`]). Windows drops
+            // those by itself at the next start, and if they do not show it,
+            // nothing tells the setup. The README says so.
+            let unfit = |format: &Format| format.value().unwrap().data.ends_with(&[0xFF]);
+            if copy.iter().any(unfit) {
+                continue;
+            }
             let lost = !would_open(system, &endpoint, &[]) && would_open(system, &endpoint, &copy);
             assert!(
                 kept || !lost,
@@ -4252,6 +4260,32 @@ pub(crate) mod tests {
             assert!(system.said(&left_off(&microphone())));
             assert_eq!(scratch.file().exists(), !before, "{:#?}", system.said);
         }
+    }
+
+    #[test]
+    fn a_copy_stays_while_others_from_memory_were_not_seen_to_last() {
+        // The one in the backup says that the effects were off, but Windows had
+        // not read that yet: it is good. Those that Windows has now are not.
+        let scratch = Scratch::new();
+        let mut system = system(&faults()[0], Windows::MindsEveryEffectBeforeTheMix);
+        driver_fails(&mut system, false);
+        switch_effects(&mut system, &microphone(), false);
+        with_an_older_one(&mut system, &scratch.file());
+        system.failing.push("stop audio");
+        uninstall(&mut system, &scratch.file());
+        system.failing.clear();
+        switch_effects(&mut system, &microphone(), true);
+        system.make_formats_misfit(&microphone().id);
+        driver_fails(&mut system, true);
+        system.fresh();
+        install(&mut system, &scratch.file(), &request(&other()));
+        let copy = Journal::load(&scratch.file()).unwrap().expect("no backup");
+        assert_eq!(copy.formats_of(&microphone().id).len(), 5);
+        assert!(
+            system.said(&because(Kept::DroppedLate)),
+            "{:#?}",
+            system.said
+        );
     }
 
     #[test]
