@@ -737,16 +737,8 @@ fn change(invocation: &Invocation, out: &mut dyn Write, mut log: Log) -> Outcome
         Err((outcome, reason)) => return refuse(out, outcome, reason),
     };
     let backup = paths.backup.clone();
-    let Command::Install {
-        endpoint,
-        allow_unsigned,
-        mode,
-        slot,
-        verify,
-        replace,
-        downgrade,
-        library,
-    } = &invocation.command
+    let (Some(request), Command::Install { library, .. }) =
+        (Request::of(&invocation.command), &invocation.command)
     else {
         let mut machine = Machine::new(out, log, paths, Err(String::new()));
         machine.watched = !invocation.for_window;
@@ -757,7 +749,7 @@ fn change(invocation: &Invocation, out: &mut dyn Write, mut log: Log) -> Outcome
     let mut machine = Machine::new(out, log, paths, library_at_hand(library.as_deref()));
     machine.deadline = invocation.deadline(begun);
     machine.watched = !invocation.for_window;
-    machine.record(&match endpoint {
+    machine.record(&match request.microphone {
         Some(endpoint) => format!("install on {endpoint}"),
         None => "install where it is".to_owned(),
     });
@@ -766,15 +758,6 @@ fn change(invocation: &Invocation, out: &mut dyn Write, mut log: Log) -> Outcome
         return Outcome::Failed;
     }
     enable_privileges(&mut machine);
-    let request = Request {
-        microphone: endpoint.as_deref(),
-        allow_unsigned: *allow_unsigned,
-        mode: *mode,
-        slot: *slot,
-        verify: *verify,
-        replace: *replace,
-        downgrade: *downgrade,
-    };
     install::install(&mut until_the_end(&mut machine), &backup, &request)
 }
 

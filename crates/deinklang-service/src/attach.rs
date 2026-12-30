@@ -8,6 +8,8 @@
 //! permission and works for minutes, so a job runs on a thread of its own
 //! ([`on_a_thread`]), and whoever began it looks in from time to time.
 
+pub mod offer;
+
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};

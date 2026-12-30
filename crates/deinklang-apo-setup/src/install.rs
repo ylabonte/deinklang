@@ -80,6 +80,7 @@ use deinklang_windows::identity::{
 };
 use deinklang_windows::{Control, Mode};
 
+use crate::args::Command;
 use crate::chain_settings;
 use crate::endpoint::{self, Endpoint, FxState, Presence, Unselected, is_ours, is_registered};
 use crate::journal::{self, Backup, Change, Journal, Previous, Undo, Undone};
@@ -201,6 +202,34 @@ pub struct Request<'a> {
     pub replace: bool,
     /// Also in the place of a newer version.
     pub downgrade: bool,
+}
+
+impl<'a> Request<'a> {
+    /// What `command` asks for, if that is an installation.
+    pub fn of(command: &'a Command) -> Option<Self> {
+        let Command::Install {
+            endpoint,
+            allow_unsigned,
+            mode,
+            slot,
+            verify,
+            replace,
+            downgrade,
+            library: _,
+        } = command
+        else {
+            return None;
+        };
+        Some(Self {
+            microphone: endpoint.as_deref(),
+            allow_unsigned: *allow_unsigned,
+            mode: *mode,
+            slot: *slot,
+            verify: *verify,
+            replace: *replace,
+            downgrade: *downgrade,
+        })
+    }
 }
 
 /// The values that register the library as a COM class and as an audio
