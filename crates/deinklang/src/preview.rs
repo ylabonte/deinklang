@@ -631,6 +631,33 @@ fn views_of_setting_up(language: Language) -> Vec<(&'static str, App)> {
             ),
         ),
         (
+            "over-sound-blocked",
+            over(
+                Errand::StartSound,
+                &trouble(ProcessorTrouble::SoundOff),
+                Outcome::Blocked,
+                &trouble(ProcessorTrouble::SoundOff),
+            ),
+        ),
+        (
+            "over-sound-came-back",
+            over(
+                Errand::StartSound,
+                &trouble(ProcessorTrouble::SoundOff),
+                Outcome::Declined,
+                &Ready,
+            ),
+        ),
+        (
+            "over-sound-setup-ended",
+            over(
+                Errand::StartSound,
+                &trouble(ProcessorTrouble::SoundOff),
+                Outcome::Stopped,
+                &AudioState::Connecting,
+            ),
+        ),
+        (
             "over-repeated",
             page(NotAttached, &|bench| {
                 for _ in 0..2 {
@@ -663,6 +690,7 @@ fn views_of_setting_up(language: Language) -> Vec<(&'static str, App)> {
         let after = match outcome {
             Outcome::Done { .. } | Outcome::AlreadyThere | Outcome::WentBack => Ready,
             Outcome::UndoIncomplete => incomplete(),
+            Outcome::SoundNotStarted => trouble(ProcessorTrouble::SoundOff),
             _ => NotAttached,
         };
         let app = over(Errand::SetUp, &NotAttached, outcome, &after);

@@ -468,6 +468,42 @@ mod tests {
     }
 
     #[test]
+    fn no_state_is_taken_for_word_of_the_sound_that_can_be_told_without_it() {
+        use deinklang_service::attach::offer::tells_of_sound;
+
+        let unfinished = |older_kept, newer| Installation::Unfinished { older_kept, newer };
+        let installations = [
+            Installation::Whole(whole()),
+            Installation::Nothing,
+            Installation::Changing,
+            Installation::Unreadable(Unread::Damaged),
+            unfinished(false, false),
+            unfinished(true, false),
+            unfinished(false, true),
+        ];
+        let unchanged: (_, Change, _) = ("healthy", |_| {}, AudioState::Ready);
+        for (name, change, _) in rows().into_iter().chain([unchanged]) {
+            for installation in &installations {
+                for silence in [Silence::Brief, Silence::Lasting] {
+                    for at_work in [None, Some(Stage::Preparing)] {
+                        let state = with(|case| {
+                            change(case);
+                            case.seen.installation = installation.clone();
+                            case.seen.silence = silence;
+                            case.seen.at_work = at_work;
+                        });
+                        assert!(
+                            !tells_of_sound(&state),
+                            "{name}, {installation:?}: {state:?}"
+                        );
+                    }
+                }
+            }
+        }
+        assert!(tells_of_sound(&with(|_| {})));
+    }
+
+    #[test]
     fn a_setup_at_work_is_shown_while_the_record_is_open_or_the_sound_is_off() {
         let stage = Stage::Trying { n: 2, of: 4 };
         let working = |installation, silence| {

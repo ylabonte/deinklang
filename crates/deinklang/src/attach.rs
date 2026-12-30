@@ -22,7 +22,7 @@
 use deinklang_engine::InputDevice;
 use deinklang_engine::identity::NAME;
 use deinklang_service::attach::offer::{
-    Ended, Errand, Offer, Remedy, Step, job, next, offer, once_more,
+    Ended, Errand, Offer, Remedy, Step, job, next, offer, once_more, tells_of_sound,
 };
 use deinklang_service::attach::{Attacher, Attaching, Job, Outcome, Reach, Stage, State, Warning};
 use deinklang_service::proto::{AudioState, ProcessorTrouble, Trouble};
@@ -444,10 +444,14 @@ impl SettingUp {
     }
 
     /// Whether there is something to look after for as long as this lasts: a
-    /// page that moves, or what a repair has come to, also once its page is
-    /// closed.
+    /// page that moves or says that there is no sound, which may just have come
+    /// back, or what a repair has come to, also once its page is closed.
     pub fn is_awaited(&self) -> bool {
-        self.moves() || self.repaired.is_some()
+        let sound = match &self.page {
+            Some(Page::Over(over)) => !over.seen && over.ended.lacks_sound(),
+            _ => false,
+        };
+        self.moves() || sound || self.repaired.is_some()
     }
 
     /// What to offer in `state`, with what has turned out to be in vain, and
@@ -508,6 +512,12 @@ impl SettingUp {
                 && matches!(over.ended.outcome, Outcome::Done { .. });
             if first && removed && half_done(state) {
                 over.ended.outcome = Outcome::Failed;
+            }
+            // The sound can come back by itself, or because of a setup that was
+            // ended before it could say so. That stays known: what comes after
+            // it is another matter.
+            if over.seen && over.ended.lacks_sound() && tells_of_sound(state) {
+                over.ended = over.ended.with_sound();
             }
         }
         // What was asked about can be gone, by the work of somebody else.
@@ -887,7 +897,12 @@ impl SettingUp {
         let ended_early = matches!(outcome, Outcome::Stopped | Outcome::Failed);
         let title = match (errand, outcome) {
             (_, Outcome::SoundNotStarted) => Message::OverNoSound,
-            (Errand::Remove, _) if ended_early && !over.looked => title_of(errand),
+            (Errand::Remove | Errand::StartSound, _) if ended_early && !over.looked => {
+                title_of(errand)
+            }
+            // The sound ran when that setup had ended, or Windows did not say.
+            // Unless the state knows better, that is no reason to deny it.
+            (Errand::StartSound, _) if ended_early && !silent => title_of(errand),
             (Errand::Remove, _) if ended_early && *state == AudioState::NotAttached => {
                 Message::OverRemoved { name: NAME }
             }
@@ -971,6 +986,9 @@ impl SettingUp {
         let no_more = folder || outcome == Outcome::NotStarted;
         if new && no_more && outcome != Outcome::SoundNotStarted {
             lines.push(words(Message::OverRepeated));
+        } else if still_silent {
+            // If the setup cannot be made to run, there is no other way.
+            lines.push(words(Message::OverRestartForSound));
         }
         if folder {
             let log = SETUP_LOG;
@@ -1470,7 +1488,12 @@ mod tests {
             }
             let mut bench = Bench::first();
             bench.begin(Errand::SetUp);
-            bench.end(outcome, AudioState::NotAttached);
+            // It stands only for as long as the state does not know better.
+            let after = match outcome {
+                Outcome::SoundNotStarted => ProcessorTrouble::SoundOff.into_state(),
+                _ => AudioState::NotAttached,
+            };
+            bench.end(outcome, after);
             bench.pass(LOOKS_AT_MOST_S);
             assert!(says(&bench, cause(Errand::SetUp, outcome, false, false)));
             causes.push(TEXTS.say(cause(Errand::SetUp, outcome, false, false)));
@@ -2023,7 +2046,7 @@ mod tests {
     }
 
     #[test]
-    fn who_did_not_let_the_setup_start_the_sound_is_told_that_and_not_to_restart() {
+    fn a_setup_that_never_ran_says_why_and_that_a_restart_brings_the_sound_too() {
         let silent = ProcessorTrouble::SoundOff.into_state();
         let mut bench = Bench::new(silent.clone());
         for _ in 0..3 {
@@ -2032,6 +2055,7 @@ mod tests {
             assert!(says(&bench, Message::OverNoSound));
             assert!(says(&bench, Message::OverDeclined));
             assert!(says(&bench, Message::ProcessorSoundOffHere));
+            assert!(says(&bench, Message::OverRestartForSound));
             assert!(!says(&bench, Message::OverSoundNotStartedAgain));
             assert!(!says(&bench, Message::OverRepeated));
             let again = Press::Step(Step::Again);
@@ -2051,8 +2075,124 @@ mod tests {
                 assert!(says(&bench, cause(errand, outcome, false, false)));
                 let off = says(&bench, Message::ProcessorSoundOffHere);
                 assert_eq!(off, state == silent, "{errand:?} {outcome:?}");
+                let restart = says(&bench, Message::OverRestartForSound);
+                assert_eq!(restart, state == silent, "{errand:?} {outcome:?}");
+                // The setup has done nothing that would have to be looked at.
+                let name = NAME;
+                let microphone = "Mikrofon (in place)";
+                assert!(!says(&bench, Message::NowOn { name, microphone }));
             }
         }
+        // The second time the page names the restart anyway.
+        let mut bench = at(Errand::StartSound);
+        for again in [false, true] {
+            bench.begin(Errand::StartSound);
+            bench.end(Outcome::NotStarted, silent.clone());
+            assert_eq!(says(&bench, Message::OverRepeated), again);
+            assert_eq!(says(&bench, Message::OverRestartForSound), !again);
+            bench.press(Press::Close);
+        }
+    }
+
+    #[test]
+    fn sound_that_runs_after_all_is_not_said_to_have_failed() {
+        let silent = ProcessorTrouble::SoundOff.into_state();
+        let (name, microphone) = (NAME, "Mikrofon (in place)");
+        for (label, outcome) in OUTCOMES {
+            if matches!(outcome, Outcome::Done { .. } | Outcome::AlreadyThere) {
+                continue;
+            }
+            let mut bench = at(Errand::StartSound);
+            bench.begin(Errand::StartSound);
+            bench.end(outcome, silent.clone());
+            bench.pass(LOOKS_AT_MOST_S);
+            assert!(says(&bench, Message::OverNoSound), "{label}");
+            // What passes by, or goes before the sound, is no news of it.
+            for state in [
+                AudioState::Connecting,
+                ProcessorTrouble::Incomplete.into_state(),
+            ] {
+                bench.state = state;
+                bench.pass(0.1);
+                assert!(!says(&bench, Message::OverSound), "{label}");
+            }
+            bench.state = AudioState::Ready;
+            bench.pass(0.1);
+            let view = bench.view(TEXTS).unwrap();
+            assert_eq!(view.title, TEXTS.say(Message::OverSound), "{label}");
+            let now = TEXTS.say(Message::NowOn { name, microphone });
+            assert_eq!(words(&view), [now], "{label}");
+            assert_eq!(bench.presses(), [Press::Close], "{label}");
+            // That does not become untrue while the state is another one for
+            // a moment, but it does when the sound is gone again.
+            bench.state = AudioState::Connecting;
+            bench.pass(0.1);
+            assert!(says(&bench, Message::OverSound), "{label}");
+            bench.state = silent.clone();
+            bench.pass(0.1);
+            assert!(says(&bench, Message::OverNoSound), "{label}");
+            let start = Press::Step(Step::Remedy(Remedy::StartSound));
+            assert_eq!(bench.presses(), [Press::Close, start], "{label}");
+        }
+    }
+
+    #[test]
+    fn a_setup_that_was_ended_does_not_deny_the_sound_it_may_have_started() {
+        for outcome in [Outcome::Stopped, Outcome::Failed] {
+            let mut bench = at(Errand::StartSound);
+            bench.begin(Errand::StartSound);
+            // The audio side does not know it yet.
+            bench.end(outcome, ProcessorTrouble::SoundOff.into_state());
+            assert!(says(&bench, Message::WorkingSound), "{outcome:?}");
+            bench.state = AudioState::Connecting;
+            bench.pass(LOOKS_AT_MOST_S);
+            assert!(says(&bench, Message::WorkingSound), "{outcome:?}");
+            assert!(says(&bench, Message::NowUnknown), "{outcome:?}");
+            bench.state = ProcessorTrouble::SoundOff.into_state();
+            bench.pass(0.1);
+            assert!(says(&bench, Message::OverNoSound), "{outcome:?}");
+        }
+    }
+
+    #[test]
+    fn sound_that_comes_back_after_another_job_leaves_what_is_in_place_now() {
+        let start = Press::Step(Step::Remedy(Remedy::StartSound));
+        let mut bench = Bench::first();
+        bench.begin(Errand::SetUp);
+        // The state from before the job says nothing about the sound now.
+        bench.end(Outcome::SoundNotStarted, AudioState::NotAttached);
+        assert!(says(&bench, Message::OverNoSound));
+        assert_eq!(bench.presses(), [Press::Close, start]);
+        assert!(bench.it.is_awaited(), "nobody would look again");
+        bench.pass(LOOKS_AT_LEAST_S);
+        assert!(!bench.it.is_awaited());
+        assert!(says(&bench, Message::OverSound));
+        assert!(!says(&bench, Message::OverSoundNotStarted));
+        assert!(says(&bench, Message::NowOnNone { name: NAME }));
+        let set_up = Press::Step(Step::Remedy(Remedy::SetUp));
+        assert_eq!(bench.presses(), [Press::Close, set_up.clone()]);
+        // Back on the card.
+        assert_eq!(bench.press(set_up), None);
+        assert!(bench.view(TEXTS).is_none());
+
+        // An unfinished installation hides whether there is sound.
+        let mut bench = at(Errand::Repair);
+        bench.begin(Errand::Repair);
+        let broken = ProcessorTrouble::Incomplete.into_state();
+        bench.end(Outcome::SoundNotStarted, broken);
+        bench.pass(LOOKS_AT_MOST_S);
+        assert!(says(&bench, Message::OverNoSound));
+        assert!(says(&bench, Message::OverSoundNotStarted));
+    }
+
+    #[test]
+    fn only_a_removal_that_left_something_is_said_to_have_failed_in_spite_of_its_word() {
+        let mut bench = Bench::first();
+        bench.begin(Errand::SetUp);
+        bench.end(Outcome::FINISHED, ProcessorTrouble::Incomplete.into_state());
+        bench.pass(LOOKS_AT_LEAST_S);
+        assert!(says(&bench, Message::OverSetUpBut));
+        assert!(!says(&bench, Message::OverFailed));
     }
 
     #[test]

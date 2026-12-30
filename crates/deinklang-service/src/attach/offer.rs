@@ -212,6 +212,49 @@ pub struct Ended {
     pub repeated: bool,
 }
 
+impl Ended {
+    /// Whether this leaves the machine without sound, as far as the helper can
+    /// tell: it was to start that and did not say that it has, or found it off
+    /// after another job.
+    pub const fn lacks_sound(&self) -> bool {
+        match self.outcome {
+            Outcome::Done { .. } | Outcome::AlreadyThere => false,
+            Outcome::SoundNotStarted => true,
+            _ => matches!(self.errand, Errand::StartSound),
+        }
+    }
+
+    /// What it comes to once there is sound after all ([`tells_of_sound`]),
+    /// whoever has started it: the same as if the helper had. Why it did not
+    /// matters to nobody any more, and there is nothing left to try again.
+    #[must_use]
+    pub const fn with_sound(self) -> Self {
+        Self {
+            errand: Errand::StartSound,
+            outcome: Outcome::FINISHED,
+            repeated: false,
+        }
+    }
+}
+
+/// Whether the system's sound runs for certain in `state`. Most states are told
+/// only while it does; those that go before it, and those that pass by, say
+/// nothing about it.
+pub const fn tells_of_sound(state: &AudioState) -> bool {
+    use ProcessorTrouble::*;
+    match state {
+        AudioState::NotAttached | AudioState::Ready | AudioState::Running => true,
+        AudioState::Connecting | AudioState::SettingUp(_) => false,
+        AudioState::Failed(Trouble::Engine(_)) => false,
+        AudioState::Failed(Trouble::Processor(trouble)) => match trouble {
+            SoundOff | Incomplete | HalfReplaced | OtherUser => false,
+            Outdated | Newer | SwitchedOff | NotRunning | MicrophoneGone => true,
+            AccessDenied | WrongRate(_) | Unreadable(_) => true,
+            Faulted | ExclusiveUse | OutOfReach(_) | System(_) => true,
+        },
+    }
+}
+
 /// What to offer after a job, at most two things, the best one last. To be
 /// asked again when `state` changes: it lags behind the end of a job by a
 /// moment. That there is always a way to close the page goes without saying.
@@ -756,6 +799,24 @@ mod tests {
                 .any(|row| std::mem::discriminant(&row.1) == std::mem::discriminant(&outcome));
             assert!(there, "no row for {outcome:?}");
         }
+    }
+
+    #[test]
+    fn once_there_is_sound_nothing_is_offered_that_would_start_it() {
+        whatever_ends(|ended, state, warning, _| {
+            let wanted = match (ended.errand, ended.outcome) {
+                (_, Outcome::Done { .. } | Outcome::AlreadyThere) => false,
+                (_, Outcome::SoundNotStarted) | (Errand::StartSound, _) => true,
+                _ => false,
+            };
+            assert_eq!(ended.lacks_sound(), wanted, "{ended:?}");
+            if wanted && tells_of_sound(state) {
+                let remedy = offer(state).remedy.map(Step::Remedy);
+                let steps = next(&ended.with_sound(), state, warning);
+                assert_eq!(steps, Vec::from_iter(remedy), "{ended:?}, {state:?}");
+                assert!(!steps.contains(&Step::Remedy(Remedy::StartSound)));
+            }
+        });
     }
 
     #[test]
