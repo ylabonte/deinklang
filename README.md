@@ -829,7 +829,7 @@ was; `uninstall` puts that back.
   `install` replaces it, the installed effect goes on as it was, also after
   a restart, in the mode and with the settings it has.
 * If the window of the setup is closed while it has the audio services
-  stopped, it starts them in the few seconds Windows leaves it. (Once it works
+  stopped, it starts them in the five seconds or so Windows leaves it. (Once it works
   for Deinklang's window, it will do so at a sign-out too, where Windows was
   seen to leave about one second.) An audio service that is slow to stop at
   that very moment, and takes longer than that, stays stopped: there is no

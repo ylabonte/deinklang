@@ -358,18 +358,30 @@ the same, Windows leaves the setup about one second, and about five if the end
 is forced. It uses them for the sound alone (`Work::rescue`), and the thread
 that changes the machine stops before its next change (`UntilTheEnd`), so that
 nothing is cut off half-way that need not be; the backup has the rest. Nor
-does that thread wait any more for a service it has just asked to stop: the
-other one starts it as soon as it is down. A service that was just asked to
-stop still says that it runs, so it is not believed until it was seen to stop.
-The same goes for a console window that is closed. What cannot be helped: if
+does that thread wait any more for a service to stop that has taken the request
+up: the other one starts it as soon as it is down. If the service hangs while it
+takes the request up, the request itself does not return before that. The sound
+does not suffer, but the line in the log that nothing more is begun comes late,
+or not at all. A service that was just asked to stop still says that it runs, so
+it is not believed until it was seen to stop. The same goes for a console window
+that is closed, for which Windows leaves about five seconds. What cannot be helped: if
 an audio service takes longer to stop than Windows waits, it stays stopped,
 also after the next sign-in, until `start-audio`, the next `install` or
 `uninstall`, or a restart. Services of the sound card's maker that were stopped
 along with the audio services stay stopped until Windows is restarted if the
-setup is ended in the middle, because only that process knew of them. That a
-service is not believed, that nothing more is begun and that a stop is not
-waited for came after that trial and is tested against services and a machine in
-memory only.
+setup is ended in the middle, because only that process knew of them.
+
+A second trial on Windows 11, with the audio service held up on purpose, saw
+this: let go 0.5 and 0.8 seconds after "Sign out anyway", the service was asked
+to start about 25 milliseconds after it had stopped, and there was sound after
+the next sign-in; let go after 2.5 seconds, it stayed stopped, and `start-audio`,
+`install` and `uninstall` each brought it back. The line that nothing more is
+begun was in the log 40 to 120 milliseconds after the click, if the request was
+not held up. With a console window that was closed, the sound came back from a
+service that was 2 and 4 seconds late, and not from one that was 7. If the
+session goes on after all, the setup ends by itself about ten seconds after the
+sound is seen to, for which it looks for up to thirty. That it waits for the
+sound there came after the trial and is tested in memory only.
 
 What the setup says is in `setup.log`, also what it said before it could open
 that (`log.rs`), if it gets as far as writing there. It does not if the
@@ -388,7 +400,9 @@ with that program and is still open:
   had chosen, while the setup went on. That was a console program; how the
   window fares has to be tried. When it starts and finds `progress.toml`
   with a beat that goes up, a setup is at work that it did not begin, and the
-  backup says afterwards what is installed.
+  backup says afterwards what is installed. The file can be empty for a moment
+  just after it is made. `progress::read` then returns nothing, as if there were
+  no file, so one look is not enough to say that no setup is at work.
 * **The question for administrator rights may open behind other windows**, as
   a button in the taskbar only. It then has no time-out (six minutes were
   seen), and the job stays at `Asking`. In front it is taken for declined

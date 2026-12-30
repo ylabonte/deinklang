@@ -21,6 +21,10 @@
 //! * If the end is forced (`EWX_FORCE`, one run) the answer is not waited for,
 //!   and there are about five seconds.
 //! * The program is gone within 0.1 seconds once the message is answered.
+//! * An audio service that was held up before it took up its stop, and let go
+//!   0.5 and 0.8 seconds after "anyway", was asked to start about 25
+//!   milliseconds after it had stopped, and there was sound after the next
+//!   sign-in. One let go after 2.5 seconds stayed stopped.
 //!
 //! Which of the two it is could be told from `ENDSESSION_CRITICAL`: with a
 //! forced end `WM_QUERYENDSESSION` has it already, otherwise only
