@@ -922,10 +922,13 @@ was; `uninstall` puts that back.
   package is in [docs/windows-trial.md](docs/windows-trial.md).
 * The window asks Windows for permission through a program without a signature,
   so Windows names an unknown publisher. The question can open behind other
-  windows, as a flashing symbol in the taskbar. In front, Windows takes it for a
-  no after about two minutes.
-* Setting up, repairing and removing from the window has only been tested
-  against a setup that plays a script, not on Windows.
+  windows, as a flashing symbol in the taskbar, although it always came in front
+  in the trial. In front, Windows takes it for a no after about two minutes.
+* Setting up, repairing and removing from the window was tried on Windows 11 in a
+  virtual machine only, with an emulated microphone and no graphics card. That
+  the window comes to the front after Windows' question has not been tried on
+  Windows since it was made to. If Windows refuses, its button in the taskbar
+  flashes.
 * A driver update or a larger Windows update can rewrite the microphone's
   effects; then run `install` again.
 * If several programs record at once, the levels in the window and in

@@ -16,7 +16,7 @@
 use std::io;
 use std::path::Path;
 
-use deinklang_service::attach::{Job, Outcome, Reach, Stage, Warning};
+use deinklang_service::attach::{Call, Job, Occasion, Outcome, Reach, Sight, Stage, Warning, call};
 use windows_codes::{BLOCKED, ERROR_CANCELLED, ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND};
 
 use crate::args::FOR_WINDOW;
@@ -70,6 +70,16 @@ pub trait Starter {
     /// Asks the user for administrator rights and starts the setup with
     /// them. Returns the number of its process, once the user has answered.
     fn start(&mut self, arguments: &[String]) -> io::Result<u32>;
+
+    /// Where the window is, if there is one.
+    fn sight(&mut self) -> Option<Sight>;
+
+    /// Brings the window to the front, with the keyboard. Whether the system
+    /// has done so: it can refuse.
+    fn come_to_front(&mut self) -> bool;
+
+    /// Has the taskbar say that there is something to see in the window.
+    fn ask_for_attention(&mut self);
 
     /// Waits a moment for the setup to end; its exit code if it has.
     fn wait(&mut self) -> io::Result<Option<u32>>;
@@ -203,10 +213,12 @@ fn work(starter: &mut dyn Starter, job: &Job, tell: &dyn Fn(Stage)) -> Outcome {
         }
     };
     tell(Stage::Preparing);
+            show_the_window(starter);
     let code = loop {
         match starter.wait() {
             Ok(Some(code)) => break code,
             Ok(None) => {}
+    show_the_window(starter);
             Err(error) => {
                 starter.note(&format!("The setup cannot be waited for: {error}"));
                 return Outcome::Stopped;
@@ -242,6 +254,37 @@ fn work(starter: &mut dyn Starter, job: &Job, tell: &dyn Fn(Stage)) -> Outcome {
 /// stands.
 fn sound_runs(starter: &mut dyn Starter) -> bool {
     for _ in 0..LOOKS {
+/// Has the user see what goes on once Windows' question is gone. Windows gives
+/// the front to whatever had it before the window, such as the folder it was
+/// started from, and that would cover the progress and the result.
+///
+/// Also if the setup did not start: whether Windows had asked before it said why
+/// is not told, and the user has pressed a button here either way.
+///
+/// It is looked twice, because Windows may only just be about to hand the front
+/// on when it returns from the question. Nobody has gone to another window of
+/// their own accord in the quarter of a second between.
+fn show_the_window(starter: &mut dyn Starter) {
+    let mut refused = false;
+    for again in [false, true] {
+        if again {
+            starter.pause();
+        }
+        let Some(sight) = starter.sight() else {
+            return;
+        };
+        refused = match call(Occasion::Answered, sight) {
+            Call::Nothing => false,
+            Call::ComeToFront => !starter.come_to_front(),
+            Call::AskForAttention => return starter.ask_for_attention(),
+        };
+    }
+    if refused {
+        starter.note("Windows did not bring the window to the front");
+        starter.ask_for_attention();
+    }
+}
+
         match starter.sound() {
             Ok(Sound::Changing) => starter.pause(),
             Ok(sound) => return sound == Sound::Runs,
@@ -291,6 +334,14 @@ mod tests {
 
     impl Script {
         fn ending_with(code: u32) -> Self {
+        /// Where the window is at each look, and none after that.
+        sight: VecDeque<Sight>,
+        /// Whether Windows lets it come to the front.
+        may_come: bool,
+        /// How often it was asked to, and how often there was a sign in the
+        /// taskbar.
+        came: u32,
+        signs: u32,
             Self {
                 started: None,
                 refused: None,
@@ -306,6 +357,10 @@ mod tests {
         }
 
         fn does(&mut self, job: &Job) -> (Outcome, Vec<Stage>) {
+                sight: VecDeque::new(),
+                may_come: true,
+                came: 0,
+                signs: 0,
             let stages = RefCell::new(Vec::new());
             let outcome = run(self, job, &|stage| stages.borrow_mut().push(stage));
             (outcome, stages.into_inner())
@@ -326,6 +381,19 @@ mod tests {
             match self.code {
                 None => Err(io::Error::other("no such process")),
                 code if self.progress.is_empty() => Ok(code),
+        fn sight(&mut self) -> Option<Sight> {
+            self.sight.pop_front()
+        }
+
+        fn come_to_front(&mut self) -> bool {
+            self.came += 1;
+            self.may_come
+        }
+
+        fn ask_for_attention(&mut self) {
+            self.signs += 1;
+        }
+
                 _ => Ok(None),
             }
         }
@@ -507,6 +575,48 @@ mod tests {
     fn a_setup_that_cannot_be_watched_has_stopped_as_far_as_is_known() {
         let mut script = Script::ending_with(0);
         script.code = None;
+    #[test]
+    fn once_windows_has_asked_the_window_is_in_front_again() {
+        use Sight::*;
+        // Yes; No, or nobody answered; and what Windows says in place of a
+        // question, or after it.
+        for refused in [None, Some(1223), Some(4551)] {
+            for (sight, may_come, came, signs) in [
+                (vec![InFront, InFront], true, 0, 0),
+                (vec![Behind, InFront], true, 1, 0),
+                // The folder comes up a moment later, or once more.
+                (vec![InFront, Behind], true, 1, 0),
+                (vec![Behind, Behind], true, 2, 0),
+                // Windows refuses: then the taskbar has to say it, once.
+                (vec![Behind, Behind], false, 2, 1),
+                (vec![Behind, InFront], false, 1, 0),
+                // The user has put it away, and it stays there.
+                (vec![Minimised, Minimised], true, 0, 1),
+                // It was closed.
+                (vec![], true, 0, 0),
+            ] {
+                let mut script = Script::ending_with(0);
+                script.refused = refused;
+                script.sight = sight.clone().into();
+                script.may_come = may_come;
+                script.does(&Job::Remove);
+                let there = (script.came, script.signs);
+                assert_eq!(there, (came, signs), "{refused:?} {sight:?} {may_come}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_window_comes_to_the_front_once_and_not_while_the_setup_works() {
+        let mut script = Script::ending_with(0);
+        // Further looks would find it behind another window again.
+        script.sight = [Sight::Behind, Sight::InFront, Sight::Behind].into();
+        script.progress = vec![None; 20].into();
+        script.does(&Job::Remove);
+        assert_eq!((script.came, script.signs), (1, 0));
+        assert_eq!(script.sight.len(), 1);
+    }
+
         assert_eq!(script.does(&Job::Remove).0, Outcome::Stopped);
     }
 

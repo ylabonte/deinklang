@@ -5,7 +5,7 @@ use std::io;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use deinklang_service::attach::{Attacher, Attaching, Job, Reach, Warning, on_a_thread};
+use deinklang_service::attach::{Attacher, Attaching, Job, Reach, Sight, Warning, on_a_thread};
 use windows::Win32::Foundation::{
     ERROR_ACCESS_DISABLED_BY_POLICY, ERROR_CANCELLED, ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND,
     ERROR_SYSTEM_INTEGRITY_POLICY_VIOLATION, ERROR_SYSTEM_INTEGRITY_REPUTATION_DANGEROUS_EXT,
@@ -20,11 +20,12 @@ use windows::Win32::System::Com::{
 };
 
 use super::elevation::{self, Process, Shown};
+use super::foreground;
 use super::registry::WindowsRegistry;
 use crate::args;
 use crate::helper::{self, Starter, windows_codes};
-use crate::place::Place;
 use crate::paths::Unseen;
+use crate::place::Place;
 use crate::progress::Seen;
 use crate::services::Sound;
 
@@ -123,6 +124,12 @@ struct Windows {
     process: Option<Process>,
 }
 
+impl Windows {
+    fn window(&self) -> HWND {
+        HWND(self.owner as *mut c_void)
+    }
+}
+
 impl Starter for Windows {
     fn start(&mut self, arguments: &[String]) -> io::Result<u32> {
         // What Windows does before it asks may need this (Learn,
@@ -131,7 +138,7 @@ impl Starter for Windows {
         // kind before. It is given back below if it was granted.
         let ready =
             unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) };
-        let shown = Shown::Hidden(HWND(self.owner as *mut c_void));
+        let shown = Shown::Hidden(self.window());
         let arguments = args::command_line(arguments);
         let started = elevation::start_elevated(&self.program, &arguments, &shown);
         if ready.is_ok() {
@@ -139,6 +146,18 @@ impl Starter for Windows {
             unsafe { CoUninitialize() };
         }
         Ok(self.process.insert(started?).number())
+    }
+
+    fn sight(&mut self) -> Option<Sight> {
+        foreground::sight(self.window())
+    }
+
+    fn come_to_front(&mut self) -> bool {
+        foreground::bring(self.window())
+    }
+
+    fn ask_for_attention(&mut self) {
+        foreground::flash(self.window());
     }
 
     fn wait(&mut self) -> io::Result<Option<u32>> {

@@ -169,6 +169,47 @@ pub enum Warning {
 pub trait Attacher {
     /// Begins `job` and returns at once.
     fn begin(&self, job: Job) -> Box<dyn Attaching>;
+/// What there is to see in a window that has a job done.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Occasion {
+    /// The system's question for permission is gone, answered or not. The user
+    /// was with the window when it came up, and goes on there.
+    Answered,
+    /// The job is over, which can be minutes later.
+    Over,
+}
+
+/// Where a window is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Sight {
+    InFront,
+    /// Another one has the keyboard, and may cover it.
+    Behind,
+    /// Put away by the user.
+    Minimised,
+}
+
+/// What a window does so that somebody looks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Call {
+    Nothing,
+    /// Comes to the front with the keyboard, over whatever is there.
+    ComeToFront,
+    /// Says in the taskbar that there is something to see.
+    AskForAttention,
+}
+
+/// What a window does on an `occasion`. It takes the front only right after the
+/// question, which has just had it: later the user can be typing somewhere
+/// else, and one they have put away is to stay there.
+pub const fn call(occasion: Occasion, sight: Sight) -> Call {
+    match (occasion, sight) {
+        (_, Sight::InFront) => Call::Nothing,
+        (Occasion::Answered, Sight::Behind) => Call::ComeToFront,
+        (Occasion::Answered, Sight::Minimised) | (Occasion::Over, _) => Call::AskForAttention,
+    }
+}
+
 
     /// What speaks against beginning one now. Quick enough to be asked every
     /// other second by whoever draws a window.
@@ -305,6 +346,21 @@ mod tests {
     fn whoever_looks_in_sees_the_latest_stage_and_then_what_came_of_it() {
         let (go_on, wait) = channel::<()>();
         let mut job = on_a_thread(move |tell| {
+    #[test]
+    fn a_window_takes_the_front_only_right_after_the_question() {
+        use {Call::*, Occasion::*, Sight::*};
+        for (occasion, sight, wanted) in [
+            (Answered, InFront, Nothing),
+            (Answered, Behind, ComeToFront),
+            (Answered, Minimised, AskForAttention),
+            (Over, InFront, Nothing),
+            (Over, Behind, AskForAttention),
+            (Over, Minimised, AskForAttention),
+        ] {
+            assert_eq!(call(occasion, sight), wanted, "{occasion:?} {sight:?}");
+        }
+    }
+
             wait.recv().unwrap();
             tell(Stage::Testing);
             wait.recv().unwrap();

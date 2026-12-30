@@ -353,6 +353,7 @@ keeps the window waiting. For Windows that is `Setup` in
 | `place.rs` | Reading in the setup's directory without administrator rights: only what the setup itself can have put there. The audio side reads through it too |
 | `paths.rs` | The files the setup keeps. Their paths are only to be had after a look at whose they are, by every command: `read` in `win/mod.rs` is the way in for those that change nothing, `enter` for the others |
 | `win/helper.rs` | Starting the setup, its process, and the audio services, asked without special rights |
+| `win/foreground.rs` | Where the window is, and bringing it to the front |
 | `services.rs` | Stopping and starting the audio services, and getting them going in the last moments of the setup |
 | `ending.rs` | What the setup does not begin any more once those have begun |
 | `win/session.rs` | The window nobody sees through which Windows tells the setup that the user logs off |
@@ -458,15 +459,23 @@ picture four times a second while a setup works, and for one a second where the
 processor draws. The displays do not get more than that either while somebody
 talks meanwhile, whatever the state is: Windows may still be asking, and the
 effect running as before; only what the user does with the pointer or the keyboard is
-answered at once. If a job ends while the window is not in front, its button in
-the taskbar flashes.
+answered at once.
+
+**When the window comes to the front** is one small table, `call` in
+`attach.rs` of `crates/deinklang-service`. Right after Windows' question it takes
+the front, whatever the answer was, because Windows gives that to whatever had it
+before, such as the folder the window was started from. The thread that waits for
+the setup does this as soon as the question is gone (`show_the_window` in
+`helper.rs`, `win/foreground.rs`), and not the window, whose next picture can be
+a second away. If the window is minimised, if Windows refuses, or if a job ends
+while the window is not in front, its button in the taskbar flashes, and nothing
+else happens: the user may be typing somewhere.
 
 The window has no page yet for another microphone, an older version, or an
 effect that is switched off or does not run: `offer` gives those states no
 button, and their sentences name the command.
 
-This was seen in a trial on Windows 11 with `for_window` and has to be tried with
-the window:
+This was seen in trials on Windows 11, with `for_window` and with the window:
 
 * **After "Cancel" nobody hears the outcome.** The program that had started
   the setup was ended about 0.2 seconds after the sign-out began, before the
@@ -484,8 +493,12 @@ the window:
 * **The question for administrator rights may open behind other windows**, as
   a button in the taskbar only. It then has no time-out (six minutes were
   seen), and the job stays at `Asking`. In front it is taken for declined
-  after about two minutes. Whether it comes in front with the window as its
-  owner (`Setup::new`) has to be tried.
+  after about two minutes. With the window as its owner (`Setup::new`) it came
+  in front every time.
+* **After the question another window is in front.** The owner does not get the
+  front back by itself. `SetForegroundWindow` right after `ShellExecuteExW` has
+  returned gave it back in a small program; in the window itself this has still
+  to be tried.
 * **`MicrophoneUnavailable` can also mean that the older effect is back**,
   because the new one could not be tested. Only the backup tells that from a
   microphone without the effect. The audio side goes by it, so its state is

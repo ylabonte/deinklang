@@ -8,6 +8,7 @@
 
 mod elevation;
 pub mod endpoints;
+mod foreground;
 pub(crate) mod helper;
 pub mod registry;
 mod services;

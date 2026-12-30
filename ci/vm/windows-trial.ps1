@@ -45,6 +45,10 @@
 # * The question of Windows: No, no answer for more than two minutes, and one
 #   that lies behind other windows. After each the next click works, also with
 #   the pointer still where it was.
+# * Whether the window is in front and has the keyboard once that question is
+#   gone, whatever the answer was: started from a folder that covers it, and with
+#   a browser open. It stays minimised if it was. When the setup is done while
+#   somebody types in another program, only its button in the taskbar flashes.
 # * The window while a setup works that it has not begun, also one that replaces
 #   an installation and has a step that takes longer than five seconds. While
 #   the backup names no slot, or the sound is off, it says that a setup is at

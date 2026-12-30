@@ -11,7 +11,7 @@ use deinklang_dsp::util::SILENCE_DB;
 use deinklang_engine::identity::{ID, NAME};
 use deinklang_engine::{InputDevice, MeterSnapshot, SAMPLE_RATE};
 use deinklang_service::attach::offer::Remedy;
-use deinklang_service::attach::{Attacher, Reach, Stage};
+use deinklang_service::attach::{Attacher, Call, Occasion, Reach, Sight, Stage, call};
 use deinklang_service::client::Notify;
 use deinklang_service::link::{Line, Link, Outage};
 use deinklang_service::proto::{
@@ -1174,7 +1174,12 @@ impl App {
         if news.ended {
             // Whoever does something else meanwhile finds out that it is over.
             let in_front = ctx.input(|i| i.viewport().focused) == Some(true);
-            if !(seen && in_front) {
+            let sight = if seen && in_front {
+                Sight::InFront
+            } else {
+                Sight::Behind
+            };
+            if call(Occasion::Over, sight) == Call::AskForAttention {
                 let kind = egui::UserAttentionType::Informational;
                 ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(kind));
             }
