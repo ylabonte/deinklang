@@ -142,17 +142,20 @@ fn missing(
     Ok(missing)
 }
 
+/// Writes them all, also after one that fails: what is only held in memory is
+/// lost if it is not written now. Returns how many, or the first error.
 fn write(
     system: &mut dyn System,
     endpoint: &str,
     values: Vec<(String, Value)>,
 ) -> io::Result<usize> {
     let key = names::properties_key(journal::guid_of(endpoint));
+    let mut given = Ok(values.len());
     for (name, value) in &values {
-        system.set(&key, name, value)?;
+        given = given.and(system.set(&key, name, value).map(|()| values.len()));
     }
     // Not flushed: whatever drops them from the backup does that first.
-    Ok(values.len())
+    given
 }
 
 fn tell(
@@ -344,8 +347,8 @@ mod tests {
 
     const OLDER: u64 = 0x0D;
 
-    /// How many histories the dice play. 1,500,000 found nothing more; this many
-    /// take a second or two.
+    /// How many histories the dice play. This many take a second or two. The
+    /// first 1,500,000 found nothing either when `write` was last changed.
     const HISTORIES: u64 = 4000;
 
     /// Said whenever the backup stays although the effect is gone.
@@ -2181,6 +2184,27 @@ mod tests {
     }
 
     #[test]
+    fn a_value_that_cannot_be_written_back_does_not_cost_the_others() {
+        // There is no record yet, so they are nowhere else.
+        for at in 0..4 {
+            let scratch = Scratch::new();
+            let mut system = system(&faults()[0], LostAgain::WithAnOrdinaryOneThatFails);
+            system.microphone_fault = Some(StreamFault::Unavailable("in use".to_owned()));
+            let before = read(&system, &microphone().id).unwrap();
+            // The first changes of all are the values written back.
+            system.fail_at = Some(at + 1);
+            install(&mut system, &scratch.file(), &request(&microphone()));
+            let after = read(&system, &microphone().id).unwrap();
+            assert_eq!(before.len() - after.len(), 1, "{at}: {after:?}");
+            assert!(after.iter().all(|format| before.contains(format)), "{at}");
+            let error = std::io::Error::other("went wrong");
+            let failed = text::formats_not_put_back(&microphone().name, &error);
+            assert!(system.said(&failed), "{at}: {:?}", system.said);
+            assert!(system.said("Nothing else was changed."), "{at}");
+        }
+    }
+
+    #[test]
     fn what_was_said_before_the_backup_forgets_is_said_again_if_it_does_not() {
         // The first microphone is in doubt after a move that worked, but that
         // cannot be noted down, and there is no way back.
@@ -2955,9 +2979,16 @@ mod tests {
         system.fresh();
     }
 
-    /// Holds what a run said against what the machine saw it do. `known` are
-    /// the microphones the backup named before. What is said last counts.
-    fn assert_all_is_said(system: &FakeSystem, backup: &Path, known: &[String], when: &str) {
+    /// Holds what a run said against what the machine saw it do, which was
+    /// like `before`. `known` are the microphones the backup named then. What
+    /// is said last counts.
+    fn assert_all_is_said(
+        system: &FakeSystem,
+        before: &FakeSystem,
+        backup: &Path,
+        known: &[String],
+        when: &str,
+    ) {
         let last = |part: &str| system.said.iter().rposition(|it| it.contains(part));
         let journal = Journal::load(backup).unwrap();
         let on_record = journal.map_or(Vec::new(), |it| it.microphones_with_formats());
@@ -2995,8 +3026,17 @@ mod tests {
             let stays = last(&stays_on_record(&microphone)).filter(|at| Some(*at) > not_needed);
             if one.written.is_some() {
                 let without = system.said(&format!("recorded from {name}, Windows dropped"));
-                let said = stays.is_some() || without;
+                let failed = system.said(&format!(
+                    "Could not put back what Windows keeps of the formats of {name}: "
+                ));
+                let said = stays.is_some() || without || failed;
                 assert!(said, "not seen to last, and not said: {when}");
+                // Only one change fails in a run, so while the effects are as
+                // they were, one value is lost at most.
+                let count = |it: &FakeSystem| read(&it.registry, &microphone.id).unwrap().len();
+                let there = count(system) + 1 >= count(before);
+                let said = stays.is_some() || without || one.changed || there;
+                assert!(said, "more is lost than what failed: {when}");
             }
             let there = on_record.contains(&microphone.id);
             assert!(stays.is_none() || there, "not in the backup: {when}");
@@ -3051,6 +3091,7 @@ mod tests {
                     ..plain()
                 };
                 let when = format!("history {history}, run {run}, {removing}, {asked:?}");
+                let before = system.clone();
                 let mut outcome = None;
                 let mut run = |system: &mut FakeSystem| {
                     outcome = Some(if removing {
@@ -3070,7 +3111,7 @@ mod tests {
                 if !was_ended {
                     let end = format!("{:?}", outcome.unwrap());
                     *ends.entry(end).or_insert(0) += 1;
-                    assert_all_is_said(&system, &scratch.file(), &known, &when);
+                    assert_all_is_said(&system, &before, &scratch.file(), &known, &when);
                 }
             }
         }
