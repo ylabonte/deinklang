@@ -8,18 +8,22 @@
 //! permission and works for minutes, so a job runs on a thread of its own
 //! ([`on_a_thread`]), and whoever began it looks in from time to time.
 
+use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 /// What the helper is asked to do.
+///
+/// Attaching always means doing it anew, also where everything seems to be in
+/// place: whoever has pressed a button to repair or update is not to be asked
+/// for their permission and then told that there was nothing to do. So there is
+/// no way to ask for less.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Job {
     Attach {
         /// The microphone, by the name the system gives it. None where the
         /// platform attaches without one.
         microphone: Option<String>,
-        /// Do it anew even if everything seems to be in place, which is
-        /// what repairing and updating ask for.
-        replace: bool,
         /// The user has agreed to the price of going on without a
         /// signature (on Windows a switch for the whole machine). Never set
         /// without having asked.
@@ -133,10 +137,30 @@ pub enum State {
     Over(Outcome),
 }
 
+/// What speaks against a job before it was begun.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Warning {
+    /// The helper is not there: the program was started without the rest of
+    /// its package.
+    PartMissing,
+    /// The system keeps programs without a signature from running, so the job
+    /// will probably come to nothing. A hint only.
+    BlocksUnsigned,
+}
+
 /// Has jobs done by the helper of the platform.
 pub trait Attacher {
     /// Begins `job` and returns at once.
     fn begin(&self, job: Job) -> Box<dyn Attaching>;
+
+    /// What speaks against beginning one now. Quick enough to be asked every
+    /// other second by whoever draws a window.
+    fn warning(&self) -> Option<Warning>;
+
+    /// The folder with the helper's log, for a user who is to have a look at it
+    /// or to send it. None if the system does not say where it is. It need not
+    /// be there yet.
+    fn folder(&self) -> Option<PathBuf>;
 }
 
 /// A job that was begun. It goes on if this is dropped: a helper that is
@@ -182,6 +206,63 @@ impl Attaching for OnAThread {
             };
         }
         self.last
+    }
+}
+
+/// What a [`Scripted`] helper reports, and what was asked of it.
+#[derive(Debug)]
+pub struct Script {
+    /// Every job that was begun, in order.
+    pub begun: Vec<Job>,
+    /// Where the job is that was begun last, and every other: a test begins
+    /// one at a time.
+    pub state: State,
+    pub warning: Option<Warning>,
+    pub folder: Option<PathBuf>,
+}
+
+/// Stands in for the helper where there is none: in tests, and for looking at
+/// the interface with canned content. It changes nothing and moves only when
+/// its script does. Copies share one script.
+#[derive(Clone, Debug)]
+pub struct Scripted(Arc<Mutex<Script>>);
+
+impl Scripted {
+    /// Every job is at `state` until the script says otherwise.
+    pub fn new(state: State) -> Self {
+        Self(Arc::new(Mutex::new(Script {
+            begun: Vec::new(),
+            state,
+            warning: None,
+            folder: None,
+        })))
+    }
+
+    /// For setting up what is reported and for looking at what was asked. Let
+    /// go of it before the helper is asked for anything.
+    pub fn script(&self) -> MutexGuard<'_, Script> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+impl Attacher for Scripted {
+    fn begin(&self, job: Job) -> Box<dyn Attaching> {
+        self.script().begun.push(job);
+        Box::new(self.clone())
+    }
+
+    fn warning(&self) -> Option<Warning> {
+        self.script().warning
+    }
+
+    fn folder(&self) -> Option<PathBuf> {
+        self.script().folder.clone()
+    }
+}
+
+impl Attaching for Scripted {
+    fn state(&mut self) -> State {
+        self.script().state
     }
 }
 
@@ -250,6 +331,23 @@ mod tests {
             std::panic::resume_unwind(Box::new(()))
         });
         wait_for(&mut *job, State::Over(Outcome::Stopped));
+    }
+
+    #[test]
+    fn a_scripted_helper_notes_what_it_is_asked_and_goes_by_its_script() {
+        let helper = Scripted::new(State::Working(Stage::Asking));
+        assert_eq!((helper.warning(), helper.folder()), (None, None));
+        let mut job = helper.begin(Job::Remove);
+        assert_eq!(job.state(), State::Working(Stage::Asking));
+        helper.script().state = State::Over(Outcome::Declined);
+        assert_eq!(job.state(), State::Over(Outcome::Declined));
+        helper.begin(Job::StartSound);
+        let folder = PathBuf::from("folder");
+        helper.script().warning = Some(Warning::PartMissing);
+        helper.script().folder = Some(folder.clone());
+        assert_eq!(helper.warning(), Some(Warning::PartMissing));
+        assert_eq!(helper.folder(), Some(folder));
+        assert_eq!(helper.script().begun, [Job::Remove, Job::StartSound]);
     }
 
     #[test]

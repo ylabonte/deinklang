@@ -14,15 +14,18 @@
 //! behind [`Starter`]; the real one is `crate::win::helper`.
 
 use std::io;
+use std::path::Path;
 
-use deinklang_service::attach::{Job, Outcome, Reach, Stage};
+use deinklang_service::attach::{Job, Outcome, Reach, Stage, Warning};
 use windows_codes::{BLOCKED, ERROR_CANCELLED, ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND};
 
 use crate::args::FOR_WINDOW;
 use crate::endpoint::is_guid;
 use crate::exit_code;
 use crate::journal::guid_of;
+use crate::names;
 use crate::progress::Seen;
+use crate::registry::Registry;
 use crate::services::Sound;
 use crate::text;
 
@@ -91,7 +94,6 @@ pub fn arguments(job: &Job) -> Result<Vec<String>, Outcome> {
     match job {
         Job::Attach {
             microphone,
-            replace,
             consent,
         } => {
             arguments.push("install");
@@ -104,7 +106,9 @@ pub fn arguments(job: &Job) -> Result<Vec<String>, Outcome> {
             }
             // Without it the first installation would be the probe.
             arguments.extend(["--mode", "chain"]);
-            arguments.extend(replace.then_some("--replace"));
+            // The setup would leave alone what looks as if it were in place.
+            // It answers this one before it compares anything.
+            arguments.push("--replace");
             arguments.extend(consent.then_some("--allow-unsigned"));
         }
         Job::Remove => arguments.push("uninstall"),
@@ -112,6 +116,18 @@ pub fn arguments(job: &Job) -> Result<Vec<String>, Outcome> {
     }
     arguments.push(FOR_WINDOW);
     Ok(arguments.into_iter().map(str::to_owned).collect())
+}
+
+/// What speaks against having `program` do a job. Only that Smart App Control
+/// is on is a warning: a value that is missing, or that this program does not
+/// know, says nothing.
+pub fn warning(program: &Path, registry: &dyn Registry) -> Option<Warning> {
+    if !program.is_file() {
+        return Some(Warning::PartMissing);
+    }
+    let set = registry.get(names::CODE_INTEGRITY, names::SMART_APP_CONTROL);
+    let on = set.ok().flatten().and_then(|value| value.as_dword()) == Some(1);
+    on.then_some(Warning::BlocksUnsigned)
 }
 
 /// What it means that the setup could not be started.
@@ -233,6 +249,9 @@ mod tests {
 
     use super::*;
     use crate::args::{self, Command};
+    use crate::journal::tests::Scratch;
+    use crate::registry::Value;
+    use crate::registry::memory::MemoryRegistry;
     use deinklang_windows::Mode;
 
     const GUID: &str = "{6b4e9d1c-0001-4a5b-8c7d-112233445566}";
@@ -329,7 +348,6 @@ mod tests {
     fn attach(microphone: Option<&str>) -> Job {
         Job::Attach {
             microphone: microphone.map(str::to_owned),
-            replace: false,
             consent: false,
         }
     }
@@ -337,11 +355,10 @@ mod tests {
     #[test]
     fn the_setup_reads_from_its_command_line_what_the_window_wants() {
         let id = format!("{{0.0.1.00000000}}.{GUID}");
-        for (replace, consent) in [(false, false), (true, false), (false, true)] {
+        for consent in [false, true] {
             for microphone in [Some(id.clone()), None] {
                 let job = Job::Attach {
                     microphone: microphone.clone(),
-                    replace,
                     consent,
                 };
                 let read = args::parse(arguments(&job).unwrap()).unwrap();
@@ -354,7 +371,8 @@ mod tests {
                         mode: Some(Mode::Chain),
                         slot: None,
                         verify: true,
-                        replace,
+                        // Or it could end in `AlreadyThere`.
+                        replace: true,
                         downgrade: false,
                         library: None,
                     }
@@ -425,6 +443,26 @@ mod tests {
             let mut script = Script::ending_with(0);
             assert_eq!(script.does(&job).0, Outcome::FINISHED);
         }
+    }
+
+    #[test]
+    fn only_smart_app_control_that_is_on_and_a_missing_setup_are_warned_of() {
+        let scratch = Scratch::new();
+        let program = scratch.0.join("deinklang-apo-setup.exe");
+        let set_to = |value| {
+            let values = [(names::SMART_APP_CONTROL, value)];
+            MemoryRegistry::default().with(names::CODE_INTEGRITY, &values)
+        };
+        let on = set_to(Value::dword(1));
+        assert_eq!(warning(&program, &on), Some(Warning::PartMissing));
+        std::fs::write(&program, "").unwrap();
+        assert_eq!(warning(&program, &on), Some(Warning::BlocksUnsigned));
+        for nothing in [Value::dword(0), Value::dword(2), Value::string("1")] {
+            assert_eq!(warning(&program, &set_to(nothing)), None);
+        }
+        assert_eq!(warning(&program, &MemoryRegistry::default()), None);
+        // A folder of that name starts nothing.
+        assert_eq!(warning(&scratch.0, &on), Some(Warning::PartMissing));
     }
 
     #[test]

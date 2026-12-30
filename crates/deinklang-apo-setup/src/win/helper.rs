@@ -5,7 +5,7 @@ use std::io;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use deinklang_service::attach::{Attacher, Attaching, Job, Reach, on_a_thread};
+use deinklang_service::attach::{Attacher, Attaching, Job, Reach, Warning, on_a_thread};
 use windows::Win32::Foundation::{
     ERROR_ACCESS_DISABLED_BY_POLICY, ERROR_CANCELLED, ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND,
     ERROR_SYSTEM_INTEGRITY_POLICY_VIOLATION, ERROR_SYSTEM_INTEGRITY_REPUTATION_DANGEROUS_EXT,
@@ -21,6 +21,7 @@ use windows::Win32::System::Com::{
 
 use super::Paths;
 use super::elevation::{self, Process, Shown};
+use super::registry::WindowsRegistry;
 use super::services::ServiceManager;
 use crate::args;
 use crate::helper::{self, Starter, windows_codes};
@@ -75,6 +76,14 @@ impl Attacher for Setup {
             };
             helper::run(&mut starter, &job, tell)
         })
+    }
+
+    fn warning(&self) -> Option<Warning> {
+        helper::warning(&self.program, &WindowsRegistry::machine())
+    }
+
+    fn folder(&self) -> Option<PathBuf> {
+        super::directory().ok()
     }
 }
 
@@ -179,7 +188,9 @@ mod tests {
     fn a_setup_that_is_not_there_is_a_part_that_is_missing() {
         // Windows looks for the file before it asks anybody anything.
         let missing = std::env::temp_dir().join("deinklang-no-such-setup.exe");
-        let mut job = Setup::new(missing, 0, |_| {}).begin(Job::StartSound);
+        let setup = Setup::new(missing, 0, |_| {});
+        assert_eq!(setup.warning(), Some(Warning::PartMissing));
+        let mut job = setup.begin(Job::StartSound);
         let begun = Instant::now();
         let outcome = loop {
             match job.state() {
