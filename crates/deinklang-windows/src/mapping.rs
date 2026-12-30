@@ -268,7 +268,9 @@ pub fn verify_directory(path: &Path) -> io::Result<()> {
     verify(path, Expected::Directory)
 }
 
-fn verify(path: &Path, expected: Expected) -> io::Result<()> {
+/// Checks, with no more than the right to read, that [`trust::judge`] accepts
+/// what is at `path` as what is `expected` there. Nothing there is fine.
+pub fn verify(path: &Path, expected: Expected) -> io::Result<()> {
     let handle = match open_itself(path, (READ_CONTROL | FILE_READ_ATTRIBUTES).0) {
         Ok(handle) => handle,
         Err(error)

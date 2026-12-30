@@ -1,6 +1,7 @@
 //! What is installed, from the backup the setup keeps
 //! ([`deinklang_apo_setup::journal`]). Every user who is logged on may read
-//! that file, and only the setup writes it.
+//! that file, and only the setup writes it: one that somebody else can have
+//! put there is not believed ([`Place`]).
 //!
 //! It names a slot only while an installation is whole, so one without a slot
 //! is being changed or was left behind. The two are told apart by whether
@@ -9,12 +10,13 @@
 //! that.
 
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::{Duration, SystemTime};
 
-use deinklang_apo_setup::journal::{BACKUP_FILE, Backup, Journal, PROGRESS_FILE};
+use deinklang_apo_setup::journal::{Backup, Journal};
+use deinklang_apo_setup::place::Place;
 use deinklang_apo_setup::plan::Slot;
-use deinklang_apo_setup::progress::{self, Seen};
+use deinklang_apo_setup::progress::Seen;
 use deinklang_apo_setup::selftest::Reaches;
 use deinklang_apo_setup::shared_block::Installation as Kind;
 use deinklang_service::attach::Reach;
@@ -76,8 +78,8 @@ pub enum Installation {
         /// the setup can bring it back.
         older_kept: bool,
     },
-    /// The backup is damaged, was written by a newer version, or cannot be
-    /// opened.
+    /// The backup is damaged, was written by a newer version, cannot be opened,
+    /// or need not be the setup's.
     Unreadable,
 }
 
@@ -101,8 +103,7 @@ struct Known {
 
 /// Follows the backup. To be asked every half a second or so.
 pub struct Records {
-    backup: PathBuf,
-    progress: PathBuf,
+    place: Place,
     /// What the backup looked like the last time.
     stamp: Option<Stamp>,
     /// Whether what was read is certain to belong to that.
@@ -118,11 +119,10 @@ pub struct Records {
 }
 
 impl Records {
-    /// `directory` is the one below `%ProgramData%`.
-    pub fn new(directory: &Path) -> Self {
+    /// `place` is the directory below `%ProgramData%`.
+    pub fn new(place: Place) -> Self {
         Self {
-            backup: directory.join(BACKUP_FILE),
-            progress: directory.join(PROGRESS_FILE),
+            place,
             stamp: None,
             settled: false,
             seen: None,
@@ -134,7 +134,7 @@ impl Records {
 
     /// What is installed, at `now` on any steady clock.
     pub fn look(&mut self, now: Duration) -> Installation {
-        self.look_with(now, Journal::load)
+        self.look_with(now, Place::load_backup)
     }
 
     /// Goes up whenever the backup has changed, also if it says the same
@@ -147,14 +147,14 @@ impl Records {
     fn look_with(
         &mut self,
         now: Duration,
-        load: impl Fn(&Path) -> io::Result<Option<Journal>>,
+        load: impl Fn(&Place) -> io::Result<Option<Journal>>,
     ) -> Installation {
-        let stamp = stamp(&self.backup);
+        let stamp = stamp(&self.place.backup());
         let backup = stamp != self.stamp;
         self.stamp = stamp;
         // No news is no change: the file may be gone, or be read in the middle
         // of a write.
-        let seen = progress::read(&self.progress).or(self.seen);
+        let seen = self.place.read_progress().or(self.seen);
         let beats = seen != self.seen;
         self.seen = seen;
         if self.moved_at.is_none() || backup || beats {
@@ -165,7 +165,8 @@ impl Records {
             // the look at it and the reading, or twice within one step of the
             // clock that files are dated by.
             self.settled = !backup;
-            self.read(backup, load(&self.backup));
+            let loaded = load(&self.place);
+            self.read(backup, loaded);
         }
         let quiet = now.saturating_sub(self.moved_at.unwrap_or(now)) >= SETUP_PATIENCE;
         let Some(known) = &self.known else {
@@ -226,10 +227,11 @@ impl Records {
 pub(crate) mod tests {
     use std::cell::Cell;
     use std::fs::File;
+    use std::path::PathBuf;
     use std::sync::atomic::{AtomicU32, Ordering};
 
-    use deinklang_apo_setup::journal::Previous;
-    use deinklang_apo_setup::progress::Progress;
+    use deinklang_apo_setup::journal::{BACKUP_FILE, PROGRESS_FILE, Previous};
+    use deinklang_apo_setup::progress::{self, Progress};
     use deinklang_apo_setup::selftest::Reached;
     use deinklang_service::attach::Stage;
     use deinklang_windows::block::VERSION;
@@ -240,6 +242,12 @@ pub(crate) mod tests {
 
     /// With no earlier installation that the setup could bring back.
     const LEFT_BEHIND: Installation = Installation::Unfinished { older_kept: false };
+
+    /// A directory in which everything counts as the setup's, whoever runs
+    /// the tests.
+    pub(crate) fn anybody_s(directory: PathBuf) -> Place {
+        Place::new(directory, |_, _| Ok(()))
+    }
 
     /// The setup's directory, for one test.
     pub(crate) struct Directory(pub(crate) PathBuf);
@@ -255,6 +263,19 @@ pub(crate) mod tests {
             let path = std::env::temp_dir().join(name);
             std::fs::create_dir_all(&path).unwrap();
             Self(path)
+        }
+
+        pub(crate) fn place(&self) -> Place {
+            anybody_s(self.0.clone())
+        }
+
+        /// The same, with an eye on whose things are: those with a
+        /// [`mark`] are somebody else's.
+        fn watched(&self) -> Place {
+            Place::new(self.0.clone(), |path, _| match mark(path).exists() {
+                true => Err(io::ErrorKind::PermissionDenied.into()),
+                false => Ok(()),
+            })
         }
 
         fn backup(&self) -> PathBuf {
@@ -289,8 +310,14 @@ pub(crate) mod tests {
         }
     }
 
+    /// The file whose being there says that somebody else made this one.
+    fn mark(path: &Path) -> PathBuf {
+        path.with_extension("foreign")
+    }
+
     impl Drop for Directory {
         fn drop(&mut self) {
+            let _ = std::fs::remove_file(mark(&self.0));
             let _ = std::fs::remove_dir_all(&self.0);
         }
     }
@@ -309,14 +336,14 @@ pub(crate) mod tests {
     #[test]
     fn without_a_backup_nothing_is_installed() {
         let directory = Directory::new();
-        let mut records = Records::new(&directory.0);
+        let mut records = Records::new(directory.place());
         assert_eq!(records.look(at(0.0)), Installation::Nothing);
         assert_eq!(records.look(at(100.0)), Installation::Nothing);
         // A copy alone means nothing.
         std::fs::write(directory.0.join("backup.toml.old"), "x").unwrap();
         assert_eq!(records.look(at(101.0)), Installation::Nothing);
         // Nor is there a directory before the first installation.
-        let mut records = Records::new(&directory.0.join("missing"));
+        let mut records = Records::new(anybody_s(directory.0.join("missing")));
         assert_eq!(records.look(at(0.0)), Installation::Nothing);
     }
 
@@ -324,7 +351,7 @@ pub(crate) mod tests {
     fn an_installation_that_is_whole_says_what_it_is() {
         let directory = Directory::new();
         let mut journal = directory.install(Some("efx"));
-        let mut records = Records::new(&directory.0);
+        let mut records = Records::new(directory.place());
         let whole = Whole {
             endpoint: ENDPOINT.to_owned(),
             name: "Scarlett".to_owned(),
@@ -376,7 +403,7 @@ pub(crate) mod tests {
         let mut journal = directory.install(None);
         journal.backup.previous = Some(older());
         journal.save().unwrap();
-        let mut records = Records::new(&directory.0);
+        let mut records = Records::new(directory.place());
         records.look(at(0.0));
         // The backup stays as it is while one way after the other is tested,
         // and while the older one is put back.
@@ -409,7 +436,7 @@ pub(crate) mod tests {
         let mut journal = directory.install(None);
         journal.backup.previous = Some(older());
         journal.save().unwrap();
-        let mut records = Records::new(&directory.0);
+        let mut records = Records::new(directory.place());
         assert_eq!(records.look(at(0.0)), Installation::Changing);
         let kept = Installation::Unfinished { older_kept: true };
         assert_eq!(records.look(at(5.0)), kept);
@@ -425,7 +452,7 @@ pub(crate) mod tests {
     fn an_installation_that_is_not_whole_is_being_changed_while_the_setup_moves() {
         let directory = Directory::new();
         let mut journal = directory.install(None);
-        let mut records = Records::new(&directory.0);
+        let mut records = Records::new(directory.place());
         // It may have been left behind long ago, but that is not known yet.
         assert_eq!(records.look(at(10.0)), Installation::Changing);
         assert_eq!(records.look(at(14.9)), Installation::Changing);
@@ -474,7 +501,7 @@ pub(crate) mod tests {
         assert!(progress::BEAT * 3 <= SETUP_PATIENCE);
         let directory = Directory::new();
         directory.install(None);
-        let mut records = Records::new(&directory.0);
+        let mut records = Records::new(directory.place());
         records.look(at(0.0));
         assert_eq!(records.look(at(5.0)), LEFT_BEHIND);
         let _setup = Progress::begin(&directory.progress(), Duration::from_millis(1)).unwrap();
@@ -497,7 +524,7 @@ pub(crate) mod tests {
         ] {
             let directory = Directory::new();
             std::fs::write(directory.backup(), text).unwrap();
-            let mut records = Records::new(&directory.0);
+            let mut records = Records::new(directory.place());
             assert_eq!(
                 records.look(at(0.0)),
                 Installation::Unreadable,
@@ -515,8 +542,50 @@ pub(crate) mod tests {
             let other = text.replace("{6b4e9d1c", r"..\\{6b4e9d1c").replace('}', "");
             std::fs::write(&path, other).unwrap();
         }
-        let mut records = Records::new(&directory.0);
+        let mut records = Records::new(directory.place());
         assert_eq!(records.look(at(0.0)), Installation::Unreadable);
+    }
+
+    #[test]
+    fn what_somebody_else_can_have_put_there_is_no_installation() {
+        let directory = Directory::new();
+        directory.install(Some("efx"));
+        let copy = directory.0.join("backup.toml.old");
+        for foreign in [&directory.0, &directory.backup(), &copy] {
+            std::fs::write(mark(foreign), "").unwrap();
+            let mut records = Records::new(directory.watched());
+            for now in [0.0, 0.5, 9.0] {
+                let what = records.look(at(now));
+                assert_eq!(what, Installation::Unreadable, "{}", foreign.display());
+            }
+            // An administrator has put that right.
+            std::fs::remove_file(mark(foreign)).unwrap();
+            assert!(matches!(records.look(at(10.0)), Installation::Whole(_)));
+        }
+    }
+
+    #[test]
+    fn a_beat_that_somebody_else_can_have_written_is_no_setup_at_work() {
+        let directory = Directory::new();
+        directory.install(None);
+        for foreign in [None, Some(&directory.0), Some(&directory.progress())] {
+            let setup = directory.setup();
+            let mut records = Records::new(directory.watched());
+            records.look(at(0.0));
+            records.look(at(1.0));
+            if let Some(foreign) = foreign {
+                std::fs::write(mark(foreign), "").unwrap();
+            }
+            for second in 2..=7 {
+                setup.stage(Stage::Testing);
+                records.look(at(f64::from(second)));
+            }
+            let works = records.look(at(7.0)) == Installation::Changing;
+            assert_eq!(works, foreign.is_none(), "{foreign:?}");
+            if let Some(foreign) = foreign {
+                std::fs::remove_file(mark(foreign)).unwrap();
+            }
+        }
     }
 
     #[test]
@@ -524,7 +593,7 @@ pub(crate) mod tests {
         let directory = Directory::new();
         directory.install(Some("sfx"));
         std::fs::write(directory.backup(), "").unwrap();
-        let mut records = Records::new(&directory.0);
+        let mut records = Records::new(directory.place());
         assert!(matches!(
             records.look(at(0.0)),
             Installation::Whole(whole) if whole.slot == Some(Slot::Stream)
@@ -541,7 +610,7 @@ pub(crate) mod tests {
         // A directory cannot be read as a file, whoever tries.
         std::fs::rename(&copy, &aside).unwrap();
         std::fs::create_dir(&copy).unwrap();
-        let mut records = Records::new(&directory.0);
+        let mut records = Records::new(directory.place());
         for now in [0.0, 0.5, 1.0] {
             assert_eq!(records.look(at(now)), Installation::Unreadable);
         }
@@ -552,11 +621,11 @@ pub(crate) mod tests {
 
     #[test]
     fn a_backup_that_somebody_has_open_leaves_what_was_known() {
-        let in_use = |_: &Path| Err(io::ErrorKind::ResourceBusy.into());
+        let in_use = |_: &Place| Err(io::ErrorKind::ResourceBusy.into());
         let directory = Directory::new();
         let mut journal = directory.install(Some("efx"));
         // Not even to be looked at.
-        let mut records = Records::new(&directory.0.join("missing"));
+        let mut records = Records::new(anybody_s(directory.0.join("missing")));
         for (now, expected) in [
             (0.0, Installation::Changing),
             (5.0, Installation::Unreadable),
@@ -564,7 +633,7 @@ pub(crate) mod tests {
             assert_eq!(records.look_with(at(now), in_use), expected);
         }
         // Never read so far.
-        let mut records = Records::new(&directory.0);
+        let mut records = Records::new(directory.place());
         assert_eq!(
             records.look_with(at(0.0), in_use),
             Installation::Changing,
@@ -600,7 +669,7 @@ pub(crate) mod tests {
             (io::ErrorKind::InvalidData, false),
             (io::ErrorKind::Unsupported, false),
         ] {
-            let mut records = Records::new(&directory.0);
+            let mut records = Records::new(directory.place());
             for now in [0.0, 0.5, 1.0] {
                 let state = records.look_with(at(now), |_| Err(error.into()));
                 assert_eq!(state, Installation::Unreadable, "{error:?}");
@@ -616,11 +685,11 @@ pub(crate) mod tests {
     fn every_change_of_the_backup_counts_and_nothing_else_opens_it() {
         let directory = Directory::new();
         let mut journal = directory.install(Some("efx"));
-        let mut records = Records::new(&directory.0);
+        let mut records = Records::new(directory.place());
         let opened = Cell::new(0);
-        let load = |path: &Path| {
+        let load = |place: &Place| {
             opened.set(opened.get() + 1);
-            Journal::load(path)
+            place.load_backup()
         };
         let first = records.look_with(at(0.0), load);
         assert_eq!((records.changes(), opened.get()), (1, 1));
@@ -639,7 +708,7 @@ pub(crate) mod tests {
 
         // Replaced right after it was looked at, with the same date and
         // length: what is read next time counts.
-        let other = |_: &Path| {
+        let other = |_: &Place| {
             let mut other = Journal::load(&directory.backup()).unwrap().unwrap();
             other.backup.slot = Some("mfx".to_owned());
             Ok(Some(other))

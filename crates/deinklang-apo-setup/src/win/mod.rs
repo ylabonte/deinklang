@@ -55,6 +55,7 @@ use crate::install::{self, Request, System};
 use crate::journal::{self, Journal};
 use crate::library::{self, Library};
 use crate::log::Log;
+use crate::place::Place;
 use crate::progress::{self, Progress};
 use crate::registry::{Registry, Value};
 use crate::report::{self, BlockReport, Snapshot};
@@ -127,6 +128,11 @@ fn known_folder(id: &GUID) -> io::Result<PathBuf> {
 /// Where the setup keeps its files: `%ProgramData%\Deinklang`.
 pub fn directory() -> io::Result<PathBuf> {
     Ok(known_folder(&FOLDERID_ProgramData)?.join(DIRECTORY))
+}
+
+/// The same for whoever only reads there, with the look at whose it is.
+pub fn place() -> io::Result<Place> {
+    Ok(Place::new(directory()?, mapping::verify))
 }
 
 /// The files of the setup.

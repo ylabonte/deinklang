@@ -110,8 +110,8 @@ impl Seen {
 }
 
 /// What the file at `path` says; none if there is none, or if it is not one
-/// the setup has written. Whose file it is has to be looked at before
-/// (`mapping::verify_file` in `deinklang-windows`) where that matters.
+/// the setup has written. Whoever has no administrator rights asks
+/// [`crate::place::Place`], which first looks whose file it is.
 pub fn read(path: &Path) -> Option<Seen> {
     let mut text = String::new();
     // One byte more shows that it is longer than it can be.

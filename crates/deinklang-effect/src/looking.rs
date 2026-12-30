@@ -1,10 +1,10 @@
 //! Puts the picture of the machine together that the audio side goes by. This
 //! runs on a thread of its own: each of the questions can take its time.
 
-use std::path::Path;
 use std::time::Duration;
 
 use deinklang_apo_setup::endpoint::{Endpoint, FxState};
+use deinklang_apo_setup::place::Place;
 
 use crate::installation::{Installation, Records};
 use crate::recording::Hearing;
@@ -55,12 +55,12 @@ pub struct Looker<M> {
 }
 
 impl<M: Machine> Looker<M> {
-    /// `directory` is where the setup keeps its files, and `claimed` whether
+    /// `place` is where the setup keeps its files, and `claimed` whether
     /// this process is the one that looks after the effect.
-    pub fn new(machine: M, directory: Option<&Path>, claimed: bool, process: u32) -> Self {
+    pub fn new(machine: M, place: Option<Place>, claimed: bool, process: u32) -> Self {
         Self {
             machine,
-            records: directory.map(Records::new),
+            records: place.map(Records::new),
             process,
             ask_at: Duration::ZERO,
             seen: Seen {
@@ -188,7 +188,7 @@ mod tests {
         let mut journal = directory.install(Some("efx"));
         let world = Scripted::default();
         world.0.borrow_mut().effects = Some(slots(&[(OURS, true)], false));
-        let mut looker = Looker::new(world.clone(), Some(&directory.0), true, US);
+        let mut looker = Looker::new(world.clone(), Some(directory.place()), true, US);
         let seen = looker.look(at(0));
         assert!(matches!(seen.installation, Installation::Whole(_)));
         assert!(seen.claimed && seen.changes == 1);
@@ -214,7 +214,7 @@ mod tests {
         let directory = Directory::new();
         directory.install(Some("efx"));
         let world = Scripted::default();
-        let mut looker = Looker::new(world.clone(), Some(&directory.0), true, US);
+        let mut looker = Looker::new(world.clone(), Some(directory.place()), true, US);
         let session = |process, active| Some(Session { process, active });
         for (sessions, others) in [
             (None, None),
@@ -258,7 +258,7 @@ mod tests {
         let world = Scripted::default();
         world.0.borrow_mut().effects = Some(slots(&[(OURS, true)], false));
         world.0.borrow_mut().sessions = Some(vec![]);
-        let mut looker = Looker::new(world.clone(), Some(&directory.0), true, US);
+        let mut looker = Looker::new(world.clone(), Some(directory.place()), true, US);
         looker.look(at(0));
         world.asked();
         journal.backup.slot = None;

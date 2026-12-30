@@ -4,13 +4,13 @@
 //! thread to a part of Windows that these cannot work with (`crate::win`).
 
 use std::io;
-use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 use std::sync::{Arc, Condvar, Mutex};
 use std::task::Poll;
 use std::thread;
 use std::time::{Duration, Instant};
 
+use deinklang_apo_setup::place::Place;
 use deinklang_service::client::Notify;
 use deinklang_windows::Control;
 
@@ -72,9 +72,9 @@ fn spawn(name: &str, work: impl FnOnce() + Send + 'static) -> io::Result<()> {
 }
 
 impl<P: Platform, C> Threads<P, C> {
-    /// `directory` is where the setup keeps its files, if that is known.
+    /// `place` is where the setup keeps its files, if that is known.
     /// Without a claim nothing is written, whatever is seen.
-    pub fn start(platform: P, directory: Option<PathBuf>, claim: Option<C>) -> io::Result<Self> {
+    pub fn start(platform: P, place: Option<Place>, claim: Option<C>) -> io::Result<Self> {
         let platform = Arc::new(platform);
         let shared = Arc::new(Shared {
             seen: Mutex::new(None),
@@ -94,7 +94,7 @@ impl<P: Platform, C> Threads<P, C> {
         };
         let claimed = this._claim.is_some();
         let (for_looking, seen) = (platform.clone(), shared.clone());
-        let looking = move || look(&*for_looking, directory.as_deref(), claimed, began, &seen);
+        let looking = move || look(&*for_looking, place, claimed, began, &seen);
         spawn("machine", looking)?;
         spawn("recording", move || record(&*platform, began, &shared))?;
         Ok(this)
@@ -103,13 +103,13 @@ impl<P: Platform, C> Threads<P, C> {
 
 fn look<P: Platform>(
     platform: &P,
-    directory: Option<&Path>,
+    place: Option<Place>,
     claimed: bool,
     began: Instant,
     shared: &Shared,
 ) {
     let machine = platform.machine();
-    let mut looker = Looker::new(machine, directory, claimed, std::process::id());
+    let mut looker = Looker::new(machine, place, claimed, std::process::id());
     loop {
         let seen = Arc::new(looker.look(began.elapsed()));
         *locked(&shared.seen) = Some(seen);
@@ -391,7 +391,7 @@ mod tests {
     type Side = Threads<Scripted, Arc<()>>;
 
     fn start(world: &Scripted, directory: &Directory, claim: Option<Arc<()>>) -> Side {
-        Threads::start(world.clone(), Some(directory.0.clone()), claim).unwrap()
+        Threads::start(world.clone(), Some(directory.place()), claim).unwrap()
     }
 
     fn control() -> Control {

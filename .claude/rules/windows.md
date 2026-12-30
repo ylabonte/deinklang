@@ -34,10 +34,10 @@ paths:
 - What needs a real microphone is tried in the virtual machine with
   `ci/vm/windows-trial.ps1`, never on a computer somebody uses.
 - What the window and the setup say to each other is decided in `helper.rs` and
-  `progress.rs` of `deinklang-apo-setup`, and tested on every system. Whoever
-  starts the setup trusts what it reads there only after `mapping::verify_file`.
-  `installation.rs` of `deinklang-effect` does not look at whose the files are:
-  use what it says for nothing but what `SECURITY.md` names.
+  `progress.rs` of `deinklang-apo-setup`, and tested on every system.
+- Without administrator rights, read what the setup keeps in its directory
+  only through `Place` (`place.rs` there): it looks first whose the directory
+  and the file are. What it returns is hostile input all the same.
 - After changing a message of the setup, search `docs/windows-trial.md` for the
   old wording.
 - Before touching an exit code, the shared block's layout or the backup:

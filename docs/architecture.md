@@ -343,6 +343,7 @@ keeps the window waiting. For Windows that is `Setup` in
 | `helper.rs` | The order of it: the command line, waiting, the stages, what the exit code means, what is in the way if the setup refuses its directory, and at the end whether Windows' sound runs |
 | `exit_code.rs` | The number for each outcome |
 | `progress.rs` | The file `progress.toml`, which a setup at work keeps up to date, at least once a second. A setup in a terminal does that too |
+| `place.rs` | Reading in the setup's directory without administrator rights: only what the setup itself can have put there. The audio side reads through it too |
 | `win/helper.rs` | Starting the setup, its process, and the audio services, asked without special rights |
 | `services.rs` | Stopping and starting the audio services, and getting them going in the last moments of the setup |
 | `ending.rs` | What the setup does not begin any more once those have begun |
@@ -446,7 +447,8 @@ is refused the audio API.
   front of the machine, and only while the installation is whole. Everybody
   else holds neither the block nor a recording. What somebody else wrote there
   is put right within a second or so.
-* **What is installed** is read from the setup's backup (`installation.rs`).
+* **What is installed** is read from the setup's backup (`installation.rs`),
+  if directory and file are the setup's (`place.rs` in the setup's crate).
   One that names no slot is being changed as long as that file has changed, or
   the beat in `progress.toml` next to it has gone up, within five seconds, and
   was left behind otherwise.
