@@ -850,14 +850,14 @@ impl SettingUp {
                 }
                 lines.extend(line_of(working.stage, errand).map(|it| Line::Stage(texts.say(it))));
                 lines.push(moving(now - working.begun));
-                lines.extend(while_it_works(texts, since));
+                lines.extend(while_it_works(texts, errand, since));
                 (title, lines)
             }
             (None, Some(since), AudioState::SettingUp(stage)) => {
                 let mut lines = Vec::new();
                 lines.extend(line_of(*stage, None).map(|it| Line::Stage(texts.say(it))));
                 lines.push(moving(now - since));
-                lines.extend(while_it_works(texts, Some(now - since)));
+                lines.extend(while_it_works(texts, None, Some(now - since)));
                 (texts.say(Message::WorkingForeign), lines)
             }
             (None, ..) => return None,
@@ -1189,8 +1189,8 @@ fn moving(since: f64) -> Line {
 }
 
 /// What there is to know while a setup has been at work for `since` seconds, or
-/// while Windows still asks.
-fn while_it_works(texts: Texts, since: Option<f64>) -> Vec<Line> {
+/// while Windows still asks. The errand is none if this window has not begun it.
+fn while_it_works(texts: Texts, errand: Option<Errand>, since: Option<f64>) -> Vec<Line> {
     let words = |message: Message<'_>| Line::Words(texts.say(message));
     let Some(since) = since else {
         // From the first moment: whoever does not see the question would wait
@@ -1216,8 +1216,12 @@ fn while_it_works(texts: Texts, since: Option<f64>) -> Vec<Line> {
     lines.push(words(Message::WorkingOn));
     let late = if since >= VERY_LATE_S {
         Some(Message::WorkingVeryLate { name: NAME })
+    } else if since < LATE_S {
+        None
+    } else if errand.is_some_and(attaches) {
+        Some(Message::WorkingLateTrying)
     } else {
-        (since >= LATE_S).then_some(Message::WorkingLate)
+        Some(Message::WorkingLate)
     };
     lines.extend(late.map(|late| Line::Note(Tone::Careful, texts.say(late))));
     lines
@@ -2693,9 +2697,9 @@ mod tests {
         bench.pass(45.0);
         assert!(says(&bench, Message::WorkingSeconds { seconds: 45 }));
         // The card speaks of less than a minute, so that is where it gets long.
-        assert!(!says(&bench, Message::WorkingLate));
+        assert!(!says(&bench, Message::WorkingLateTrying));
         bench.pass(60.0 - 45.0);
-        assert!(says(&bench, Message::WorkingLate));
+        assert!(says(&bench, Message::WorkingLateTrying));
         let time = Message::WorkingMinutes {
             minutes: 1,
             seconds: 0,
@@ -2704,10 +2708,29 @@ mod tests {
         // The setup begins nothing new after three minutes and was seen to take
         // five: until then nothing is wrong.
         bench.pass(300.0 - 60.0);
-        assert!(says(&bench, Message::WorkingLate));
+        assert!(says(&bench, Message::WorkingLateTrying));
         bench.pass(VERY_LATE_S - 300.0);
         assert!(says(&bench, Message::WorkingVeryLate { name: NAME }));
-        assert!(!says(&bench, Message::WorkingLate));
+        assert!(!says(&bench, Message::WorkingLateTrying));
+    }
+
+    #[test]
+    fn only_a_setup_that_has_several_ways_to_try_is_said_to_need_them() {
+        for errand in ERRANDS {
+            let mut bench = at(errand);
+            bench.begin(errand);
+            bench.script().state = State::Working(Stage::Preparing);
+            bench.pass(0.1);
+            bench.pass(LATE_S);
+            let tries = says(&bench, Message::WorkingLateTrying);
+            assert_eq!(tries, attaches(errand), "{errand:?}");
+            assert_eq!(says(&bench, Message::WorkingLate), !tries, "{errand:?}");
+        }
+        // Nobody knows what somebody else's is for.
+        let mut bench = Bench::new(AudioState::SettingUp(Stage::Testing));
+        bench.pass(0.0);
+        bench.pass(LATE_S);
+        assert!(says(&bench, Message::WorkingLate));
     }
 
     #[test]

@@ -329,7 +329,7 @@ const ABOUT_SETTING_UP: [Message<'_>; 27] = [
     Message::StageAskingHidden,
     Message::StageTrying { n: 2, of: 4 },
     Message::WorkingOn,
-    Message::WorkingLate,
+    Message::WorkingLateTrying,
     Message::WorkingVeryLate { name: NAME },
     Message::UnsignedPrice,
     Message::UnsignedNotEveryWay,

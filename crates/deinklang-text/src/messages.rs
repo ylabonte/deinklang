@@ -605,6 +605,12 @@ messages! {
         de: "Seit {minutes}\u{a0}min {seconds}\u{a0}s",
     }
     WorkingLate => {
+        en: "This is taking longer than usual.",
+        de: "Es dauert länger als sonst.",
+    }
+    /// The same where a microphone is being set up, for which there are several
+    /// ways to try.
+    WorkingLateTrying => {
         en: "This is taking longer than usual. Windows may need several \
              tries; that can take a few minutes.",
         de: "Es dauert länger als sonst. Vielleicht braucht Windows mehrere \
