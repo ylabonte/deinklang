@@ -261,19 +261,32 @@ impl FxState {
         BeforeTheMix {
             any: EFFECTS.into_iter().any(|pid| one(pid).is_some()),
             streams: [pid::STREAM, pid::COMPOSITE_STREAM].map(one),
-            others: [pid::PRE_MIX, pid::MODE, pid::COMPOSITE_MODE].map(one),
+            others: [
+                one(pid::PRE_MIX).filter(|_| !self.has_modern_effects()),
+                one(pid::MODE),
+                one(pid::COMPOSITE_MODE),
+            ],
             off: false,
         }
     }
 
-    /// Whether an effect that is not Deinklang's runs on the endpoint. Only
-    /// that can keep Windows from working out the formats anew.
-    pub fn others_run(&self) -> bool {
+    /// Whether an effect that is not Deinklang's runs on the endpoint, unless
+    /// "audio enhancements" are switched off. Only that can keep Windows from
+    /// working out the formats anew.
+    pub fn has_others(&self) -> bool {
         let theirs = |value: &Value| value.as_string().is_none_or(|class| !is_ours(&class));
-        !self.effects_disabled()
-            && EFFECTS
-                .into_iter()
-                .any(|pid| self.get(&names::fx(pid)).is_some_and(theirs))
+        let ignored: &[u32] = if self.has_modern_effects() {
+            &[pid::PRE_MIX, pid::POST_MIX]
+        } else {
+            &[]
+        };
+        let mut heeded = EFFECTS.into_iter().filter(|pid| !ignored.contains(pid));
+        heeded.any(|pid| self.get(&names::fx(pid)).is_some_and(theirs))
+    }
+
+    /// The same, with the switch.
+    pub fn others_run(&self) -> bool {
+        !self.effects_disabled() && self.has_others()
     }
 
     /// How `later` differs from this state, one line each; nothing if the

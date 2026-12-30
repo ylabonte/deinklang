@@ -1165,24 +1165,6 @@ mod tests {
     }
 
     #[test]
-    fn the_effects_are_switched_on_for_the_one_before_too() {
-        // Switched off since; nobody has to guess why it does not run.
-        let (mut system, scratch) = Older::new(BlockOf::This).another();
-        let effects = names::fx_key(GUID);
-        let off = Value::dword(1);
-        system
-            .registry
-            .set(&effects, names::DISABLE_EFFECTS, &off)
-            .unwrap();
-        system.broken.push(BUILD);
-        let outcome = install(&mut system, &scratch.file(), &plain());
-        assert_eq!(outcome, Outcome::WentBack);
-        let now = system.get(&effects, names::DISABLE_EFFECTS).unwrap();
-        assert_ne!(now, Some(off));
-        assert_installed(&system, &scratch.file(), OLDER, "back");
-    }
-
-    #[test]
     fn what_is_suggested_after_a_slot_that_does_not_work_tries_the_others() {
         // This very build runs in another slot, and comes back there. Then a
         // plain `install` has nothing to do; what is suggested has.
@@ -1239,7 +1221,7 @@ mod tests {
             system.broken = vec![OLDER, BUILD];
             let outcome = install(&mut system, &scratch.file(), &plain());
             assert_eq!(outcome, Outcome::WentBack);
-            assert!(system.said(&text::back_not_run(!signed_only)));
+            assert!(system.said(&text::back_not_run(false, !signed_only)));
             assert!(!system.said(text::NONE_LEFT));
             assert!(!system.said(text::BACK_SHUT));
             assert!(system.audio_running);
@@ -1567,7 +1549,7 @@ mod tests {
             (|_| {}, None),
             (
                 |system| system.broken.push(OLDER),
-                Some(text::back_not_run(true)),
+                Some(text::back_not_run(false, true)),
             ),
             (
                 |system| system.unheard_from_test = Some((5, Verdict::NoAudio)),

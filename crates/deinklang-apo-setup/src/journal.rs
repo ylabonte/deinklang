@@ -51,7 +51,7 @@
 //!
 //! After a removal that only kept the file for the formats it says
 //! `removed = true` ([`Journal::keep_for_formats`]). Then there is nothing to
-//! take back, and `enhancements` is not followed any more.
+//! take back.
 //!
 //! While one installation takes the place of another, the table
 //! `[previous]` tells of the one that was there ([`Previous`]).
@@ -297,9 +297,10 @@ pub struct Backup {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reaches: Option<Reaches>,
     /// What the value that switches the microphone's effects off
-    /// ([`names::DISABLE_EFFECTS`]) held before the installation, if it
-    /// was there. Windows sets that value by itself when an effect fails
-    /// to start; with this the setup can tell, and put back what was.
+    /// ([`names::DISABLE_EFFECTS`]) held when the run began that made this
+    /// installation, if it was there. Windows sets that value by itself when an
+    /// effect fails to start; with this the same run can take that back when it
+    /// takes the installation back. No later run goes by it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub enhancements: Option<Stored>,
     /// The installation this one takes the place of, until this one is
@@ -392,19 +393,10 @@ impl Backup {
     }
 
     /// What the effects of the microphone with this GUID are without Deinklang,
-    /// if they are `now` what this says: the changes on record are taken back,
-    /// and the switch that turns the effects off is as it was before the
-    /// installation. If Deinklang is gone already, that switch is the user's.
+    /// if they are `now` what this says: the changes on record are taken back.
     pub fn taken_back(&self, guid: &str, now: &FxState) -> FxState {
         let key = names::fx_key(guid);
         let mut then = now.clone();
-        let before = self.enhancements.as_ref().and_then(|it| it.value().ok());
-        if !self.removed && same_name(guid, self.endpoint_guid()) && now.effects_disabled() {
-            then.values
-                .retain(|(name, _)| !same_name(name, names::DISABLE_EFFECTS));
-            let value = before.map(|value| (names::DISABLE_EFFECTS.to_owned(), value));
-            then.values.extend(value);
-        }
         for change in self.changes.iter().rev() {
             if same_name(&change.key, &key) {
                 then.values

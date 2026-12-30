@@ -7,8 +7,7 @@
 //! `install` and `uninstall` make, those of the checks and of the self-test
 //! too. The end of the run, whichever it is, says of every entry what is not
 //! plainly good ([`Seen::tell`]), and what is said of the whole ("everything is
-//! as it was before") goes by the whole list. Some of it is said earlier; what
-//! has become good since is then said to be good. That Windows drops what it
+//! as it was before") goes by the whole list. That Windows drops what it
 //! keeps of the formats and makes it anew is no finding: a microphone in order
 //! does that all the time ([`crate::formats`]). That one opens, and the next
 //! recording that fails may end that, is one. Handed from step to step as a
@@ -25,7 +24,7 @@ use std::collections::BTreeSet;
 use crate::endpoint::{BeforeTheMix, FxState, NO_NAME};
 use crate::install::System;
 use crate::journal::{Format, Journal, guid_of};
-use crate::registry::{Value, same_name};
+use crate::registry::same_name;
 use crate::selftest::StreamFault;
 use crate::text;
 
@@ -37,20 +36,17 @@ pub struct AtFirst {
     pub effects: BeforeTheMix,
 }
 
-/// What the run did with "audio enhancements" of a microphone, as far as the
-/// user is to hear of it.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum Switch {
-    #[default]
-    Untouched,
-    /// Off when it came to that, and on again, as before the installation.
-    PutOn,
-    /// The same, but the microphone was not seen to work with them on, so they
-    /// are off again.
-    OffAgain,
-    /// Off, and left alone. The backup is about to forget what Windows had
-    /// worked out with them on.
-    LeftOff,
+/// Why the backup has to keep the formats of a microphone.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Kept {
+    /// Something may have cost it its formats, and nobody saw it open since.
+    NotSeen,
+    /// The audio services did not stop, or did not start.
+    NotRestarted,
+    /// They were written while the services ran.
+    DroppedLate,
+    /// They could not be written.
+    NotWritten(String),
 }
 
 /// One microphone. With none of the four findings it is plainly good, or
@@ -65,18 +61,18 @@ pub struct Microphone {
     /// Why an ordinary recording did not open or deliver, the last time one
     /// was tried. Stays if nobody could look again.
     pub shut: Option<StreamFault>,
+    /// Whether an effect of its driver ran then. Windows may have switched them
+    /// off since, also for that very recording.
+    driver_effect: bool,
     /// Why nobody looked in the end.
     pub unlooked: Option<&'static str>,
-    /// Why the backup has to keep its formats.
-    pub kept: Option<String>,
+    pub kept: Option<Kept>,
     /// Whether it opens, but a recording that failed was seen to cost it its
     /// formats, and nothing suggests that the next one does not.
     pub fragile: bool,
     /// The names of the values that were written back without a word, because
     /// nothing spoke of harm yet.
     pub unsaid: BTreeSet<String>,
-    /// Whether the user was told of some already.
-    pub lost_before: bool,
     /// Whether some kind of recording did not open in the last self-test: if
     /// the effect stays, somebody has to look at what that cost.
     pub failed: bool,
@@ -84,57 +80,25 @@ pub struct Microphone {
     /// was seen to cost formats. That the microphone is gone, or that another
     /// program uses it alone, is none.
     pub harmed: bool,
-    /// Whether the last look saw nothing against it: an ordinary recording
-    /// opened, and none failed for an effect or cost formats.
-    pub fine: bool,
-    /// What the value that switches its effects off held before the run changed
-    /// it, if they were off.
-    pub found_off: Option<Value>,
-    pub switch: Switch,
     /// None before the first stop of the audio services.
     pub at_first: Option<AtFirst>,
-    /// Whether Windows offered it right before that. Then it is worth waiting
-    /// for: for a while after a start Windows offers none.
-    pub was_there: bool,
-    /// Whether what came of the last recording was said, and the same of the
-    /// backup; both no longer once somebody looked again.
-    told: bool,
-    told_kept: bool,
-    /// Whether the user was told something bad that was not taken back since:
-    /// that it does not open, may stop to, or was not looked at, and that its
-    /// formats stay in the backup.
-    complained: bool,
-    complained_of_the_backup: bool,
+    /// Whether it is worth waiting for: for a while after a start Windows
+    /// offers none ([`crate::formats::expect`]).
+    pub expected: bool,
+    /// Whether the user hears by other words what came of the recording.
+    pub told: bool,
 }
 
 impl Microphone {
-    /// Notes what came of an ordinary recording.
-    pub fn tried(&mut self, opened: Result<(), StreamFault>) {
+    /// Notes what came of an ordinary recording, and whether an effect of the
+    /// driver ran while it was made.
+    pub fn tried(&mut self, opened: Result<(), StreamFault>, driver_effect: bool) {
         self.shut = opened.err();
+        self.driver_effect = driver_effect;
         self.unlooked = None;
-        // That nobody saw it open is no reason any more.
-        let not_seen = [Some(text::NOT_SEEN), Some(text::NOT_LOOKED_SINCE)];
-        if self.shut.is_none() && not_seen.contains(&self.kept.as_deref()) {
+        if self.shut.is_none() && self.kept == Some(Kept::NotSeen) {
             self.kept = None;
         }
-        self.untold();
-    }
-
-    /// Notes that none was tried, and why.
-    pub fn not_tried(&mut self, why: &'static str) {
-        self.unlooked = Some(why);
-        self.untold();
-    }
-
-    fn untold(&mut self) {
-        self.told = false;
-        self.told_kept = false;
-    }
-
-    /// Notes that the user hears by other words what came of the recording.
-    pub fn is_told(&mut self) {
-        self.told = true;
-        self.complained = !self.opens() || self.fragile;
     }
 
     pub fn opens(&self) -> bool {
@@ -151,6 +115,8 @@ pub struct Seen {
     pub not_stopped: bool,
     /// Whether a microphone was to get values back, which the user was told.
     pub gave_back: bool,
+    /// Whether the run got past its checks, and changes what is on a microphone.
+    pub changing: bool,
 }
 
 impl Seen {
@@ -210,10 +176,10 @@ impl Seen {
         self.microphones.iter().all(Microphone::opens)
     }
 
-    /// Whether the effects of any had to be switched off again.
-    pub fn any_off_again(&self) -> bool {
+    /// Whether the effects of any are switched off now.
+    pub fn any_switched_off(&self, system: &dyn System) -> bool {
         let mut all = self.microphones.iter();
-        all.any(|known| known.switch == Switch::OffAgain)
+        all.any(|known| is_switched_off(system, &known.endpoint))
     }
 
     /// Whether the backup has to stay for any of them.
@@ -261,61 +227,34 @@ impl Seen {
     }
 
     /// Says of every microphone, by its name, what is not plainly good, and
-    /// what has become good since it was said not to be. That is the end of
-    /// every run, and comes before the backup forgets a microphone too: if the
-    /// run is ended after that, no other one knows of it.
+    /// empties the list. That is the end of every run, when nothing changes any
+    /// more.
     pub fn tell(&mut self, system: &mut dyn System) {
-        for at in 0..self.microphones.len() {
-            let known = &mut self.microphones[at];
-            let before = known.clone();
-            if !known.told {
-                known.is_told();
-            }
-            known.told_kept = true;
-            known.complained_of_the_backup = known.kept.is_some();
-
-            let name = self.name_of(system, &before.endpoint);
-            if !before.told {
-                if let Some(fault) = &before.shut {
-                    // What cannot be read may be there.
-                    let effect = FxState::read(system, guid_of(&before.endpoint))
-                        .map_or(true, |now| now.others_run());
-                    system.say(&text::shut(&name, fault, before.on_record, effect));
-                }
-                if let Some(why) = before.unlooked {
-                    system.say(&text::not_looked_at(&name, why, before.on_record));
-                }
-                if before.complained && before.opens() && !before.fragile {
-                    system.say(&text::opened_since(&name));
-                }
-                if before.fragile && before.opens() {
-                    system.say(&text::fragile(&name));
-                }
-            }
-            if !before.told_kept {
-                if let Some(why) = &before.kept {
-                    system.say(&text::stays_in_the_backup(&name, why));
-                } else if before.complained_of_the_backup {
-                    system.say(&text::need_not_stay(&name));
-                }
-            }
-        }
-    }
-
-    /// Says what became of the switch of the effects. Only as the last word of a
-    /// run: every way back can change it.
-    pub fn tell_of_switches(&mut self, system: &mut dyn System) {
         for known in self.microphones.clone() {
-            let state = FxState::read(system, guid_of(&known.endpoint));
-            let off = state.is_ok_and(|now| now.effects_disabled());
-            let words = match known.switch {
-                // Or Windows switched them off once more since.
-                Switch::PutOn if !off => text::enhancements_restored,
-                Switch::OffAgain | Switch::LeftOff => text::enhancements_stay_off,
-                _ => continue,
-            };
             let name = self.name_of(system, &known.endpoint);
-            system.say(&words(&name));
+            if let Some(fault) = known.shut.as_ref().filter(|_| !known.told) {
+                let effect = known.driver_effect;
+                system.say(&text::shut(&name, fault, known.on_record, effect));
+            }
+            if let Some(why) = known.unlooked {
+                system.say(&text::not_looked_at(&name, why, known.on_record));
+            }
+            if known.fragile && known.opens() {
+                system.say(&text::fragile(&name));
+            }
+            if let Some(why) = &known.kept {
+                system.say(&text::stays_in_the_backup(&name, why));
+            }
+            // Or Windows did it because a recording of the checks failed.
+            let concerned = self.changing || known.driver_effect;
+            if concerned && is_switched_off(system, &known.endpoint) {
+                system.say(&text::enhancements_off(&name));
+            }
         }
+        self.microphones.clear();
     }
+}
+
+fn is_switched_off(system: &dyn System, endpoint: &str) -> bool {
+    FxState::read(system, guid_of(endpoint)).is_ok_and(|now| now.effects_disabled())
 }

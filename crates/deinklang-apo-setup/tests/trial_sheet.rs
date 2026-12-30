@@ -5,6 +5,7 @@
 
 use deinklang_apo_setup::args::{self, Command};
 use deinklang_apo_setup::plan::Slot;
+use deinklang_apo_setup::seen::Kept;
 use deinklang_apo_setup::selftest::{ModeResult, StreamFault, StreamMode, Verdict, table};
 use deinklang_apo_setup::{names, text};
 use deinklang_service::attach::Outcome;
@@ -174,7 +175,7 @@ fn the_sheet_names_what_the_setup_names() {
         ),
         (
             "It is in place again, but the test did not see it run",
-            &text::back_not_run(true),
+            &text::back_not_run(false, true),
         ),
         (
             "It is in place again, but an ordinary recording does not open now",
@@ -234,14 +235,13 @@ fn the_sheet_names_what_the_setup_names() {
             "did not open for an ordinary recording when this setup last tried it",
             text::shut("", &denied, true, true),
         ),
-        ("stays in the backup", text::stays_in_the_backup("", "")),
-        ("Windows had lost", text::formats_put_back("", 1, false)),
-        ("may stop at the next voice chat", text::fragile("")),
-        ("They stay off", text::enhancements_stay_off("")),
         (
-            "opened for an ordinary recording when this setup last tried it",
-            text::opened_since(""),
+            "stays in the backup",
+            text::stays_in_the_backup("", &Kept::NotSeen),
         ),
+        ("Windows had lost", text::formats_put_back("", 1)),
+        ("may stop at the next voice chat", text::fragile("")),
+        ("and this setup leaves them so", text::enhancements_off("")),
     ] {
         assert!(sheet.contains(&format!("`{quoted}`")), "{quoted}");
         assert!(said.contains(quoted), "{said}");
