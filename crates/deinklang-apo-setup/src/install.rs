@@ -86,7 +86,7 @@ use crate::journal::{self, Backup, Change, Journal, Previous, Undo, Undone};
 use crate::names;
 use crate::plan::{self, Slot};
 use crate::registry::{Registry, Value, same_name};
-use crate::replace::{self, PROGRAM, is_newer};
+use crate::replace::{self, PROGRAM};
 use crate::selftest::{self, Judgement, ModeResult, Reaches, StreamFault, StreamMode};
 use crate::shared_block::NotPrepared;
 use crate::text;
@@ -331,16 +331,7 @@ fn found(backup: io::Result<Option<Journal>>) -> Result<Option<Journal>, Refusal
 
 /// Refuses to put an older effect in the place of a newer one.
 fn not_older(there: &Backup) -> Result<(), Refusal> {
-    let previous = there.previous.as_ref();
-    let programs = [
-        there.program.as_deref(),
-        previous.and_then(|previous| previous.program.as_deref()),
-    ];
-    match programs
-        .into_iter()
-        .flatten()
-        .find(|program| is_newer(program, PROGRAM))
-    {
+    match replace::newer_than(there, PROGRAM) {
         Some(program) => Err((
             Outcome::NewerInstalled,
             text::newer_installed(program, PROGRAM, there.slot.is_some()),

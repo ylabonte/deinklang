@@ -35,6 +35,21 @@ pub fn is_newer(program: &str, ours: &str) -> bool {
     numbers(program).is_none_or(|installed| Some(installed) > numbers(ours))
 }
 
+/// The version of the program that `there` is of, or that it was replacing, if
+/// that is newer than `ours`: this program puts nothing in its place then,
+/// unless it is told to with `--downgrade`. Both count, because an unfinished
+/// replacement by a newer one names that one, and going back from it leaves the
+/// other.
+pub fn newer_than<'a>(there: &'a Backup, ours: &str) -> Option<&'a str> {
+    let previous = there.previous.as_ref();
+    let programs = [
+        there.program.as_deref(),
+        previous.and_then(|previous| previous.program.as_deref()),
+    ];
+    let mut known = programs.into_iter().flatten();
+    known.find(|program| is_newer(program, ours))
+}
+
 /// An installation in a few words.
 pub fn described(program: Option<&str>, build: Option<&str>) -> String {
     let unknown = "unknown";

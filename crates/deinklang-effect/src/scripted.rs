@@ -22,7 +22,7 @@ use deinklang_windows::{Block, Control, Mode};
 
 use crate::installation::{Installation, Whole};
 use crate::recording::{Hearing, Recording};
-use crate::senses::{Mapped, Seen, Senses};
+use crate::senses::{Mapped, Seen, Senses, Silence};
 
 /// The microphone with the effect.
 pub const ENDPOINT: &str = "{0.0.1.00000000}.{6b4e9d1c-0001-4a5b-8c7d-112233445566}";
@@ -54,6 +54,7 @@ pub fn whole() -> Whole {
             raw: Reached::Ran,
             communications_raw: Reached::Ran,
         }),
+        newer: false,
     }
 }
 
@@ -86,11 +87,14 @@ pub fn healthy() -> Seen {
         session_active: true,
         installation: Installation::Whole(whole()),
         changes: 1,
+        at_work: None,
+        silence: Silence::No,
         endpoints: Ok(vec![
             endpoint(1, Presence::Active),
             endpoint(2, Presence::Active),
             endpoint(3, Presence::Unplugged),
         ]),
+        default_input: Some(ENDPOINT.to_owned()),
         effects: Some(slots(&[(OURS, true)], false)),
         others_recording: Some(false),
         recording: Hearing::Closed,

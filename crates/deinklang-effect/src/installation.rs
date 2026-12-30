@@ -17,9 +17,11 @@ use deinklang_apo_setup::journal::{Backup, Journal};
 use deinklang_apo_setup::place::Place;
 use deinklang_apo_setup::plan::Slot;
 use deinklang_apo_setup::progress::Seen;
+use deinklang_apo_setup::replace::{self, PROGRAM};
 use deinklang_apo_setup::selftest::Reaches;
 use deinklang_apo_setup::shared_block::Installation as Kind;
-use deinklang_service::attach::Reach;
+use deinklang_service::attach::{Reach, Stage};
+use deinklang_service::proto::Unread;
 use deinklang_windows::identity::block_version;
 
 /// How long a setup may be silent and still count as working. Also how long
@@ -42,6 +44,9 @@ pub struct Whole {
     pub block: Option<u32>,
     /// For which kinds of stream it was seen to run, if that was tested.
     pub reaches: Option<Reaches>,
+    /// Whether a newer version of this program has made it
+    /// ([`replace::newer_than`]).
+    pub newer: bool,
 }
 
 impl Whole {
@@ -53,6 +58,7 @@ impl Whole {
             build: backup.build.clone(),
             block: block_version(backup.block_file()),
             reaches: backup.reaches,
+            newer: replace::newer_than(backup, PROGRAM).is_some(),
         }
     }
 
@@ -77,10 +83,13 @@ pub enum Installation {
         /// Whether the installation that was to be replaced is kept, so that
         /// the setup can bring it back.
         older_kept: bool,
+        /// Whether a newer version of this program was at it: the setup of this
+        /// one leaves alone what it finds then.
+        newer: bool,
     },
     /// The backup is damaged, was written by a newer version, cannot be opened,
     /// or need not be the setup's.
-    Unreadable,
+    Unreadable(Unread),
 }
 
 /// What tells one state of a file from another without opening it.
@@ -99,6 +108,9 @@ struct Known {
     /// What it says of an installation that is whole.
     whole: Option<Whole>,
     older_kept: bool,
+    newer: bool,
+    /// Why it cannot be read, if it cannot.
+    unread: Unread,
 }
 
 /// Follows the backup. To be asked every half a second or so.
@@ -111,6 +123,9 @@ pub struct Records {
     /// The last word of a setup on how far it is. Not the date of its file:
     /// Windows may bring that up to date only when the setup closes it.
     seen: Option<Seen>,
+    /// When that was last seen to go on from what it was before. The first
+    /// word that is found says nothing: it may have been left behind.
+    beat_at: Option<Duration>,
     /// When either of the two last changed, or this began.
     moved_at: Option<Duration>,
     /// What the backup said, once it could be read.
@@ -126,6 +141,7 @@ impl Records {
             stamp: None,
             settled: false,
             seen: None,
+            beat_at: None,
             moved_at: None,
             known: None,
             changes: 0,
@@ -156,6 +172,9 @@ impl Records {
         // of a write.
         let seen = self.place.read_progress().or(self.seen);
         let beats = seen != self.seen;
+        if beats && self.seen.is_some() {
+            self.beat_at = Some(now);
+        }
         self.seen = seen;
         if self.moved_at.is_none() || backup || beats {
             self.moved_at = Some(now);
@@ -173,7 +192,7 @@ impl Records {
             // Another program keeps it closed and nothing is known from
             // before: that may be over in a moment, or never.
             return if quiet {
-                Installation::Unreadable
+                Installation::Unreadable(Unread::InUse)
             } else {
                 Installation::Changing
             };
@@ -184,9 +203,21 @@ impl Records {
             (Kind::Unfinished, _) if !quiet => Installation::Changing,
             (Kind::Unfinished, _) => Installation::Unfinished {
                 older_kept: known.older_kept,
+                newer: known.newer,
             },
-            _ => Installation::Unreadable,
+            _ => Installation::Unreadable(known.unread),
         }
+    }
+
+    /// How far the setup is that is at work at `now`, whoever began it and
+    /// whatever it does, if one is seen to be. To be asked after
+    /// [`Self::look`].
+    pub fn at_work(&self, now: Duration) -> Option<Stage> {
+        let beat_at = self.beat_at?;
+        let seen = self
+            .seen
+            .filter(|_| now.saturating_sub(beat_at) < SETUP_PATIENCE)?;
+        Some(seen.stage)
     }
 
     fn read(&mut self, changed: bool, loaded: io::Result<Option<Journal>>) {
@@ -207,6 +238,10 @@ impl Records {
             self.changes = self.changes.wrapping_add(u32::from(changed));
             return;
         }
+        let unread = match &loaded {
+            Err(error) if error.kind() == io::ErrorKind::Unsupported => Unread::Newer,
+            _ => Unread::Damaged,
+        };
         let backup = loaded.ok().flatten().map(|journal| journal.backup);
         let known = Some(Known {
             kind,
@@ -215,6 +250,10 @@ impl Records {
                 Some(Whole::of(backup, slot))
             }),
             older_kept: backup.as_ref().is_some_and(Backup::keeps_older),
+            newer: backup
+                .as_ref()
+                .is_some_and(|backup| replace::newer_than(backup, PROGRAM).is_some()),
+            unread,
         });
         if changed || self.known != known {
             self.changes = self.changes.wrapping_add(1);
@@ -233,7 +272,6 @@ pub(crate) mod tests {
     use deinklang_apo_setup::journal::{BACKUP_FILE, PROGRESS_FILE, Previous};
     use deinklang_apo_setup::progress::{self, Progress};
     use deinklang_apo_setup::selftest::Reached;
-    use deinklang_service::attach::Stage;
     use deinklang_windows::block::VERSION;
     use deinklang_windows::identity::BLOCK_FILE;
 
@@ -241,7 +279,10 @@ pub(crate) mod tests {
     use crate::scripted::ENDPOINT;
 
     /// With no earlier installation that the setup could bring back.
-    const LEFT_BEHIND: Installation = Installation::Unfinished { older_kept: false };
+    const LEFT_BEHIND: Installation = Installation::Unfinished {
+        older_kept: false,
+        newer: false,
+    };
 
     /// A directory in which everything counts as the setup's, whoever runs
     /// the tests.
@@ -298,7 +339,7 @@ pub(crate) mod tests {
 
         /// A setup at work, as it says so itself, whose beat goes up only
         /// when a test wants it to.
-        fn setup(&self) -> Progress {
+        pub(crate) fn setup(&self) -> Progress {
             Progress::begin(&self.progress(), Duration::from_secs(3600)).unwrap()
         }
 
@@ -359,6 +400,7 @@ pub(crate) mod tests {
             build: Some("00000000000000ab".to_owned()),
             block: Some(VERSION),
             reaches: Some(EVERY),
+            newer: false,
         };
         assert_eq!(whole.reach(), Reach::Every);
         assert_eq!(records.look(at(0.0)), Installation::Whole(whole.clone()));
@@ -421,7 +463,10 @@ pub(crate) mod tests {
         drop(setup);
         std::fs::write(directory.progress(), left).unwrap();
         assert_eq!(records.look(at(34.9)), Installation::Changing);
-        let kept = Installation::Unfinished { older_kept: true };
+        let kept = Installation::Unfinished {
+            older_kept: true,
+            newer: false,
+        };
         assert_eq!(records.look(at(35.0)), kept);
         // The next one brings the older one back.
         journal.backup.previous = None;
@@ -438,13 +483,19 @@ pub(crate) mod tests {
         journal.save().unwrap();
         let mut records = Records::new(directory.place());
         assert_eq!(records.look(at(0.0)), Installation::Changing);
-        let kept = Installation::Unfinished { older_kept: true };
+        let kept = Installation::Unfinished {
+            older_kept: true,
+            newer: false,
+        };
         assert_eq!(records.look(at(5.0)), kept);
         // It could not be brought back, and is gone.
         journal.backup.previous = None;
         journal.save().unwrap();
         assert_eq!(records.look(at(6.0)), Installation::Changing);
-        let gone = Installation::Unfinished { older_kept: false };
+        let gone = Installation::Unfinished {
+            older_kept: false,
+            newer: false,
+        };
         assert_eq!(records.look(at(11.0)), gone);
     }
 
@@ -515,22 +566,98 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_window_opened_while_a_setup_works_shows_how_far_it_is() {
+        let directory = Directory::new();
+        let mut journal = directory.install(None);
+        let setup = directory.setup();
+        setup.stage(Stage::Trying { n: 2, of: 4 });
+        let mut records = Records::new(directory.place());
+        assert_eq!(records.look(at(0.0)), Installation::Changing);
+        assert_eq!(records.at_work(at(0.0)), None, "it may be left over");
+        setup.stage(Stage::Testing);
+        records.look(at(0.5));
+        assert_eq!(records.at_work(at(0.5)), Some(Stage::Testing));
+        // Nothing new for a while, and then it is over.
+        records.look(at(5.4));
+        assert_eq!(records.at_work(at(5.4)), Some(Stage::Testing));
+        records.look(at(5.5));
+        assert_eq!(records.at_work(at(5.5)), None);
+        // Whatever is installed: one that starts the sound changes nothing.
+        journal.backup.slot = Some("efx".to_owned());
+        journal.save().unwrap();
+        setup.stage(Stage::Preparing);
+        assert!(matches!(records.look(at(9.0)), Installation::Whole(_)));
+        assert_eq!(records.at_work(at(9.0)), Some(Stage::Preparing));
+    }
+
+    #[test]
+    fn a_file_left_behind_by_a_setup_is_no_setup_at_work() {
+        let directory = Directory::new();
+        directory.install(None);
+        let setup = directory.setup();
+        let left = std::fs::read(directory.progress()).unwrap();
+        drop(setup);
+        std::fs::write(directory.progress(), &left).unwrap();
+        let mut records = Records::new(directory.place());
+        for now in [0.0, 1.0, 4.9] {
+            assert_eq!(records.look(at(now)), Installation::Changing);
+            assert_eq!(records.at_work(at(now)), None);
+        }
+        assert_eq!(records.look(at(5.0)), LEFT_BEHIND);
+        // The next one begins its file anew, which is empty for a moment.
+        std::fs::write(directory.progress(), "").unwrap();
+        records.look(at(6.0));
+        assert_eq!(records.at_work(at(6.0)), None);
+        let setup = directory.setup();
+        setup.stage(Stage::Testing);
+        records.look(at(7.0));
+        assert_eq!(records.at_work(at(7.0)), Some(Stage::Testing));
+    }
+
+    #[test]
+    fn what_a_newer_setup_left_unfinished_is_called_newer() {
+        let of = |ours: Option<&str>, before: Option<&str>, slot: Option<&str>| {
+            let directory = Directory::new();
+            let mut journal = directory.install(slot);
+            journal.backup.program = ours.map(str::to_owned);
+            journal.backup.previous = before.map(|before| Previous {
+                program: Some(before.to_owned()),
+                ..older()
+            });
+            journal.save().unwrap();
+            let mut records = Records::new(directory.place());
+            records.look(at(0.0));
+            match records.look(at(5.0)) {
+                Installation::Unfinished { newer, .. } => newer,
+                Installation::Whole(whole) => whole.newer,
+                other => panic!("{other:?}"),
+            }
+        };
+        assert!(!of(None, None, None));
+        assert!(!of(Some(PROGRAM), Some(PROGRAM), None));
+        assert!(of(Some("999.0.0"), None, None));
+        assert!(of(Some(PROGRAM), Some("999.0.0"), None));
+        assert!(of(Some("999.0.0"), None, Some("efx")));
+        assert!(!of(Some(PROGRAM), None, Some("efx")));
+    }
+
+    #[test]
     fn a_backup_nobody_can_read_is_said_to_be_that() {
-        for text in [
-            "",
-            "slot = 1",
-            "version = 1\nclosed = true\n",
-            "version = 2",
+        for (text, why) in [
+            ("", Unread::Damaged),
+            ("slot = 1", Unread::Damaged),
+            ("version = 1\nclosed = true\n", Unread::Damaged),
+            ("version = 2", Unread::Newer),
         ] {
             let directory = Directory::new();
             std::fs::write(directory.backup(), text).unwrap();
             let mut records = Records::new(directory.place());
             assert_eq!(
                 records.look(at(0.0)),
-                Installation::Unreadable,
+                Installation::Unreadable(why),
                 "at once: {text:?}"
             );
-            assert_eq!(records.look(at(9.0)), Installation::Unreadable);
+            assert_eq!(records.look(at(9.0)), Installation::Unreadable(why));
         }
         // Every account can make the directory before the setup does, and put
         // anything there.
@@ -543,7 +670,10 @@ pub(crate) mod tests {
             std::fs::write(&path, other).unwrap();
         }
         let mut records = Records::new(directory.place());
-        assert_eq!(records.look(at(0.0)), Installation::Unreadable);
+        assert_eq!(
+            records.look(at(0.0)),
+            Installation::Unreadable(Unread::Damaged)
+        );
     }
 
     #[test]
@@ -556,7 +686,12 @@ pub(crate) mod tests {
             let mut records = Records::new(directory.watched());
             for now in [0.0, 0.5, 9.0] {
                 let what = records.look(at(now));
-                assert_eq!(what, Installation::Unreadable, "{}", foreign.display());
+                assert_eq!(
+                    what,
+                    Installation::Unreadable(Unread::Damaged),
+                    "{}",
+                    foreign.display()
+                );
             }
             // An administrator has put that right.
             std::fs::remove_file(mark(foreign)).unwrap();
@@ -612,7 +747,10 @@ pub(crate) mod tests {
         std::fs::create_dir(&copy).unwrap();
         let mut records = Records::new(directory.place());
         for now in [0.0, 0.5, 1.0] {
-            assert_eq!(records.look(at(now)), Installation::Unreadable);
+            assert_eq!(
+                records.look(at(now)),
+                Installation::Unreadable(Unread::Damaged)
+            );
         }
         std::fs::remove_dir(&copy).unwrap();
         std::fs::rename(&aside, &copy).unwrap();
@@ -628,7 +766,7 @@ pub(crate) mod tests {
         let mut records = Records::new(anybody_s(directory.0.join("missing")));
         for (now, expected) in [
             (0.0, Installation::Changing),
-            (5.0, Installation::Unreadable),
+            (5.0, Installation::Unreadable(Unread::InUse)),
         ] {
             assert_eq!(records.look_with(at(now), in_use), expected);
         }
@@ -641,7 +779,7 @@ pub(crate) mod tests {
         );
         assert_eq!(
             records.look_with(at(5.0), in_use),
-            Installation::Unreadable,
+            Installation::Unreadable(Unread::InUse),
             "or never"
         );
         let whole = records.look(at(6.0));
@@ -663,16 +801,16 @@ pub(crate) mod tests {
     fn a_backup_that_could_not_be_read_is_tried_again_and_a_damaged_one_is_not() {
         let directory = Directory::new();
         directory.install(Some("efx"));
-        for (error, again) in [
-            (io::ErrorKind::PermissionDenied, true),
-            (io::ErrorKind::Other, true),
-            (io::ErrorKind::InvalidData, false),
-            (io::ErrorKind::Unsupported, false),
+        for (error, why, again) in [
+            (io::ErrorKind::PermissionDenied, Unread::Damaged, true),
+            (io::ErrorKind::Other, Unread::Damaged, true),
+            (io::ErrorKind::InvalidData, Unread::Damaged, false),
+            (io::ErrorKind::Unsupported, Unread::Newer, false),
         ] {
             let mut records = Records::new(directory.place());
             for now in [0.0, 0.5, 1.0] {
                 let state = records.look_with(at(now), |_| Err(error.into()));
-                assert_eq!(state, Installation::Unreadable, "{error:?}");
+                assert_eq!(state, Installation::Unreadable(why), "{error:?}");
             }
             assert_eq!(records.changes(), 1, "nothing new was found out");
             // The access list was put right: the file's date stays.

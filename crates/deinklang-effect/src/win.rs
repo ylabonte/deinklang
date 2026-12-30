@@ -13,6 +13,7 @@ use deinklang_apo_setup::endpoint::{Endpoint, FxState};
 use deinklang_apo_setup::journal::guid_of;
 use deinklang_apo_setup::library::BUILD;
 use deinklang_apo_setup::place::Place;
+use deinklang_apo_setup::services::Sound;
 use deinklang_apo_setup::win;
 use deinklang_apo_setup::win::endpoints::{self, enumerator, initialize_com};
 use deinklang_apo_setup::win::registry::WindowsRegistry;
@@ -138,6 +139,18 @@ impl Machine for Asked {
 
     fn endpoints(&mut self) -> Result<Vec<Endpoint>, String> {
         endpoints::capture().map_err(|error| error.to_string())
+    }
+
+    fn default_input(&mut self) -> Option<String> {
+        endpoints::default_capture()
+    }
+
+    fn sound(&mut self) -> Option<bool> {
+        match win::sound().ok()? {
+            Sound::Runs => Some(true),
+            Sound::Stopped => Some(false),
+            Sound::Changing => None,
+        }
     }
 
     fn effects(&mut self, endpoint: &str) -> Option<FxState> {
@@ -321,6 +334,9 @@ mod tests {
             // Whatever microphones there are, and there may be none: the same
             // as for a thread that has asked for itself.
             assert_eq!(seen.endpoints, Asked::on_its_own_thread());
+            if let (Some(default), Ok(endpoints)) = (&seen.default_input, &seen.endpoints) {
+                assert!(endpoints.iter().any(|endpoint| endpoint.id == *default));
+            }
             if let Ok(endpoints) = &seen.endpoints {
                 assert_eq!(inputs(), Ok(usable(endpoints)));
             }

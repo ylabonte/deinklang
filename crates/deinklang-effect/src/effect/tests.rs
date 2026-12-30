@@ -286,6 +286,11 @@ fn the_service_beats_as_often_as_it_is_asked() {
     }
 }
 
+const LEFT_BEHIND: Installation = Installation::Unfinished {
+    older_kept: false,
+    newer: false,
+};
+
 #[test]
 fn whoever_is_not_in_charge_writes_nothing_and_holds_nothing() {
     let not_claimed = AudioState::Failed(deinklang_engine::Error::AlreadyRunning.into());
@@ -304,11 +309,11 @@ fn whoever_is_not_in_charge_writes_nothing_and_holds_nothing() {
             AudioState::Connecting,
         ),
         (
-            |seen| seen.installation = Installation::Unfinished { older_kept: false },
+            |seen| seen.installation = LEFT_BEHIND,
             failed(ProcessorTrouble::Incomplete),
         ),
         (
-            |seen| seen.installation = Installation::Unreadable,
+            |seen| seen.installation = Installation::Unreadable(Unread::Damaged),
             failed(ProcessorTrouble::Unreadable(Unread::Damaged)),
         ),
         (
@@ -1168,22 +1173,22 @@ fn nothing_is_waited_for_at_the_end_that_is_not_ours_to_tell() {
         (|seen| seen.session_active = false, false),
         (|seen| seen.installation = Installation::Nothing, false),
         (|seen| seen.installation = Installation::Changing, true),
+        (|seen| seen.installation = LEFT_BEHIND, true),
         (
-            |seen| seen.installation = Installation::Unfinished { older_kept: false },
+            |seen| seen.installation = Installation::Unreadable(Unread::Damaged),
             true,
         ),
-        (|seen| seen.installation = Installation::Unreadable, true),
         (|seen| seen.installation = of_another_block(), true),
         (
             |seen| {
-                seen.installation = Installation::Unreadable;
+                seen.installation = Installation::Unreadable(Unread::Damaged);
                 seen.claimed = false;
             },
             false,
         ),
         (
             |seen| {
-                seen.installation = Installation::Unreadable;
+                seen.installation = Installation::Unreadable(Unread::Damaged);
                 seen.session_active = false;
             },
             false,
@@ -1246,6 +1251,7 @@ fn the_microphones_are_those_that_can_be_used_and_the_processed_one_is_named() {
             device(&second.id, "Microphone 2")
         ])
     );
+    assert_eq!(bench.effect.default_input().as_deref(), Some(ENDPOINT));
     assert_eq!(bench.effect.delivery(), Delivery::Direct);
     assert_eq!(
         bench.effect.processed(),

@@ -5,10 +5,11 @@ use std::time::Duration;
 
 use deinklang_apo_setup::endpoint::{Endpoint, FxState};
 use deinklang_apo_setup::place::Place;
+use deinklang_service::proto::Unread;
 
-use crate::installation::{Installation, Records};
+use crate::installation::{Installation, Records, SETUP_PATIENCE};
 use crate::recording::Hearing;
-use crate::senses::Seen;
+use crate::senses::{Seen, Silence};
 
 /// How often it is looked what is installed and who records.
 pub const EVERY: Duration = Duration::from_millis(500);
@@ -34,6 +35,13 @@ pub trait Machine {
     /// listed, in Windows' words.
     fn endpoints(&mut self) -> Result<Vec<Endpoint>, String>;
 
+    /// The microphone a voice chat gets that names none, if there is one.
+    fn default_input(&mut self) -> Option<String>;
+
+    /// Whether the sound of Windows runs. None if Windows does not say, or
+    /// while that changes.
+    fn sound(&mut self) -> Option<bool>;
+
     /// What the registry says about the effects of the microphone. None if it
     /// cannot be read.
     fn effects(&mut self, endpoint: &str) -> Option<FxState>;
@@ -51,6 +59,8 @@ pub struct Looker<M> {
     process: u32,
     /// When everything is to be asked for again.
     ask_at: Duration,
+    /// Since when the sound is off without a setup at work.
+    silent_since: Option<Duration>,
     seen: Seen,
 }
 
@@ -63,12 +73,16 @@ impl<M: Machine> Looker<M> {
             records: place.map(Records::new),
             process,
             ask_at: Duration::ZERO,
+            silent_since: None,
             seen: Seen {
                 claimed,
                 // Until Windows says otherwise: somebody has started this.
                 session_active: true,
-                installation: Installation::Unreadable,
+                installation: Installation::Unreadable(Unread::Damaged),
                 changes: 0,
+                at_work: None,
+                silence: Silence::No,
+                default_input: None,
                 endpoints: Ok(Vec::new()),
                 effects: None,
                 others_recording: None,
@@ -83,6 +97,8 @@ impl<M: Machine> Looker<M> {
         let Self {
             machine,
             records,
+            silent_since,
+            ask_at,
             seen,
             ..
         } = self;
@@ -91,17 +107,33 @@ impl<M: Machine> Looker<M> {
             seen.installation = records.look(now);
             anew = records.changes() != seen.changes;
             seen.changes = records.changes();
+            seen.at_work = records.at_work(now);
         }
-        let everything = anew || now >= self.ask_at;
+        let everything = anew || now >= *ask_at;
         if everything {
-            self.ask_at = now + RARELY;
+            *ask_at = now + RARELY;
             // While it does not say, what it said last holds.
             seen.session_active = machine.session_active().unwrap_or(seen.session_active);
+            match machine.sound() {
+                Some(true) => *silent_since = None,
+                Some(false) => *silent_since = Some(silent_since.unwrap_or(now)),
+                None => {}
+            }
         }
+        if seen.at_work.is_some() && silent_since.is_some() {
+            // It may have stopped the sound itself, and starts it again.
+            *silent_since = Some(now);
+        }
+        seen.silence = match *silent_since {
+            None => Silence::No,
+            Some(since) if now.saturating_sub(since) < SETUP_PATIENCE => Silence::Brief,
+            Some(_) => Silence::Lasting,
+        };
         // A setup at work stops and starts the sound of the machine. What is
         // asked in between waits, or comes to nothing.
         if everything && seen.installation != Installation::Changing {
             seen.endpoints = machine.endpoints();
+            seen.default_input = machine.default_input();
         }
         let Installation::Whole(whole) = &seen.installation else {
             seen.effects = None;
@@ -129,6 +161,7 @@ mod tests {
     use std::rc::Rc;
 
     use deinklang_apo_setup::endpoint::Presence;
+    use deinklang_service::attach::Stage;
 
     use super::*;
     use crate::installation::tests::Directory;
@@ -142,6 +175,7 @@ mod tests {
         session: Option<bool>,
         sessions: Option<Vec<Option<Session>>>,
         effects: Option<FxState>,
+        sound: Option<bool>,
         asked: Vec<&'static str>,
     }
 
@@ -157,6 +191,16 @@ mod tests {
         fn endpoints(&mut self) -> Result<Vec<Endpoint>, String> {
             self.0.borrow_mut().asked.push("endpoints");
             Ok(vec![endpoint(1, Presence::Active)])
+        }
+
+        fn default_input(&mut self) -> Option<String> {
+            self.0.borrow_mut().asked.push("default");
+            Some(ENDPOINT.to_owned())
+        }
+
+        fn sound(&mut self) -> Option<bool> {
+            self.0.borrow_mut().asked.push("sound");
+            self.0.borrow().sound
         }
 
         fn effects(&mut self, endpoint: &str) -> Option<FxState> {
@@ -194,7 +238,15 @@ mod tests {
         assert!(seen.claimed && seen.changes == 1);
         assert_eq!(seen.endpoints, Ok(vec![endpoint(1, Presence::Active)]));
         assert!(seen.effects.is_some());
-        let everything = ["session", "endpoints", "effects", "sessions"];
+        let everything = [
+            "session",
+            "sound",
+            "endpoints",
+            "default",
+            "effects",
+            "sessions",
+        ];
+        assert_eq!(seen.default_input.as_deref(), Some(ENDPOINT));
         assert_eq!(world.asked(), everything);
         looker.look(at(500));
         assert_eq!(world.asked(), ["sessions"]);
@@ -266,7 +318,7 @@ mod tests {
         for now in [1_000, 2_000, 3_000] {
             let seen = looker.look(at(now));
             assert_eq!(seen.installation, Installation::Changing);
-            assert_eq!(world.asked(), ["session"]);
+            assert_eq!(world.asked(), ["session", "sound"]);
             // The microphones are those of before, and nothing else is known.
             assert_eq!(seen.endpoints.map(|found| found.len()), Ok(1));
             assert!(seen.effects.is_none() && seen.others_recording.is_none());
@@ -274,16 +326,50 @@ mod tests {
         // Left behind, there is nothing to spare.
         assert_eq!(
             looker.look(at(9_000)).installation,
-            Installation::Unfinished { older_kept: false }
+            Installation::Unfinished {
+                older_kept: false,
+                newer: false
+            }
         );
-        assert_eq!(world.asked(), ["session", "endpoints"]);
+        assert_eq!(world.asked(), ["session", "sound", "endpoints", "default"]);
+    }
+
+    #[test]
+    fn sound_that_is_off_is_said_after_five_seconds_and_not_while_a_setup_works() {
+        let directory = Directory::new();
+        directory.install(Some("efx"));
+        let world = Scripted::default();
+        let mut looker = Looker::new(world.clone(), Some(directory.place()), true, US);
+        let mut look = |now, says| {
+            world.0.borrow_mut().sound = says;
+            let seen = looker.look(at(now));
+            (seen.silence, seen.at_work.is_some())
+        };
+        assert_eq!(look(0, None), (Silence::No, false), "not known");
+        assert_eq!(look(1_000, Some(false)), (Silence::Brief, false));
+        // On its way to one or the other: nothing new.
+        assert_eq!(look(5_900, None), (Silence::Brief, false));
+        assert_eq!(look(6_000, Some(false)), (Silence::Lasting, false));
+        assert_eq!(look(7_000, Some(true)), (Silence::No, false));
+        // A setup that starts it, or has stopped it, is waited for.
+        let setup = directory.setup();
+        assert_eq!(look(8_000, Some(false)), (Silence::Brief, false));
+        for second in 9..=20 {
+            setup.stage(Stage::Preparing);
+            assert_eq!(look(second * 1_000, Some(false)), (Silence::Brief, true));
+        }
+        // It was ended by force. Its last beat counts for five seconds, and
+        // then the sound has another five.
+        assert_eq!(look(24_500, Some(false)), (Silence::Brief, true));
+        assert_eq!(look(25_500, Some(false)), (Silence::Brief, false));
+        assert_eq!(look(29_500, Some(false)), (Silence::Lasting, false));
     }
 
     #[test]
     fn a_machine_that_does_not_say_where_the_setup_is_has_no_known_installation() {
         let mut looker = Looker::new(Scripted::default(), None, false, US);
         let seen = looker.look(at(0));
-        assert_eq!(seen.installation, Installation::Unreadable);
+        assert_eq!(seen.installation, Installation::Unreadable(Unread::Damaged));
         assert!(!seen.claimed && seen.endpoints.is_ok());
     }
 }

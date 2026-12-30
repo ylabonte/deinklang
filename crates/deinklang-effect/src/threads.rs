@@ -347,6 +347,14 @@ mod tests {
     }
 
     impl Machine for Scripted {
+        fn default_input(&mut self) -> Option<String> {
+            None
+        }
+
+        fn sound(&mut self) -> Option<bool> {
+            Some(true)
+        }
+
         fn session_active(&mut self) -> Option<bool> {
             Some(true)
         }

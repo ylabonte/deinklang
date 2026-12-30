@@ -22,7 +22,6 @@ use windows::Win32::System::Com::{
 use super::Paths;
 use super::elevation::{self, Process, Shown};
 use super::registry::WindowsRegistry;
-use super::services::ServiceManager;
 use crate::args;
 use crate::helper::{self, Starter, windows_codes};
 use crate::place::Place;
@@ -164,7 +163,7 @@ impl Starter for Windows {
     }
 
     fn sound(&mut self) -> io::Result<Sound> {
-        ServiceManager::connect()?.sound()
+        super::sound()
     }
 
     fn pause(&mut self) {

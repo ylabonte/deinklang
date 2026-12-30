@@ -431,7 +431,7 @@ impl<S: Senses> Effect<S> {
                 // left unfinished counts as at work in the first seconds.
                 Installation::Changing
                 | Installation::Unfinished { .. }
-                | Installation::Unreadable => true,
+                | Installation::Unreadable(_) => true,
                 Installation::Whole(whole) => whole.block != Some(VERSION),
             };
             there && seen.claimed && seen.session_active
@@ -571,6 +571,10 @@ impl<S: Senses> Audio for Effect<S> {
     fn inputs(&self) -> Option<Vec<InputDevice>> {
         let endpoints = self.seen.as_ref()?.endpoints.as_ref().ok()?;
         Some(usable(endpoints))
+    }
+
+    fn default_input(&self) -> Option<String> {
+        self.seen.as_ref()?.default_input.clone()
     }
 
     fn delivery(&self) -> Delivery {

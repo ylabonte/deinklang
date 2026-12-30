@@ -60,7 +60,7 @@ use crate::progress::{self, Progress};
 use crate::registry::{Registry, Value};
 use crate::report::{self, BlockReport, Snapshot};
 use crate::selftest::{self, Judgement, ModeResult, StreamFault};
-use crate::services::AudioServices;
+use crate::services::{AudioServices, Sound};
 use crate::shared_block::{self, Installation, NotPrepared};
 use crate::{exit_code, lock, mode, names, retry, text};
 
@@ -133,6 +133,11 @@ pub fn directory() -> io::Result<PathBuf> {
 /// The same for whoever only reads there, with the look at whose it is.
 pub fn place() -> io::Result<Place> {
     Ok(Place::new(directory()?, mapping::verify))
+}
+
+/// Whether the sound of Windows runs. Every user may ask that.
+pub fn sound() -> io::Result<Sound> {
+    ServiceManager::connect()?.sound()
 }
 
 /// The files of the setup.
