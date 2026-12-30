@@ -3332,7 +3332,12 @@ fn on_display(harness: &Harness<'_, App>) -> Vec<String> {
 fn names_from_outside(app: &App) -> Vec<String> {
     let mut names = vec![NAME.to_owned(), explain::SETUP.to_owned()];
     // The files the user meets in Windows' question and in the folders.
-    let files = [explain::SETUP_FILE, "setup.log", "window.log"];
+    let files = [
+        explain::SETUP_FILE,
+        explain::SHEET,
+        "setup.log",
+        "window.log",
+    ];
     names.extend(files.map(str::to_owned));
     let microphones = app.setting_up.iter().flat_map(|it| it.microphones());
     for microphone in microphones {

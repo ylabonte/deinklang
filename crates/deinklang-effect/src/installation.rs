@@ -240,6 +240,8 @@ impl Records {
         }
         let unread = match &loaded {
             Err(error) if error.kind() == io::ErrorKind::Unsupported => Unread::Newer,
+            // As the look at whose it is says it ([`Place`]).
+            Err(error) if error.kind() == io::ErrorKind::PermissionDenied => Unread::Foreign,
             _ => Unread::Damaged,
         };
         let backup = loaded.ok().flatten().map(|journal| journal.backup);
@@ -688,7 +690,7 @@ pub(crate) mod tests {
                 let what = records.look(at(now));
                 assert_eq!(
                     what,
-                    Installation::Unreadable(Unread::Damaged),
+                    Installation::Unreadable(Unread::Foreign),
                     "{}",
                     foreign.display()
                 );
@@ -802,7 +804,7 @@ pub(crate) mod tests {
         let directory = Directory::new();
         directory.install(Some("efx"));
         for (error, why, again) in [
-            (io::ErrorKind::PermissionDenied, Unread::Damaged, true),
+            (io::ErrorKind::PermissionDenied, Unread::Foreign, true),
             (io::ErrorKind::Other, Unread::Damaged, true),
             (io::ErrorKind::InvalidData, Unread::Damaged, false),
             (io::ErrorKind::Unsupported, Unread::Newer, false),

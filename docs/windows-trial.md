@@ -17,9 +17,12 @@ a recording or a game**: setting up and removing interrupt all sound.
 * **The version of Windows.** Press Windows+R, type `winver`, and note the
   version and the OS build ("26H2", "26300.1234"). Only 64-bit Intel or AMD
   is supported.
+* **SmartScreen.** If Windows shows "Windows protected your PC" when you start
+  the window, that is because nobody has signed it: More info > Run anyway. Note
+  that it came.
 * **Smart App Control.** Windows Security > App & browser control > Smart
-  App Control. If it is on, it blocks this package, which is not signed;
-  there is no exception for a single program. Then decide whether the trial
+  App Control. If it is on, it blocks this package, which is not signed, the
+  window as well as the effect; there is no exception for a single program. Then decide whether the trial
   is worth switching it off for. It protects the whole PC, and not every
   state of Windows 11 lets you switch it on again without setting Windows
   up anew. Read what Windows says when you go to switch it off, and stop
@@ -92,10 +95,10 @@ then shows how far the setup is. It takes one or two minutes and cannot be
 stopped half-way; you may close the window, the work goes on.
 
 At the end the window says what came of it, and offers what helps next. If your
-microphone is set up, speak: the bar has to move. Do not calibrate yet, choose
-**Later**, and note what else the page said. Then go on with section 6.
+microphone is set up, speak: the bar has to move. Do not calibrate yet. **Write
+down the words of this last page**, whatever they are, and choose **Later**. Then go on with section 6.
 
-If it did not work, note what the page says. The same can be done in the
+If it did not work, write down what the page says. The same can be done in the
 terminal, which says more; close the window for that:
 
 ```
@@ -193,7 +196,7 @@ for that, `DisableProtectedAudioDG`. It is never set unless you ask for it.
 
 Removing Deinklang puts the switch back to what it was. If you accept that,
 press **Unsigned effects …** on the page that says that nothing ran; it asks
-once more. In the terminal it is:
+once more. Write down the words of the page this ends on as well. In the terminal it is:
 
 ```
 .\deinklang-apo-setup install --endpoint 1 --allow-unsigned
@@ -316,8 +319,8 @@ Close what uses the microphone. All sound stops once more for a few seconds.
 In the window, open the settings behind the gear and choose **Remove from the
 microphone …**, then **Remove**. Windows asks for permission again. The window
 says at the end that Deinklang is off the microphone, and shows the list of
-microphones again. If it says that removing did not work, try again from that
-page. In the terminal it is:
+microphones again. Write down the words of this page too. If it says that
+removing did not work, try again from that page. In the terminal it is:
 
 ```
 .\deinklang-apo-setup uninstall
@@ -341,7 +344,7 @@ What the installation changes, and what `uninstall` does with it:
 | `%ProgramData%\Deinklang\setup.lock` (empty) | **stays** |
 | Registry: the effects of this one microphone (`FxProperties`) | as before |
 | Registry: two keys that make the effect known to Windows | removed |
-| Registry: `DisableProtectedAudioDG`, with `--allow-unsigned` only | as before |
+| Registry: `DisableProtectedAudioDG`, only if you agreed to unsigned effects in the window or used `--allow-unsigned` | as before |
 
 A registry value that something else has changed in the meantime is left
 alone and named. The two keys are, below `HKEY_LOCAL_MACHINE`:
@@ -368,12 +371,31 @@ trial, switch it on again.
 * **The setup was ended in the middle, or the PC went down.** Start the window.
   If the microphone is set up only partly, it says so and has a button that
   repairs it. In the terminal, run `status`, and if its first line says
-  `did not finish`, run `install`. That puts back what was changed up to then and installs anew. If an
-  earlier package was being replaced, it brings that back should the new one
-  not stay; `uninstall` would remove both. If it says
+  `did not finish`, run `install`. That puts back what was changed up to then
+  and installs anew. If an earlier package was being replaced, it brings that
+  back should the new one not stay; `uninstall` would remove both. If it says
   `The backup cannot be read`, it cannot be told whether anything has to be
-  put back; it names the reason.
-  If it says neither, nothing has to be put back.
+  put back; it names the reason. If it says neither, nothing has to be put back.
+* **The window says "The record of this microphone is damaged".** The setup
+  needs `%ProgramData%\Deinklang\backup.toml` to take back what it did, and
+  changes nothing without it. As an administrator, move `backup.toml` and
+  `backup.toml.old` out of that folder, and keep them. Then run the command
+  below. Without them it removes everything that names Deinklang's effect. It
+  cannot put back what that had replaced: an effect of the driver in the same
+  place, "Audio enhancements" if they were off, and the switch of section 5.
+  Send `backup.toml` with the rest, please.
+
+```
+.\deinklang-apo-setup uninstall
+```
+
+* **The window says that the setup folder, or a file in it, is not from
+  Deinklang's setup.** The folder is `%ProgramData%\Deinklang`. The setup works
+  with administrator rights and follows what it finds there, so it works only
+  with what belongs to the administrators or to Windows itself; and any program
+  can have made a folder of that name before. `uninstall` names what is in the
+  way and changes nothing. Look at what is there. If it is nothing you need,
+  remove it as an administrator, and set the microphone up again.
 * **The microphone is silent or sounds wrong.** `mode bypass` takes the
   processing out at once, `uninstall` the whole effect.
 * **`Deinklang is installed already`.** This very build is, and it runs;
@@ -442,13 +464,17 @@ trial, switch it on again.
 * The version of Windows, and whether Smart App Control was on.
 * The microphone or interface, the format from section 1, and the last line
   of `windows-trial.txt`, which names the build.
+* The words of the last page of the window in sections 4, 5 and 9: what came of
+  setting up, of unsigned effects if you agreed to them, and of removing.
 * The text of `list` and `status` from sections 3, 6, 7 and 9, and of
   `selftest` if you ran it.
 * `setup.log`: type `%ProgramData%\Deinklang` into the address bar of the
   Explorer. It holds everything `install` and `uninstall` said and did.
 * For each program you tried: did it get quieter in probe mode?
 * How it sounded, in your own words.
-* What in the window was not as section 8 says, with `window.log`.
+* What in the window was not as sections 4, 5, 8 and 9 say, and
+  `%LOCALAPPDATA%\deinklang\window.log`. It has the reason if the window could
+  not start the setup, or did not learn what came of it.
 
 **Before you send it**, look through the text; issues on GitHub are public.
 

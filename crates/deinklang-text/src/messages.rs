@@ -952,6 +952,16 @@ messages! {
              unbearbeitet. Die vorige Version ist noch da: Führe {setup} \
              install aus",
     }
+    /// Before the first installation every user of the machine can put
+    /// something in that place.
+    ProcessorForeign { name: &'a str, setup: &'a str } => {
+        en: "The setup folder, or a file in it, is not from {name}'s setup, so \
+             nothing in it is believed. Run {setup} uninstall: it says what is \
+             in the way",
+        de: "Der Setup-Ordner oder eine Datei darin stammt nicht vom Setup von \
+             {name}, deshalb wird nichts davon geglaubt. Führe {setup} \
+             uninstall aus: Es sagt, was im Weg ist",
+    }
     ProcessorUnreadable { name: &'a str, setup: &'a str } => {
         en: "{name} cannot read how this microphone was set up. Run {setup} \
              uninstall: it takes everything back or says what is in the way",
@@ -1073,11 +1083,18 @@ messages! {
         en: "Windows' sound is not running",
         de: "Der Ton von Windows läuft nicht",
     }
-    ProcessorUnreadableHere => {
-        en: "The record of this microphone is damaged. The README says how to \
-             put it right by hand",
-        de: "Die Aufzeichnung zu diesem Mikrofon ist beschädigt. Wie du das \
-             von Hand behebst, steht in der README",
+    /// `sheet` is a file of the package, which lies next to the program.
+    ProcessorUnreadableHere { sheet: &'a str } => {
+        en: "The record of this microphone is damaged. {sheet}, next to this \
+             program, says what helps",
+        de: "Die Aufzeichnung zu diesem Mikrofon ist beschädigt. Was hilft, \
+             steht in {sheet} neben diesem Programm",
+    }
+    ProcessorForeignHere { name: &'a str, sheet: &'a str } => {
+        en: "The setup folder, or a file in it, is not from {name}'s setup. \
+             {sheet}, next to this program, says what helps",
+        de: "Im Setup-Ordner liegt Fremdes, oder er stammt nicht von {name}. \
+             Was hilft, steht in {sheet} neben diesem Programm",
     }
     /// In place of what is wrong after a repair that has changed nothing.
     ProcessorRepairInVain => {

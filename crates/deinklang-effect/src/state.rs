@@ -423,6 +423,7 @@ mod tests {
             (unreadable(Unread::InUse), false),
             (unreadable(Unread::Newer), false),
             (unreadable(Unread::Damaged), false),
+            (unreadable(Unread::Foreign), false),
             (
                 (
                     unfinished(false, false),

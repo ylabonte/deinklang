@@ -131,7 +131,7 @@ pub const fn offer(state: &AudioState) -> Offer {
         AccessDenied => Offer::remedy(Remedy::PrivacySettings).and_removal(),
         WrongRate(_) => Offer::remedy(Remedy::SoundSettings).and_removal(),
         // The helper does nothing without its record, not even a removal.
-        Unreadable(Unread::Damaged) => Offer::remedy(Remedy::Folder),
+        Unreadable(Unread::Damaged | Unread::Foreign) => Offer::remedy(Remedy::Folder),
         Unreadable(Unread::InUse | Unread::Newer) => Offer::NOTHING,
         // The helper puts nothing older in its place, but takes it off.
         Newer => Offer::NOTHING.and_removal(),
@@ -360,6 +360,11 @@ mod tests {
             ),
             (failed(Unreadable(Unread::InUse)), None, false),
             (failed(Unreadable(Unread::Newer)), None, false),
+            (
+                failed(Unreadable(Unread::Foreign)),
+                Some(Remedy::Folder),
+                false,
+            ),
             (
                 failed(Unreadable(Unread::Damaged)),
                 Some(Remedy::Folder),

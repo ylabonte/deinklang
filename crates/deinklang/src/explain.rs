@@ -22,6 +22,10 @@ pub const SETUP: &str = "deinklang-apo-setup";
 /// Its file, which is what Windows calls it when it asks for permission.
 pub const SETUP_FILE: &str = "deinklang-apo-setup.exe";
 
+/// The file of the package that says what to do by hand (`docs/windows-trial.md`,
+/// which `ci/build-windows.sh` puts there). Not the README, which is not in it.
+pub const SHEET: &str = "windows-trial.txt";
+
 /// Why there is no audio.
 pub fn audio(texts: Texts, error: &AudioError) -> String {
     match error {
@@ -65,6 +69,9 @@ pub fn processor(
         ProcessorTrouble::Unreadable(Unread::Newer) => {
             texts.say(Message::ProcessorUnreadableNewer { name })
         }
+        ProcessorTrouble::Unreadable(Unread::Foreign) => {
+            texts.say(Message::ProcessorForeign { name, setup })
+        }
         ProcessorTrouble::Unreadable(Unread::Damaged) => {
             texts.say(Message::ProcessorUnreadable { name, setup })
         }
@@ -99,12 +106,15 @@ pub fn processor_here(
     trouble: &ProcessorTrouble,
     microphone: Option<&InputDevice>,
 ) -> String {
-    let name = NAME;
+    let (name, sheet) = (NAME, SHEET);
     texts.say(match trouble {
         ProcessorTrouble::Newer => Message::ProcessorNewerHere { name },
         ProcessorTrouble::Incomplete => Message::ProcessorIncompleteHere { name },
         ProcessorTrouble::HalfReplaced => Message::ProcessorHalfReplacedHere { name },
-        ProcessorTrouble::Unreadable(Unread::Damaged) => Message::ProcessorUnreadableHere,
+        ProcessorTrouble::Unreadable(Unread::Foreign) => {
+            Message::ProcessorForeignHere { name, sheet }
+        }
+        ProcessorTrouble::Unreadable(Unread::Damaged) => Message::ProcessorUnreadableHere { sheet },
         ProcessorTrouble::SoundOff => Message::ProcessorSoundOffHere,
         other => return processor(texts, other, microphone),
     })
@@ -207,6 +217,10 @@ pub fn processor_troubles() -> Vec<(&'static str, ProcessorTrouble)> {
         (
             "trouble-unreadable-newer",
             ProcessorTrouble::Unreadable(Unread::Newer),
+        ),
+        (
+            "trouble-foreign",
+            ProcessorTrouble::Unreadable(Unread::Foreign),
         ),
         (
             "trouble-unreadable",
@@ -609,6 +623,8 @@ mod tests {
                 "Another program keeps the record of this microphone's setup open. Close that program, \
                  or restart the computer",
                 "A newer Deinklang has set up this microphone. Use that one to change or remove it",
+                "The setup folder, or a file in it, is not from Deinklang's setup, so nothing in \
+                 it is believed. Run deinklang-apo-setup uninstall: it says what is in the way",
                 "Deinklang cannot read how this microphone was set up. Run \
                  deinklang-apo-setup uninstall: it takes everything back or says what is in \
                  the way",
@@ -661,6 +677,43 @@ mod tests {
                 let mut names = vec![NAME.to_owned(), SETUP.to_owned(), microphone.name.clone()];
                 names.extend(theirs);
                 assert_eq!(proof::stray_besides(&words, &names), None, "{words}");
+            }
+        }
+    }
+
+    /// Whoever is sent there has nothing else: the window has no button that
+    /// helps then.
+    #[test]
+    fn the_package_has_the_sheet_the_window_sends_people_to_and_it_says_what_helps() {
+        let build = include_str!("../../../ci/build-windows.sh");
+        assert!(build.contains("cat docs/windows-trial.md"));
+        assert!(build.contains(&format!("> \"$out/{SHEET}\"")));
+        let sheet = include_str!("../../../docs/windows-trial.md");
+        let sheet = sheet.split_whitespace().collect::<Vec<_>>().join(" ");
+        let texts = Texts::new(Language::En);
+        for (why, helps) in [
+            (
+                Unread::Damaged,
+                [
+                    "The record of this microphone is damaged",
+                    "move `backup.toml` and `backup.toml.old` out",
+                    r".\deinklang-apo-setup uninstall",
+                ],
+            ),
+            (
+                Unread::Foreign,
+                [
+                    "is not from Deinklang's setup",
+                    "Look at what is there",
+                    "remove it",
+                ],
+            ),
+        ] {
+            let said = processor_here(texts, &ProcessorTrouble::Unreadable(why), None);
+            assert!(said.contains(helps[0]) && said.contains(SHEET), "{said}");
+            let at = sheet.find(helps[0]).expect(helps[0]);
+            for helps in helps {
+                assert!(sheet[at..].contains(helps), "{helps}");
             }
         }
     }

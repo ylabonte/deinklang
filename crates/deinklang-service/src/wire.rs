@@ -546,6 +546,7 @@ fn processor_shape(trouble: &ProcessorTrouble, limit: usize) -> ReasonShape {
             let why = match why {
                 Unread::InUse => "in_use",
                 Unread::Newer => "newer",
+                Unread::Foreign => "foreign",
                 Unread::Damaged => "damaged",
             };
             return ReasonShape {
@@ -915,6 +916,7 @@ fn processor_trouble(reason: ReasonShape) -> Result<ProcessorTrouble, Violation>
         "unreadable" => ProcessorTrouble::Unreadable(match reason.why.as_deref() {
             Some("in_use") => Unread::InUse,
             Some("newer") => Unread::Newer,
+            Some("foreign") => Unread::Foreign,
             _ => Unread::Damaged,
         }),
         "sound_off" => ProcessorTrouble::SoundOff,
@@ -1349,7 +1351,9 @@ mod tests {
             | ProcessorTrouble::Incomplete
             | ProcessorTrouble::HalfReplaced
             | ProcessorTrouble::Newer
-            | ProcessorTrouble::Unreadable(Unread::InUse | Unread::Newer | Unread::Damaged)
+            | ProcessorTrouble::Unreadable(
+                Unread::InUse | Unread::Newer | Unread::Foreign | Unread::Damaged,
+            )
             | ProcessorTrouble::SoundOff
             | ProcessorTrouble::SwitchedOff
             | ProcessorTrouble::NotRunning
@@ -1369,6 +1373,7 @@ mod tests {
             ProcessorTrouble::Newer,
             ProcessorTrouble::Unreadable(Unread::InUse),
             ProcessorTrouble::Unreadable(Unread::Newer),
+            ProcessorTrouble::Unreadable(Unread::Foreign),
             ProcessorTrouble::Unreadable(Unread::Damaged),
             ProcessorTrouble::SoundOff,
             ProcessorTrouble::SwitchedOff,

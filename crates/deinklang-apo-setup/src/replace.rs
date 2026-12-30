@@ -748,6 +748,7 @@ mod tests {
             HalfReplaced,
             Unreadable(Unread::InUse),
             Unreadable(Unread::Newer),
+            Unreadable(Unread::Foreign),
             Unreadable(Unread::Damaged),
             SoundOff,
             SwitchedOff,

@@ -789,6 +789,8 @@ If something goes wrong on the way:
   off. If the damaged file can still be read by eye, those values are in it;
   installing the driver of the microphone anew brings back its effects. After
   that the microphone can be set up again.
+  If what is there is not damaged but not the setup's own, see
+  "`%ProgramData%\Deinklang` is refused" below.
 * **The backup is in use.** If another program has the file open, the
   setup says so and changes nothing: close that program and try again. If it
   cannot be written only when neither the new nor the older installation can
@@ -836,7 +838,8 @@ If something goes wrong on the way:
   the system, and may not be links; anything else is named and left
   alone, and nothing is changed. Every account can create a directory of
   that name before the first installation: look at what is there, remove
-  it, and run the setup again.
+  it, and run the setup again. The window says that the setup folder, or a file
+  in it, is not from Deinklang's setup.
 
 The first time, the effect starts in **probe** mode: it turns the microphone
 down by 12 dB and does nothing else, which is easy to hear and to measure.
