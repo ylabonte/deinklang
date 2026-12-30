@@ -35,6 +35,7 @@ pub mod lock;
 pub mod log;
 pub mod mode;
 pub mod names;
+pub mod paths;
 pub mod place;
 pub mod plan;
 pub mod progress;

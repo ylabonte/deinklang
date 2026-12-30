@@ -37,7 +37,8 @@ paths:
   `progress.rs` of `deinklang-apo-setup`, and tested on every system.
 - Without administrator rights, read what the setup keeps in its directory
   only through `Place` (`place.rs` there): it looks first whose the directory
-  and the file are. What it returns is hostile input all the same.
+  and the file are. What it returns is hostile input all the same. A command of
+  the setup gets the paths there from `Paths` (`paths.rs`) after the same look.
 - After changing a message of the setup, search `docs/windows-trial.md` for the
   old wording.
 - Before touching an exit code, the shared block's layout or the backup:

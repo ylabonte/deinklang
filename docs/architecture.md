@@ -351,6 +351,7 @@ keeps the window waiting. For Windows that is `Setup` in
 | `exit_code.rs` | The number for each outcome |
 | `progress.rs` | The file `progress.toml`, which a setup at work keeps up to date, at least once a second. A setup in a terminal does that too |
 | `place.rs` | Reading in the setup's directory without administrator rights: only what the setup itself can have put there. The audio side reads through it too |
+| `paths.rs` | The files the setup keeps. Their paths are only to be had after a look at whose they are, by every command: `read` in `win/mod.rs` is the way in for those that change nothing, `enter` for the others |
 | `win/helper.rs` | Starting the setup, its process, and the audio services, asked without special rights |
 | `services.rs` | Stopping and starting the audio services, and getting them going in the last moments of the setup |
 | `ending.rs` | What the setup does not begin any more once those have begun |

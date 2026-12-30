@@ -19,12 +19,12 @@ use windows::Win32::System::Com::{
     COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoUninitialize,
 };
 
-use super::Paths;
 use super::elevation::{self, Process, Shown};
 use super::registry::WindowsRegistry;
 use crate::args;
 use crate::helper::{self, Starter, windows_codes};
 use crate::place::Place;
+use crate::paths::Unseen;
 use crate::progress::Seen;
 use crate::services::Sound;
 
@@ -153,7 +153,8 @@ impl Starter for Windows {
 
     fn in_the_way(&mut self) -> Option<String> {
         let place = self.place.as_ref()?;
-        Paths::within(place.directory().to_owned()).look().err()
+        let there = Unseen::new(place.directory().to_owned());
+        super::look(&there).err()
     }
 
     fn reach(&mut self) -> Reach {

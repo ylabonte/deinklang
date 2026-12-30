@@ -838,7 +838,8 @@ If something goes wrong on the way:
   switches the effects on, and with them the driver's own; `uninstall`
   puts back what the switch was before the first installation.
 * **`%ProgramData%\Deinklang` is refused.** `install` and `uninstall` work
-  with administrator rights and follow the backup they find there. So the
+  with administrator rights and follow the backup they find there, and
+  `status`, `mode` and `selftest` tell or do what it says. So the
   directory and the files in it have to belong to the administrators or
   the system, and may not be links; anything else is named and left
   alone, and nothing is changed. Every account can create a directory of
