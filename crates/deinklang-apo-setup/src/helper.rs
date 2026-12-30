@@ -38,16 +38,22 @@ pub(crate) mod windows_codes {
 
     /// What Windows says if it is a rule that keeps a program from starting.
     pub const BLOCKED: [i32; 11] = [
-        // A virus scanner: ERROR_VIRUS_INFECTED and ERROR_VIRUS_DELETED.
-        225, 226, // The administrator: ERROR_ACCESS_DISABLED_BY_POLICY.
-        1260,
-        // Smart App Control and whatever else goes by the integrity of code:
-        // ERROR_SYSTEM_INTEGRITY_POLICY_VIOLATION.
-        4551,
-        // The same, by what is known of a file:
-        // ERROR_SYSTEM_INTEGRITY_REPUTATION_ and MALICIOUS, PUA, DANGEROUS_EXT,
-        // OFFLINE, UNFRIENDLY_FILE, UNATTAINABLE and EXPLICIT_DENY_FILE.
-        4556, 4557, 4558, 4559, 4580, 4581, 4582,
+        // A virus scanner.
+        225, // ERROR_VIRUS_INFECTED
+        226, // ERROR_VIRUS_DELETED
+        // The administrator.
+        1260, // ERROR_ACCESS_DISABLED_BY_POLICY
+        // Smart App Control and whatever else goes by the integrity of code.
+        4551, // ERROR_SYSTEM_INTEGRITY_POLICY_VIOLATION
+        // The same, by what is known of a file. The names go on after
+        // ERROR_SYSTEM_INTEGRITY_REPUTATION_.
+        4556, // MALICIOUS
+        4557, // PUA
+        4558, // DANGEROUS_EXT
+        4559, // OFFLINE
+        4580, // UNFRIENDLY_FILE
+        4581, // UNATTAINABLE
+        4582, // EXPLICIT_DENY_FILE
     ];
 }
 

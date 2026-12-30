@@ -732,37 +732,52 @@ mod tests {
         }
     }
 
+    /// The values, each beside the pattern it goes by. The patterns have to be
+    /// all there are: what is new does not compile until it has a value here.
+    macro_rules! one_of_each {
+        ($($pattern:pat => $value:expr,)*) => {{
+            let all = [$($value),*];
+            for value in &all {
+                match value {
+                    $($pattern => (),)*
+                }
+            }
+            all
+        }};
+    }
+
     /// Every state that has a button that sends the setup.
     fn states_with_a_job() -> Vec<(AudioState, Errand)> {
         use ProcessorTrouble::*;
-        let stage = Stage::Testing;
-        let states = [
-            AudioState::Connecting,
-            AudioState::Running,
-            AudioState::Ready,
-            AudioState::NotAttached,
-            AudioState::SettingUp(stage),
+        let troubles = one_of_each![
+            Outdated => Outdated,
+            Newer => Newer,
+            Incomplete => Incomplete,
+            HalfReplaced => HalfReplaced,
+            Unreadable(Unread::InUse) => Unreadable(Unread::InUse),
+            Unreadable(Unread::Newer) => Unreadable(Unread::Newer),
+            Unreadable(Unread::Foreign) => Unreadable(Unread::Foreign),
+            Unreadable(Unread::Damaged) => Unreadable(Unread::Damaged),
+            SoundOff => SoundOff,
+            SwitchedOff => SwitchedOff,
+            NotRunning => NotRunning,
+            WrongRate(_) => WrongRate(384_000),
+            Faulted => Faulted,
+            AccessDenied => AccessDenied,
+            ExclusiveUse => ExclusiveUse,
+            MicrophoneGone => MicrophoneGone,
+            OtherUser => OtherUser,
+            OutOfReach(_) => OutOfReach(String::new()),
+            System(_) => System(String::new()),
         ];
-        let troubles = [
-            Outdated,
-            Newer,
-            Incomplete,
-            HalfReplaced,
-            Unreadable(Unread::InUse),
-            Unreadable(Unread::Newer),
-            Unreadable(Unread::Foreign),
-            Unreadable(Unread::Damaged),
-            SoundOff,
-            SwitchedOff,
-            NotRunning,
-            WrongRate(384_000),
-            Faulted,
-            AccessDenied,
-            ExclusiveUse,
-            MicrophoneGone,
-            OtherUser,
-            OutOfReach(String::new()),
-            System(String::new()),
+        let states = one_of_each![
+            AudioState::Connecting => AudioState::Connecting,
+            AudioState::Running => AudioState::Running,
+            AudioState::Ready => AudioState::Ready,
+            AudioState::NotAttached => AudioState::NotAttached,
+            AudioState::SettingUp(_) => AudioState::SettingUp(Stage::Testing),
+            // The others follow.
+            AudioState::Failed(_) => AudioState::Failed(Incomplete.into()),
         ];
         let failed = troubles.map(|trouble| AudioState::Failed(trouble.into()));
         let mut jobs = Vec::new();
