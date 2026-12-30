@@ -422,13 +422,18 @@ impl SettingUp {
         self.is_at_work() || looking || self.repaired.is_some()
     }
 
-    /// What to offer in `state`, with what has turned out to be in vain.
+    /// What to offer in `state`, with what has turned out to be in vain, and
+    /// only what can be shown.
     pub fn offer(&self, state: &AudioState) -> Offer {
+        let mut offer = offer(state);
         if self.is_in_vain(state) {
-            offer(state).in_vain()
-        } else {
-            offer(state)
+            offer = offer.in_vain();
         }
+        // Without a folder the button would do nothing.
+        offer
+            .remedy
+            .take_if(|remedy| *remedy == Remedy::Folder && self.folder().is_none());
+        offer
     }
 
     pub fn is_in_vain(&self, state: &AudioState) -> bool {
@@ -1025,7 +1030,11 @@ fn ask_for_consent(over: &Over, around: &Around<'_>) -> (String, Vec<Line>) {
     if matches!(over.ended.outcome, Outcome::OutOfTime { .. }) {
         messages.push(Message::UnsignedNotEveryWay);
     }
-    messages.extend([Message::UnsignedPrice, Message::UnsignedUndo { name }]);
+    messages.extend([
+        Message::UnsignedPrice,
+        Message::UnsignedUndo { name },
+        Message::UnsignedNext,
+    ]);
     let words = messages.into_iter().map(|it| Line::Words(texts.say(it)));
     let mut lines: Vec<Line> = words.collect();
     lines.extend(in_a_call(around));
@@ -1611,6 +1620,30 @@ mod tests {
     }
 
     #[test]
+    fn what_the_consent_costs_is_not_said_of_the_removal() {
+        for language in Language::ALL {
+            let mut bench = Bench::first();
+            bench.begin(Errand::SetUp);
+            let nothing = Outcome::NothingLoaded { consent: false };
+            bench.end(nothing, AudioState::NotAttached);
+            bench.pass(LOOKS_AT_LEAST_S);
+            bench.press(Press::Step(Step::Unsigned));
+            let texts = Texts::new(language);
+            let view = bench.view(texts).unwrap();
+            let words = words(&view);
+            let undo = texts.say(Message::UnsignedUndo { name: NAME });
+            assert!(words.contains(&undo.as_str()));
+            let sound = match language {
+                Language::En => "sound",
+                Language::De => "Ton",
+            };
+            assert!(!undo.contains(sound), "{undo}");
+            // The price of this very button comes last.
+            assert_eq!(words.last(), Some(&&*texts.say(Message::UnsignedNext)));
+        }
+    }
+
+    #[test]
     fn who_is_in_a_call_is_told_that_it_will_be_interrupted() {
         let mut bench = Bench::new(AudioState::Running);
         bench.press(Press::Remove);
@@ -1660,6 +1693,19 @@ mod tests {
                     bench.press(Press::Close);
                 }
             }
+        }
+    }
+
+    #[test]
+    fn who_has_no_sound_twice_is_told_once_to_restart_the_computer() {
+        let silent = ProcessorTrouble::SoundOff.into_state();
+        let mut bench = Bench::new(silent.clone());
+        for again in [false, true] {
+            bench.begin(Errand::StartSound);
+            bench.end(Outcome::SoundNotStarted, silent.clone());
+            assert_eq!(says(&bench, Message::OverSoundNotStartedAgain), again);
+            assert!(!says(&bench, Message::OverRepeated));
+            bench.press(Press::Close);
         }
     }
 
@@ -2414,6 +2460,11 @@ mod tests {
         bench.end(Outcome::PlaceRefused, AudioState::NotAttached);
         assert!(bench.presses().contains(&Press::Step(Step::OwnLog)));
         assert_eq!(bench.press(Press::Step(Step::OwnLog)), Some(Act::OwnLog));
+        // The banner has none either.
+        let damaged = ProcessorTrouble::Unreadable(Unread::Damaged).into_state();
+        assert_eq!(bench.it.offer(&damaged).remedy, None);
+        bench.script().folder = Some("setup".into());
+        assert_eq!(bench.it.offer(&damaged).remedy, Some(Remedy::Folder));
         // There is no such log.
         bench.it.pass(bench.now, &bench.state, false);
         assert_eq!(bench.presses(), [Press::Close]);

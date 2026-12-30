@@ -637,10 +637,18 @@ messages! {
              Musikstücke spielen dann vielleicht nicht.",
     }
     UnsignedUndo { name: &'a str } => {
-        en: "Removing {name} takes it back. Windows asks for permission \
-             again, and the sound stops once more.",
-        de: "Entfernst du {name}, wird es zurückgenommen. Windows fragt noch \
-             einmal um Erlaubnis, und der Ton setzt wieder aus.",
+        en: "Removing {name} takes it back.",
+        de: "Entfernst du {name}, wird es zurückgenommen.",
+    }
+    UnsignedNext => {
+        en: "If you allow it, Windows asks for permission once more. Then all \
+             sound stops again for a few seconds, sometimes more than once, \
+             and it usually takes another minute or two: better not during a \
+             call.",
+        de: "Wenn du es zulässt, fragt Windows noch einmal um Erlaubnis. Dann \
+             setzt aller Ton wieder für ein paar Sekunden aus, manchmal \
+             mehrmals, und es dauert meist noch ein bis zwei Minuten: also \
+             besser nicht während eines Gesprächs.",
     }
     UnsignedAllow => {
         en: "Allow and try again",

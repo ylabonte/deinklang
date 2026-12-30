@@ -53,6 +53,7 @@ pub fn card(app: &mut App, ui: &mut Ui) {
         let about = texts.say(Message::SetUpAbout { name: NAME });
         words(ui, about, 13.5, theme::TEXT_DIM);
         if setting_up.warning() == Some(Warning::BlocksUnsigned) {
+            ui.add_space(6.0);
             let warning = texts.say(Message::SetUpBlocksUnsigned { name: NAME });
             hint(ui, theme::WARN, &warning);
         }
@@ -280,8 +281,12 @@ pub fn dialog(app: &mut App, ctx: &egui::Context) {
             pressed = buttons_with_keyboard(ui, buttons, new);
         }
     });
-    // While a setup works, this comes to nothing like any other press.
-    if modal.should_close() && pressed.is_none() {
+    // Escape closes the page, a click beside it does not: that is also how the
+    // window is brought to the front, by whoever did something else during the
+    // minutes this takes, and what came of the job is on this page only. While a
+    // setup works, both come to nothing like any other press.
+    let beside = modal.backdrop_response.clicked();
+    if modal.should_close() && !beside && pressed.is_none() {
         pressed = Some(Press::Close);
     }
     if let Some(press) = pressed {

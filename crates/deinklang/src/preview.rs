@@ -4646,6 +4646,65 @@ fn the_keyboard_alone_sets_a_microphone_up_and_begins_on_the_way_out() {
     assert_eq!(helper.script().begun.len(), 1);
 }
 
+/// Presses and lets go of the mouse at the edge of the window, beside a dialog.
+fn click_beside(harness: &mut Harness<'_, App>) {
+    let edge = Pos2::new(5.0, 300.0);
+    harness.hover_at(edge);
+    harness.step();
+    harness.drag_at(edge);
+    harness.step();
+    harness.drop_at(edge);
+    harness.run_steps(2);
+}
+
+#[test]
+fn a_click_that_brings_the_window_to_the_front_does_not_put_the_result_away() {
+    // While it is still looked what is there, and after that.
+    for waited in [1.0, 5.0] {
+        let app = at_a_page(Language::En, AudioState::NotAttached, |bench| {
+            bench.begin(Errand::SetUp);
+            let nothing = Outcome::NothingLoaded { consent: false };
+            bench.end(nothing, AudioState::NotAttached);
+            bench.pass(waited - 0.1);
+        });
+        let mut harness = harness(app, false);
+        harness.run_steps(2);
+        wait(&mut harness, 0.7);
+        click_beside(&mut harness);
+        assert_shows(&harness, Message::OverNotSetUp);
+        harness.key_press(Key::Escape);
+        harness.run_steps(2);
+        assert!(harness.state().page().is_none());
+    }
+}
+
+#[test]
+fn what_a_press_brings_up_is_drawn_at_once() {
+    let mut app = in_place(Language::En, AudioState::Ready);
+    let ctx = egui::Context::default();
+    let (tell, asked) = std::sync::mpsc::channel();
+    ctx.set_request_repaint_callback(move |request| _ = tell.send(request.delay));
+    app.press(&ctx, Press::Remove);
+    assert!(app.page().is_some());
+    assert_eq!(asked.try_recv(), Ok(Duration::ZERO));
+}
+
+#[test]
+fn the_warning_on_the_card_has_air_above_it() {
+    for language in Language::ALL {
+        let (app, helper) = first_start(language, &[scarlett()]);
+        helper.script().warning = Some(Warning::BlocksUnsigned);
+        let mut harness = sized_harness(app, false, MIN_WINDOW_SIZE);
+        settle(&mut harness);
+        let place = |message| find_painted(&harness, &said(&harness, message)).unwrap();
+        let above = place(Message::SetUpAbout { name: NAME });
+        let warning = place(Message::SetUpBlocksUnsigned { name: NAME });
+        // The box is nine points larger than its words.
+        let air = warning.top() - 9.0 - above.bottom();
+        assert!(air >= 18.0, "{air}");
+    }
+}
+
 #[test]
 fn what_is_set_up_is_removed_from_behind_the_gear_after_a_question() {
     for language in Language::ALL {
