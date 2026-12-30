@@ -1024,16 +1024,20 @@ mod tests {
     /// at, in frames that take `frame` each and of which the first begins at
     /// `phase`. egui is handed them the way the window does it.
     fn played(mut board: Board, events: &[(usize, Event)], frame: usize, phase: usize) -> [f32; 3] {
-        let still = board.ctx.options(|o| o.input_options.max_click_dist);
         let mut strokes = crate::strokes::Strokes::default();
         let (mut now, mut next) = (phase, 0);
         loop {
             let there = events[next..].partition_point(|(at, _)| *at <= now);
             let new = events[next..next + there].iter();
-            let mut portion: Vec<_> = new.map(|(_, event)| event.clone()).collect();
+            let seconds = frame as f64 / 1000.0;
+            let mut input = RawInput {
+                time: Some(board.time + seconds),
+                events: new.map(|(_, event)| event.clone()).collect(),
+                ..RawInput::default()
+            };
             next += there;
-            strokes.portion(&mut portion, still);
-            board.frame_after(frame as f64 / 1000.0, &portion);
+            strokes.portion(&board.ctx, &mut input);
+            board.frame_after(seconds, &input.events);
             now += frame;
             if !strokes.drawn() && next == events.len() {
                 return board.frame(&[]);
@@ -1097,6 +1101,67 @@ mod tests {
                     let both = [pull(LEFT, up, 0, 100), pull(second, up, 180, 100)].concat();
                     assert_shows(played(Board::new(), &both, frame, phase), expected);
                 }
+            }
+        }
+    }
+
+    /// So many clicks on `at`, the first of them at `begin`. Each takes 80 ms,
+    /// and the next one comes as soon after it.
+    fn clicks(at: Pos2, begin: usize, count: usize) -> Vec<(usize, Event)> {
+        let click = |number| {
+            let begin = begin + number * 160;
+            [
+                (begin, moved(at)),
+                (begin, press(at)),
+                (begin + 80, release(at)),
+            ]
+        };
+        (0..count).flat_map(click).collect()
+    }
+
+    #[test]
+    fn a_turn_counts_in_full_also_if_the_control_is_clicked_right_after_it() {
+        let slid = vec2(41.6, 0.0);
+        for frame in FRAMES_MS {
+            for phase in (0..frame).step_by(frame.div_ceil(40)) {
+                for (long, gap) in [(50, 30), (200, 90), (470, 90), (1000, 300)] {
+                    let after = format!("{gap} ms after {long} ms");
+                    let case = format!("{after}, frames of {frame} ms from {phase} ms on");
+                    for (number, from, by, turned) in [
+                        (0, LEFT, UP, 0.2 + 34.0 / 170.0),
+                        (2, TRACK, slid, 0.2 + 41.6 / 424.0),
+                    ] {
+                        let shown = |count| {
+                            let mut board = Board::new();
+                            board.values = [0.2; 3];
+                            let mut events = pull(from, by, 0, long);
+                            events.extend(clicks(from, long + gap, count));
+                            played(board, &events, frame, phase)[number]
+                        };
+                        let near = |one: f32, other: f32| (one - other).abs() < 1e-4;
+                        let one = shown(1);
+                        assert!(near(one, turned), "{one}, {case}");
+                        // Two of three clicks are a double one, which resets it.
+                        // If a frame takes longer than the pause egui allows
+                        // between them, it depends on how they fall.
+                        let three = shown(3);
+                        let missed = frame > 300 && near(three, turned);
+                        assert!(near(three, 0.5) || missed, "{three}, {case}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_control_held_for_long_counts_a_few_pixels_also_if_it_is_clicked_right_after() {
+        // Too short a way for a drag, but held too long for a click.
+        let (long, up) = (1300, vec2(0.0, -5.0));
+        for frame in FRAMES_MS {
+            for phase in (0..frame).step_by(frame.div_ceil(40)) {
+                let mut events = pull(LEFT, up, 0, long);
+                events.extend(clicks(LEFT, long + 30, 1));
+                assert_shows(played(Board::new(), &events, frame, phase), turned_by(5.0));
             }
         }
     }

@@ -1625,8 +1625,7 @@ impl eframe::App for App {
 
     // Before both, with what has happened since the last frame.
     fn raw_input_hook(&mut self, ctx: &egui::Context, input: &mut egui::RawInput) {
-        let still = ctx.options(|options| options.input_options.max_click_dist);
-        self.strokes.portion(&mut input.events, still);
+        self.strokes.portion(ctx, input);
     }
 
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
