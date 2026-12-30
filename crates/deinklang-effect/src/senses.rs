@@ -9,6 +9,7 @@ use std::task::Poll;
 use std::time::Duration;
 
 use deinklang_apo_setup::endpoint::{Endpoint, FxState};
+use deinklang_engine::InputDevice;
 use deinklang_service::attach::Stage;
 use deinklang_service::client::Notify;
 use deinklang_windows::{Block, Control};
@@ -81,6 +82,9 @@ pub struct Seen {
     /// Whether this user is the one in front of the machine.
     pub session_active: bool,
     pub installation: Installation,
+    /// The microphone the record of it names
+    /// ([`crate::installation::Records::microphone`]).
+    pub recorded: Option<InputDevice>,
     /// Which one that is: [`crate::installation::Records::changes`].
     pub changes: u32,
     /// How far a setup is that is at work, whatever it does.

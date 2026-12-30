@@ -115,7 +115,7 @@ fn trouble(facts: &Facts, whole: &Whole) -> Option<ProcessorTrouble> {
         });
     }
     let microphone = match &seen.endpoints {
-        Ok(endpoints) => microphone(endpoints, whole),
+        Ok(endpoints) => microphone(endpoints, &whole.endpoint),
         Err(words) => return Some(ProcessorTrouble::System(words.clone())),
     };
     if microphone.is_none_or(|microphone| microphone.presence != Presence::Active) {
@@ -178,10 +178,10 @@ fn serves_another(facts: &Facts, whole: &Whole) -> bool {
     }
 }
 
-/// The installation's microphone among those there are.
-pub fn microphone<'a>(endpoints: &'a [Endpoint], whole: &Whole) -> Option<&'a Endpoint> {
+/// The installation's microphone, by its `id`, among those there are.
+pub fn microphone<'a>(endpoints: &'a [Endpoint], id: &str) -> Option<&'a Endpoint> {
     let mut endpoints = endpoints.iter();
-    endpoints.find(|endpoint| same_name(&endpoint.id, &whole.endpoint))
+    endpoints.find(|endpoint| same_name(&endpoint.id, id))
 }
 
 /// Whether the registry still has the effect where the setup put it.

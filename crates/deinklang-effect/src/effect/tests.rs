@@ -1271,8 +1271,30 @@ fn the_microphones_are_those_that_can_be_used_and_the_processed_one_is_named() {
     bench.when(|seen| seen.endpoints = Err("no service".to_owned()));
     assert_eq!(bench.effect.inputs(), None);
     assert_eq!(bench.effect.processed(), Some(device(ENDPOINT, "Scarlett")));
-    bench.when(|seen| seen.installation = Installation::Nothing);
-    assert_eq!(bench.effect.processed(), None);
+    // Who repairs it wants to know which one that is.
+    bench.when(|seen| seen.installation = LEFT_BEHIND);
+    assert_eq!(bench.effect.processed(), Some(device(ENDPOINT, "Scarlett")));
+    for nothing in [
+        Installation::Nothing,
+        Installation::Changing,
+        Installation::Unreadable(Unread::Foreign),
+    ] {
+        bench.when(|seen| seen.installation = nothing);
+        assert_eq!(bench.effect.processed(), None);
+    }
+}
+
+#[test]
+fn the_name_of_a_microphone_does_not_disturb_the_sentence_it_stands_in() {
+    let mut bench = Bench::started();
+    let long = format!("Mic\r\n\u{202e}(\u{7}Größe)\u{2028}{}", "x".repeat(10_000));
+    bench.when(|seen| seen.endpoints.as_mut().unwrap()[0].name = long);
+    let listed = bench.effect.inputs().unwrap().remove(0).name;
+    let processed = bench.effect.processed().unwrap().name;
+    for name in [listed, processed] {
+        assert!(name.starts_with("Mic   ( Größe) xxx"), "{name}");
+        assert_eq!(name.chars().count(), 200);
+    }
 }
 
 #[test]

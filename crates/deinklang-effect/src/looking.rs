@@ -79,6 +79,7 @@ impl<M: Machine> Looker<M> {
                 // Until Windows says otherwise: somebody has started this.
                 session_active: true,
                 installation: Installation::Unreadable(Unread::Damaged),
+                recorded: None,
                 changes: 0,
                 at_work: None,
                 silence: Silence::No,
@@ -105,6 +106,7 @@ impl<M: Machine> Looker<M> {
         let mut anew = false;
         if let Some(records) = records {
             seen.installation = records.look(now);
+            seen.recorded = records.microphone();
             anew = records.changes() != seen.changes;
             seen.changes = records.changes();
             seen.at_work = records.at_work(now);

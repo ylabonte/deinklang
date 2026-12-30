@@ -14,6 +14,7 @@ use deinklang_apo_setup::registry::Value;
 use deinklang_apo_setup::replace::build_name;
 use deinklang_apo_setup::selftest::{Reached, Reaches};
 use deinklang_dsp::Settings;
+use deinklang_engine::InputDevice;
 use deinklang_service::client::Notify;
 use deinklang_windows::block::VERSION;
 use deinklang_windows::identity::{CLSID, guid_string};
@@ -86,6 +87,10 @@ pub fn healthy() -> Seen {
         claimed: true,
         session_active: true,
         installation: Installation::Whole(whole()),
+        recorded: Some(InputDevice {
+            id: ENDPOINT.to_owned(),
+            name: whole().name,
+        }),
         changes: 1,
         at_work: None,
         silence: Silence::No,

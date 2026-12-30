@@ -20,6 +20,7 @@ use deinklang_apo_setup::progress::Seen;
 use deinklang_apo_setup::replace::{self, PROGRAM};
 use deinklang_apo_setup::selftest::Reaches;
 use deinklang_apo_setup::shared_block::Installation as Kind;
+use deinklang_engine::InputDevice;
 use deinklang_service::attach::{Reach, Stage};
 use deinklang_service::proto::Unread;
 use deinklang_windows::identity::block_version;
@@ -105,6 +106,8 @@ fn stamp(path: &Path) -> Option<Stamp> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Known {
     kind: Kind,
+    /// The microphone, by the name it had then.
+    microphone: Option<InputDevice>,
     /// What it says of an installation that is whole.
     whole: Option<Whole>,
     older_kept: bool,
@@ -220,6 +223,13 @@ impl Records {
         Some(seen.stage)
     }
 
+    /// The microphone the backup names, whether the installation is whole or
+    /// not, by the name it had when the effect was attached to it. To be asked
+    /// after [`Self::look`].
+    pub fn microphone(&self) -> Option<InputDevice> {
+        self.known.as_ref()?.microphone.clone()
+    }
+
     fn read(&mut self, changed: bool, loaded: io::Result<Option<Journal>>) {
         // One that was read is damaged or newer until it changes. Whatever kept
         // it, or the copy of a damaged one, from being read can end without a
@@ -247,6 +257,10 @@ impl Records {
         let backup = loaded.ok().flatten().map(|journal| journal.backup);
         let known = Some(Known {
             kind,
+            microphone: backup.as_ref().map(|backup| InputDevice {
+                id: backup.endpoint.clone(),
+                name: backup.endpoint_name.clone(),
+            }),
             whole: backup.as_ref().and_then(|backup| {
                 let slot = backup.slot.as_deref()?;
                 Some(Whole::of(backup, slot))
@@ -699,6 +713,26 @@ pub(crate) mod tests {
             std::fs::remove_file(mark(foreign)).unwrap();
             assert!(matches!(records.look(at(10.0)), Installation::Whole(_)));
         }
+    }
+
+    #[test]
+    fn a_microphone_that_is_only_partly_set_up_is_known_as_well() {
+        let directory = Directory::new();
+        let mut records = Records::new(directory.place());
+        let mut look = |now| {
+            records.look(at(now));
+            records.microphone()
+        };
+        assert_eq!(look(0.0), None);
+        let mut journal = directory.install(None);
+        let scarlett = Some(InputDevice {
+            id: ENDPOINT.to_owned(),
+            name: "Scarlett".to_owned(),
+        });
+        assert_eq!(look(9.0), scarlett);
+        journal.backup.slot = Some("efx".to_owned());
+        journal.save().unwrap();
+        assert_eq!(look(10.0), scarlett);
     }
 
     #[test]
