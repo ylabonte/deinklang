@@ -21,10 +21,22 @@
 # sound system. Without it the calibration is left out.
 #
 # The exit code is the number of checks that failed. None failing is not all:
-# to be tried by hand are a calibration while another program records, one with
-# the window minimised, whether the levels and the spectrum move, and that the
-# program needs next to nothing in silence and behind a locked screen, where it
-# also stops recording until the user is back.
+# to be tried by hand are:
+#
+# * A calibration while another program records, one with the window minimised,
+#   and one during which the screen is locked.
+# * Whether the levels and the spectrum move.
+# * What the program needs. In silence it draws one picture a second, which
+#   without a graphics card keeps about one core busy. Minimised or behind a
+#   locked screen it draws none, and needs next to nothing.
+# * Behind the lock it also stops recording. It draws at once when the user is
+#   back, and closes if it is told to meanwhile. All this depends on what eframe
+#   does when a picture it asked for does not come
+#   (crates/deinklang/src/native/messages.rs): try it after every update of it.
+# * Quick turns of the controls, with a mouse, real or emulated, and not with a
+#   script that sets the pointer: each ends where the button was let go.
+# * Another program that has the shared block to itself while the window opens,
+#   for some 45 seconds: the window stops complaining soon after that is over.
 param(
     [string]$Package = (Get-Location).Path,
     [int]$Endpoint = 1,

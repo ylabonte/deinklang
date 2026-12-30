@@ -583,9 +583,10 @@ Linux. Its settings are kept in `%APPDATA%\deinklang\config\config.toml`.
   graphics card the log has a warning about that at every start, and each
   picture is expensive: in the virtual machine about one second of processor
   time, spread over several cores. The window therefore draws two pictures a
-  second there while the levels move, and one while they do not.
-  It can miss a click if the pointer leaves the button again before the next
-  picture.
+  second there while the levels move, and one while they do not, which keeps
+  about one core busy even in silence. Minimised, or while the screen is
+  locked, it draws nothing. What this means for the controls is under
+  [Known limits](#known-limits).
 * It opens inside what the taskbar leaves of the screen, and stays inside
   when the scale of the screen changes. If it is minimised or maximised at
   that moment, it is fitted in as soon as it has its own size again. All
@@ -844,6 +845,16 @@ was; `uninstall` puts that back.
   whatever the settings are. If the chain ever produces something that is
   not a number, it is not passed on: that stream gets the microphone
   unprocessed from then on, and `status` counts a fault.
+* Without a graphics card the window follows the hand slowly: with some four
+  pictures a second, at times two or three. A control turns in jumps, and shows
+  where it was let go up to half a second later, after several quick turns
+  later still. In the last trial, in a virtual machine, quick turns were lost
+  as well: of eight that took a tenth of a second three to all eight, in a
+  fifth of a second one to seven, in half a second up to three, and in a whole
+  second none. A few stopped short of where the button was let go. The window
+  has been changed so that neither should happen, but that is only covered by
+  tests, on simulated frames, and has not been tried on Windows. If a control
+  has not followed, turn it again and take a second for it.
 * The first channel is processed and written to all channels.
 * One microphone at a time.
 * Programs that open the microphone in exclusive mode bypass every effect

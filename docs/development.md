@@ -165,9 +165,8 @@ controls and a calibration, replacing the effect under it, a second start, what
 closing, quitting and logging off leave behind, and removing. No job runs it.
 Run it with the files of the package before a change to any of that is merged.
 Its head says how, why never on a computer somebody uses, and what it leaves to
-be tried by hand: calibrating while another program records or with the window
-minimised, whether the levels and the spectrum move, and whether the window
-rests in silence and behind a locked screen. The words it looks for
+be tried by hand, among others what the window costs in silence and behind a
+locked screen, and quick turns of the controls. The words it looks for
 are held against the window's (`explain.rs`) and those of the setup's `status`
 (`report.rs`) by a test in each.
 
