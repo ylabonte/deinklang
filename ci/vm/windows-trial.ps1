@@ -39,9 +39,9 @@
 #   if the same control is clicked right after it. Without a graphics card it
 #   can take about a second until that is seen.
 # * The window while the setup works, also with an installation that is being
-#   replaced and a step that takes longer than five seconds: it is connecting
-#   until the setup is done, and does not say that something is partly set up or
-#   did not finish. If the setup is ended by force in the middle, it says so some
+#   replaced and a step that takes longer than five seconds: while the backup
+#   names no slot it says that Deinklang is being set up, and never that
+#   something is partly set up or did not finish. If the setup is ended by force in the middle, it says so some
 #   five seconds later.
 # * Another program that has the shared block to itself while the window opens,
 #   for some 45 seconds: the window stops complaining soon after that is over.

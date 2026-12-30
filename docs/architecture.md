@@ -395,7 +395,12 @@ that (`log.rs`), if it gets as far as writing there. It does not if the
 directory is not its own or another setup is at work, nor if it ends before
 there is a log it may write, for instance without administrator rights. Where
 the exit code leaves the reason open, the log of the window says how to learn
-it. Nothing in the window begins a job yet.
+it. What the window is to offer in which state, and what after a job, is one
+table without a word or a line of drawing in it: `attach/offer.rs` in
+`crates/deinklang-service`. A test of the setup runs every errand in it on every
+machine its tests can make, by the command line the window uses. `Scripted` in
+`attach.rs` stands in for the setup where there is none. Nothing in the window
+begins a job yet.
 `crates/deinklang-apo-setup/examples/for_window.rs` does what the window will,
 from a terminal.
 
@@ -408,9 +413,10 @@ with that program and is still open:
   window fares has to be tried. When it starts and finds `progress.toml`
   with a beat that goes up, a setup is at work that it did not begin, and the
   backup says afterwards what is installed. The audio side goes by both
-  already: it is connecting while the backup names no slot and the beat goes
-  up, and then says how the installation is. It does not say what came of the
-  job, nor that it was a setup it waited for. The file can be empty for a
+  already: once it has seen the beat go up, it says that a setup is at work and
+  how far that is, while the backup names no slot or the sound is off. Before
+  that it is connecting, because the file may have been left behind. Then it
+  says how the installation is. It does not say what came of the job. The file can be empty for a
   moment just after it is made. `progress::read` then returns nothing, as if
   there were no file, so one look is not enough to say that no setup is at work.
 * **The question for administrator rights may open behind other windows**, as
@@ -452,11 +458,18 @@ is refused the audio API.
   if directory and file are the setup's (`place.rs` in the setup's crate).
   One that names no slot is being changed as long as that file has changed, or
   the beat in `progress.toml` next to it has gone up, within five seconds, and
-  was left behind otherwise.
+  was left behind otherwise. One that a newer version has made or left is told
+  by the rule by which the setup refuses to touch it (`replace::newer_than`).
 * **Its own recording** runs only while somebody looks or calibrates, because
   the effect works only while a program records. It is of a kind the self-test
   saw go through the effect (`recording.rs`), and the spectrum is made of it.
   The calibration takes the effect's frames instead.
+* **Sound that is off** (`Silence`) is said once it has been off for five
+  seconds with no setup at work, and before whatever is wrong with the
+  microphone, which nobody can judge without sound. Only an installation that is
+  unfinished goes before it: the setup that repairs it starts the sound first.
+  While a setup starts the sound, the state says that a setup is at work, also
+  if it is the window's own.
 * **How it is doing** is one table (`state.rs`), read from the top. What stands
   still is only known by watching it (`motion.rs`): that Windows does not run
   the effect is said after two seconds in which it should have run. If Windows
@@ -531,6 +544,7 @@ So that every platform gets it, put it as far inside as it will go:
 | What is remembered, or how a control works on the parameters | `Config` in `deinklang-service`, `Macros` in `deinklang-dsp` |
 | What the program does without being asked, or for several windows | `core.rs`, or `hub.rs` if it depends on who is connected |
 | What is shown | `deinklang`, with its words in `deinklang-text` |
+| Which button a state has, and what follows a job of the setup | `attach/offer.rs` in `deinklang-service` |
 | Something only one system does | Behind the interface of the layer above, with the same question answered for every system |
 
 **A new parameter of the chain** touches the most places. The compiler

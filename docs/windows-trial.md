@@ -309,7 +309,7 @@ What the installation changes, and what `uninstall` does with it:
 | `%ProgramFiles%\Deinklang\deinklang_apo-….dll` (the effect; the name says which build) | removed |
 | `%ProgramData%\Deinklang\shared-3.bin` (mode, settings, levels) | removed |
 | `%ProgramData%\Deinklang\backup.toml`, `backup.toml.old` (the values before, and a copy of them) | removed |
-| `%ProgramData%\Deinklang\progress.toml` (how far the setup is) | removed; there only while it works |
+| `%ProgramData%\Deinklang\progress.toml` (how far the setup is) | removed after its work; if the setup was ended by force, it stays until the next run |
 | `%ProgramData%\Deinklang\setup.log` | **stays**, see below |
 | `%ProgramData%\Deinklang\setup.lock` (empty) | **stays** |
 | Registry: the effects of this one microphone (`FxProperties`) | as before |
@@ -392,7 +392,7 @@ trial, switch it on again.
   After `Whether anything has to be put back cannot be told`, run `status`: it
   says why the backup cannot be read.
 * **`An installation or a removal of Deinklang did not finish`.** If no other
-  window of the setup is open, run `install`; it puts back what was changed and
+  setup is at work, run `install`; it puts back what was changed and
   then installs anew. `uninstall` only puts it back. If there is no sound, run
   `start-audio`.
 * **`The installation that was there before is kept`.** An earlier package
@@ -400,8 +400,9 @@ trial, switch it on again.
   new one does not stay. `uninstall` removes both. Once you have run that, the
   earlier one does not come back: if it did not get through, run `uninstall`
   again.
-* **`Another setup of Deinklang is at work`.** Another window of the setup
-  is still open and working. Wait for it.
+* **`Another setup of Deinklang is at work`.** It may have a
+  window of its own, or have been started by a program and work unseen. Wait for
+  it.
 * **The microphone `cannot be recorded from`.** Windows does not let desktop
   apps use it: see "Access to the microphone" in section 1.
 * **Windows says that it blocked the program.** Smart App Control is on, or

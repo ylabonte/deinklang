@@ -372,9 +372,9 @@ programs out, and for a search that was given up because it took too long. The
 window and the setup come in one package, so nobody reads the codes of another
 version; a reader that did would take the new ones for a setup that was ended,
 and look at the machine. 24 is for a setup that Windows did not let start. The
-setup itself never ends with it. A code says what came of the new installation only. Whether an
-older one is gone or kept is in the backup: see `in_the_first_terminal` in
-`report.rs`.
+setup itself never ends with it. A code says what came of the new installation
+only. Whether an older one is gone or kept is in the backup: see
+`in_the_first_terminal` in `report.rs`.
 
 The file in which a setup says how far it is, `progress.toml`
 (`crates/deinklang-apo-setup/src/progress.rs`), has no number either: whoever

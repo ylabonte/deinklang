@@ -538,8 +538,9 @@ Linux. Its settings are kept in `%APPDATA%\deinklang\config\config.toml`.
 
 * As long as no microphone is set up, it shows the two commands that do it.
   They are for `deinklang-apo-setup.exe`, which is in the same folder; the
-  window cannot do it itself yet. It notices by itself when it is done, and
-  also when the effect is replaced or removed.
+  window cannot do it itself yet. It shows how far the setup is, notices by
+  itself when it is done, and also when the effect is replaced or removed. It
+  says so if Windows' sound has been off for more than five seconds.
 * From then on it looks after the effect: levels, spectrum, all controls,
   *Hear original* and *Calibrate* work as on Linux. What it sets counts for
   every program that records. If `deinklang-apo-setup mode` or another
