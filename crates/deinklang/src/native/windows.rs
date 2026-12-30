@@ -38,6 +38,7 @@ use windows::Win32::System::RemoteDesktop::{
 };
 use windows::Win32::System::SystemInformation::{GetTickCount, OSVERSIONINFOW};
 use windows::Win32::System::Threading::GetCurrentThreadId;
+use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi};
 use windows::Win32::UI::Shell::{
     SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SHELLEXECUTEINFOW, ShellExecuteExW,
@@ -224,6 +225,9 @@ thread_local! {
     /// What changes of the scale have left to be done about the window.
     static REFIT: RefCell<Refit> = const { RefCell::new(Refit::new()) };
 
+    /// Whether the pointer has left the window and not come back yet.
+    static LEFT: Cell<bool> = const { Cell::new(false) };
+
     /// When the window was told last that the screen is locked, in the
     /// milliseconds that messages have as their time.
     static LOCKED_AT: Cell<u32> = const { Cell::new(0) };
@@ -261,6 +265,7 @@ const _: () = assert!(
     messages::PAINT == WM_PAINT
         && messages::SETTING_CHANGE == WM_SETTINGCHANGE
         && messages::MOUSE_MOVE == WM_MOUSEMOVE
+        && messages::MOUSE_LEAVE == WM_MOUSELEAVE
 );
 
 /// Handles the window's messages: as before, but for those that [`way`]
@@ -292,6 +297,13 @@ unsafe extern "system" fn minding_settings(
     }
     let way = way(message, locked());
     let before = BEFORE.get();
+    if message == WM_MOUSELEAVE {
+        LEFT.set(true);
+    } else if messages::brings_the_pointer(message) && LEFT.take() {
+        let beside = LPARAM(messages::beside(l.0));
+        // SAFETY: As below.
+        unsafe { CallWindowProcW(before, window, WM_MOUSEMOVE, WPARAM(w.0 & 0xFFFF), beside) };
+    }
     if way == Way::ToolkitAfterTheMove {
         // SAFETY: It goes to what the window had for this before. A move has
         // its place where that of a button is, and in the lower half of the
@@ -753,6 +765,45 @@ mod tests {
         let of_the_mouse = WM_MOUSEMOVE..=WM_XBUTTONUP;
         got.retain(|(message, ..)| of_the_mouse.contains(message));
         assert_eq!(got, expected.concat());
+        // SAFETY: As above.
+        unsafe { DestroyWindow(window) }.unwrap();
+    }
+
+    #[test]
+    fn a_pointer_that_comes_back_to_where_it_left_the_window_has_moved_there() {
+        let _alone = alone();
+        let window = hidden_window(200, 100);
+        listen_in(window);
+        GOT.take();
+        let place = 30 | 40 << 16;
+        let beside = 31 | 40 << 16;
+        let send = |message, w, l| {
+            // SAFETY: The window is this thread's own and there.
+            unsafe { SendMessageW(window, message, Some(WPARAM(w)), Some(LPARAM(l))) };
+        };
+        let got = || {
+            let mut got = GOT.take();
+            got.retain(|(message, ..)| (WM_MOUSEMOVE..=WM_LBUTTONUP).contains(message));
+            got
+        };
+        let moved = |place| (WM_MOUSEMOVE, 0, place);
+        // Nothing is added while it stays, and nothing when it leaves: the
+        // toolkit would take that for its return, and Windows say at once that
+        // it has left, without end.
+        send(WM_MOUSEMOVE, 0, place);
+        assert_eq!(got(), [moved(place)]);
+        send(WM_MOUSELEAVE, 0, 0);
+        assert_eq!(got(), []);
+        send(WM_MOUSEMOVE, 0, place);
+        assert_eq!(got(), [moved(beside), moved(place)]);
+        send(WM_MOUSEMOVE, 0, place);
+        assert_eq!(got(), [moved(place)]);
+        // Also if the first thing that is heard of it is a click.
+        send(WM_MOUSELEAVE, 0, 0);
+        send(WM_LBUTTONDOWN, 1, place);
+        let held = |place| (WM_MOUSEMOVE, 1, place);
+        let pressed = (WM_LBUTTONDOWN, 1, place);
+        assert_eq!(got(), [held(beside), held(place), pressed]);
         // SAFETY: As above.
         unsafe { DestroyWindow(window) }.unwrap();
     }
