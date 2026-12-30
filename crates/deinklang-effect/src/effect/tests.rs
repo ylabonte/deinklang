@@ -638,7 +638,9 @@ fn an_effect_that_windows_leaves_out_is_noticed_after_two_seconds() {
     bench.world().seen().recording = Hearing::Open { rate: 48_000 };
     assert_eq!(bench.pass(20, deliver), AudioState::Ready);
     assert_eq!(bench.pass(1, deliver), not_running);
-    // It delivers nothing: that is the microphone's fault.
+    // Begun anew, it delivers for a moment and then nothing: that is the
+    // microphone's fault.
+    assert_eq!(bench.pass(1, deliver), not_running);
     assert_eq!(bench.pass(10, |_| {}), AudioState::Ready);
     // Looked at once a second it is still seen.
     let slowly = |world: &mut World| {
@@ -742,6 +744,48 @@ fn a_recording_that_the_effect_is_left_out_of_for_good_is_begun_anew_less_and_le
         bench.pass(100, silent);
         assert_eq!(bench.world().recorded.len() - before, expected);
     }
+}
+
+#[test]
+fn what_is_said_of_the_effect_stays_while_a_slow_microphone_is_opened_anew() {
+    let mut bench = Bench::started();
+    bench.world().seen().recording = Hearing::Open { rate: 48_000 };
+    bench.effect.listen(true);
+    let not_running = failed(ProcessorTrouble::NotRunning);
+    // For how many tenths of a second nothing arrives after each new wish.
+    let mut silent_for = 13;
+    let (mut asked, mut pause) = (1, 0);
+    let mut deliver = |world: &mut World, silent_for: u32| {
+        if world.recorded.len() > asked {
+            (asked, pause) = (world.recorded.len(), silent_for);
+        }
+        if pause == 0 {
+            world.samples = vec![0.1; 4_800];
+        }
+        pause = pause.saturating_sub(1);
+    };
+    for tenth in 1..=400 {
+        let state = bench.pass(1, |world| deliver(world, silent_for));
+        assert_eq!(state == not_running, tenth > 20, "{tenth}: {state:?}");
+        // Until it is there, somebody has to look.
+        let wakes = !(31..=34).contains(&tenth);
+        assert!(bench.effect.wakes() == wakes || tenth > 34, "{tenth}");
+    }
+    assert_eq!(bench.world().recorded.len(), 4);
+    // One that brings nothing any more is not waited for without end.
+    silent_for = u32::MAX;
+    let state = bench.pass(400, |world| deliver(world, silent_for));
+    assert_eq!(state, AudioState::Ready);
+
+    // Nor is one that nobody wants any more.
+    let mut bench = Bench::started();
+    bench.world().seen().recording = Hearing::Open { rate: 48_000 };
+    bench.effect.listen(true);
+    let state = bench.pass(21, |world| world.samples = vec![0.1; 4_800]);
+    assert_eq!(state, not_running);
+    assert_eq!(bench.world().recorded.len(), 2, "begun anew");
+    bench.effect.listen(false);
+    assert_eq!(bench.pass(10, |_| {}), AudioState::Ready);
 }
 
 #[test]

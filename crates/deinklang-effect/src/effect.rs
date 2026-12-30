@@ -54,6 +54,12 @@ const LAST_PAUSE: Duration = Duration::from_millis(20);
 const RENEW_FIRST: Duration = Duration::from_secs(10);
 const RENEW_LONGEST: Duration = Duration::from_secs(300);
 
+/// For how long the recording that is begun anew may bring nothing before it
+/// counts as over. The recorder waits half a second before it opens it, and
+/// a wireless microphone can take a second and more. If that was taken for the
+/// end, what is said about the effect would go away and come back each time.
+const RENEWING: Duration = Duration::from_secs(3);
+
 /// How much of its own recording is kept for the spectrum, in seconds.
 const KEPT_S: usize = 2;
 
@@ -129,10 +135,13 @@ pub struct Effect<S: Senses> {
     /// long after that once more.
     renew_at: Duration,
     renew_after: Duration,
+    /// When that was done last, until it brings something.
+    renewed_at: Option<Duration>,
     /// What it brought, for the spectrum, and the rate of that.
     samples: Vec<f32>,
     samples_rate: u32,
     heard_at: Option<Duration>,
+    /// Since when it brings something, or was begun anew a moment ago.
     hears: Since,
     others_record: Since,
     /// Since when Windows has the effects of the microphone switched off.
@@ -161,6 +170,7 @@ impl<S: Senses> Effect<S> {
             recording: None,
             renew_at: Duration::ZERO,
             renew_after: RENEW_FIRST,
+            renewed_at: None,
             samples: Vec::new(),
             samples_rate: 0,
             heard_at: None,
@@ -278,6 +288,7 @@ impl<S: Senses> Effect<S> {
         if wanted != self.recording {
             self.senses.record(wanted.as_ref());
             self.recording = wanted;
+            self.renewed_at = None;
         }
     }
 
@@ -292,13 +303,21 @@ impl<S: Senses> Effect<S> {
         self.senses.take_samples(&mut self.samples);
         if self.samples.len() > before {
             self.heard_at = Some(now);
+            self.renewed_at = None;
         }
         // Nobody reads them during a calibration that nobody watches.
         let most = KEPT_S * self.rate() as usize;
         let excess = self.samples.len().saturating_sub(most);
         self.samples.drain(..excess);
-        let lately = |at: Duration| now.saturating_sub(at) < LIVE;
-        self.hears.note(self.heard_at.is_some_and(lately), now);
+        let anew = |at: Duration| now.saturating_sub(at) < RENEWING;
+        let hears = self.heard_lately(now) || self.renewed_at.is_some_and(anew);
+        self.hears.note(hears, now);
+    }
+
+    /// Whether our own recording brings something.
+    fn heard_lately(&self, now: Duration) -> bool {
+        self.heard_at
+            .is_some_and(|at| now.saturating_sub(at) < LIVE)
     }
 
     fn conclude(&mut self, seen: &Seen, now: Duration) {
@@ -354,6 +373,7 @@ impl<S: Senses> Effect<S> {
         let not_running = AudioState::Failed(ProcessorTrouble::NotRunning.into());
         if self.recording.is_some() && self.state == not_running {
             self.senses.record(self.recording.as_ref());
+            self.renewed_at = Some(now);
             self.renew_at = now + self.renew_after;
             self.renew_after = (2 * self.renew_after).min(RENEW_LONGEST);
         }
@@ -583,7 +603,7 @@ impl<S: Senses> Audio for Effect<S> {
     /// with the next look, and so does everything if the recording is in a
     /// format that is not known, which is taken for silence.
     fn wakes(&self) -> bool {
-        self.hears.lasts(Duration::ZERO, self.looked_at)
+        self.heard_lately(self.looked_at)
     }
 
     /// Asked to end, it gives other programs the microphone as it is. If only
