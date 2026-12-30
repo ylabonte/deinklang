@@ -846,9 +846,13 @@ If something goes wrong on the way:
   it, and run the setup again. The window says that the setup folder, or a file
   in it, is not from Deinklang's setup.
 
-The first time, the effect starts in **probe** mode: it turns the microphone
-down by 12 dB and does nothing else, which is easy to hear and to measure.
-`mode chain` switches to the voice chain, `mode chain --config config.toml`
+What runs after the first installation depends on where it was started. The
+window sets up the voice chain, which works at once. From a terminal,
+`install` leaves the effect in **probe** mode, unless `--mode` names another:
+it turns the microphone down by 12 dB and does nothing else, which is easy to
+hear and to measure. An open window ends that, because it runs the voice chain.
+An update or a repair keeps the mode there was; one from the window sets the
+chain. `mode chain` switches to the voice chain, `mode chain --config config.toml`
 with the settings of a Deinklang configuration file (from the Linux program),
 `mode bypass` to doing nothing. The switch takes effect in running calls too:
 to and from the probe at once, from the chain to `bypass` in a fade of 20
@@ -856,9 +860,10 @@ milliseconds, and into the chain after about a quarter of a second, which it
 takes to get ready. Until then the microphone passes untouched. `mode` waits a
 moment and looks whether mode and settings are what it wrote: if a program that
 looks after the settings itself has put its own back, or somebody else has set
-something at the same time, it says so. The leveller is part of the settings of such a file (`levelling_db` under `[macros]`, or in
-a file saved in the expert view `enabled = true` under `[settings.leveller]`),
-and `status` shows the gain it adds.
+something at the same time, it says so. The leveller is part of the settings of
+such a file (`levelling_db` under `[macros]`, or in a file saved in the expert
+view `enabled = true` under `[settings.leveller]`), and `status` shows the gain
+it adds.
 
 ### The switch for unsigned effects
 

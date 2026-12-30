@@ -347,7 +347,7 @@ keeps the window waiting. For Windows that is `Setup` in
 
 | File | Has |
 | --- | --- |
-| `helper.rs` | The order of it: the command line, waiting, the stages, what the exit code means, what is in the way if the setup refuses its directory, and at the end whether Windows' sound runs |
+| `helper.rs` | The order of it: the command line, waiting, the stages, what the exit code means, what is in the way if the setup refuses its directory, and at the end whether Windows' sound runs, unless the setup never ran |
 | `exit_code.rs` | The number for each outcome |
 | `progress.rs` | The file `progress.toml`, which a setup at work keeps up to date, at least once a second. A setup in a terminal does that too |
 | `place.rs` | Reading in the setup's directory without administrator rights: only what the setup itself can have put there. The audio side reads through it too |
@@ -421,15 +421,27 @@ that, and the card of the first start. The rules of the model:
   second click of a double click must not agree to something.
 * What came of the job is the setup's word. What is in place now is only ever
   read from the state, and not before the audio side can have seen the result:
-  after two seconds at the earliest, and after eight at the latest.
+  after two seconds at the earliest, and after eight at the latest. There is one
+  exception: a removal after which the state still speaks of an unfinished
+  installation has not worked, whatever the setup said.
+* That Windows' sound does not run goes before whatever else came of a setup,
+  but not before the reason why it never ran (`Outcome::never_ran`): no
+  permission, a part missing, or Windows did not start it. The page then gives
+  that reason, and says beside it that there is no sound.
+* A question goes when there is nothing left to ask about, for instance because
+  Deinklang was removed in a terminal meanwhile.
 * A click beside the dialog closes no page. It is how the window comes to the
-  front, and what came of a job is nowhere else.
+  front, and what came of a job is nowhere else. The same goes for the
+  calibration and what it has measured (`panels::dialog`), also on Linux.
 * The consent to unsigned effects is given on its page, for that errand and for
   trying the same again, and for nothing else.
 * A repair goes by the setup's own record. If one has taken everything back,
   there is none any more, and to try it again is to set up the same microphone,
   by its name (`once_more` in `offer.rs`).
-* What has come to the same twice is not offered a third time. A repair that
+* What has come to the same twice is not offered a third time, but for two
+  things that are up to the user: the permission (`Declined`) and the access to
+  the microphone (`MicrophoneDenied`) can be given at any time, so *Try again*
+  stays. A repair that
   leaves the state it began from is not offered again until another repair has
   changed something, or the effect works or is gone. One that Windows did not
   start, or that was ended from outside, does not count: it has tried nothing,
@@ -438,7 +450,8 @@ that, and the card of the first start. The rules of the model:
 The model is looked after also while the window is not drawn. It asks for a
 picture four times a second while a setup works, and for one a second where the
 processor draws. The displays do not get more than that either while somebody
-talks meanwhile; only what the user does with the pointer or the keyboard is
+talks meanwhile, whatever the state is: Windows may still be asking, and the
+effect running as before; only what the user does with the pointer or the keyboard is
 answered at once. If a job ends while the window is not in front, its button in
 the taskbar flashes.
 

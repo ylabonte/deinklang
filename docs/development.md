@@ -375,9 +375,11 @@ until 21 to 23 were added, they also stood for an effect that ran and shut some
 programs out, and for a search that was given up because it took too long. The
 window and the setup come in one package, so nobody reads the codes of another
 version; a reader that did would take the new ones for a setup that was ended,
-and look at the machine. 24 is for a setup that Windows did not let start. The
-setup itself never ends with it. A code says what came of the new installation
-only. Whether an older one is gone or kept is in the backup: see
+and look at the machine. 24 is for a setup that a rule of Windows kept from
+starting, 25 for one that did not start for any other reason. The setup itself
+never ends with either: they are there so that every outcome has a number and
+nobody gives these another meaning. A code says what came of the new
+installation only. Whether an older one is gone or kept is in the backup: see
 `in_the_first_terminal` in `report.rs`.
 
 The file in which a setup says how far it is, `progress.toml`

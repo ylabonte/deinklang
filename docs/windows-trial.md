@@ -175,6 +175,10 @@ says one of these:
   that access is denied. Such a reason fits the effect as well as the
   microphone, and the setup says how to find out which it is.
 
+If the window says that it took too long, so that not every way was tried, press
+**Try again** there. If it comes to the same once more, the page offers the
+switch that section 5 is about. Write down that it took too long.
+
 Installed? Go on with section 6.
 
 ## 5. If nothing loaded
@@ -200,8 +204,8 @@ for that, `DisableProtectedAudioDG`. It is never set unless you ask for it.
   one was installed with administrator rights.
 
 Removing Deinklang puts the switch back to what it was. If you accept that,
-press **Unsigned effects …** on the page that says that nothing ran; it asks
-once more. Write down the words of the page this ends on as well. In the
+press **Unsigned effects …** on the page that says that nothing ran, or that it
+took too long for the second time; it asks once more. Write down the words of the page this ends on as well. In the
 terminal it is:
 
 ```
