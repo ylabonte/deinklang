@@ -306,7 +306,7 @@ pub fn unfinished(older_kept: bool) -> String {
 fn unfinished_with(way_on: &str) -> String {
     format!(
         "An installation or a removal of Deinklang did not finish: it was interrupted, or \
-         something could not be put back, or another window of the setup is still at work. \
+         something could not be put back, or another setup is still at work. \
          {way_on} {WITHOUT_SOUND}"
     )
 }
@@ -858,6 +858,8 @@ mod tests {
             for text in [unfinished(older_kept), still_unfinished(older_kept)] {
                 assert!(text.contains("start-audio"), "{text}");
                 assert!(text.contains("`uninstall`") && text.contains("`install`"));
+                // The other setup may work out of sight.
+                assert!(!text.contains("window"), "{text}");
             }
         }
         let error = io::Error::other("no console");
