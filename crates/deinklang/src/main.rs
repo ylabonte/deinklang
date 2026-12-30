@@ -20,6 +20,7 @@ mod panels;
 #[cfg(test)]
 mod preview;
 mod spectrum;
+mod strokes;
 mod theme;
 mod widgets;
 mod wizard;

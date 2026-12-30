@@ -1712,6 +1712,106 @@ fn every_control_of_the_simple_view_reaches_the_audio_side_however_quickly_it_is
 }
 
 #[test]
+fn a_quick_turn_and_a_click_that_is_left_at_once_count_however_long_a_frame_takes() {
+    // With a graphics card, at the rate of the displays, and where the
+    // processor draws: usually, and at its worst.
+    for frame_ms in [8, 33, 225, 390] {
+        let mut harness = started();
+        let place = |harness: &Harness<'_, App>, name: &str| harness.get_by_label(name).rect();
+        let knob = place(&harness, &control(&harness, Message::Density)).center();
+        let button = place(&harness, &said(&harness, Message::HearOriginal)).center();
+        let before = harness.state().config.macros.density;
+        let up = vec2(0.0, -34.0);
+        let of_the_button = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let moved = egui::Event::PointerMoved;
+        // What a hand does in a tenth of a second each, with the millisecond.
+        let events = [
+            (0, moved(knob)),
+            (1, of_the_button(knob, true)),
+            (50, moved(knob + up / 2.0)),
+            (99, moved(knob + up)),
+            (100, of_the_button(knob + up, false)),
+            (150, moved(button)),
+            (160, of_the_button(button, true)),
+            (200, of_the_button(button, false)),
+            (210, moved(button + vec2(0.0, 200.0))),
+        ];
+        // Frames as eframe makes them: first the events are shown to the
+        // window, and one that is asked for at once comes at once.
+        let (mut now, mut next) = (frame_ms, 0);
+        while next < events.len() || now < 4 * 390 {
+            let there = events[next..].partition_point(|(at, _)| *at <= now);
+            let new = events[next..next + there].iter();
+            let mut input = egui::RawInput {
+                events: new.map(|(_, event)| event.clone()).collect(),
+                ..Default::default()
+            };
+            next += there;
+            let ctx = harness.ctx.clone();
+            eframe::App::raw_input_hook(harness.state_mut(), &ctx, &mut input);
+            input.time = Some(ctx.input(|i| i.time) + frame_ms as f64 / 1000.0);
+            *harness.input_mut() = egui::RawInput {
+                screen_rect: harness.input_mut().screen_rect,
+                viewports: harness.input_mut().viewports.clone(),
+                ..input
+            };
+            harness.step();
+            now += frame_ms;
+        }
+        let app = harness.state();
+        let after = app.config.macros.density;
+        assert!(
+            (after - before - 0.2).abs() < 1e-3,
+            "{after}, {frame_ms} ms"
+        );
+        assert!(app.bypass, "the button, {frame_ms} ms");
+        let settings = app.script().settings;
+        assert_eq!(settings, app.config.effective_settings(), "{frame_ms} ms");
+    }
+}
+
+#[test]
+fn a_frame_that_has_no_room_for_all_that_happened_is_followed_by_another_at_once() {
+    use std::sync::{Arc, Mutex};
+
+    let mut harness = started();
+    let ctx = harness.ctx.clone();
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    let asking = asked.clone();
+    ctx.set_request_repaint_callback(move |info| asking.lock().unwrap().push(info.delay));
+    let at = egui::pos2(5.0, 5.0);
+    let press = egui::Event::PointerButton {
+        pos: at,
+        button: egui::PointerButton::Primary,
+        pressed: true,
+        modifiers: egui::Modifiers::NONE,
+    };
+    let mut at_once = |events: Vec<egui::Event>| {
+        // Whatever egui itself wanted after the last one is over.
+        for _ in 0..5 {
+            harness.step();
+        }
+        asked.lock().unwrap().clear();
+        let mut input = egui::RawInput {
+            events,
+            ..Default::default()
+        };
+        eframe::App::raw_input_hook(harness.state_mut(), &ctx, &mut input);
+        // The events themselves would have egui ask as well.
+        harness.step();
+        asked.lock().unwrap().contains(&std::time::Duration::ZERO)
+    };
+    assert!(!at_once(vec![press.clone()]));
+    let away = egui::Event::PointerMoved(egui::pos2(5.0, 95.0));
+    assert!(at_once(vec![press, away]));
+}
+
+#[test]
 fn a_click_on_a_control_turns_nothing_also_if_the_hand_is_not_still() {
     let mut harness = started();
     let before = harness.state().config.clone();

@@ -21,6 +21,7 @@ use eframe::egui_wgpu::WgpuError;
 
 use crate::config::Config;
 use crate::spectrum::Spectrum;
+use crate::strokes::Strokes;
 use crate::widgets::{self, ButtonKind, METER_FLOOR_DB};
 use crate::wizard::{Phase, Wizard};
 use crate::{explain, icon, logbook, menu, names, native, panels, theme};
@@ -382,6 +383,8 @@ pub struct App {
     /// How many passes there have been since the last frame was drawn,
     /// while the system did not say that the window cannot be seen.
     without_a_frame: u32,
+    /// Sees to it that no press is missed where frames are slow.
+    strokes: Strokes,
     /// Whether the service was told that somebody looks at the displays.
     watching: bool,
     /// How the line was doing when this frame began. Everything a frame
@@ -484,6 +487,7 @@ impl App {
             locked: native::locked,
             passed_at: None,
             without_a_frame: 0,
+            strokes: Strokes::default(),
             watching: false,
             welcomed: false,
             offer: Offer::Held,
@@ -1619,8 +1623,17 @@ impl eframe::App for App {
         self.tick(ctx);
     }
 
+    // Before both, with what has happened since the last frame.
+    fn raw_input_hook(&mut self, ctx: &egui::Context, input: &mut egui::RawInput) {
+        let still = ctx.options(|options| options.input_options.max_click_dist);
+        self.strokes.portion(&mut input.events, still);
+    }
+
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         self.is_drawn(ui.ctx());
+        if self.strokes.drawn() {
+            ui.ctx().request_repaint();
+        }
         self.draw(ui);
         // What was set in this frame is handed on by the pass before the
         // next one, which nothing else may ask for.

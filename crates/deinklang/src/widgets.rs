@@ -245,10 +245,9 @@ pub fn more_lines(label_lines: usize) -> f32 {
 /// turn went by without setting anything.
 ///
 /// What counts is where the button was pressed and let go, not where the pointer
-/// is by the time of the frame. Two things still go by without setting anything,
-/// because egui looks for what was pressed only where the pointer is at the end
-/// of a frame: what begins and ends within one, and a pull that has left the
-/// control in the frame it began in.
+/// is by the time of the frame. That a pull is not over, or has not left the
+/// control, by the end of the frame it began in is for
+/// [`Strokes`](crate::strokes::Strokes) to see to: egui would not find it.
 fn turned(ui: &Ui, response: &Response) -> Option<Vec2> {
     // Where the pointer was when that was last taken into account, and in
     // which frame: what is from before a pause belongs to another turn.
@@ -917,7 +916,12 @@ mod tests {
 
         /// Draws a frame of all that has happened since the last one.
         fn frame(&mut self, events: &[Event]) -> [f32; 3] {
-            self.time += SLOW_FRAME_S;
+            self.frame_after(SLOW_FRAME_S, events)
+        }
+
+        /// The same if that was `seconds` ago.
+        fn frame_after(&mut self, seconds: f64, events: &[Event]) -> [f32; 3] {
+            self.time += seconds;
             let input = RawInput {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(600.0, 300.0))),
                 time: Some(self.time),
@@ -1011,6 +1015,91 @@ mod tests {
     }
 
     const UP: Vec2 = vec2(0.0, -34.0);
+
+    /// How long a frame takes with a graphics card, at the rate the displays
+    /// have, and where the processor draws it: usually, and at its worst.
+    const FRAMES_MS: [usize; 4] = [8, 33, 225, 390];
+
+    /// What `board` shows after `events`, each with the millisecond it comes
+    /// at, in frames that take `frame` each and of which the first begins at
+    /// `phase`. egui is handed them the way the window does it.
+    fn played(mut board: Board, events: &[(usize, Event)], frame: usize, phase: usize) -> [f32; 3] {
+        let still = board.ctx.options(|o| o.input_options.max_click_dist);
+        let mut strokes = crate::strokes::Strokes::default();
+        let (mut now, mut next) = (phase, 0);
+        loop {
+            let there = events[next..].partition_point(|(at, _)| *at <= now);
+            let new = events[next..next + there].iter();
+            let mut portion: Vec<_> = new.map(|(_, event)| event.clone()).collect();
+            next += there;
+            strokes.portion(&mut portion, still);
+            board.frame_after(frame as f64 / 1000.0, &portion);
+            now += frame;
+            if !strokes.drawn() && next == events.len() {
+                return board.frame(&[]);
+            }
+        }
+    }
+
+    /// A pull from `from` by `by` that begins at `at` and takes `long`, with
+    /// the pointer elsewhere before and right after it. A mouse says some
+    /// hundred times a second where it is.
+    fn pull(from: Pos2, by: Vec2, at: usize, long: usize) -> Vec<(usize, Event)> {
+        const STEP: usize = 9;
+        let elsewhere = pos2(400.0, 100.0);
+        let mut events = vec![(at, moved(elsewhere)), (at, moved(from)), (at, press(from))];
+        events.extend((STEP..long).step_by(STEP).map(|passed| {
+            let part = passed as f32 / long as f32;
+            (at + passed, moved(from + by * part))
+        }));
+        let end = from + by;
+        events.extend([(at + long, moved(end)), (at + long, release(end))]);
+        events.push((at + long + STEP, moved(end + (elsewhere - end) * 0.3)));
+        events.push((at + long + 2 * STEP, moved(elsewhere)));
+        events
+    }
+
+    #[test]
+    fn a_quick_pull_counts_in_full_however_long_a_frame_takes() {
+        for frame in FRAMES_MS {
+            // Wherever in a frame it begins.
+            for phase in (0..frame).step_by(frame.div_ceil(40)) {
+                for long in [50, 100, 200, 500, 1000] {
+                    let case = format!("{long} ms, frames of {frame} ms from {phase} ms on");
+                    for by in [34.0, 100.0] {
+                        let mut board = Board::new();
+                        board.values = [0.2; 3];
+                        let up = vec2(0.0, -by);
+                        let shown = played(board, &pull(LEFT, up, 0, long), frame, phase);
+                        let [left, others @ ..] = shown;
+                        assert!(
+                            (left - 0.2 - by / 170.0).abs() < 1e-4,
+                            "{by}: {left}, {case}"
+                        );
+                        assert_eq!(others, [0.2; 2], "{by}, {case}");
+                    }
+                    // Over the neighbour and past it, which stays as it is.
+                    let across = vec2(130.0, -34.0);
+                    let shown = played(Board::new(), &pull(LEFT, across, 0, long), frame, phase);
+                    assert!((shown[0] - 0.7).abs() < 1e-4, "{shown:?}, {case}");
+                    assert_eq!(shown[1..], [0.5; 2], "{case}");
+                    // A slider goes the same way.
+                    let along = vec2(41.6, 0.0);
+                    let shown = played(Board::new(), &pull(TRACK, along, 0, long), frame, phase);
+                    assert!(
+                        (shown[2] - 0.5 - 41.6 / 424.0).abs() < 1e-4,
+                        "{shown:?}, {case}"
+                    );
+                }
+                // Two in quick succession, of one control and of two.
+                for (second, expected) in [(LEFT, [0.7, 0.5, 0.5]), (RIGHT, [0.6, 0.6, 0.5])] {
+                    let up = vec2(0.0, -17.0);
+                    let both = [pull(LEFT, up, 0, 100), pull(second, up, 180, 100)].concat();
+                    assert_shows(played(Board::new(), &both, frame, phase), expected);
+                }
+            }
+        }
+    }
 
     #[test]
     fn a_control_ends_up_the_same_in_few_frames_and_in_many() {
