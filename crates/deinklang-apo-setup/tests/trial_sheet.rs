@@ -232,12 +232,12 @@ fn the_sheet_names_what_the_setup_names() {
     for (quoted, said) in [
         (
             "did not open for an ordinary recording when this setup last tried it",
-            text::shut("", &denied, true),
+            text::shut("", &denied, true, true),
         ),
         ("stays in the backup", text::stays_in_the_backup("", "")),
         ("Windows had lost", text::formats_put_back("", 1, false)),
         ("may stop at the next voice chat", text::fragile("")),
-        ("They stay off", text::ENHANCEMENTS_STAY_OFF.to_owned()),
+        ("They stay off", text::enhancements_stay_off("")),
         (
             "opened for an ordinary recording when this setup last tried it",
             text::opened_since(""),

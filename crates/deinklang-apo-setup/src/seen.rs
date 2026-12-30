@@ -22,10 +22,10 @@
 
 use std::collections::BTreeSet;
 
-use crate::endpoint::{BeforeTheMix, NO_NAME};
+use crate::endpoint::{BeforeTheMix, FxState, NO_NAME};
 use crate::install::System;
 use crate::journal::{Format, Journal, guid_of};
-use crate::registry::same_name;
+use crate::registry::{Value, same_name};
 use crate::selftest::StreamFault;
 use crate::text;
 
@@ -35,6 +35,22 @@ use crate::text;
 pub struct AtFirst {
     pub values: Vec<Format>,
     pub effects: BeforeTheMix,
+}
+
+/// What the run did with "audio enhancements" of a microphone, as far as the
+/// user is to hear of it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Switch {
+    #[default]
+    Untouched,
+    /// Off when it came to that, and on again, as before the installation.
+    PutOn,
+    /// The same, but the microphone was not seen to work with them on, so they
+    /// are off again.
+    OffAgain,
+    /// Off, and left alone. The backup is about to forget what Windows had
+    /// worked out with them on.
+    LeftOff,
 }
 
 /// One microphone. With none of the four findings it is plainly good, or
@@ -68,6 +84,13 @@ pub struct Microphone {
     /// was seen to cost formats. That the microphone is gone, or that another
     /// program uses it alone, is none.
     pub harmed: bool,
+    /// Whether the last look saw nothing against it: an ordinary recording
+    /// opened, and none failed for an effect or cost formats.
+    pub fine: bool,
+    /// What the value that switches its effects off held before the run changed
+    /// it, if they were off.
+    pub found_off: Option<Value>,
+    pub switch: Switch,
     /// None before the first stop of the audio services.
     pub at_first: Option<AtFirst>,
     /// Whether Windows offered it right before that. Then it is worth waiting
@@ -126,9 +149,6 @@ pub struct Seen {
     /// Whether the audio services went on running while the effects were put
     /// back: then Windows has not read them anew, whatever a look shows.
     pub not_stopped: bool,
-    /// Whether "audio enhancements" of the microphone the effect was on were
-    /// left switched off, although they were on before the installation.
-    pub stays_off: bool,
     /// Whether a microphone was to get values back, which the user was told.
     pub gave_back: bool,
 }
@@ -188,6 +208,12 @@ impl Seen {
 
     pub fn all_open(&self) -> bool {
         self.microphones.iter().all(Microphone::opens)
+    }
+
+    /// Whether the effects of any had to be switched off again.
+    pub fn any_off_again(&self) -> bool {
+        let mut all = self.microphones.iter();
+        all.any(|known| known.switch == Switch::OffAgain)
     }
 
     /// Whether the backup has to stay for any of them.
@@ -251,7 +277,10 @@ impl Seen {
             let name = self.name_of(system, &before.endpoint);
             if !before.told {
                 if let Some(fault) = &before.shut {
-                    system.say(&text::shut(&name, fault, before.on_record));
+                    // What cannot be read may be there.
+                    let effect = FxState::read(system, guid_of(&before.endpoint))
+                        .map_or(true, |now| now.others_run());
+                    system.say(&text::shut(&name, fault, before.on_record, effect));
                 }
                 if let Some(why) = before.unlooked {
                     system.say(&text::not_looked_at(&name, why, before.on_record));
@@ -270,6 +299,23 @@ impl Seen {
                     system.say(&text::need_not_stay(&name));
                 }
             }
+        }
+    }
+
+    /// Says what became of the switch of the effects. Only as the last word of a
+    /// run: every way back can change it.
+    pub fn tell_of_switches(&mut self, system: &mut dyn System) {
+        for known in self.microphones.clone() {
+            let state = FxState::read(system, guid_of(&known.endpoint));
+            let off = state.is_ok_and(|now| now.effects_disabled());
+            let words = match known.switch {
+                // Or Windows switched them off once more since.
+                Switch::PutOn if !off => text::enhancements_restored,
+                Switch::OffAgain | Switch::LeftOff => text::enhancements_stay_off,
+                _ => continue,
+            };
+            let name = self.name_of(system, &known.endpoint);
+            system.say(&words(&name));
         }
     }
 }

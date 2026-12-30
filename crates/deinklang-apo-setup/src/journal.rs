@@ -32,8 +32,7 @@
 //! kind = 1
 //! data = "7b0030003000..."
 //!
-//! [[unseen]]          # a recording failed (that is noted without formats on
-//!                     # record too), no format was left, or other
+//! [[unseen]]          # a recording failed, no format was left, or other
 //!                     # effects came back; not all kinds of recording were
 //!                     # seen to open since
 //! endpoint = "{0.0.1.00000000}.{6b4e9d1c-...}"
@@ -400,12 +399,7 @@ impl Backup {
         let key = names::fx_key(guid);
         let mut then = now.clone();
         let before = self.enhancements.as_ref().and_then(|it| it.value().ok());
-        // Where they were off before, that is one of the changes.
-        if !self.removed
-            && same_name(guid, self.endpoint_guid())
-            && !before.as_ref().is_some_and(FxState::switches_off)
-            && now.effects_disabled()
-        {
+        if !self.removed && same_name(guid, self.endpoint_guid()) && now.effects_disabled() {
             then.values
                 .retain(|(name, _)| !same_name(name, names::DISABLE_EFFECTS));
             let value = before.map(|value| (names::DISABLE_EFFECTS.to_owned(), value));
@@ -972,22 +966,27 @@ impl Journal {
     /// read while Deinklang's effect is not on it. A microphone that is on
     /// record keeps that record as it is: with anything added since, it would
     /// be a mixture. Only one from while the effects were switched off gives way
-    /// to one with them: Windows can always make that anew. If this fails,
-    /// nothing may be changed.
+    /// to one with them that lacks none of it. If something is missing, it may be
+    /// the better one: Windows minds the switch when its audio services start, so
+    /// after one that was switched since, what is there was made with the
+    /// effects. If this fails, nothing may be changed.
+    ///
+    /// `now` is of one microphone.
     pub fn keep_formats(&mut self, now: &[Format]) -> io::Result<()> {
-        let known = &self.backup.formats;
-        let better = |format: &Format, known: &Format| {
-            same_name(&known.endpoint, &format.endpoint) && known.off && !format.off
+        let Some(first) = now.first() else {
+            return Ok(());
         };
-        let new = |format: &&Format| {
-            let same = |known: &&Format| same_name(&known.endpoint, &format.endpoint);
-            known.iter().filter(same).all(|known| better(format, known))
-        };
-        let new: Vec<_> = now.iter().filter(new).cloned().collect();
         let mut next = self.backup.clone();
-        next.formats
-            .retain(|known| !new.iter().any(|format| better(format, known)));
-        next.formats.extend(new);
+        let is_the_same = |known: &Format| same_name(&known.endpoint, &first.endpoint);
+        let gives_way = |known: &Format| {
+            let mut better = now.iter().filter(|it| !it.off);
+            known.off && better.any(|it| same_name(&it.name, &known.name))
+        };
+        let mut known = next.formats.iter().filter(|it| is_the_same(it));
+        if known.all(gives_way) {
+            next.formats.retain(|it| !is_the_same(it));
+            next.formats.extend(now.iter().cloned());
+        }
         self.rewrite(next)
     }
 
@@ -1126,6 +1125,16 @@ impl Journal {
             })
             .collect();
         let _ = self.rewrite(next);
+    }
+
+    /// Notes that something of Deinklang may be there all the same, after a
+    /// removal over a file that was only kept for the formats and could not
+    /// finish.
+    pub fn reopen(&mut self) {
+        let _ = self.rewrite(Backup {
+            removed: false,
+            ..self.backup.clone()
+        });
     }
 
     /// Removes the files: nothing is left to put back. The file itself
@@ -2233,8 +2242,11 @@ pub(crate) mod tests {
         let other = format("{other}", 1, 2);
         let mut journal = Journal::create(&scratch.file(), ENDPOINT, "Mic", None).unwrap();
         journal.keep_formats(&first).unwrap();
-        let later = [format(ENDPOINT, 1, 2), format(ENDPOINT, 3, 2)];
-        journal.keep_formats(&later).unwrap();
+        // Also if there is more by then.
+        for ids in [&[1, 3][..], &[1, 2, 3]] {
+            let later: Vec<_> = ids.iter().map(|id| format(ENDPOINT, *id, 2)).collect();
+            journal.keep_formats(&later).unwrap();
+        }
         journal.keep_formats(std::slice::from_ref(&other)).unwrap();
         // Also over the beginning of another installation.
         journal.renew(ENDPOINT, "Mic", None).unwrap();

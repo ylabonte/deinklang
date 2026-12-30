@@ -219,12 +219,7 @@ impl FxState {
     /// slots then run no effect ([`names::DISABLE_EFFECTS`]).
     pub fn effects_disabled(&self) -> bool {
         self.get(names::DISABLE_EFFECTS)
-            .is_some_and(Self::switches_off)
-    }
-
-    /// Whether the value of that switch says so.
-    pub fn switches_off(value: &Value) -> bool {
-        value.as_dword() != Some(0)
+            .is_some_and(|value| value.as_dword() != Some(0))
     }
 
     /// Whether Deinklang's effect is on the endpoint, in whichever slot.

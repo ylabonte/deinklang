@@ -391,10 +391,11 @@ trial, switch it on again.
   same, on one version of Windows 11; the rest of the message says whether
   yours was seen to run. If it does not run, `install` switches the
   enhancements on again. Installing another build or with `--replace` does
-  that in any case. `uninstall` puts the switch back to what it was before,
-  unless a recording had failed for which an effect may be to blame: then the
-  enhancements stay off, and it says `They stay off`. Where nothing is
-  installed any more, the setup leaves the switch alone.
+  that in any case. `uninstall` puts the switch back to what it was before, and
+  looks whether the microphone opens with that. If it does not, or cannot be
+  tried because it is unplugged or in use, the enhancements stay off, and it
+  says `They stay off`. Where nothing is installed any more, the setup leaves
+  the switch alone.
 * **The microphone does not open any more in any program.** If Windows cannot
   load the installed effect, for instance after an update of Windows,
   `install` notices that and installs it anew. `uninstall` removes it.

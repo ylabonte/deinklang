@@ -527,15 +527,14 @@ pub fn fragile(name: &str) -> String {
          microphone's audio formats, without which no program can record. They are put back, but \
          the same can happen again at any time. An effect of the driver is the likely cause. If no \
          program gets the microphone any more, switch \"Audio enhancements\" off in its Windows \
-         sound settings: in a trial that made it open again. `uninstall` leaves the driver's \
-         effects off then. A newer driver may help too."
+         sound settings: in a trial that made it open again. A newer driver may help too."
     )
 }
 
 /// Said at the end of a microphone that did not open, or did not deliver, when
 /// it was last tried ([`crate::seen`]). `on_record` is whether the backup had
-/// its formats.
-pub fn shut(name: &str, fault: &StreamFault, on_record: bool) -> String {
+/// its formats, and `driver_effect` whether an effect of its driver runs on it.
+pub fn shut(name: &str, fault: &StreamFault, on_record: bool, driver_effect: bool) -> String {
     let (StreamFault::Denied(reason)
     | StreamFault::Unavailable(reason)
     | StreamFault::Refused(reason)
@@ -543,11 +542,20 @@ pub fn shut(name: &str, fault: &StreamFault, on_record: bool) -> String {
     // Where Windows denies the access, the reason itself says what to do.
     let advice = match fault {
         StreamFault::Denied(_) => String::new(),
-        // It is gone or in use, and nothing speaks of an effect.
-        StreamFault::Unavailable(_) if on_record => format!(" {AFTER_UNAVAILABLE}"),
-        StreamFault::Unavailable(_) => format!(" {NO_RECORD} {AFTER_UNAVAILABLE}"),
-        _ if on_record => format!(" {AFTER_SHUT}"),
-        _ => format!(" {NO_RECORD} {AFTER_SHUT}"),
+        _ => {
+            // If it is gone or in use, nothing speaks of an effect.
+            let effect = driver_effect && fault.may_be_an_effect();
+            let advice = if effect {
+                AFTER_SHUT
+            } else {
+                AFTER_UNAVAILABLE
+            };
+            if on_record {
+                format!(" {advice}")
+            } else {
+                format!(" {NO_RECORD} {advice}")
+            }
+        }
     };
     format!(
         "{name} did not open for an ordinary recording when this setup last tried it: \
@@ -611,14 +619,11 @@ pub const NO_RECORD: &str = "\
 The backup has no copy of Windows' notes on the microphone's audio formats, so \
 this setup cannot put them back if Windows has lost them.";
 
-/// Added to the reason if that may be an effect. The backup notes such a
-/// failure while Deinklang's is on the microphone, so that `uninstall` does not
-/// undo this advice.
+/// Added to the reason if that may be an effect of the driver.
 pub const AFTER_SHUT: &str = "\
 An effect of the driver may be the cause, or another program may be using it \
 alone: a newer driver may help, or \"Audio enhancements\" switched off in the \
-microphone's Windows sound settings. `uninstall` leaves the driver's effects off \
-then.";
+microphone's Windows sound settings.";
 
 /// The same if it is something else, but not that Windows denies the access.
 pub const AFTER_UNAVAILABLE: &str = "\
@@ -635,9 +640,9 @@ again. The backup has a copy of Windows' notes on their audio formats, without \
 which no program can record from them, and it is not certain yet that Windows \
 keeps its own. If `uninstall` says the same again although they are connected, \
 switch \"Audio enhancements\" off in their Windows sound settings, or get a newer \
-driver, and run it once more: it leaves that switch alone now. If you have \
-none of them any more, delete %ProgramData%\\Deinklang\\backup.toml: nothing else in it is \
-needed.";
+driver, and run it once more: it leaves that switch alone now, and the copy goes \
+once they open. If you have none of them any more, delete \
+%ProgramData%\\Deinklang\\backup.toml: nothing else in it is needed.";
 
 /// Said by `status` of such a backup, with the microphones it is about.
 pub fn kept_for_the_formats(microphones: &[(&str, Option<&str>)]) -> String {
@@ -691,7 +696,7 @@ pub const NOT_LOOKED_SINCE: &str = "the microphone was not seen to open with the
 pub const DID_NOT_STOP: &str = "the audio services did not stop, so Windows has not read the \
     effects anew";
 pub const DID_NOT_START: &str = "the audio services did not start";
-pub const DROPPED_LATE: &str = "Windows lost some of them while the audio services ran. They are \
+pub const DROPPED_LATE: &str = "some of them were missing while the audio services ran. They are \
     put back, but the services have not started since to show whether they stay";
 
 /// Said at the end of a removal that could not remove every file. Which one, and
@@ -879,10 +884,8 @@ pub fn in_the_first_terminal(
             .to_owned(),
         ),
         Outcome::UndoIncomplete | Outcome::Stopped => Some(way_on.to_owned()),
-        // Here "failed" alone would leave open what is to be done.
-        Outcome::Failed if installation == Installation::FormatsKept => {
-            Some(FORMATS_WAIT.to_owned())
-        }
+        // Whatever else the setup came to, this is to be done.
+        _ if installation == Installation::FormatsKept => Some(FORMATS_WAIT.to_owned()),
         _ => unfinished.then(|| unfinished_with(way_on)),
     };
     let kept = outcome == Outcome::Failed && installation == Installation::FormatsKept;
@@ -947,24 +950,32 @@ pub fn audio_runs_all_the_same(error: &io::Error) -> String {
     )
 }
 
-/// Said when the value that switches a microphone's effects off was put
-/// back to what it held before the installation.
-pub const ENHANCEMENTS_RESTORED: &str = "\
-Audio enhancements had been switched off for this microphone, which they \
-were not before the installation: Windows does that by itself when an \
-effect failed to start ten times (and a user can, in the sound settings). \
-They are on again, as they were. If the microphone does not work with them \
-once Deinklang is gone, switch them off in its Windows sound settings.";
+/// Said at the end when the value that switches a microphone's effects off was
+/// put back to what it held before the installation.
+pub fn enhancements_restored(name: &str) -> String {
+    format!(
+        "Audio enhancements had been switched off for {name}, which they were not before the \
+         installation: Windows does that by itself when an effect failed to start ten times (and \
+         a user can, in the sound settings). They are on again, as they were. If the microphone \
+         does not work with them once Deinklang is gone, switch them off in its Windows sound \
+         settings."
+    )
+}
 
-/// Said by `uninstall` when it does not do that, because a recording had failed
-/// for an effect.
-pub const ENHANCEMENTS_STAY_OFF: &str = "\
-Audio enhancements are switched off for this microphone, which they were not \
-before the installation. They stay off, because a recording from it had failed \
-when they were on, and an effect may have been the cause: with them on, \
-programs may not get the microphone. That also keeps the driver's own effects \
-from running. To try them, switch them on in the microphone's Windows sound \
-settings.";
+/// Said at the end when that value was left, or written again, as the setup
+/// found it. The copy of the formats that Windows had worked out with the
+/// effects on goes then, or never was there; while they are off, Windows was
+/// seen to do without.
+pub fn enhancements_stay_off(name: &str) -> String {
+    format!(
+        "Audio enhancements are switched off for {name}, which they were not before Deinklang was \
+         installed. They stay off, because this setup did not see the microphone work with them \
+         on: an effect of the driver may fail, or the microphone was away or in use. Until they \
+         are on, the driver's own effects do not run. To try them, switch them on in the \
+         microphone's Windows sound settings. If programs do not get the microphone then, switch \
+         them off again."
+    )
+}
 
 /// Said by `status` and `selftest` when a microphone's effects are switched
 /// off and Deinklang's was not seen to run.
@@ -975,8 +986,8 @@ Deinklang's included. Only the endpoint slot (EFX) was seen to run all the \
 same, on Windows 11 26H2. \
 Windows sets this by itself when an effect failed to start ten times. \
 If the effect does not run, `install` switches them on again; `uninstall` \
-puts back what was there before the installation, but leaves them off if a \
-recording had failed for an effect; the switch \
+puts back what was there before the installation, but leaves them off if it \
+does not see the microphone open with them on; the switch \
 \"Audio enhancements\" in the microphone's Windows sound settings does it \
 by hand.";
 
@@ -1189,7 +1200,7 @@ mod tests {
             assert!(no_slot(ran, true).contains("No other slot was tried"));
             assert!(no_slot(ran, true).contains("`install --replace` without --slot"));
         }
-        assert!(ENHANCEMENTS_RESTORED.contains("on again"));
+        assert!(enhancements_restored("").contains("on again"));
     }
 
     #[test]
