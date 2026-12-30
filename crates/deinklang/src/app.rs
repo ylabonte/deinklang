@@ -1418,6 +1418,13 @@ impl App {
         ui.painter().rect_filled(window, 0.0, theme::BACKGROUND);
         let content = window.shrink(MARGIN);
 
+        // Behind a dialog nothing can be used. egui sees to that for the pointer
+        // and the keyboard, but would still offer it to a screen reader.
+        if self.wizard.is_some() || self.page().is_some() {
+            ui.disable();
+            ui.set_opacity(1.0);
+        }
+
         let (top, mut rest) = split_top(content, TOP_BAR_HEIGHT);
         place(ui, top, |ui| self.top_bar(ui));
 

@@ -159,8 +159,9 @@ fn not_started(error: &io::Error) -> Outcome {
 
 /// Has the setup do `job` and returns when it is over. That Windows' sound
 /// does not run goes before whatever else came of a setup that was at work: it
-/// is what the user notices, and the setup may have stopped it. Only another
-/// setup at work has done so for a reason.
+/// is what the user notices, and the setup may have stopped it. That a setup was
+/// cut short is said beside it. Only another setup at work has stopped the sound
+/// for a reason.
 ///
 /// One that never ran has stopped nothing. Its outcome stands also without
 /// sound, or whoever says no to a job that is to start the sound would read
@@ -179,7 +180,10 @@ pub fn run(starter: &mut dyn Starter, job: &Job, tell: &dyn Fn(Stage)) -> Outcom
     starter.note(&format!(
         "Windows' sound does not run. The setup came to: {outcome:?}"
     ));
-    Outcome::SoundNotStarted
+    match outcome {
+        Outcome::Stopped => Outcome::CutShort,
+        _ => Outcome::SoundNotStarted,
+    }
 }
 
 /// Whether a setup is at work now that the one of this job has ended: its beat
@@ -209,16 +213,16 @@ fn work(starter: &mut dyn Starter, job: &Job, tell: &dyn Fn(Stage)) -> Outcome {
         Ok(process) => process,
         Err(error) => {
             starter.note(&format!("The setup was not started: {error}"));
+            show_the_window(starter);
             return not_started(&error);
         }
     };
     tell(Stage::Preparing);
-            show_the_window(starter);
+    show_the_window(starter);
     let code = loop {
         match starter.wait() {
             Ok(Some(code)) => break code,
             Ok(None) => {}
-    show_the_window(starter);
             Err(error) => {
                 starter.note(&format!("The setup cannot be waited for: {error}"));
                 return Outcome::Stopped;
@@ -250,10 +254,6 @@ fn work(starter: &mut dyn Starter, job: &Job, tell: &dyn Fn(Stage)) -> Outcome {
     outcome
 }
 
-/// Whether Windows' sound runs. If Windows does not say, the setup's word
-/// stands.
-fn sound_runs(starter: &mut dyn Starter) -> bool {
-    for _ in 0..LOOKS {
 /// Has the user see what goes on once Windows' question is gone. Windows gives
 /// the front to whatever had it before the window, such as the folder it was
 /// started from, and that would cover the progress and the result.
@@ -285,6 +285,10 @@ fn show_the_window(starter: &mut dyn Starter) {
     }
 }
 
+/// Whether Windows' sound runs. If Windows does not say, the setup's word
+/// stands.
+fn sound_runs(starter: &mut dyn Starter) -> bool {
+    for _ in 0..LOOKS {
         match starter.sound() {
             Ok(Sound::Changing) => starter.pause(),
             Ok(sound) => return sound == Sound::Runs,
@@ -330,10 +334,6 @@ mod tests {
         sound: VecDeque<Option<Sound>>,
         pauses: u32,
         notes: Vec<String>,
-    }
-
-    impl Script {
-        fn ending_with(code: u32) -> Self {
         /// Where the window is at each look, and none after that.
         sight: VecDeque<Sight>,
         /// Whether Windows lets it come to the front.
@@ -342,6 +342,10 @@ mod tests {
         /// taskbar.
         came: u32,
         signs: u32,
+    }
+
+    impl Script {
+        fn ending_with(code: u32) -> Self {
             Self {
                 started: None,
                 refused: None,
@@ -353,14 +357,14 @@ mod tests {
                 sound: [Some(Sound::Runs)].into(),
                 pauses: 0,
                 notes: Vec::new(),
-            }
-        }
-
-        fn does(&mut self, job: &Job) -> (Outcome, Vec<Stage>) {
                 sight: VecDeque::new(),
                 may_come: true,
                 came: 0,
                 signs: 0,
+            }
+        }
+
+        fn does(&mut self, job: &Job) -> (Outcome, Vec<Stage>) {
             let stages = RefCell::new(Vec::new());
             let outcome = run(self, job, &|stage| stages.borrow_mut().push(stage));
             (outcome, stages.into_inner())
@@ -377,10 +381,6 @@ mod tests {
             Ok(PROCESS)
         }
 
-        fn wait(&mut self) -> io::Result<Option<u32>> {
-            match self.code {
-                None => Err(io::Error::other("no such process")),
-                code if self.progress.is_empty() => Ok(code),
         fn sight(&mut self) -> Option<Sight> {
             self.sight.pop_front()
         }
@@ -394,6 +394,10 @@ mod tests {
             self.signs += 1;
         }
 
+        fn wait(&mut self) -> io::Result<Option<u32>> {
+            match self.code {
+                None => Err(io::Error::other("no such process")),
+                code if self.progress.is_empty() => Ok(code),
                 _ => Ok(None),
             }
         }
@@ -572,10 +576,6 @@ mod tests {
     }
 
     #[test]
-    fn a_setup_that_cannot_be_watched_has_stopped_as_far_as_is_known() {
-        let mut script = Script::ending_with(0);
-        script.code = None;
-    #[test]
     fn once_windows_has_asked_the_window_is_in_front_again() {
         use Sight::*;
         // Yes; No, or nobody answered; and what Windows says in place of a
@@ -617,16 +617,25 @@ mod tests {
         assert_eq!(script.sight.len(), 1);
     }
 
+    #[test]
+    fn a_setup_that_cannot_be_watched_has_stopped_as_far_as_is_known() {
+        let mut script = Script::ending_with(0);
+        script.code = None;
         assert_eq!(script.does(&Job::Remove).0, Outcome::Stopped);
     }
 
     #[test]
     fn however_the_setup_ended_a_machine_without_sound_is_said_first() {
-        // Done, killed, and says so itself.
-        for code in [0, 1, 7] {
+        for (code, outcome) in [
+            (0, Outcome::SoundNotStarted),
+            // Killed, which is said as well.
+            (1, Outcome::CutShort),
+            // It says so itself.
+            (7, Outcome::SoundNotStarted),
+        ] {
             let mut script = Script::ending_with(code);
             script.sound = [Some(Sound::Stopped)].into();
-            assert_eq!(script.does(&Job::Remove).0, Outcome::SoundNotStarted);
+            assert_eq!(script.does(&Job::Remove).0, outcome);
             // What it came to is not lost, unless that says the same.
             let kept = script.notes.iter().any(|note| note.contains("came to"));
             assert_eq!(kept, code != 7, "{:?}", script.notes);
@@ -666,7 +675,7 @@ mod tests {
     fn services_on_their_way_are_waited_for_but_not_for_ever() {
         for (then, outcome, more) in [
             (Sound::Runs, Outcome::Stopped, 0),
-            (Sound::Stopped, Outcome::SoundNotStarted, LOOKS_FOR_A_BEAT),
+            (Sound::Stopped, Outcome::CutShort, LOOKS_FOR_A_BEAT),
         ] {
             let mut script = Script::ending_with(1);
             let changing = Some(Sound::Changing);
@@ -676,7 +685,7 @@ mod tests {
         }
         let mut stuck = Script::ending_with(1);
         stuck.sound = [Some(Sound::Changing)].into();
-        assert_eq!(stuck.does(&Job::Remove).0, Outcome::SoundNotStarted);
+        assert_eq!(stuck.does(&Job::Remove).0, Outcome::CutShort);
         assert_eq!(stuck.pauses, 2 * LOOKS + LOOKS_FOR_A_BEAT);
     }
 

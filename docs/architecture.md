@@ -427,7 +427,9 @@ that, and the card of the first start. The rules of the model:
   exception: a removal after which the state still speaks of an unfinished
   installation has not worked, whatever the setup said.
 * That Windows' sound does not run goes before whatever else came of a setup,
-  but not before the reason why it never ran (`Outcome::never_ran`): no
+  with two exceptions. One that was cut short (`Outcome::CutShort`) is said to
+  have been, with the sound beside it, because the job is still to be done. And
+  the reason why a setup never ran (`Outcome::never_ran`) comes first: no
   permission, a part missing, or Windows did not start it. The page then gives
   that reason, and says beside it that there is no sound, and that a restart of
   the computer can bring it back.
@@ -479,8 +481,10 @@ This was seen in trials on Windows 11, with `for_window` and with the window:
 
 * **After "Cancel" nobody hears the outcome.** The program that had started
   the setup was ended about 0.2 seconds after the sign-out began, before the
-  user had chosen, while the setup went on. That was a console program; how
-  the window fares has to be tried. When it starts and finds `progress.toml`
+  user had chosen, while the setup went on. The window goes the same way: it has
+  nothing to say against the sign-out, and Windows ends such a program without
+  waiting for the others. It could only stay by holding the sign-out up itself,
+  for which it has no reason. When it starts and finds `progress.toml`
   with a beat that goes up, a setup is at work that it did not begin, and the
   backup says afterwards what is installed. The audio side goes by both
   already: once it has seen the beat go up, it says that a setup is at work

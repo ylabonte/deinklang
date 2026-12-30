@@ -95,7 +95,8 @@ with the one marked that is Windows' default. Choose the one your voice chat
 uses and press **Set up**. Windows asks whether `deinklang-apo-setup.exe` may
 make changes, and names an unknown publisher: choose Yes. **If you see no
 question, look at the taskbar**: it may lie behind other windows. The window
-then shows how far the setup is. It takes one or two minutes and cannot be
+then comes to the front and shows how far the setup is. It usually takes less
+than a minute, or a few minutes if several places have to be tried, and cannot be
 stopped half-way; you may close the window, the work goes on.
 
 At the end the window says what came of it, and offers what helps next. If

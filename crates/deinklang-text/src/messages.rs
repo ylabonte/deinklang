@@ -391,10 +391,12 @@ messages! {
     }
     /// The effect processes the first channel only.
     SetUpPick { name: &'a str } => {
-        en: "Pick the one your voice chat uses. On an audio interface, plug \
-             the microphone into input\u{a0}1: {name} uses the first one.",
-        de: "Nimm das, das dein Voice-Chat benutzt. An einem Audio-Interface \
-             gehört das Mikrofon in Eingang\u{a0}1: {name} nimmt den ersten.",
+        en: "Pick the one your voice chat uses. If the microphone is plugged \
+             into an audio interface with several inputs, use input\u{a0}1: \
+             {name} hears no other.",
+        de: "Nimm das, das dein Voice-Chat benutzt. Steckt das Mikrofon in \
+             einem Audio-Interface mit mehreren Eingängen, nimm \
+             Eingang\u{a0}1: Einen anderen hört {name} nicht.",
     }
     SetUpBefore => {
         en: "Before you start",
@@ -415,10 +417,12 @@ messages! {
              nicht signiert ist. Wähle Ja.",
     }
     SetUpBeforeTime => {
-        en: "It usually takes a minute or two. Programs with sound may have \
-             to be started again afterwards.",
-        de: "Es dauert meist ein bis zwei Minuten. Programme mit Ton musst du \
-             danach vielleicht neu starten.",
+        en: "It usually takes less than a minute, or a few minutes if Windows \
+             needs several tries. Programs with sound may have to be started \
+             again afterwards.",
+        de: "Es dauert meist keine Minute, oder ein paar Minuten, wenn Windows \
+             mehrere Versuche braucht. Programme mit Ton musst du danach \
+             vielleicht neu starten.",
     }
     /// The button, and the same after an attempt.
     SetUpStart => {
@@ -456,11 +460,13 @@ messages! {
     /// What every job costs that stops the sound.
     AskPrice => {
         en: "Windows asks for permission first. Then all sound stops for a \
-             few seconds, sometimes more than once, and it usually takes a \
-             minute or two: better not during a call.",
+             few seconds, sometimes more than once: better not during a call. \
+             It usually takes less than a minute, or a few minutes if Windows \
+             needs several tries.",
         de: "Zuerst fragt Windows um Erlaubnis. Dann setzt aller Ton für ein \
-             paar Sekunden aus, manchmal mehrmals, und es dauert meist ein \
-             bis zwei Minuten: also besser nicht während eines Gesprächs.",
+             paar Sekunden aus, manchmal mehrmals: also besser nicht während \
+             eines Gesprächs. Es dauert meist keine Minute, oder ein paar \
+             Minuten, wenn Windows mehrere Versuche braucht.",
     }
     /// The same for a removal, which has nothing to try and to test.
     AskPriceRemoving => {
@@ -474,6 +480,12 @@ messages! {
              are in a call, it will be interrupted.",
         de: "Gerade nimmt ein Programm von diesem Mikrofon auf. Falls du in \
              einem Gespräch bist, wird es unterbrochen.",
+    }
+    /// The same where nobody can tell whether a program is recording: not
+    /// while the effect on the microphone is out of order.
+    AskIfInACall => {
+        en: "If you are in a call right now, it will be interrupted.",
+        de: "Falls du gerade in einem Gespräch bist, wird es unterbrochen.",
     }
     AskRepairTitle { name: &'a str } => {
         en: "Repair {name} on the microphone",
@@ -593,8 +605,10 @@ messages! {
         de: "Seit {minutes}\u{a0}min {seconds}\u{a0}s",
     }
     WorkingLate => {
-        en: "This is taking longer than usual.",
-        de: "Es dauert länger als sonst.",
+        en: "This is taking longer than usual. Windows may need several \
+             tries; that can take a few minutes.",
+        de: "Es dauert länger als sonst. Vielleicht braucht Windows mehrere \
+             Versuche; das kann ein paar Minuten dauern.",
     }
     WorkingVeryLate { name: &'a str } => {
         en: "This is taking unusually long. If the sound stays away, restart \
@@ -641,13 +655,12 @@ messages! {
     }
     UnsignedNext => {
         en: "If you allow it, Windows asks for permission once more. Then all \
-             sound stops again for a few seconds, sometimes more than once, \
-             and it usually takes another minute or two: better not during a \
-             call.",
+             sound stops again for a few seconds, sometimes more than once: \
+             better not during a call. It can take a few minutes.",
         de: "Wenn du es zulässt, fragt Windows noch einmal um Erlaubnis. Dann \
              setzt aller Ton wieder für ein paar Sekunden aus, manchmal \
-             mehrmals, und es dauert meist noch ein bis zwei Minuten: also \
-             besser nicht während eines Gesprächs.",
+             mehrmals: also besser nicht während eines Gesprächs. Es kann ein \
+             paar Minuten dauern.",
     }
     UnsignedAllow => {
         en: "Allow and try again",
@@ -674,6 +687,15 @@ messages! {
     OverNotRemoved => {
         en: "Removing did not work",
         de: "Das Entfernen hat nicht geklappt",
+    }
+    /// Where the sound is off as well, which the page says beside it.
+    OverSetUpCutShort => {
+        en: "Setting up was cut short",
+        de: "Das Einrichten wurde unterbrochen",
+    }
+    OverRemovalCutShort => {
+        en: "Removing was cut short",
+        de: "Das Entfernen wurde unterbrochen",
     }
     OverSaySomething { name: &'a str } => {
         en: "Say something: the bar moves when {name} hears you. If it does \

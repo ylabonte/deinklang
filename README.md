@@ -539,12 +539,17 @@ Linux. Its settings are kept in `%APPDATA%\deinklang\config\config.toml`.
 * As long as no microphone is set up, it shows those there are and sets up the
   one you choose. For that it starts `deinklang-apo-setup.exe`, which has to be
   in the same folder, and Windows asks for permission. **All sound stops for a
-  few seconds, sometimes more than once**, and it usually takes a minute or two:
-  leave voice chats and calls first. The window shows how far the setup is,
-  which cannot be stopped half-way, says at the end what came of it and what
-  helps if it did not work, and leads into the calibration. You may close the
-  window meanwhile; what is in place then it shows when it is opened again, but
-  not any more what came of the setup.
+  few seconds, sometimes more than once**: leave voice chats and calls first. It
+  usually takes less than a minute, or a few minutes if Windows needs several
+  tries (5 to 6 seconds in the virtual machine, and five minutes at the worst).
+  Once Windows' question is gone, the window comes to the front again. It
+  shows how far the setup is, which cannot be stopped half-way, says at the
+  end what came of it and what helps if it did not work, and leads into the
+  calibration. You may close the window meanwhile; what is in place then it
+  shows when it is opened again, but not any more what came of the setup.
+* Stay signed in while a setup works. If you sign out, Windows ends the window at
+  once, also if you then choose "Cancel" because the setup is still at work. The
+  setup goes on; open the window again to see how far it is.
 * If Windows does not run the effect, the window offers to allow unsigned
   effects, says what that costs, and does nothing of it before you agree
   ([more](#the-switch-for-unsigned-effects)).

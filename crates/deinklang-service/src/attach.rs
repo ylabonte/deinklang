@@ -99,6 +99,10 @@ pub enum Outcome {
     /// went wrong, and also if the job itself succeeded, but not if the helper
     /// never ran ([`Self::never_ran`]).
     SoundNotStarted,
+    /// The same after a helper that ended without saying what came of it: the
+    /// job was cut short, and the system's sound is not running either. That is
+    /// two things to say, and the second does not explain the first.
+    CutShort,
     NoSuchMicrophone,
     /// The system does not let the helper record.
     MicrophoneDenied,
@@ -165,10 +169,6 @@ pub enum Warning {
     BlocksUnsigned,
 }
 
-/// Has jobs done by the helper of the platform.
-pub trait Attacher {
-    /// Begins `job` and returns at once.
-    fn begin(&self, job: Job) -> Box<dyn Attaching>;
 /// What there is to see in a window that has a job done.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Occasion {
@@ -210,6 +210,10 @@ pub const fn call(occasion: Occasion, sight: Sight) -> Call {
     }
 }
 
+/// Has jobs done by the helper of the platform.
+pub trait Attacher {
+    /// Begins `job` and returns at once.
+    fn begin(&self, job: Job) -> Box<dyn Attaching>;
 
     /// What speaks against beginning one now. Quick enough to be asked every
     /// other second by whoever draws a window.
@@ -343,10 +347,6 @@ mod tests {
     }
 
     #[test]
-    fn whoever_looks_in_sees_the_latest_stage_and_then_what_came_of_it() {
-        let (go_on, wait) = channel::<()>();
-        let mut job = on_a_thread(move |tell| {
-    #[test]
     fn a_window_takes_the_front_only_right_after_the_question() {
         use {Call::*, Occasion::*, Sight::*};
         for (occasion, sight, wanted) in [
@@ -361,6 +361,10 @@ mod tests {
         }
     }
 
+    #[test]
+    fn whoever_looks_in_sees_the_latest_stage_and_then_what_came_of_it() {
+        let (go_on, wait) = channel::<()>();
+        let mut job = on_a_thread(move |tell| {
             wait.recv().unwrap();
             tell(Stage::Testing);
             wait.recv().unwrap();

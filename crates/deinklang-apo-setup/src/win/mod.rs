@@ -56,8 +56,8 @@ use crate::install::{self, Request, System};
 use crate::journal::Journal;
 use crate::library::{self, Library};
 use crate::log::Log;
-use crate::place::Place;
 use crate::paths::{Paths, Unseen};
+use crate::place::Place;
 use crate::progress::{self, Progress};
 use crate::registry::{Registry, Value};
 use crate::report::{self, BlockReport, Snapshot};
@@ -169,7 +169,6 @@ fn unless_closed(error: io::Error) -> io::Result<()> {
     if closed { Ok(()) } else { Err(error) }
 }
 
-/// Where the library goes: `%ProgramFiles%\Deinklang`, which every account
 /// The way in for every command that reads what the setup keeps and does not
 /// work on the machine: the files, once they were seen to be the setup's, and
 /// what the backup says. What is refused here is what `install` refuses.
@@ -183,6 +182,7 @@ fn read(there: &Unseen) -> Result<(Paths, io::Result<Option<Journal>>), NotBegun
     Ok((paths, backup))
 }
 
+/// Where the library goes: `%ProgramFiles%\Deinklang`, which every account
 /// may read and only administrators may write.
 fn library_directory() -> io::Result<PathBuf> {
     Ok(known_folder(&FOLDERID_ProgramFiles)?.join(DIRECTORY))
@@ -843,8 +843,8 @@ fn with_rights(invocation: &Invocation, out: &mut dyn Write, log: Log) -> Outcom
 
 /// Carries out a command and returns the exit code.
 pub(crate) fn run(invocation: &Invocation, out: &mut dyn Write) -> u8 {
-    let looked = match &invocation.command {
     let there = || unseen().map_err(NotBegun::from);
+    let looked = match &invocation.command {
         Command::Help => Ok(true),
         Command::List => list(out),
         Command::Status => there().and_then(|there| status(&there, out)),
@@ -909,12 +909,11 @@ mod tests {
         // Nothing there is in nobody's way, and looking changes nothing.
         look(&there).unwrap();
         assert!(!place.exists());
-        std::fs::write(&place, "").unwrap();
         // This is refused whoever runs the tests, and whoever owns it.
+        std::fs::write(&place, "").unwrap();
         let reason = secure(&there).err().unwrap();
         assert!(reason.contains(&place.display().to_string()), "{reason}");
         assert!(reason.contains("is a file where a directory"), "{reason}");
-    }
         assert_eq!(look(&there).err(), Some(reason.clone()));
 
         let mut out = Vec::new();
@@ -928,6 +927,7 @@ mod tests {
             assert_eq!(refused.reason, reason);
         }
         assert!(out.is_empty(), "{}", String::from_utf8_lossy(&out));
+    }
 
     #[test]
     fn only_a_file_that_is_closed_is_passed_over() {

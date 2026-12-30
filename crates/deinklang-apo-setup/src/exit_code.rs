@@ -46,6 +46,8 @@ pub fn exit_code(outcome: Outcome) -> u8 {
         // for every outcome, and nobody gives the number another meaning.
         Outcome::Blocked => 24,
         Outcome::NotStarted => 25,
+        // Nor does what was ended: whoever waited for it finds this out.
+        Outcome::CutShort => 26,
     }
 }
 
@@ -83,6 +85,7 @@ pub fn outcome(code: u32, reach: Reach) -> Outcome {
         23 => Outcome::OutOfTime { consent: true },
         24 => Outcome::Blocked,
         25 => Outcome::NotStarted,
+        26 => Outcome::CutShort,
         _ => Outcome::Stopped,
     }
 }
@@ -93,7 +96,7 @@ mod tests {
 
     #[test]
     fn every_code_stands_for_one_outcome_and_back() {
-        for code in (0..=25).filter(|code| ![1, MISUSED].contains(code)) {
+        for code in (0..=26).filter(|code| ![1, MISUSED].contains(code)) {
             for reach in [Reach::Every, Reach::NotEvery] {
                 assert_eq!(exit_code(outcome(code.into(), reach)), code);
             }
@@ -105,7 +108,7 @@ mod tests {
         assert_eq!(outcome(MISUSED.into(), Reach::Every), Outcome::Failed);
         // By force, a code of a later setup, a crash (access violation), a
         // console that was closed, a panic.
-        for code in [1, 26, 0xC000_0005, 0xC000_013A, 101, u32::MAX] {
+        for code in [1, 27, 0xC000_0005, 0xC000_013A, 101, u32::MAX] {
             assert_eq!(outcome(code, Reach::Every), Outcome::Stopped, "{code}");
         }
     }

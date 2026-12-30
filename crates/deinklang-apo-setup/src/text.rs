@@ -622,6 +622,10 @@ pub fn came_to(outcome: Outcome) -> &'static str {
             "Not everything could be put back. The effect stays registered."
         }
         Outcome::SoundNotStarted => AUDIO_NOT_STARTED,
+        Outcome::CutShort => {
+            "The setup was ended before it was done, and Windows' sound does not run. \
+             `deinklang-apo-setup start-audio` starts it."
+        }
         Outcome::NoSuchMicrophone => {
             "There is no such microphone; `list` names them. Nothing was changed."
         }
@@ -960,7 +964,7 @@ mod tests {
     fn the_first_terminal_hears_what_came_of_the_setup() {
         // Every exit code the setup with administrator rights can leave.
         let says = |code: u32| came_to(exit_code::outcome(code, Reach::NotEvery));
-        let known: Vec<_> = (0..=25).filter(|code| ![1, 2].contains(code)).collect();
+        let known: Vec<_> = (0..=26).filter(|code| ![1, 2].contains(code)).collect();
         for code in &known {
             let same = known.iter().filter(|other| says(**other) == says(*code));
             assert_eq!(same.count(), 1, "{code}: {}", says(*code));

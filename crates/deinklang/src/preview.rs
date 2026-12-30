@@ -315,12 +315,13 @@ fn on_the_card(message: Message<'_>, texts: Texts) -> String {
 }
 
 /// What else there is to say about setting up, on one page or another.
-const ABOUT_SETTING_UP: [Message<'_>; 24] = [
+const ABOUT_SETTING_UP: [Message<'_>; 27] = [
     Message::SetUpNoMicrophone,
     Message::SetUpUnpackTitle,
     Message::SetUpBlocksUnsigned { name: NAME },
     Message::AskPrice,
     Message::AskInACall,
+    Message::AskIfInACall,
     Message::AskRepair { name: NAME },
     Message::AskRemove { name: NAME },
     Message::RemoveFromMicrophone,
@@ -334,6 +335,8 @@ const ABOUT_SETTING_UP: [Message<'_>; 24] = [
     Message::UnsignedNotEveryWay,
     Message::UnsignedAllow,
     Message::OverCalibrate { name: NAME },
+    Message::OverSetUpCutShort,
+    Message::OverRemovalCutShort,
     Message::OverRepeated,
     Message::OverRemovedAbout,
     Message::NowLooking,
@@ -565,6 +568,15 @@ fn views_of_setting_up(language: Language) -> Vec<(&'static str, App)> {
             over(Errand::Remove, &Ready, Outcome::Failed, &incomplete()),
         ),
         (
+            "over-removal-cut-short",
+            over(
+                Errand::Remove,
+                &Ready,
+                Outcome::CutShort,
+                &trouble(ProcessorTrouble::SoundOff),
+            ),
+        ),
+        (
             "over-gone-for-good",
             over(
                 Errand::Repair,
@@ -690,7 +702,7 @@ fn views_of_setting_up(language: Language) -> Vec<(&'static str, App)> {
         let after = match outcome {
             Outcome::Done { .. } | Outcome::AlreadyThere | Outcome::WentBack => Ready,
             Outcome::UndoIncomplete => incomplete(),
-            Outcome::SoundNotStarted => trouble(ProcessorTrouble::SoundOff),
+            Outcome::SoundNotStarted | Outcome::CutShort => trouble(ProcessorTrouble::SoundOff),
             _ => NotAttached,
         };
         let app = over(Errand::SetUp, &NotAttached, outcome, &after);
@@ -3039,6 +3051,8 @@ struct Control {
     /// Whether it is on something that lies on top of the window: a
     /// dialog, a list that was opened.
     on_top: bool,
+    /// Whether it is offered to be used, to a screen reader as well.
+    usable: bool,
     name: Option<String>,
 }
 
@@ -3072,6 +3086,7 @@ fn controls(harness: &Harness<'_, App>) -> Vec<Control> {
                 place: node.rect(),
                 seen,
                 on_top,
+                usable: !node.accesskit_node().is_disabled(),
                 name: node.accesskit_node().label(),
             }
         })
@@ -4409,8 +4424,13 @@ fn a_window_without_a_microphone_set_up_says_calmly_what_to_do_and_offers_nothin
         // The setup stops the sound for each slot it tries, and nobody is to
         // find that out in a call.
         let price = match language {
-            Language::En => ["minute or two", "more than once", "started again"],
-            Language::De => ["zwei Minuten", "mehrmals", "neu starten"],
+            Language::En => [
+                "less than a minute",
+                "few minutes",
+                "more than once",
+                "started again",
+            ],
+            Language::De => ["keine Minute", "paar Minuten", "mehrmals", "neu starten"],
         };
         let points = card.join(" ");
         assert!(price.iter().all(|words| points.contains(words)), "{points}");
@@ -4961,6 +4981,35 @@ fn a_window_that_nobody_looks_at_asks_for_attention_when_a_job_is_over() {
     assert_eq!(attention(&unseen(&mut app, &ctx, covered())), 1);
     assert!(app.page().is_some());
     assert_eq!(attention(&unseen(&mut app, &ctx, covered())), 0);
+}
+
+#[test]
+fn a_screen_reader_is_offered_nothing_behind_a_dialog() {
+    let card = at_a_page(Language::En, AudioState::NotAttached, |bench| {
+        bench.begin(Errand::SetUp);
+        bench.end(Outcome::Declined, AudioState::NotAttached);
+    });
+    let question = at_a_page(Language::En, AudioState::Ready, |bench| {
+        bench.press(Press::Remove);
+    });
+    let mut calibration = in_place(Language::En, AudioState::Ready);
+    calibration.wizard = Some(Wizard::new());
+    for app in [card, question, calibration] {
+        let mut harness = harness(app, false);
+        settle(&mut harness);
+        let usable = |harness: &Harness<'_, App>, wanted: bool| {
+            let all = controls(harness).into_iter();
+            let of_the_layer = all.filter(|it| it.on_top == wanted);
+            of_the_layer.filter(|it| it.usable).count()
+        };
+        assert!(usable(&harness, true) > 0);
+        assert_eq!(usable(&harness, false), 0);
+        // And everything is back once the dialog is gone.
+        wait(&mut harness, 0.7);
+        harness.key_press(Key::Escape);
+        settle(&mut harness);
+        assert!(usable(&harness, false) > 0);
+    }
 }
 
 #[test]

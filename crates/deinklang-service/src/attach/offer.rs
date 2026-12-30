@@ -219,16 +219,23 @@ impl Ended {
     pub const fn lacks_sound(&self) -> bool {
         match self.outcome {
             Outcome::Done { .. } | Outcome::AlreadyThere => false,
-            Outcome::SoundNotStarted => true,
+            Outcome::SoundNotStarted | Outcome::CutShort => true,
             _ => matches!(self.errand, Errand::StartSound),
         }
     }
 
     /// What it comes to once there is sound after all ([`tells_of_sound`]),
     /// whoever has started it: the same as if the helper had. Why it did not
-    /// matters to nobody any more, and there is nothing left to try again.
+    /// matters to nobody any more, and there is nothing left to try again. Only
+    /// a job that was cut short and was for something else still is.
     #[must_use]
     pub const fn with_sound(self) -> Self {
+        if matches!(self.outcome, Outcome::CutShort) && !matches!(self.errand, Errand::StartSound) {
+            return Self {
+                outcome: Outcome::Stopped,
+                ..self
+            };
+        }
         Self {
             errand: Errand::StartSound,
             outcome: Outcome::FINISHED,
@@ -303,6 +310,11 @@ pub fn next(ended: &Ended, state: &AudioState, warning: Option<Warning>) -> Vec<
             Some(Step::Remedy(Remedy::PrivacySettings)),
         ],
         Outcome::SoundNotStarted => [None, once(Some(Step::Remedy(Remedy::StartSound)))],
+        // Unless it was that very job, nobody has tried to start it yet.
+        Outcome::CutShort if matches!(errand, Errand::StartSound) => {
+            [None, once(Some(Step::Remedy(Remedy::StartSound)))]
+        }
+        Outcome::CutShort => [None, Some(Step::Remedy(Remedy::StartSound))],
         // Nothing is left that could be taken off, or be looked into.
         _ if errand == Errand::Remove && matches!(state, AudioState::NotAttached) => [None, None],
         // The state then calls for a repair, which would put back on what was
@@ -447,7 +459,7 @@ mod tests {
         ]
     }
 
-    const OUTCOMES: [Outcome; 25] = [
+    const OUTCOMES: [Outcome; 26] = [
         Outcome::FINISHED,
         UNTESTED,
         Outcome::AlreadyThere,
@@ -460,6 +472,7 @@ mod tests {
         Outcome::WentBack,
         Outcome::UndoIncomplete,
         Outcome::SoundNotStarted,
+        Outcome::CutShort,
         Outcome::NoSuchMicrophone,
         Outcome::MicrophoneDenied,
         Outcome::MicrophoneUnavailable,
@@ -739,6 +752,22 @@ mod tests {
                 &[sound],
                 &[FOLDER],
             ),
+            // It was stopped for the job that was cut short, and nobody has
+            // tried to start it since.
+            (
+                Remove,
+                Outcome::CutShort,
+                &failed(SoundOff),
+                &[sound],
+                &[sound],
+            ),
+            (
+                StartSound,
+                Outcome::CutShort,
+                &failed(SoundOff),
+                &[sound],
+                &[FOLDER],
+            ),
             // Everything was taken back: the microphone is set up once more.
             (
                 Repair,
@@ -806,14 +835,24 @@ mod tests {
         whatever_ends(|ended, state, warning, _| {
             let wanted = match (ended.errand, ended.outcome) {
                 (_, Outcome::Done { .. } | Outcome::AlreadyThere) => false,
-                (_, Outcome::SoundNotStarted) | (Errand::StartSound, _) => true,
+                (_, Outcome::SoundNotStarted | Outcome::CutShort) => true,
+                (Errand::StartSound, _) => true,
                 _ => false,
             };
             assert_eq!(ended.lacks_sound(), wanted, "{ended:?}");
             if wanted && tells_of_sound(state) {
-                let remedy = offer(state).remedy.map(Step::Remedy);
-                let steps = next(&ended.with_sound(), state, warning);
-                assert_eq!(steps, Vec::from_iter(remedy), "{ended:?}, {state:?}");
+                let after = ended.with_sound();
+                assert!(!after.lacks_sound(), "{ended:?}");
+                let steps = next(&after, state, warning);
+                // What was cut short is still to be done; the rest is over.
+                let open = ended.outcome == Outcome::CutShort && ended.errand != Errand::StartSound;
+                if open {
+                    let cut_short = (ended.errand, Outcome::Stopped, ended.repeated);
+                    assert_eq!((after.errand, after.outcome, after.repeated), cut_short);
+                } else {
+                    let remedy = offer(state).remedy.map(Step::Remedy);
+                    assert_eq!(steps, Vec::from_iter(remedy), "{ended:?}, {state:?}");
+                }
                 assert!(!steps.contains(&Step::Remedy(Remedy::StartSound)));
             }
         });

@@ -48,7 +48,7 @@ const ASKS_EVERY_S: f64 = 2.0;
 /// long, and what to do if it does not end. In seconds, from when Windows has
 /// the user's permission.
 const SAYS_HOW_LONG_S: f64 = 20.0;
-const LATE_S: f64 = 180.0;
+const LATE_S: f64 = 60.0;
 const VERY_LATE_S: f64 = 360.0;
 
 /// How long the bar of a setup at work takes from one end to the other.
@@ -265,6 +265,7 @@ const fn looks(errand: Errand, outcome: Outcome) -> bool {
         | Outcome::NoSuchMicrophone
         // The sound comes first, and what is there cannot be judged without.
         | Outcome::SoundNotStarted
+        | Outcome::CutShort
         | Outcome::AlreadyWorking
         | Outcome::NewerInstalled
         | Outcome::PartMissing
@@ -897,6 +898,11 @@ impl SettingUp {
         let ended_early = matches!(outcome, Outcome::Stopped | Outcome::Failed);
         let title = match (errand, outcome) {
             (_, Outcome::SoundNotStarted) => Message::OverNoSound,
+            (Errand::StartSound, Outcome::CutShort) => Message::OverNoSound,
+            // What was asked for comes first. The sound that is off is said
+            // below, and has the button.
+            (Errand::Remove, Outcome::CutShort) => Message::OverRemovalCutShort,
+            (_, Outcome::CutShort) => Message::OverSetUpCutShort,
             (Errand::Remove | Errand::StartSound, _) if ended_early && !over.looked => {
                 title_of(errand)
             }
@@ -943,6 +949,9 @@ impl SettingUp {
             }
             Outcome::Done { .. } => {}
             other => lines.push(words(cause(errand, other, repeated, stuck))),
+        }
+        if outcome == Outcome::CutShort {
+            lines.push(words(Message::OverSoundNotStarted));
         }
         let gone = matches!(
             outcome,
@@ -1058,10 +1067,20 @@ const fn title_of(errand: Errand) -> Message<'static> {
     }
 }
 
-/// What a page that asks says about somebody who may be in a call.
+/// What a page that asks says about somebody who may be in a call: that a program
+/// is recording, if that is seen.
 fn in_a_call(around: &Around<'_>) -> Option<Line> {
     let words = || around.texts.say(Message::AskInACall);
     (*around.state == AudioState::Running).then(|| Line::Note(Tone::Careful, words()))
+}
+
+/// The same where it cannot be seen, because the effect is out of order. That is
+/// what a repair is for, so it stands there also while the state is another one
+/// for a moment.
+fn maybe_in_a_call(question: Question, around: &Around<'_>) -> Option<Line> {
+    let unknown = question == Question::Repair || matches!(around.state, AudioState::Failed(_));
+    let words = || around.texts.say(Message::AskIfInACall);
+    unknown.then(|| Line::Note(Tone::Careful, words()))
 }
 
 fn ask(question: Question, around: &Around<'_>) -> (String, Vec<Line>) {
@@ -1083,7 +1102,7 @@ fn ask(question: Question, around: &Around<'_>) -> (String, Vec<Line>) {
         Question::Remove => Message::AskPriceRemoving,
     };
     let mut lines = vec![Line::Words(texts.say(about)), Line::Words(texts.say(price))];
-    lines.extend(in_a_call(around));
+    lines.extend(in_a_call(around).or_else(|| maybe_in_a_call(question, around)));
     (texts.say(title), lines)
 }
 
@@ -1142,7 +1161,7 @@ fn cause(errand: Errand, outcome: Outcome, repeated: bool, stuck: bool) -> Messa
         Outcome::NotStarted => Message::OverNotStarted { log: OWN_LOG },
         Outcome::PlaceRefused => Message::OverPlaceRefused { log: OWN_LOG },
         Outcome::Unreadable => Message::OverUnreadable,
-        Outcome::Stopped => Message::OverStopped,
+        Outcome::Stopped | Outcome::CutShort => Message::OverStopped,
         // Without that it need not even have begun: Windows may not have started
         // the setup, or the record could not be written.
         Outcome::Failed if removing && stuck => Message::OverFailedRemoving,
@@ -1215,7 +1234,7 @@ pub mod testing {
     use super::*;
 
     /// Every way a job can end, by the name of its picture.
-    pub const OUTCOMES: [(&str, Outcome); 26] = [
+    pub const OUTCOMES: [(&str, Outcome); 27] = [
         ("done", Outcome::FINISHED),
         (
             "done-not-every",
@@ -1247,6 +1266,7 @@ pub mod testing {
         ("no-such-microphone", Outcome::NoSuchMicrophone),
         ("undo-incomplete", Outcome::UndoIncomplete),
         ("sound-not-started", Outcome::SoundNotStarted),
+        ("cut-short", Outcome::CutShort),
         ("already-working", Outcome::AlreadyWorking),
         ("newer-installed", Outcome::NewerInstalled),
         ("part-missing", Outcome::PartMissing),
@@ -1484,6 +1504,10 @@ mod tests {
         let mut causes = Vec::new();
         for (_, outcome) in OUTCOMES {
             if matches!(outcome, Outcome::Done { .. } | Outcome::OutOfTime { .. }) {
+                continue;
+            }
+            // The cause is that of one that was ended with the sound on.
+            if outcome == Outcome::CutShort {
                 continue;
             }
             let mut bench = Bench::first();
@@ -1756,6 +1780,71 @@ mod tests {
         bench.press(Press::Step(Step::Unsigned));
         assert!(says(&bench, Message::UnsignedTitle));
         assert!(says(&bench, Message::AskInACall));
+    }
+
+    #[test]
+    fn where_nobody_can_tell_who_records_the_page_says_what_if() {
+        let maybe = Message::AskIfInACall;
+        for (state, press, wanted) in [
+            // A microphone in this state never counts as in use.
+            (
+                ProcessorTrouble::Incomplete.into_state(),
+                Press::Remedy(Remedy::Repair),
+                true,
+            ),
+            (
+                ProcessorTrouble::Incomplete.into_state(),
+                Press::Remove,
+                true,
+            ),
+            // Nobody records, and somebody does: that is known.
+            (AudioState::Ready, Press::Remove, false),
+            (AudioState::Running, Press::Remove, false),
+        ] {
+            let mut bench = Bench::new(state.clone());
+            bench.press(press.clone());
+            assert_eq!(says(&bench, maybe), wanted, "{state:?} {press:?}");
+            let seen = says(&bench, Message::AskInACall);
+            assert_eq!(seen, state == AudioState::Running);
+            // It does not come and go with a state that passes by.
+            if press != Press::Remove {
+                bench.state = AudioState::Connecting;
+                bench.pass(0.1);
+                assert!(says(&bench, maybe));
+            }
+        }
+    }
+
+    #[test]
+    fn a_job_that_was_cut_short_says_so_beside_the_sound_that_is_off() {
+        let silent = ProcessorTrouble::SoundOff.into_state();
+        let start = Press::Step(Step::Remedy(Remedy::StartSound));
+        for (errand, title) in [
+            (Errand::SetUp, Message::OverSetUpCutShort),
+            (Errand::Repair, Message::OverSetUpCutShort),
+            (Errand::Remove, Message::OverRemovalCutShort),
+            // There it is the sound that the user has asked for.
+            (Errand::StartSound, Message::OverNoSound),
+        ] {
+            let mut bench = at(errand);
+            bench.begin(errand);
+            bench.end(Outcome::CutShort, silent.clone());
+            for _ in 0..2 {
+                let view = bench.view(TEXTS).unwrap();
+                assert_eq!(view.title, TEXTS.say(title), "{errand:?}");
+                assert!(says(&bench, Message::OverStopped), "{errand:?}");
+                assert!(says(&bench, Message::OverSoundNotStarted), "{errand:?}");
+                assert_eq!(bench.presses(), [Press::Close, start.clone()]);
+                bench.pass(LOOKS_AT_MOST_S);
+            }
+            // The sound comes back by itself: the job is still not done.
+            bench.state = AudioState::Ready;
+            bench.pass(0.1);
+            let sound = errand == Errand::StartSound;
+            assert_eq!(says(&bench, Message::OverSound), sound, "{errand:?}");
+            assert_eq!(says(&bench, Message::OverStopped), !sound, "{errand:?}");
+            assert!(!says(&bench, Message::OverSoundNotStarted), "{errand:?}");
+        }
     }
 
     #[test]
@@ -2603,14 +2692,20 @@ mod tests {
         assert_eq!(words(&bench.view(TEXTS).unwrap()).len(), 3);
         bench.pass(45.0);
         assert!(says(&bench, Message::WorkingSeconds { seconds: 45 }));
-        bench.pass(LATE_S - 45.0);
+        // The card speaks of less than a minute, so that is where it gets long.
+        assert!(!says(&bench, Message::WorkingLate));
+        bench.pass(60.0 - 45.0);
         assert!(says(&bench, Message::WorkingLate));
         let time = Message::WorkingMinutes {
-            minutes: 3,
+            minutes: 1,
             seconds: 0,
         };
         assert!(says(&bench, time));
-        bench.pass(LATE_S);
+        // The setup begins nothing new after three minutes and was seen to take
+        // five: until then nothing is wrong.
+        bench.pass(300.0 - 60.0);
+        assert!(says(&bench, Message::WorkingLate));
+        bench.pass(VERY_LATE_S - 300.0);
         assert!(says(&bench, Message::WorkingVeryLate { name: NAME }));
         assert!(!says(&bench, Message::WorkingLate));
     }
