@@ -2046,7 +2046,7 @@ mod tests {
     }
 
     #[test]
-    fn a_setup_that_never_ran_says_why_and_that_a_restart_brings_the_sound_too() {
+    fn a_setup_that_never_ran_says_why_and_that_a_restart_can_bring_the_sound() {
         let silent = ProcessorTrouble::SoundOff.into_state();
         let mut bench = Bench::new(silent.clone());
         for _ in 0..3 {

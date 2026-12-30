@@ -829,8 +829,8 @@ messages! {
     /// Follows the sentence that the sound is not running, where the setup that
     /// was to be started never ran.
     OverRestartForSound => {
-        en: "Restarting the computer can bring the sound back as well.",
-        de: "Auch ein Neustart des Computers kann den Ton zurückbringen.",
+        en: "Restarting the computer can bring the sound back.",
+        de: "Ein Neustart des Computers kann den Ton zurückbringen.",
     }
     /// If the other one is still seen at work, its own page takes the place of
     /// this one.

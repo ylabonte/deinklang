@@ -428,7 +428,7 @@ that, and the card of the first start. The rules of the model:
   but not before the reason why it never ran (`Outcome::never_ran`): no
   permission, a part missing, or Windows did not start it. The page then gives
   that reason, and says beside it that there is no sound, and that a restart of
-  the computer can bring it back too.
+  the computer can bring it back.
 * If the state then tells that the sound does run, whoever has started it, the
   page says that instead, and offers what helps in that state
   (`Ended::with_sound`). Not every state tells: one that is unfinished is told
