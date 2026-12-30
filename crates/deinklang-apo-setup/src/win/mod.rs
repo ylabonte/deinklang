@@ -422,6 +422,10 @@ impl System for Machine<'_> {
         tried
     }
 
+    fn wait_a_moment(&mut self) {
+        std::thread::sleep(install::A_MOMENT);
+    }
+
     fn library(&self) -> Result<u64, String> {
         self.library
             .as_ref()

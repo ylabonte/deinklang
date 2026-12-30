@@ -122,6 +122,10 @@ impl System for UntilTheEnd<'_> {
         self.unless_ending().try_microphone(endpoint, mode)
     }
 
+    fn wait_a_moment(&mut self) {
+        self.unless_ending().wait_a_moment();
+    }
+
     fn library(&self) -> Result<u64, String> {
         self.machine.library()
     }
@@ -303,9 +307,19 @@ mod tests {
     }
 
     #[test]
+    fn whether_the_sound_runs_is_asked_of_the_machine() {
+        let mut system = FakeSystem::new(vendor_machine(), &[]);
+        for runs in [true, false] {
+            system.audio_running = runs;
+            let work = system.work.clone();
+            assert_eq!(UntilTheEnd::new(&mut system, &work, end).audio_runs(), runs);
+        }
+    }
+
+    #[test]
     fn once_the_end_has_begun_no_change_and_no_recording_reaches_the_machine() {
         type Act = fn(&mut dyn System);
-        let acts: [(&str, Act); 13] = [
+        let acts: [(&str, Act); 14] = [
             ("set", |system| {
                 let _ = system.set("key", "name", &Value::dword(1));
             }),
@@ -324,6 +338,7 @@ mod tests {
             ("stop audio", |system| {
                 let _ = system.stop_audio();
             }),
+            ("wait a moment", |system| system.wait_a_moment()),
             ("install library", |system| {
                 let _ = system.install_library();
             }),

@@ -145,6 +145,18 @@ pub fn find<'a>(endpoints: &'a [Endpoint], wanted: &str) -> Result<&'a Endpoint,
     }
 }
 
+/// The values that each name an effect, or a list of them.
+const EFFECTS: [u32; 8] = [
+    pid::PRE_MIX,
+    pid::POST_MIX,
+    pid::STREAM,
+    pid::MODE,
+    pid::ENDPOINT,
+    pid::COMPOSITE_STREAM,
+    pid::COMPOSITE_MODE,
+    pid::COMPOSITE_ENDPOINT,
+];
+
 /// What an endpoint's `FxProperties` key holds.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct FxState {
@@ -158,8 +170,25 @@ pub struct FxState {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BeforeTheMix {
     any: bool,
-    before: [Option<Value>; 5],
+    /// The effects of the single streams.
+    streams: [Option<Value>; 2],
+    /// The others: the legacy one, and those of a mode.
+    others: [Option<Value>; 3],
     off: bool,
+}
+
+impl BeforeTheMix {
+    /// Whether what Windows worked out with the one was seen to be good for the
+    /// other as well: where Deinklang's was the mode effect or the legacy one,
+    /// in the place of the driver's, all of it outlived the swap both ways.
+    pub fn serves(&self, other: &Self) -> bool {
+        let ours = |state: &Self| {
+            let classes = state.others.iter().flatten().filter_map(Value::as_string);
+            classes.into_iter().any(|class| is_ours(&class))
+        };
+        (self.any, &self.streams, self.off) == (other.any, &other.streams, other.off)
+            && (self.others == other.others || ours(self) || ours(other))
+    }
 }
 
 impl FxState {
@@ -216,24 +245,23 @@ impl FxState {
     /// whether they are switched off. States of which this is the same are the
     /// same to it; it may differ where Windows would not mind.
     pub fn before_the_mix(&self) -> BeforeTheMix {
-        let named = |pids: &[u32]| {
-            let values = pids.iter().filter_map(|pid| self.get(&names::fx(*pid)));
-            values.cloned().collect::<Vec<_>>()
-        };
-        let after = [pid::POST_MIX, pid::ENDPOINT, pid::COMPOSITE_ENDPOINT];
-        let before = [
-            pid::PRE_MIX,
-            pid::STREAM,
-            pid::MODE,
-            pid::COMPOSITE_STREAM,
-            pid::COMPOSITE_MODE,
-        ]
-        .map(|pid| self.get(&names::fx(pid)).cloned());
+        let one = |pid| self.get(&names::fx(pid)).cloned();
         BeforeTheMix {
-            any: before.iter().any(Option::is_some) || !named(&after).is_empty(),
-            before,
+            any: EFFECTS.into_iter().any(|pid| one(pid).is_some()),
+            streams: [pid::STREAM, pid::COMPOSITE_STREAM].map(one),
+            others: [pid::PRE_MIX, pid::MODE, pid::COMPOSITE_MODE].map(one),
             off: self.effects_disabled(),
         }
+    }
+
+    /// Whether an effect that is not Deinklang's runs on the endpoint. Only
+    /// that can keep Windows from working out the formats anew.
+    pub fn others_run(&self) -> bool {
+        let theirs = |value: &Value| value.as_string().is_none_or(|class| !is_ours(&class));
+        !self.effects_disabled()
+            && EFFECTS
+                .into_iter()
+                .any(|pid| self.get(&names::fx(pid)).is_some_and(theirs))
     }
 
     /// How `later` differs from this state, one line each; nothing if the

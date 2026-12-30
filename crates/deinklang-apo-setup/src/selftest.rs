@@ -68,6 +68,14 @@ pub enum StreamFault {
     Unclear(String),
 }
 
+impl StreamFault {
+    /// Whether an effect may be to blame. Not where the microphone is gone,
+    /// somebody else's or not to be used, which says nothing about it.
+    pub fn may_be_an_effect(&self) -> bool {
+        matches!(self, Self::Refused(_) | Self::Unclear(_))
+    }
+}
+
 /// What the test found for one kind of stream.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Verdict {
@@ -812,6 +820,27 @@ pub(crate) mod tests {
             asks,
             [(false, false), (true, false), (false, true), (true, true)]
         );
+    }
+
+    #[test]
+    fn a_raw_recording_that_fails_alone_is_no_sign_of_an_effect_that_fails() {
+        let refused = Verdict::Refused("no raw mode".to_owned());
+        for (failing, wanted) in [
+            (StreamMode::Default, true),
+            (StreamMode::Communications, true),
+            (StreamMode::Raw, false),
+            (StreamMode::CommunicationsRaw, false),
+        ] {
+            let results = StreamMode::ALL.map(|mode| ModeResult {
+                mode,
+                verdict: if mode == failing {
+                    refused.clone()
+                } else {
+                    Verdict::Ran
+                },
+            });
+            assert_eq!(an_effect_failed(&results), wanted, "{failing:?}");
+        }
     }
 
     #[test]

@@ -18,7 +18,7 @@ fn the_window_and_the_setup_give_the_same_advice() {
         let way_on = text::finish(older_kept);
         for said in [
             text::unfinished(older_kept),
-            text::still_unfinished(older_kept),
+            text::still_unfinished(older_kept, false),
             text::undo_incomplete(way_on),
             text::sound_pauses(true, way_on),
             text::sound_pauses(false, way_on),

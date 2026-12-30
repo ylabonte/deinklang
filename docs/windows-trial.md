@@ -162,8 +162,8 @@ Then it says `The audio engine did not run the effect in any slot.` and
 `The registry is as it was before.` in place of the second line means that a
 microphone did not open or could not be tried, and
 `What the installation changed is taken back.` that the setup cannot tell
-whether Windows still has all its notes on the microphone. Lines near the end then name each microphone
-and what was seen of it: that it
+whether Windows still has all its notes on the microphone. Lines near the end
+then name each microphone and what was seen of it: that it
 `did not open for an ordinary recording when this setup last tried it`, with
 the reason, or `Not looked at in the end`. If a later line says that the
 microphone `opened for an ordinary recording when this setup last tried it`, that
@@ -324,9 +324,11 @@ appear. Then run `list` and `status` again and compare them with section 3.
 If it says `Not everything could be put back` or
 `Deinklang's effect is off the microphone, but the backup was kept`, run
 `uninstall` again, with the microphone plugged in and no other program using
-it; the record of what is left is kept. The last lines name every microphone
-this is about, which may be one the effect was on before. If it says so a second
-time, send `setup.log` (section 10). While it works, it records from the
+it; the record of what is left is kept, and `status` begins with
+`Not installed. The backup is only kept` if it is only that. The second line can
+also come if the microphone is in order but unplugged. The last lines name every
+microphone this is about, which may be one the effect was on before. If it says
+so a second time, send `setup.log` (section 10). While it works, it records from the
 microphone for a moment, to see whether it opens, and the sound may stop a
 second time. If a line at the end says that a microphone
 `did not open for an ordinary recording when this setup last tried it`, it has
@@ -345,7 +347,7 @@ What the installation changes, and what `uninstall` does with it:
 | `%ProgramData%\Deinklang\setup.log` | **stays**, see below |
 | `%ProgramData%\Deinklang\setup.lock` (empty) | **stays** |
 | Registry: the effects of this one microphone (`FxProperties`) | as before |
-| Registry: Windows' notes on the microphone's audio formats (`Properties`) | Windows makes them and can lose them; the setup only puts back what is missing |
+| Registry: Windows' notes on the audio formats (`Properties`) | Windows' own; missing ones are put back |
 | Registry: two keys that make the effect known to Windows | removed |
 | Registry: `DisableProtectedAudioDG`, with `--allow-unsigned` only | as before |
 

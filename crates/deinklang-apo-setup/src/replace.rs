@@ -1894,7 +1894,7 @@ mod tests {
                 let when = format!("ended before change {at}: {:?}", system.said);
                 assert_eq!(outcome, wanted, "{when}");
                 assert_eq!(system.said[0], text::GOING_ON, "{when}");
-                let refusal = |line: &String| line.ends_with(&text::still_unfinished(true));
+                let refusal = |line: &String| line.ends_with(&text::still_unfinished(true, false));
                 assert!(system.said.iter().any(refusal), "{when}");
                 assert!(!system.said("Nothing was changed"), "{when}");
                 assert!(!system.said("Deinklang is installed"), "{when}");
@@ -2334,7 +2334,10 @@ mod tests {
                 assert_eq!(outcome, Outcome::MicrophoneUnavailable);
                 let last = refusal(&system);
                 assert!(last.contains("active") && !last.contains("may be the cause"));
-                assert!(last.ends_with(&text::still_unfinished(true)), "{last}");
+                assert!(
+                    last.ends_with(&text::still_unfinished(true, false)),
+                    "{last}"
+                );
                 assert!(!last.contains(text::SILENT_SINCE), "{last}");
                 assert_eq!(system.registry.contents(), registry);
                 assert_eq!(system.libraries, files);
@@ -2359,7 +2362,10 @@ mod tests {
         assert_eq!(outcome, Outcome::MicrophoneUnavailable);
         let last = refusal(&system);
         assert!(last.contains(text::SILENT_SINCE), "{last}");
-        assert!(last.ends_with(&text::still_unfinished(false)), "{last}");
+        assert!(
+            last.ends_with(&text::still_unfinished(false, false)),
+            "{last}"
+        );
         assert!(!system.steps.contains(&"stop audio".to_owned()));
     }
 

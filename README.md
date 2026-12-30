@@ -813,8 +813,9 @@ If something goes wrong on the way:
   installation come. Then it opens the microphone in the four ways of step 5,
   writes back what a recording that failed has cost, and opens it a last time as
   a plain recording does. What it says of the microphone goes by that last
-  recording. If it has to write again, `uninstall` starts the audio services a
-  second time to see whether the notes last. So `uninstall`, too, records for a
+  recording. After one that failed it waits until Windows has dropped what it
+  drops, which takes a moment. If it has to write again, `uninstall` starts the
+  audio services a second time to see whether the notes last. So `uninstall`, too, records for a
   moment; nothing of it is kept. The setup looks at the microphone in the same
   way if an effect stays although one of the four recordings of its test did not
   open. That includes an effect that only stays because the services did not
@@ -825,28 +826,38 @@ If something goes wrong on the way:
 
   Without such a copy, as after an installation by an earlier version of the
   setup, it goes by the notes Windows holds when it begins. After an update that
-  is refused, they are put back with the older effect. This copy is only in
-  memory: it is lost if the setup is ended before that.
+  is refused, they are put back with the older effect, and with the driver's own
+  if Deinklang's was in its place (as MFX or LFX) and does not come back. This
+  copy is only in memory: it is lost if the setup is ended before that.
 
   If a microphone opens, but a recording as voice chats make them was just seen
   to cost it these notes, the setup says that it
   `may stop at the next voice chat`, and what helps.
 
-  Once a recording from a microphone had failed, or Windows had none of the
-  notes left, the backup only goes after an ordinary recording opened with the
-  audio services started since the notes were written. If one cannot be written,
-  the services do not stop or start, or the microphone is not there or does not
-  open, the setup says that the backup was kept and for which microphone, and
-  `uninstall` or `install` tries again. The backup itself notes that microphone,
-  so the next run does not give it up either because nothing is missing any
-  more. Such a microphone has to be plugged in for `uninstall` to finish. If it
-  is gone for good, delete `%ProgramData%\Deinklang\backup.toml` once
-  `uninstall` has said that the effect is off and the backup was kept: nothing
-  else in it is needed then. If `uninstall` names several microphones there,
-  delete it only if all of them are gone for good: it may hold the only copy of
-  what the others need. In every other case nobody has to see the microphone
-  work, and the backup goes also while it is unplugged; it only stays if the
-  services did not stop or start.
+  The backup may hold the only copy of the notes. In these cases it only goes
+  after an ordinary recording from the microphone opened, with the audio
+  services started since the notes were written:
+
+  * A recording from it had failed, or Windows had none of the notes left.
+  * An effect of the driver is on it once Deinklang's is off, and Deinklang's
+    was in another slot than EFX, or a note is not the one in the backup. Then
+    Windows may have made its notes for other effects than those that are back.
+    Should the driver's effect fail by now, they are gone at the next start, and
+    nobody can tell from the notes.
+
+  If that recording does not open, the microphone is not there, a note cannot be
+  written, or the services do not stop or start, the setup says that the backup
+  was kept and for which microphone. **What to do:** connect the microphone,
+  close programs that use it, and run `uninstall` again. `status` says the same,
+  and that nothing is installed. The backup itself notes that microphone, so the
+  next run does not give it up either because nothing is missing any more.
+
+  If the microphone is gone for good, delete
+  `%ProgramData%\Deinklang\backup.toml` once `uninstall` has said that the effect
+  is off and the backup was kept: nothing else in it is needed then. If
+  `uninstall` names several microphones there, delete it only if all of them are
+  gone for good. In every other case nobody has to see the microphone work, and
+  the backup goes also while it is unplugged.
 
   At its end, a run names every microphone it recorded from or changed that did
   not open the last time, that nobody looked at after the last change, or whose
@@ -954,7 +965,7 @@ was; `uninstall` puts that back.
   touch it. The setup still looks whether the microphone opens once the effect
   is off, also if the effect moved to another one, and says so if it does not, or
   if it could not look. What its own work costs such a microphone it writes back
-  from memory, where the same effects of the driver are back. That is not kept
+  from memory, where effects are back that fit. That is not kept
   in the backup, and the setup does not try whether it lasts over another start
   of Windows; in the trials such notes did. `uninstall` and then `install` makes
   a copy, if the microphone works in between.
@@ -973,13 +984,15 @@ was; `uninstall` puts that back.
   opens, as during `uninstall`, it gives each recording up after 10 seconds.
   The self-test has no such limit for the opening itself.
 * The repair of these notes was tried on Windows 11 in a virtual machine, with a
-  stand-in for a driver's effect that fails and not with a real one. An earlier
-  state of this setup brought microphones back there that the version before had
-  left dead, also after a restart of the computer. What was changed since then
-  is tested only against a machine in memory that behaves as Windows was seen to:
+  stand-in for a driver's effect that fails and not with a real one. Where the
+  version before leaves the microphone dead, an earlier state of this setup kept
+  it alive there, or brought it back from its own copy, also after a restart of
+  the computer. One that the version before had left dead stayed dead. What was
+  changed since then is tested only against a machine in memory that behaves as
+  Windows was seen to: that an unplugged microphone does not lose its only copy,
   that a refused update leaves a microphone without a copy as sound as before,
-  that a microphone in order hears nothing of all this, and the warning before
-  the next voice chat.
+  that one in order or in use hears of no harm, and the warning before the next
+  voice chat.
 * A driver update or a larger Windows update can rewrite the microphone's
   effects; then run `install` again.
 * If several programs record at once, the levels in the window and in

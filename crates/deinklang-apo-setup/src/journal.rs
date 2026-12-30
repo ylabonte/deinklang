@@ -32,10 +32,12 @@
 //! kind = 1
 //! data = "7b0030003000..."
 //!
-//! [[unseen]]          # a recording failed, or no format was left; not all
-//!                     # kinds of recording were seen to open since
+//! [[unseen]]          # a recording failed, no format was left, or other
+//!                     # effects came back; not all kinds of recording were
+//!                     # seen to open since
 //! endpoint = "{0.0.1.00000000}.{6b4e9d1c-...}"
 //! name = "Microphone (Scarlett 2i2 USB)"
+//! failed = true       # the first of the three
 //!
 //! [[formats]]         # what Windows keeps of the microphone's formats
 //! endpoint = "{0.0.1.00000000}.{6b4e9d1c-...}"
@@ -45,6 +47,9 @@
 //! data = "4100000001000000..."
 //! # end of the backup
 //! ```
+//!
+//! After a removal that only kept the file for the formats it says
+//! `removed = true` ([`Journal::keep_for_formats`]).
 //!
 //! While one installation takes the place of another, the table
 //! `[previous]` tells of the one that was there ([`Previous`]).
@@ -84,7 +89,7 @@ use deinklang_windows::identity::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::endpoint::is_guid;
+use crate::endpoint::{FxState, is_guid};
 use crate::formats::is_kept;
 use crate::names;
 use crate::registry::{Registry, Value, same_name};
@@ -193,14 +198,19 @@ impl Format {
     }
 }
 
-/// A microphone a recording failed on ([`Journal::doubt`]). The name is for
-/// the user: the effect may be on another one by now.
+/// A microphone nobody saw work since something may have cost it its formats
+/// ([`Journal::doubt`]). The name is for the user: the effect may be on another
+/// one by now.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct Unseen {
     endpoint: String,
     /// Missing if it could not be told.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     name: Option<String>,
+    /// Whether a recording was seen to fail. Without that nothing speaks of
+    /// harm, and the user is not told that there was any.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    failed: bool,
 }
 
 /// A key that was created.
@@ -265,8 +275,13 @@ pub struct Backup {
     /// The file of the shared block ([`Backup::block_file`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub block: Option<String>,
-    /// The microphones a recording failed on, and that were not seen to work
-    /// in every way since ([`Journal::doubt`]).
+    /// Whether the effect is off the microphone and nothing is left to put
+    /// back but the formats, for which alone the file is still there. Nothing
+    /// else tells that from a removal that was ended after its last change.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub removed: bool,
+    /// The microphones that were not seen to work in every way since
+    /// something may have cost them their formats ([`Journal::doubt`]).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     unseen: Vec<Unseen>,
     /// For which kinds of stream the self-test saw the object run. Missing
@@ -350,6 +365,39 @@ impl Backup {
     /// replaced is noted: the next `install` can bring that one back.
     pub fn keeps_older(&self) -> bool {
         self.slot.is_none() && self.previous.is_some()
+    }
+
+    /// What the microphones are called whose formats it has, none for one
+    /// without a name.
+    pub fn kept_for(&self) -> Vec<(&str, Option<&str>)> {
+        let mut found: Vec<(&str, Option<&str>)> = Vec::new();
+        for format in &self.formats {
+            let same = |endpoint: &str| same_name(endpoint, &format.endpoint);
+            if !found.iter().any(|(endpoint, _)| same(endpoint)) {
+                let name = self
+                    .microphones()
+                    .find_map(|(endpoint, name)| name.filter(|_| same(endpoint)));
+                found.push((&format.endpoint, name));
+            }
+        }
+        found
+    }
+
+    /// What the effects of the microphone with this GUID are once the changes
+    /// on record are taken back, if they are `now` what this says.
+    pub fn taken_back(&self, guid: &str, now: &FxState) -> FxState {
+        let key = names::fx_key(guid);
+        let mut then = now.clone();
+        for change in self.changes.iter().rev() {
+            if same_name(&change.key, &key) {
+                then.values
+                    .retain(|(name, _)| !same_name(name, &change.name));
+                let before = change.before.as_ref().and_then(|it| it.value().ok());
+                then.values
+                    .extend(before.map(|value| (change.name.clone(), value)));
+            }
+        }
+        then
     }
 
     /// The GUID that names the microphone's registry key (see
@@ -506,6 +554,8 @@ pub struct Journal {
     pub backup: Backup,
     /// Whether the file is damaged and this is its copy.
     pub recovered: bool,
+    /// Whether the last save got through.
+    saved: bool,
 }
 
 /// Where the copy is.
@@ -671,6 +721,7 @@ impl Journal {
         let mut journal = Self {
             path: path.to_owned(),
             recovered: false,
+            saved: true,
             backup: Backup::begin(endpoint, endpoint_name, enhancements),
         };
         if let Err(error) = journal.save_with(settle) {
@@ -731,6 +782,7 @@ impl Journal {
                 Ok(Some(Self {
                     path: path.to_owned(),
                     recovered: true,
+                    saved: true,
                     ..journal
                 }))
             }
@@ -772,6 +824,7 @@ impl Journal {
             path: path.to_owned(),
             backup,
             recovered: false,
+            saved: true,
         }))
     }
 
@@ -780,6 +833,7 @@ impl Journal {
     }
 
     fn save_with(&mut self, settle: &mut Settle) -> io::Result<()> {
+        self.saved = false;
         self.backup.closed = true;
         let backup = toml::to_string_pretty(&self.backup).map_err(io::Error::other)?;
         let text = format!("{backup}{END}\n");
@@ -787,6 +841,7 @@ impl Journal {
         for file in [&copy(&self.path), &self.path] {
             replace(file, &next, &text, settle, pause(PAUSE))?;
         }
+        self.saved = true;
         Ok(())
     }
 
@@ -933,19 +988,24 @@ impl Journal {
             .retain(|known| !same_name(&known.endpoint, endpoint));
     }
 
-    /// Notes that a recording from a microphone failed while the setup had to
-    /// do with it. Until all kinds were seen to open, its values may be nowhere
-    /// but in here, also for a later run, which may find nothing missing. If
-    /// this fails, none may be written.
-    pub fn doubt(&mut self, endpoint: &str, name: Option<String>) -> io::Result<()> {
-        let mut next = self.backup.clone();
-        if !self.is_in_doubt(endpoint) {
-            next.unseen.push(Unseen {
+    /// Notes that something may have cost a microphone its formats, and whether
+    /// that is because a recording was seen to have `failed`. Until all kinds
+    /// were seen to open, its values may be nowhere but in here, also for a
+    /// later run, which may find nothing missing. If this fails, none may be
+    /// written. This run knows it all the same, and so does the file with the
+    /// next [`Journal::save`].
+    pub fn doubt(&mut self, endpoint: &str, name: Option<String>, failed: bool) -> io::Result<()> {
+        let mut unseen = self.backup.unseen.iter_mut();
+        match unseen.find(|known| same_name(&known.endpoint, endpoint)) {
+            Some(known) if (known.failed || !failed) && self.saved => return Ok(()),
+            Some(known) => known.failed |= failed,
+            None => self.backup.unseen.push(Unseen {
                 endpoint: endpoint.to_owned(),
                 name,
-            });
+                failed,
+            }),
         }
-        self.rewrite(next)
+        self.save()
     }
 
     /// Takes that back. In the file with the next [`Journal::save`] or now; one
@@ -964,6 +1024,12 @@ impl Journal {
         unseen.any(|known| same_name(&known.endpoint, endpoint))
     }
 
+    /// Whether it is because a recording failed.
+    pub fn has_failed(&self, endpoint: &str) -> bool {
+        let mut unseen = self.backup.unseen.iter();
+        unseen.any(|known| known.failed && same_name(&known.endpoint, endpoint))
+    }
+
     /// Notes that all of Deinklang is about to go: the installation is not
     /// whole from here on, and one that was to be replaced does not come
     /// back. If this fails, nothing may be changed that was not under way
@@ -972,8 +1038,19 @@ impl Journal {
         self.rewrite(Backup {
             slot: None,
             previous: None,
+            removed: false,
             ..self.backup.clone()
         })
+    }
+
+    /// Notes that all of Deinklang is gone, and the file only stays for the
+    /// formats. If that cannot be noted, it counts as a removal that did not
+    /// finish, and the next one goes on from there all the same.
+    pub fn keep_for_formats(&mut self) {
+        let _ = self.rewrite(Backup {
+            removed: true,
+            ..self.backup.clone()
+        });
     }
 
     /// Removes the files: nothing is left to put back. The file itself
@@ -1658,7 +1735,7 @@ pub(crate) mod tests {
         journal
             .keep_formats(&[Format::new(ENDPOINT, name, &value)])
             .unwrap();
-        journal.doubt(ENDPOINT, None).unwrap();
+        journal.doubt(ENDPOINT, None, true).unwrap();
         let before = journal.backup.clone();
         // It fails for good, and goes well after that.
         let mut left = TRIES;

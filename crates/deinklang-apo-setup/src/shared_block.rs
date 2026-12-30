@@ -12,13 +12,16 @@ use deinklang_windows::{Block, Control};
 use crate::journal::Journal;
 use crate::retry::in_use;
 
-/// What the backup says about the installation. Only if there is no backup
-/// is it certain that no microphone has the effect.
+/// What the backup says about the installation. Only if there is no backup, or
+/// one that says so, is it certain that no microphone has the effect.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Installation {
     Whole,
     /// There is none.
     Nothing,
+    /// There is none, and nothing to put back. The backup only stays because
+    /// it may hold the only copy of what Windows keeps of the formats.
+    FormatsKept,
     /// One that was interrupted, or a removal that was: the effect may be
     /// attached.
     Unfinished,
@@ -33,6 +36,7 @@ impl Installation {
     pub fn of(backup: &io::Result<Option<Journal>>) -> Self {
         match backup {
             Ok(Some(journal)) if journal.backup.slot.is_some() => Self::Whole,
+            Ok(Some(journal)) if journal.backup.removed => Self::FormatsKept,
             Ok(Some(_)) => Self::Unfinished,
             Ok(None) => Self::Nothing,
             Err(error) if in_use(error) => Self::InUse,
@@ -43,7 +47,7 @@ impl Installation {
     /// Why it is not certain what is installed, and what to do about that.
     fn doubt(self) -> Option<(&'static str, &'static str)> {
         match self {
-            Self::Whole | Self::Nothing => None,
+            Self::Whole | Self::Nothing | Self::FormatsKept => None,
             Self::Unfinished => Some((
                 "the installation is not whole",
                 "The first line of `status` says what helps.",
@@ -118,7 +122,10 @@ pub fn explained(error: &io::Error, installation: Installation, file: &str) -> S
     let until_then = meanwhile(file).map_or(String::new(), |does| {
         format!(" Until it is there again, the effect {does}.")
     });
-    let nothing = installation == Installation::Nothing;
+    let nothing = matches!(
+        installation,
+        Installation::Nothing | Installation::FormatsKept
+    );
     let ours = file == BLOCK_FILE;
     match trouble {
         Trouble::Missing if nothing => "there is none, as nothing is installed.".to_owned(),
@@ -382,7 +389,7 @@ mod tests {
     ];
 
     #[test]
-    fn only_a_backup_that_is_not_there_says_that_nothing_is_installed() {
+    fn only_no_backup_or_one_that_says_so_means_that_nothing_is_installed() {
         let scratch = Scratch::new();
         let load = || Installation::of(&Journal::load(&scratch.file()));
         assert_eq!(load(), Installation::Nothing);
@@ -392,6 +399,11 @@ mod tests {
         journal.finish(&mut bare_machine(), "efx", &[]).unwrap();
         assert_eq!(load(), Installation::Whole);
         // As at the beginning of a removal.
+        journal.abandon().unwrap();
+        assert_eq!(load(), Installation::Unfinished);
+        // And at the end of one that keeps the file for the formats.
+        journal.keep_for_formats();
+        assert_eq!(load(), Installation::FormatsKept);
         journal.abandon().unwrap();
         assert_eq!(load(), Installation::Unfinished);
         for file in journal::files(&scratch.file()) {
@@ -485,7 +497,8 @@ mod tests {
             for file in [UNNUMBERED_BLOCK_FILE, "shared-2.bin", "shared-4.bin"] {
                 assert!(!can_be_made_anew(trouble, Installation::Whole, file));
             }
-            for other in DOUBTFUL.into_iter().chain([Installation::Nothing]) {
+            let without = [Installation::Nothing, Installation::FormatsKept];
+            for other in DOUBTFUL.into_iter().chain(without) {
                 assert!(
                     !can_be_made_anew(trouble, other, BLOCK_FILE),
                     "{trouble:?} {other:?}"
@@ -538,10 +551,12 @@ mod tests {
             let unheard = matches!(Trouble::of(&error), Trouble::Missing | Trouble::Damaged);
             assert_eq!(said.contains("unprocessed"), installed && unheard, "{said}");
         }
-        assert_eq!(
-            explained(&missing(), Installation::Nothing, BLOCK_FILE),
-            "there is none, as nothing is installed."
-        );
+        for nothing in [Installation::Nothing, Installation::FormatsKept] {
+            assert_eq!(
+                explained(&missing(), nothing, BLOCK_FILE),
+                "there is none, as nothing is installed."
+            );
+        }
         assert!(not_on_the_disk(&io::Error::other("full"), true).contains("(full)"));
     }
 }

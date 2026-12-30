@@ -20,6 +20,8 @@
 //! Should one that fails cost a microphone its formats, `install` or
 //! `uninstall` brings them back if the backup has them.
 
+use std::collections::BTreeSet;
+
 use crate::endpoint::{BeforeTheMix, NO_NAME};
 use crate::install::System;
 use crate::journal::{Format, Journal, guid_of};
@@ -54,18 +56,21 @@ pub struct Microphone {
     /// Whether it opens, but a recording that failed was seen to cost it its
     /// formats, and nothing suggests that the next one does not.
     pub fragile: bool,
-    /// How many values were written back without a word, because nothing
-    /// spoke of harm yet.
-    pub unsaid: usize,
+    /// The names of the values that were written back without a word, because
+    /// nothing spoke of harm yet.
+    pub unsaid: BTreeSet<String>,
     /// Whether some kind of recording did not open in the last self-test: if
     /// the effect stays, somebody has to look at what that cost.
     pub failed: bool,
-    /// Whether the backup notes a doubt only since this run found none of its
-    /// values left. Windows leaves a microphone in order like that too, until
-    /// somebody records from it, so it is no sign of harm.
-    pub none_left: bool,
+    /// Whether that is a sign of harm: an effect may have been to blame, or it
+    /// was seen to cost formats. That the microphone is gone, or that another
+    /// program uses it alone, is none.
+    pub harmed: bool,
     /// None before the first stop of the audio services.
     pub at_first: Option<AtFirst>,
+    /// Whether Windows offered it right before that. Then it is worth waiting
+    /// for: for a while after a start Windows offers none.
+    pub was_there: bool,
     /// Whether what came of the last recording was said, and the same of the
     /// backup; both no longer once somebody looked again.
     told: bool,
@@ -83,7 +88,8 @@ impl Microphone {
         self.shut = opened.err();
         self.unlooked = None;
         // That nobody saw it open is no reason any more.
-        if self.shut.is_none() && self.kept.as_deref() == Some(text::NOT_SEEN) {
+        let not_seen = [Some(text::NOT_SEEN), Some(text::NOT_LOOKED_SINCE)];
+        if self.shut.is_none() && not_seen.contains(&self.kept.as_deref()) {
             self.kept = None;
         }
         self.untold();

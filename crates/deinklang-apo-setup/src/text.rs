@@ -320,10 +320,18 @@ then puts back what was changed and installs anew.";
 
 /// Said by `install` in that case when it does not go ahead, after the
 /// reason.
-pub fn still_unfinished(older_kept: bool) -> String {
+///
+/// `gave_back` is whether it wrote back what Windows had lost of the formats,
+/// which it does before it knows whether it goes ahead.
+pub fn still_unfinished(older_kept: bool, gave_back: bool) -> String {
+    let nothing = if gave_back {
+        "nothing else put back"
+    } else {
+        "nothing put back"
+    };
     format!(
-        "So nothing was installed and nothing put back, and what did not finish is still \
-         unfinished. Once nothing is in the way: {} {WITHOUT_SOUND}",
+        "So nothing was installed and {nothing}, and what did not finish is still unfinished. \
+         Once nothing is in the way: {} {WITHOUT_SOUND}",
         finish(older_kept)
     )
 }
@@ -497,7 +505,8 @@ pub fn formats_given_back(name: &str, count: usize) -> String {
     format!(
         "While this setup tried {name}, Windows lost {count} of its notes on the microphone's \
          audio formats. Without them programs may not be able to record from it. They are put back \
-         as they were before. The backup has no copy of them."
+         as they were before, but the backup has no copy of them: if Windows drops them when its \
+         audio services start again, this setup cannot bring them back."
     )
 }
 
@@ -593,9 +602,8 @@ pub fn unnamed(endpoint: &str) -> String {
 /// version did not record them, and until somebody records from a microphone
 /// Windows may have none.
 pub const NO_RECORD: &str = "\
-The backup has no copy of Windows' notes on the microphone's audio formats: an \
-earlier version of this setup made none, or Windows had none yet when Deinklang \
-was installed. If Windows has lost them, this setup cannot put them back.";
+The backup has no copy of Windows' notes on the microphone's audio formats, so \
+this setup cannot put them back if Windows has lost them.";
 
 /// Added to the reason, unless Windows denies the access.
 pub const AFTER_SHUT: &str = "\
@@ -607,15 +615,33 @@ microphone's Windows sound settings.";
 /// only copy of the formats. [`stays_in_the_backup`] names every microphone
 /// that is about: it may be another one than the effect was on last.
 pub const FORMATS_KEPT: &str = "\
-Deinklang's effect is off the microphone, but the backup was kept. It has a \
-copy of Windows' notes on the microphone's audio formats, which programs need \
-to record from it, and it is not certain yet that Windows keeps its own. The \
-microphones this is about are named below. What to do: connect them, close \
-programs that use them, and run `uninstall` again. If it says the same again, \
-switch \"Audio enhancements\" off in the microphone's Windows sound settings, \
-or look for a newer driver. Only if you do not have any of these microphones \
-any more, delete %ProgramData%\\Deinklang\\backup.toml: nothing else in it is \
+Deinklang's effect is off the microphone, but the backup was kept. Connect the \
+microphones named below, close programs that use them, and run `uninstall` \
+again. The backup has a copy of Windows' notes on their audio formats, without \
+which no program can record from them, and it is not certain yet that Windows \
+keeps its own. If `uninstall` says the same again, switch \"Audio enhancements\" \
+off in their Windows sound settings, or look for a newer driver. If you have \
+none of them any more, delete %ProgramData%\\Deinklang\\backup.toml: nothing else in it is \
 needed.";
+
+/// Said by `status` of such a backup, with the microphones it is about.
+pub fn kept_for_the_formats(microphones: &[(&str, Option<&str>)]) -> String {
+    let names = microphones.iter().map(|(endpoint, name)| match name {
+        Some(name) => (*name).to_owned(),
+        None => unnamed(endpoint),
+    });
+    format!(
+        "Not installed. The backup is only kept because it may have the only copy of Windows' \
+         notes on the audio formats of {}. Connect what is named there, close programs that use \
+         it, and run `uninstall` again: that looks whether the copy is still needed.",
+        names.collect::<Vec<_>>().join(", ")
+    )
+}
+
+/// The same where the backup's microphones are not at hand.
+pub const FORMATS_WAIT: &str = "\
+Deinklang is not installed. The backup is only kept for Windows' notes on the \
+audio formats of a microphone; `status` names it and says what to do.";
 
 /// Said at the end of a microphone whose formats have to stay in the backup.
 pub fn stays_in_the_backup(name: &str, why: &str) -> String {
@@ -641,9 +667,12 @@ pub fn no_answer() -> String {
     )
 }
 
-/// Reasons for [`stays_in_the_backup`].
-pub const NOT_SEEN: &str = "a recording from the microphone had failed, or Windows had none of \
-    them left, and the microphone was not seen to open since";
+/// Reasons for [`stays_in_the_backup`]. The first only if a recording was seen
+/// to fail; the second speaks of no harm, for there may be none.
+pub const NOT_SEEN: &str = "a recording from the microphone had failed, and the microphone was \
+    not seen to open since";
+pub const NOT_LOOKED_SINCE: &str = "the microphone was not seen to open with the effects that are \
+    on it now";
 pub const DID_NOT_STOP: &str = "the audio services did not stop, so Windows has not read the \
     effects anew";
 pub const DID_NOT_START: &str = "the audio services did not start";
@@ -749,7 +778,9 @@ pub fn backup_stays(error: &io::Error) -> String {
 /// was started from: its own window, which said more, may be closed by now.
 pub fn came_to(outcome: Outcome) -> &'static str {
     match outcome {
-        Outcome::Done { tested: true, .. } => "Done.",
+        // A removal comes to this also if a microphone does not open after it:
+        // that is said of each at the end of the log.
+        Outcome::Done { tested: true, .. } => DONE,
         Outcome::Done { tested: false, .. } => {
             "Installed, but not tested. `selftest` tells whether the effect runs."
         }
@@ -827,17 +858,26 @@ pub fn in_the_first_terminal(
         Outcome::Stopped if !unfinished => Some(
             match installation {
                 Installation::InUse | Installation::Unreadable => OPEN_UNKNOWN,
+                Installation::FormatsKept => FORMATS_WAIT,
                 _ => NOTHING_OPEN,
             }
             .to_owned(),
         ),
         Outcome::UndoIncomplete | Outcome::Stopped => Some(way_on.to_owned()),
+        // Here "failed" alone would leave open what is to be done.
+        Outcome::Failed if installation == Installation::FormatsKept => {
+            Some(FORMATS_WAIT.to_owned())
+        }
         _ => unfinished.then(|| unfinished_with(way_on)),
     };
     std::iter::once(came_to(outcome).to_owned())
         .chain(none_left.then(|| NONE_LEFT.to_owned()))
         .chain(more)
 }
+
+const DONE: &str = "\
+Done. If a microphone needs attention, the end of \
+%ProgramData%\\Deinklang\\setup.log names it.";
 
 pub const ALREADY_WORKING: &str = "\
 Another setup of Deinklang is at work on this computer. Wait until it is \
@@ -1039,7 +1079,7 @@ mod tests {
             }
         }
         for older_kept in [false, true] {
-            for text in [unfinished(older_kept), still_unfinished(older_kept)] {
+            for text in [unfinished(older_kept), still_unfinished(older_kept, false)] {
                 assert!(text.contains("start-audio"), "{text}");
                 assert!(text.contains("`uninstall`") && text.contains("`install`"));
                 // The other setup may work out of sight.
@@ -1135,7 +1175,7 @@ mod tests {
             let same = known.iter().filter(|other| says(**other) == says(*code));
             assert_eq!(same.count(), 1, "{code}: {}", says(*code));
         }
-        assert_eq!(says(0), "Done.");
+        assert_eq!(says(0), DONE);
         assert!(says(7).contains("`deinklang-apo-setup start-audio`"));
         // Ended by force, or its window closed in the middle.
         for code in [1, 0xC000_013A] {
@@ -1152,6 +1192,10 @@ mod tests {
         let newer = Outcome::NewerInstalled;
         assert_eq!(told(newer, whole), [came_to(newer)]);
         assert_eq!(told(newer, open), [came_to(newer), &unfinished(false)]);
+        for outcome in [Outcome::Failed, Outcome::Stopped] {
+            let kept = told(outcome, Installation::FormatsKept);
+            assert_eq!(kept, [came_to(outcome), FORMATS_WAIT]);
+        }
         let undone = Outcome::UndoIncomplete;
         assert_eq!(told(undone, open), [came_to(undone), FINISH]);
         let stopped = Outcome::Stopped;
@@ -1196,7 +1240,7 @@ mod tests {
         }
         for text in [
             unfinished(true),
-            still_unfinished(true),
+            still_unfinished(true, false),
             undo_incomplete(OLDER_KEPT),
         ] {
             assert!(text.contains(OLDER_KEPT), "{text}");

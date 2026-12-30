@@ -188,6 +188,7 @@ pub fn status(registry: &dyn Registry, snapshot: &Snapshot) -> io::Result<Vec<St
                         known.unwrap_or(slot)
                     )
                 }
+                None if backup.removed => text::kept_for_the_formats(&backup.kept_for()),
                 None => format!(
                     "NOT properly installed on {}. {}",
                     backup.endpoint_name,
@@ -197,7 +198,8 @@ pub fn status(registry: &dyn Registry, snapshot: &Snapshot) -> io::Result<Vec<St
             if journal.recovered {
                 lines.push(format!("  {}", text::BACKUP_RECOVERED));
             }
-            if let Some(build) = &backup.build {
+            // Of one that was removed there is no build any more.
+            if let Some(build) = backup.build.as_ref().filter(|_| !backup.removed) {
                 let same = snapshot.carried.map(|build| format!("{build:016x}"));
                 lines.push(format!(
                     "  Build of the effect: {build}{}",
@@ -388,6 +390,7 @@ mod tests {
     use crate::endpoint::tests::{GUID, endpoint};
     use crate::install::Request;
     use crate::install::tests::{FakeSystem, bare_machine, installed, microphone, request};
+    use crate::journal::Format;
     use crate::journal::tests::Scratch;
     use crate::names::pid;
     use crate::registry::Value;
@@ -966,6 +969,40 @@ mod tests {
         let first = &status(&registry, &of_replaced).unwrap()[0];
         assert!(first.contains(text::OLDER_KEPT), "{first}");
         assert!(!first.contains(text::PUT_BACK), "{first}");
+        // One that is only kept for the formats of two microphones, one of
+        // which has no name.
+        let place = Scratch::new();
+        let mut kept = Journal::create(&place.file(), &microphone().id, "Mic", None);
+        let kept = kept.as_mut().unwrap();
+        kept.backup.build = Some("00000000000000ab".to_owned());
+        let value = Value {
+            kind: crate::registry::REG_BINARY,
+            data: vec![1; 48],
+        };
+        let name = "{3d6e1656-2e50-4c4c-8d85-d0acae3c6c68},3";
+        let another = "{0.0.1.00000000}.{6b4e9d1c-0002-4a5b-8c7d-112233445566}";
+        for endpoint in [&*microphone().id, another] {
+            let format = Format::new(endpoint, name, &value);
+            kept.keep_formats(&[format]).unwrap();
+        }
+        kept.keep_for_formats();
+        let of_kept = Snapshot {
+            backup: Ok(Some(kept)),
+            block: Err(String::new()),
+            ..snapshot
+        };
+        let lines_of_kept = status(&registry, &of_kept).unwrap();
+        let first = &lines_of_kept[0];
+        assert!(first.starts_with("Not installed. The backup is only kept"));
+        assert!(
+            first.contains(&format!("of Mic, {}.", text::unnamed(another))),
+            "{first}"
+        );
+        assert!(first.contains("run `uninstall` again") && !first.contains("`install`"));
+        let build = lines_of_kept
+            .iter()
+            .any(|line| line.contains("Build of the"));
+        assert!(!build, "{lines_of_kept:?}");
         // A slot of some later version.
         let mut later = Journal::load(&scratch.file()).unwrap().unwrap();
         later.backup.slot = Some("xfx".to_owned());

@@ -161,6 +161,10 @@ fn the_sheet_names_what_the_setup_names() {
             text::FORMATS_KEPT,
         ),
         (
+            "Not installed. The backup is only kept",
+            &text::kept_for_the_formats(&[("", Some("Microphone"))]),
+        ),
+        (
             "Not looked at in the end",
             &text::not_looked_at("Microphone", text::NOT_OFFERED, true),
         ),
