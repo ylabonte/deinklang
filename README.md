@@ -501,8 +501,8 @@ it again.
 ## Windows (experimental)
 
 On Windows the voice chain runs as an audio effect on the real microphone.
-A setup for the command line attaches it, and the [window](#the-window) shows
-and controls it. With the effect, every program that records from that
+The [window](#the-window) sets it up, looks after it and removes it again; a
+setup for the command line does the same and more. With the effect, every program that records from that
 microphone gets the processed voice, and nothing has to be selected in the
 voice chat. The effect is what Equalizer APO does for
 loudspeakers: a library (an "audio processing object") that the Windows
@@ -549,10 +549,11 @@ Linux. Its settings are kept in `%APPDATA%\deinklang\config\config.toml`.
   effects, says what that costs, and does nothing of it before you agree
   ([more](#the-switch-for-unsigned-effects)).
 * The banner that says what is wrong with the microphone has a button where the
-  window can help: it repairs an installation that did not finish, starts
+  window can help: **Repair** finishes an installation that did not, and it starts
   Windows' sound if that has been off for more than five seconds, and opens
   the page of Windows' settings, or the folder with the setup's log, that is
-  needed. For the rest the banner says what to do.
+  needed. For the rest the banner says what to do. If a repair has to take
+  everything back, the microphone can be set up again from the page that says so.
 * **Removing** is in the settings behind the gear. It asks first, stops the
   sound once more, and leaves your settings.
 * What the window cannot do yet, and the setup can from a terminal: put the
@@ -625,7 +626,11 @@ and keeps the result for 30 days: on the page of a [run on
 `main`](https://github.com/ylabonte/deinklang/actions/workflows/ci.yml?query=branch%3Amain+event%3Apush)
 (the event has to be "push", not a pull request), under "Artifacts", as
 `deinklang-windows` (GitHub asks for a login). The job "Windows package on
-Windows" has to be green. Nothing in the package is signed.
+Windows" has to be green. Nothing in the package is signed, so Windows may
+refuse to start any of it, the window included: Smart App Control does, and
+SmartScreen can ask first or refuse
+([Known limits](#known-limits)). `windows-trial.txt` in it is
+[docs/windows-trial.md](docs/windows-trial.md).
 
 ### Building
 
@@ -755,9 +760,9 @@ If something goes wrong on the way:
 * **The window was closed, or the machine went down, in the middle.** The
   audio services are stopped and started several times while `install`
   runs. Closing the window starts them before the program goes, except in a
-  rare case (see [Known limits](#known-limits)); logging off does not. Run
-  `install`, as the window and `status` say: it puts back whatever was changed
-  up to then and installs anew, on the same microphone. `uninstall` only puts
+  rare case (see [Known limits](#known-limits)); logging off does not. Press
+  **Repair** in the window, or run `install`, as `status` says. Both put back
+  whatever was changed up to then and install anew, on the same microphone. `uninstall` only puts
   it back.
   If it was an update, the older installation is kept until the new one is
   whole: `install` brings it back if the new build does not stay, and
@@ -901,8 +906,13 @@ was; `uninstall` puts that back.
 * One microphone at a time.
 * Programs that open the microphone in exclusive mode bypass every effect
   of Windows, this one included.
-* Smart App Control (Windows 11) blocks unsigned libraries and has to be
-  off. If it is on, the window says so before it sets anything up.
+* Smart App Control (Windows 11) blocks unsigned programs and libraries and has
+  to be off. If it is on, the window, which is not signed either, may not even
+  start. If it does start, it says before it sets anything up that the effect
+  will be blocked.
+* SmartScreen can hold up the start of the window, or of the setup, because the
+  files come from the internet and nobody has signed them. How to unblock the
+  package is in [docs/windows-trial.md](docs/windows-trial.md).
 * The window asks Windows for permission through a program without a signature,
   so Windows names an unknown publisher. The question can open behind other
   windows, as a flashing symbol in the taskbar. In front, Windows takes it for a

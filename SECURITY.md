@@ -91,8 +91,8 @@ on Windows part of it runs inside the audio engine. So these matter most:
   engine, and of everything else that uses `unsafe`;
 * the Windows setup tool, which runs with administrator rights: what it
   writes, what it trusts when it runs again, and what it leaves behind. The
-  window is to start it later, after Windows has asked the user. It then takes
-  the identifier of a microphone and a few switches, and no path, and everybody
+  window, a program with ordinary rights, starts it, and Windows asks the user
+  before it gives it more. It then takes the identifier of a microphone and a few switches, and no path, and everybody
   may read how far it is (`%ProgramData%\Deinklang\progress.toml`).
   The window reads that file and the setup's backup to know what is installed,
   records from the microphone named in the backup for its displays, and writes

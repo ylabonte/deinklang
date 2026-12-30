@@ -150,7 +150,7 @@ The library of the package, which is built on Linux, is loaded and driven the
 same way, and the setup of the package is checked for carrying that very
 file. The setup's decisions are tested everywhere against a machine in
 memory: every single change it makes is let fail once, and the program ended
-before every one. How the window is to have the setup work is tested
+before every one. How the window has the setup work is tested
 everywhere too, against a Windows that plays a script, down to a setup that is
 killed or leaves the machine without sound. Attaching to a real microphone is
 not tested automatically, nor is the question for administrator rights or what
@@ -368,7 +368,7 @@ With the version of the block change:
 
 The exit codes of the setup
 (`crates/deinklang-apo-setup/src/exit_code.rs`) are read by the setup that
-started itself anew with administrator rights, and by what is to start it for
+started itself anew with administrator rights, and by what starts it for
 the window (`helper.rs` next to it): they never change, and new ones are added
 at the end. 4 and 5 (the effect ran in no slot) have become narrower instead:
 until 21 to 23 were added, they also stood for an effect that ran and shut some
