@@ -542,7 +542,9 @@ fn write_through(path: &Path, text: &str) -> io::Result<()> {
     if cfg!(test) {
         // The tests of this crate end installations at every single change,
         // which is thousands of files, and none of them pulls the plug.
-        // tests/backup.rs does wait.
+        // For the same reason they are not renamed through to the disk on
+        // Windows (`crate::win::rename_through`). tests/backup.rs does wait,
+        // for both.
         return Ok(());
     }
     file.sync_all()
@@ -574,7 +576,7 @@ fn replace(
 type Settle<'a> = dyn FnMut(&Path) -> io::Result<()> + 'a;
 
 /// [`settle`], which the tests of this crate leave out as they do the
-/// waiting in [`write_through`].
+/// waiting in [`write_through`] and, on Windows, in the renaming.
 fn settled(file: &Path) -> io::Result<()> {
     if cfg!(test) { Ok(()) } else { settle(file) }
 }
