@@ -830,8 +830,14 @@ impl SettingUp {
         }
         let in_order = in_order(state);
         let silent = *state == AudioState::Failed(ProcessorTrouble::SoundOff.into());
+        // A setup that was ended may have been done with the removal by then.
+        let ended_early = matches!(outcome, Outcome::Stopped | Outcome::Failed);
         let title = match (errand, outcome) {
             (_, Outcome::SoundNotStarted) => Message::OverNoSound,
+            (Errand::Remove, _) if ended_early && !over.looked => title_of(errand),
+            (Errand::Remove, _) if ended_early && *state == AudioState::NotAttached => {
+                Message::OverRemoved { name: NAME }
+            }
             (Errand::Remove, _) if done => Message::OverRemoved { name: NAME },
             (Errand::StartSound, _) if done && !silent => Message::OverSound,
             (Errand::StartSound, _) => Message::OverNoSound,
@@ -2053,6 +2059,22 @@ mod tests {
         assert!(!says(&bench, Message::OverFailedRemoving), "not seen yet");
         bench.pass(LOOKS_AT_LEAST_S);
         assert!(says(&bench, Message::OverFailedRemoving));
+    }
+
+    #[test]
+    fn a_removal_that_was_ended_when_all_was_off_has_worked() {
+        for outcome in [Outcome::Stopped, Outcome::Failed] {
+            let mut bench = at(Errand::Remove);
+            bench.begin(Errand::Remove);
+            bench.end(outcome, AudioState::NotAttached);
+            let not_removed = Message::OverNotRemoved;
+            assert!(!says(&bench, not_removed), "nobody has looked yet");
+            bench.pass(LOOKS_AT_LEAST_S);
+            assert!(!says(&bench, not_removed), "{outcome:?}");
+            assert!(says(&bench, Message::OverRemoved { name: NAME }));
+            assert!(says(&bench, Message::NowOnNone { name: NAME }));
+            assert_eq!(bench.presses(), [Press::Close], "{outcome:?}");
+        }
     }
 
     #[test]

@@ -260,6 +260,8 @@ pub fn next(ended: &Ended, state: &AudioState, warning: Option<Warning>) -> Vec<
             Some(Step::Remedy(Remedy::PrivacySettings)),
         ],
         Outcome::SoundNotStarted => [None, once(Some(Step::Remedy(Remedy::StartSound)))],
+        // Nothing is left that could be taken off, or be looked into.
+        _ if errand == Errand::Remove && matches!(state, AudioState::NotAttached) => [None, None],
         // The state then calls for a repair, which would put back on what was
         // to come off.
         Outcome::UndoIncomplete | Outcome::Stopped | Outcome::Failed
@@ -316,8 +318,8 @@ const fn can_begin(errand: Errand, state: &AudioState) -> bool {
     match (state, errand) {
         (AudioState::SettingUp(_), _) => false,
         (_, Errand::StartSound) => true,
-        // There is no record to go by.
-        (AudioState::NotAttached, Errand::Update | Errand::Repair) => false,
+        // There is no record to go by, and nothing to take off.
+        (AudioState::NotAttached, Errand::Update | Errand::Repair | Errand::Remove) => false,
         (AudioState::Failed(Trouble::Processor(Unreadable(_))), _) => false,
         (AudioState::Failed(Trouble::Processor(Newer)), errand) => {
             matches!(errand, Errand::Remove)
@@ -734,6 +736,9 @@ mod tests {
             ),
             (Remove, Outcome::Failed, &incomplete, &[Again], &[FOLDER]),
             (Remove, Outcome::Stopped, &incomplete, &[Again], &[FOLDER]),
+            // It was ended after it had taken everything off.
+            (Remove, Outcome::Stopped, &none, &[], &[]),
+            (Remove, Outcome::Failed, &none, &[], &[]),
         ];
         for &(errand, outcome, state, first, again) in rows {
             for (repeated, wanted) in [(false, first), (true, again)] {
@@ -817,6 +822,15 @@ mod tests {
                 let harmless = matches!(begins, None | Some(Errand::Remove | Errand::StartSound));
                 assert!(harmless, "{ended:?}: {step:?}");
             }
+        });
+    }
+
+    #[test]
+    fn what_is_on_no_microphone_is_not_offered_to_be_removed() {
+        whatever_ends(|ended, state, _, steps| {
+            let removes = |step: &Step| step.begins(ended.errand) == Some(Errand::Remove);
+            let nothing_there = *state == AudioState::NotAttached;
+            assert!(!nothing_there || !steps.iter().any(removes), "{ended:?}");
         });
     }
 
