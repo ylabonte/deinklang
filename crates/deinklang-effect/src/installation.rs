@@ -10,7 +10,6 @@
 //! that.
 
 use std::io;
-use std::path::Path;
 use std::time::{Duration, SystemTime};
 
 use deinklang_apo_setup::journal::{Backup, Journal};
@@ -96,10 +95,18 @@ pub enum Installation {
 /// What tells one state of a file from another without opening it.
 type Stamp = (Option<SystemTime>, u64);
 
-/// None if there is no such file, or none that can be looked at.
-fn stamp(path: &Path) -> Option<Stamp> {
-    let file = std::fs::metadata(path).ok()?;
-    Some((file.modified().ok(), file.len()))
+/// None if there is no backup. Fails if it need not be the setup's, or cannot be
+/// looked at.
+fn stamp(place: &Place) -> io::Result<Option<Stamp>> {
+    let file = place.backup_metadata()?;
+    Ok(file.map(|file| (file.modified().ok(), file.len())))
+}
+
+/// Whether Windows itself has refused to open something, which it also does for
+/// a moment while a file is being removed or replaced. When [`Place`] refuses
+/// something, it has seen whose that is.
+fn refused_by_the_system(error: &io::Error) -> bool {
+    error.kind() == io::ErrorKind::PermissionDenied && error.raw_os_error().is_some()
 }
 
 /// What the backup said.
@@ -129,6 +136,8 @@ pub struct Records {
     /// When that was last seen to go on from what it was before. The first
     /// word that is found says nothing: it may have been left behind.
     beat_at: Option<Duration>,
+    /// Since when Windows has refused every look at the backup.
+    refused_since: Option<Duration>,
     /// When either of the two last changed, or this began.
     moved_at: Option<Duration>,
     /// What the backup said, once it could be read.
@@ -145,6 +154,7 @@ impl Records {
             settled: false,
             seen: None,
             beat_at: None,
+            refused_since: None,
             moved_at: None,
             known: None,
             changes: 0,
@@ -168,9 +178,14 @@ impl Records {
         now: Duration,
         load: impl Fn(&Place) -> io::Result<Option<Journal>>,
     ) -> Installation {
-        let stamp = stamp(&self.place.backup());
-        let backup = stamp != self.stamp;
-        self.stamp = stamp;
+        let backup = match stamp(&self.place) {
+            Ok(stamp) => std::mem::replace(&mut self.stamp, stamp) != stamp,
+            // That says nothing of a change, and the reading says why.
+            Err(_) => {
+                self.settled = false;
+                false
+            }
+        };
         // No news is no change: the file may be gone, or be read in the middle
         // of a write.
         let seen = self.place.read_progress().or(self.seen);
@@ -188,7 +203,7 @@ impl Records {
             // clock that files are dated by.
             self.settled = !backup;
             let loaded = load(&self.place);
-            self.read(backup, loaded);
+            self.read(now, backup, loaded);
         }
         let quiet = now.saturating_sub(self.moved_at.unwrap_or(now)) >= SETUP_PATIENCE;
         let Some(known) = &self.known else {
@@ -230,7 +245,17 @@ impl Records {
         self.known.as_ref()?.microphone.clone()
     }
 
-    fn read(&mut self, changed: bool, loaded: io::Result<Option<Journal>>) {
+    /// Whether Windows refuses the backup, and has not done so for so long that it
+    /// has to be taken for an answer.
+    fn may_be_over_in_a_moment(&mut self, now: Duration, error: Option<&io::Error>) -> bool {
+        if !error.is_some_and(refused_by_the_system) {
+            self.refused_since = None;
+            return false;
+        }
+        now.saturating_sub(*self.refused_since.get_or_insert(now)) < SETUP_PATIENCE
+    }
+
+    fn read(&mut self, now: Duration, changed: bool, loaded: io::Result<Option<Journal>>) {
         // One that was read is damaged or newer until it changes. Whatever kept
         // it, or the copy of a damaged one, from being read can end without a
         // trace in its date.
@@ -243,7 +268,8 @@ impl Records {
             self.settled = false;
         }
         let kind = Kind::of(&loaded);
-        if kind == Kind::InUse {
+        let refused = self.may_be_over_in_a_moment(now, loaded.as_ref().err());
+        if refused || kind == Kind::InUse {
             // What was known holds until it can be read again.
             self.changes = self.changes.wrapping_add(u32::from(changed));
             return;
@@ -282,7 +308,7 @@ impl Records {
 pub(crate) mod tests {
     use std::cell::Cell;
     use std::fs::File;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicU32, Ordering};
 
     use deinklang_apo_setup::journal::{BACKUP_FILE, PROGRESS_FILE, Previous};
@@ -831,6 +857,52 @@ pub(crate) mod tests {
             records.look(at(71.0)),
             Installation::Whole(now) if now.name == "Scarlett!"
         ));
+    }
+
+    /// What Windows says itself, by its own number.
+    fn access_denied() -> io::Error {
+        let error = io::Error::from_raw_os_error(if cfg!(windows) { 5 } else { 13 });
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        error
+    }
+
+    #[test]
+    fn a_file_that_is_just_being_replaced_is_nobody_else_s() {
+        thread_local! {
+            static REFUSED: Cell<bool> = const { Cell::new(false) };
+        }
+        let directory = Directory::new();
+        directory.install(Some("efx"));
+        let place = Place::new(directory.0.clone(), |path, _| match REFUSED.get() {
+            true => Err(access_denied()),
+            false => Ok(path.exists()),
+        });
+        let mut records = Records::new(place.clone());
+        let whole = records.look(at(0.0));
+        assert!(matches!(whole, Installation::Whole(_)));
+        let changes = records.changes();
+        // One refusal, and a few on end.
+        for (from, until) in [(1.0, 1.0), (10.0, 14.5)] {
+            REFUSED.set(true);
+            assert_eq!(records.look(at(from)), whole);
+            assert_eq!(records.look(at(until)), whole);
+            REFUSED.set(false);
+            assert_eq!(records.look(at(until + 0.5)), whole);
+            assert_eq!(records.changes(), changes, "nothing was installed anew");
+        }
+        // If it stays like that, it is no moment.
+        REFUSED.set(true);
+        assert_eq!(records.look(at(20.0)), whole);
+        let foreign = Installation::Unreadable(Unread::Foreign);
+        assert_eq!(records.look(at(25.0)), foreign);
+        assert_eq!(records.look(at(25.5)), foreign);
+        REFUSED.set(false);
+        assert_eq!(records.look(at(26.0)), whole);
+        // Nothing was known from before.
+        REFUSED.set(true);
+        let mut records = Records::new(place);
+        assert_eq!(records.look(at(0.0)), Installation::Changing);
+        assert_eq!(records.look(at(5.0)), foreign);
     }
 
     #[test]

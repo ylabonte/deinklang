@@ -470,7 +470,7 @@ fn readable(name: &str) -> String {
     /// More than any window has room for.
     const LONGEST: usize = 200;
     let disturbs = |c: char| {
-        let turns = matches!(c, '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}');
+        let turns = matches!(c, '\u{61c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}');
         c.is_control() || turns || matches!(c, '\u{2028}' | '\u{2029}')
     };
     let plain = name.chars().take(LONGEST);

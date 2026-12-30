@@ -1287,13 +1287,22 @@ fn the_microphones_are_those_that_can_be_used_and_the_processed_one_is_named() {
 #[test]
 fn the_name_of_a_microphone_does_not_disturb_the_sentence_it_stands_in() {
     let mut bench = Bench::started();
-    let long = format!("Mic\r\n\u{202e}(\u{7}Größe)\u{2028}{}", "x".repeat(10_000));
+    let long = format!("Mic\r\n\u{202e}(\u{7}Größe)\u{61c}{}", "x".repeat(10_000));
     bench.when(|seen| seen.endpoints.as_mut().unwrap()[0].name = long);
     let listed = bench.effect.inputs().unwrap().remove(0).name;
     let processed = bench.effect.processed().unwrap().name;
     for name in [listed, processed] {
         assert!(name.starts_with("Mic   ( Größe) xxx"), "{name}");
         assert_eq!(name.chars().count(), 200);
+    }
+    // Every character that breaks a line or turns the text around.
+    for disturbs in [
+        '\u{61c}', '\u{200e}', '\u{200f}', '\u{202a}', '\u{202e}', '\u{2028}', '\u{2029}',
+        '\u{2066}', '\u{2069}',
+    ] {
+        bench.when(|seen| seen.endpoints.as_mut().unwrap()[0].name = format!("a{disturbs}b"));
+        let name = bench.effect.inputs().unwrap().remove(0).name;
+        assert_eq!(name, "a b", "{disturbs:?}");
     }
 }
 

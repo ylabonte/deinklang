@@ -23,6 +23,7 @@
 //! What was read is hostile input all the same, and is taken apart as such by
 //! [`Journal`] and [`progress`].
 
+use std::fs::Metadata;
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -63,6 +64,21 @@ impl Place {
     pub fn holds(&self, file: &Path) -> io::Result<bool> {
         Ok((self.check)(&self.directory, Expected::Directory)?
             && (self.check)(file, Expected::File)?)
+    }
+
+    /// When the backup was written and how long it is, if there is one, without
+    /// reading it. Neither is asked before the directory and the file were seen
+    /// to be the setup's: the question follows a path into a directory, and in
+    /// somebody else's that can lead anywhere.
+    pub fn backup_metadata(&self) -> io::Result<Option<Metadata>> {
+        let backup = self.backup();
+        if !self.holds(&backup)? {
+            return Ok(None);
+        }
+        match std::fs::symlink_metadata(&backup) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            metadata => metadata.map(Some),
+        }
     }
 
     /// What [`Journal::load`] says of the backup, if it is the setup's.
@@ -113,6 +129,21 @@ mod tests {
     fn directory_refused(_: &Path, expected: Expected) -> io::Result<bool> {
         assert_eq!(expected, Expected::Directory, "that comes first");
         refusal()
+    }
+
+    #[test]
+    fn nothing_is_asked_about_a_backup_that_need_not_be_the_setup_s() {
+        let scratch = Scratch::new();
+        let of = |check| Place::new(scratch.0.clone(), check).backup_metadata();
+        assert!(of(accepted).unwrap().is_none());
+        std::fs::write(scratch.0.join(BACKUP_FILE), "three").unwrap();
+        assert_eq!(of(accepted).unwrap().unwrap().len(), 5);
+        for check in [directory_refused as Check, files_refused] {
+            let refused = of(check).err().unwrap();
+            assert_eq!(refused.kind(), io::ErrorKind::PermissionDenied);
+        }
+        // What has turned up since the look is not there.
+        assert!(of(|_, _| Ok(false)).unwrap().is_none());
     }
 
     fn copy_refused(path: &Path, _: Expected) -> io::Result<bool> {
