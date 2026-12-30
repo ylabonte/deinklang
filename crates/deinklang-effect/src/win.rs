@@ -87,8 +87,11 @@ impl Platform for Windows {
     fn map(&self, control: &Control) -> io::Result<mapping::Mapped> {
         let place = self.place.as_ref().ok_or(io::ErrorKind::NotFound)?;
         let path = place.directory().join(BLOCK_FILE);
-        // It is written to: not into a file that somebody else has put there.
-        place.verify(std::slice::from_ref(&path))?;
+        // It is written to: not into a file that somebody else has put there, or
+        // can put there from now on.
+        if !place.holds(&path)? {
+            return Err(io::ErrorKind::NotFound.into());
+        }
         // One that is in order stays as it is.
         mapping::mend(&path, control)
     }
@@ -263,6 +266,7 @@ mod tests {
 
     use deinklang_apo_setup::selftest::StreamMode;
     use deinklang_windows::Mode;
+    use deinklang_windows::trust::Expected;
     use windows::Win32::Foundation::RPC_E_CHANGED_MODE;
     use windows::Win32::System::Ole::OleInitialize;
 
@@ -298,7 +302,7 @@ mod tests {
         /// installation of whoever runs it.
         fn senses(&self) -> Threads<Windows, ()> {
             // Its files belong to whoever runs the tests.
-            let place = Some(Place::new(self.0.clone(), |_, _| Ok(())));
+            let place = Some(Place::new(self.0.clone(), |path, _| Ok(path.exists())));
             let windows = Windows {
                 place: place.clone(),
             };
@@ -419,6 +423,14 @@ mod tests {
         };
         let refused = windows.map(&control).err().unwrap();
         assert_eq!(refused.kind(), io::ErrorKind::PermissionDenied);
+        // Nor one that was not there when it was looked at.
+        let windows = Windows {
+            place: Some(Place::new(directory.0.clone(), |_, expected| {
+                Ok(expected == Expected::Directory)
+            })),
+        };
+        let missing = windows.map(&control).err().unwrap();
+        assert_eq!(missing.kind(), io::ErrorKind::NotFound);
     }
 
     #[test]

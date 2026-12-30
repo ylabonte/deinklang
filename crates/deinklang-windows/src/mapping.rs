@@ -259,29 +259,32 @@ pub fn secure_directory(path: &Path) -> io::Result<()> {
 /// there is something at `path`, [`trust::judge`] has to accept it as a
 /// file. Nothing there is fine.
 pub fn verify_file(path: &Path) -> io::Result<()> {
-    verify(path, Expected::File)
+    verify(path, Expected::File).map(drop)
 }
 
 /// The look of [`secure_directory`] without its changes, for a program that
 /// has no administrator rights. Nothing there is fine.
 pub fn verify_directory(path: &Path) -> io::Result<()> {
-    verify(path, Expected::Directory)
+    verify(path, Expected::Directory).map(drop)
 }
 
 /// Checks, with no more than the right to read, that [`trust::judge`] accepts
-/// what is at `path` as what is `expected` there. Nothing there is fine.
-pub fn verify(path: &Path, expected: Expected) -> io::Result<()> {
+/// what is at `path` as what is `expected` there. Nothing there is fine too, and
+/// the answer says which of the two it is: whoever goes on to open the path has
+/// to know, because something can be put there after this look.
+pub fn verify(path: &Path, expected: Expected) -> io::Result<bool> {
     let handle = match open_itself(path, (READ_CONTROL | FILE_READ_ATTRIBUTES).0) {
         Ok(handle) => handle,
         Err(error)
             if error.code() == ERROR_FILE_NOT_FOUND.to_hresult()
                 || error.code() == ERROR_PATH_NOT_FOUND.to_hresult() =>
         {
-            return Ok(());
+            return Ok(false);
         }
         Err(error) => return Err(error.into()),
     };
-    trust::judge(expected, &inspect(&handle)?).map_err(|refusal| refused(path, refusal))
+    trust::judge(expected, &inspect(&handle)?).map_err(|refusal| refused(path, refusal))?;
+    Ok(true)
 }
 
 /// Opens the file at `path`, and creates it if it is missing, so that only

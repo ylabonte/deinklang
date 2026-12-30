@@ -103,7 +103,12 @@ on Windows part of it runs inside the audio engine. So these matter most:
   around that is a vulnerability. If something else is there, the window says
   that the installation cannot be read, and the setup refuses to work: another
   user can keep Deinklang from being set up that way, until an administrator
-  removes what is there;
+  removes what is there. What this check does not see: it goes by the owner, not
+  by who else may write. A directory that belongs to the administrators but lets
+  others write files of theirs into it, or change those that are there, is
+  accepted until the setup has run once and has set its own access list. How
+  anybody gets such a directory to that place without administrator rights is
+  not known, and would be a vulnerability;
 * files the program reads: a recording given to `deinklang process` or a
   configuration file that makes it crash, hang or do worse;
 * the way the project is built: the workflows in `.github/workflows` and the

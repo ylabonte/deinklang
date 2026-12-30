@@ -287,7 +287,7 @@ pub(crate) mod tests {
     /// A directory in which everything counts as the setup's, whoever runs
     /// the tests.
     pub(crate) fn anybody_s(directory: PathBuf) -> Place {
-        Place::new(directory, |_, _| Ok(()))
+        Place::new(directory, |path, _| Ok(path.exists()))
     }
 
     /// The setup's directory, for one test.
@@ -315,7 +315,7 @@ pub(crate) mod tests {
         fn watched(&self) -> Place {
             Place::new(self.0.clone(), |path, _| match mark(path).exists() {
                 true => Err(io::ErrorKind::PermissionDenied.into()),
-                false => Ok(()),
+                false => Ok(path.exists()),
             })
         }
 

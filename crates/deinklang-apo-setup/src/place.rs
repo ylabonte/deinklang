@@ -7,7 +7,18 @@
 //! believed until the directory and the file itself were seen to be what
 //! `deinklang_windows::trust` accepts. The directory matters as much as the
 //! file: in one of theirs, others can exchange a file between the look at it
-//! and the reading. In the setup's own, nobody but an administrator can.
+//! and the reading. In the setup's own, whose access list the setup has set,
+//! nobody but an administrator can.
+//!
+//! What was not there at that look is not opened either, and counts as not
+//! there. Otherwise somebody could move a directory of theirs to that place
+//! right after the look.
+//!
+//! One thing this does not see: the judgement goes by the owner and not by the
+//! access list. A directory that belongs to the administrators but that others
+//! may write to, as an installer can leave one in a user's own folders, would be
+//! accepted, with a file of the same kind in it, until the setup has run once and
+//! has set its own list.
 //!
 //! What was read is hostile input all the same, and is taken apart as such by
 //! [`Journal`] and [`progress`].
@@ -21,10 +32,10 @@ use crate::journal::{self, BACKUP_FILE, Journal, PROGRESS_FILE};
 use crate::progress::{self, Seen};
 
 /// Looks whether what is at a path can have been put there by the setup, and
-/// is what is expected there. Nothing there is fine. The real one is
-/// `mapping::verify` in `deinklang-windows`; a test, whose files belong to
-/// whoever runs it, brings its own.
-pub type Check = fn(&Path, Expected) -> io::Result<()>;
+/// is what is expected there. Nothing there is fine: the answer is whether there
+/// is something. The real one is `mapping::verify` in `deinklang-windows`; a
+/// test, whose files belong to whoever runs it, brings its own.
+pub type Check = fn(&Path, Expected) -> io::Result<bool>;
 
 /// Where the setup keeps its files, and how to tell that they are its own.
 #[derive(Clone, Debug)]
@@ -46,30 +57,40 @@ impl Place {
         self.directory.join(BACKUP_FILE)
     }
 
-    /// Fails, saying what is wrong, unless the directory and those of the
-    /// `files` in it that are there are the setup's.
-    pub fn verify(&self, files: &[PathBuf]) -> io::Result<()> {
-        (self.check)(&self.directory, Expected::Directory)?;
-        files
-            .iter()
-            .try_for_each(|file| (self.check)(file, Expected::File))
+    /// Whether `file` is there, in this directory. Fails, saying what is wrong,
+    /// unless both are the setup's. What is not there now must not be opened
+    /// afterwards.
+    pub fn holds(&self, file: &Path) -> io::Result<bool> {
+        Ok((self.check)(&self.directory, Expected::Directory)?
+            && (self.check)(file, Expected::File)?)
     }
 
     /// What [`Journal::load`] says of the backup, if it is the setup's.
     pub fn load_backup(&self) -> io::Result<Option<Journal>> {
         let backup = self.backup();
-        // Its copy is read as well when the file itself is damaged.
         let [file, copy, _never_read] = journal::files(&backup);
-        self.verify(&[file, copy])?;
-        Journal::load(&backup)
+        if !self.holds(&file)? {
+            return Ok(None);
+        }
+        // It is read as well if the file itself is damaged.
+        let copied = self.holds(&copy)?;
+        match Journal::load(&backup)? {
+            // Read from a copy that has turned up since: the next look tells
+            // whose it is.
+            Some(journal) if journal.recovered && !copied => {
+                Err(io::ErrorKind::ResourceBusy.into())
+            }
+            loaded => Ok(loaded),
+        }
     }
 
     /// How far a setup is, as far as that can be known: what is not the
     /// setup's is no news.
     pub fn read_progress(&self) -> Option<Seen> {
         let progress = self.directory.join(PROGRESS_FILE);
-        self.verify(std::slice::from_ref(&progress)).ok()?;
-        progress::read(&progress)
+        self.holds(&progress)
+            .ok()?
+            .then(|| progress::read(&progress))?
     }
 }
 
@@ -81,29 +102,29 @@ mod tests {
     use crate::journal::tests::Scratch;
     use crate::progress::Progress;
 
-    fn accepted(_: &Path, _: Expected) -> io::Result<()> {
-        Ok(())
+    fn accepted(path: &Path, _: Expected) -> io::Result<bool> {
+        Ok(path.exists())
     }
 
-    fn refusal() -> io::Result<()> {
+    fn refusal() -> io::Result<bool> {
         Err(io::ErrorKind::PermissionDenied.into())
     }
 
-    fn directory_refused(_: &Path, expected: Expected) -> io::Result<()> {
+    fn directory_refused(_: &Path, expected: Expected) -> io::Result<bool> {
         assert_eq!(expected, Expected::Directory, "that comes first");
         refusal()
     }
 
-    fn copy_refused(path: &Path, _: Expected) -> io::Result<()> {
+    fn copy_refused(path: &Path, _: Expected) -> io::Result<bool> {
         match path.extension() {
             Some(end) if end == "old" => refusal(),
-            _ => Ok(()),
+            _ => accepted(path, Expected::File),
         }
     }
 
-    fn files_refused(_: &Path, expected: Expected) -> io::Result<()> {
+    fn files_refused(path: &Path, expected: Expected) -> io::Result<bool> {
         match expected {
-            Expected::Directory => Ok(()),
+            Expected::Directory => accepted(path, expected),
             Expected::File => refusal(),
         }
     }
@@ -138,5 +159,71 @@ mod tests {
         let place = Place::new(scratch.0.join("missing"), accepted);
         assert!(place.load_backup().unwrap().is_none());
         assert_eq!(place.read_progress(), None);
+    }
+
+    /// What somebody has ready to be moved to `path`.
+    fn prepared(path: &Path) -> std::path::PathBuf {
+        path.with_extension("prepared")
+    }
+
+    /// Looks as the real one does. As soon as it has found nothing at a path,
+    /// somebody moves there what they have prepared.
+    fn too_late(path: &Path, _: Expected) -> io::Result<bool> {
+        let there = path.exists();
+        if !there && prepared(path).exists() {
+            std::fs::rename(prepared(path), path).unwrap();
+        }
+        Ok(there)
+    }
+
+    #[test]
+    fn what_turns_up_after_the_look_is_not_read() {
+        let endpoint = "{0.0.1.00000000}.{6b4e9d1c-0001-4a5b-8c7d-112233445566}";
+        let file = |directory: &Path, name: &str| directory.join(name);
+        let forge = |directory: &Path| {
+            std::fs::create_dir_all(directory).unwrap();
+            let backup = file(directory, BACKUP_FILE);
+            Journal::create(&backup, endpoint, "Scarlett", None).unwrap();
+            let progress = file(directory, PROGRESS_FILE);
+            let setup = Progress::begin(&progress, Duration::from_secs(3600)).unwrap();
+            let text = std::fs::read(&progress).unwrap();
+            drop(setup);
+            std::fs::write(progress, text).unwrap();
+        };
+        type Read = fn(&Place) -> bool;
+        let reads: [(&str, Read); 2] = [
+            (BACKUP_FILE, |place| place.load_backup().unwrap().is_some()),
+            (PROGRESS_FILE, |place| place.read_progress().is_some()),
+        ];
+        for (name, read) in reads {
+            // The whole directory.
+            let scratch = Scratch::new();
+            let directory = scratch.0.join("Deinklang");
+            forge(&prepared(&directory));
+            let place = Place::new(directory.clone(), too_late);
+            assert!(!read(&place), "{name}");
+            assert!(file(&directory, name).exists(), "it came too late");
+            // By the next look it is there, and can be judged.
+            assert!(read(&place), "{name}");
+
+            // One file.
+            let scratch = Scratch::new();
+            forge(&scratch.0);
+            let path = file(&scratch.0, name);
+            std::fs::rename(&path, prepared(&path)).unwrap();
+            let place = Place::new(scratch.0.clone(), too_late);
+            assert!(!read(&place) && path.exists(), "{name}");
+        }
+
+        // The copy, of which nobody needs to look unless the file is damaged.
+        let scratch = Scratch::new();
+        forge(&scratch.0);
+        let place = Place::new(scratch.0.clone(), too_late);
+        let [backup, copy, _] = journal::files(&place.backup());
+        std::fs::write(backup, "").unwrap();
+        std::fs::rename(&copy, prepared(&copy)).unwrap();
+        let refused = place.load_backup().err().unwrap();
+        assert_eq!(refused.kind(), io::ErrorKind::ResourceBusy);
+        assert!(place.load_backup().unwrap().unwrap().recovered);
     }
 }
