@@ -96,7 +96,8 @@ pub enum Outcome {
     /// Not everything could be put back, so the rest stays as well.
     UndoIncomplete,
     /// The system's sound is not running. Said before anything else that
-    /// went wrong, and also if the job itself succeeded.
+    /// went wrong, and also if the job itself succeeded, but not if the helper
+    /// never ran ([`Self::never_ran`]).
     SoundNotStarted,
     NoSuchMicrophone,
     /// The system does not let the helper record.
@@ -134,6 +135,16 @@ impl Outcome {
         reach: Reach::Every,
         tested: true,
     };
+
+    /// Whether the helper did not get to work: it was not started, or it gave
+    /// up at once for want of the rights or of what it is to attach. The
+    /// machine is as it was, and the reason is all there is to say.
+    pub const fn never_ran(self) -> bool {
+        matches!(
+            self,
+            Self::Declined | Self::PartMissing | Self::Blocked | Self::NotStarted
+        )
+    }
 }
 
 /// Where a job is.

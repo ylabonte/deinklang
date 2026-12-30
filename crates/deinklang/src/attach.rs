@@ -548,8 +548,10 @@ impl SettingUp {
         if matches!(errand, Errand::Repair | Errand::Update) && has_tried(outcome) {
             self.repaired = Some((before, now));
         }
-        // That one is still at work, and this window goes on with it.
-        if outcome != Outcome::AlreadyWorking {
+        // The one that was in the way is still at work, and this window goes on
+        // with it. One that never ran leaves nothing behind to be taken for
+        // somebody else's.
+        if outcome != Outcome::AlreadyWorking && !outcome.never_ran() {
             self.own_until = now + LOOKS_AT_MOST_S;
         }
         let ended = Ended {
@@ -912,7 +914,10 @@ impl SettingUp {
         // The title has said it.
         let ran = matches!(outcome, Outcome::Done { tested: true, .. });
         let known = ran && attaches && in_order;
-        if looks(errand, outcome) && !known {
+        // Whoever was not let in has changed nothing, but a machine without
+        // sound is worth a word whatever came of the job.
+        let still_silent = outcome.never_ran() && silent;
+        if looks(errand, outcome) && !known || still_silent {
             lines.push(self.what_is_there_now(over.looked, around));
         }
         // That is what the folder stands for then, or the window's own log, in
@@ -1902,6 +1907,39 @@ mod tests {
         assert!(!says(&bench, Message::NowLooking) && !bench.it.moves());
     }
 
+    #[test]
+    fn who_did_not_let_the_setup_start_the_sound_is_told_that_and_not_to_restart() {
+        let silent = ProcessorTrouble::SoundOff.into_state();
+        let mut bench = Bench::new(silent.clone());
+        for _ in 0..3 {
+            bench.begin(Errand::StartSound);
+            bench.end(Outcome::Declined, silent.clone());
+            assert!(says(&bench, Message::OverNoSound));
+            assert!(says(&bench, Message::OverDeclined));
+            assert!(says(&bench, Message::ProcessorSoundOffHere));
+            assert!(!says(&bench, Message::OverSoundNotStartedAgain));
+            assert!(!says(&bench, Message::OverRepeated));
+            let again = Press::Step(Step::Again);
+            assert_eq!(bench.presses(), [Press::Close, again]);
+            bench.press(Press::Close);
+        }
+        for outcome in [Outcome::Blocked, Outcome::PartMissing, Outcome::NotStarted] {
+            // Whatever the job was for, and only while it is true.
+            for (errand, state) in [
+                (Errand::StartSound, silent.clone()),
+                (Errand::Remove, silent.clone()),
+                (Errand::Remove, AudioState::Ready),
+            ] {
+                let mut bench = at(errand);
+                bench.begin(errand);
+                bench.end(outcome, state.clone());
+                assert!(says(&bench, cause(errand, outcome, false, false)));
+                let off = says(&bench, Message::ProcessorSoundOffHere);
+                assert_eq!(off, state == silent, "{errand:?} {outcome:?}");
+            }
+        }
+    }
+
     fn attach_to(microphone: Option<&str>, consent: bool) -> Job {
         Job::Attach {
             microphone: microphone.map(str::to_owned),
@@ -2392,6 +2430,16 @@ mod tests {
         bench.press(Press::Close);
         assert!(!bench.pass(0.1).another, "the state lags behind");
         assert!(bench.pass(LOOKS_AT_MOST_S).another);
+
+        // One that never ran cannot be what is seen at work.
+        for outcome in [Outcome::Declined, Outcome::NotStarted] {
+            let mut bench = Bench::first();
+            bench.begin(Errand::SetUp);
+            bench.end(outcome, AudioState::NotAttached);
+            bench.press(Press::Close);
+            bench.state = working.clone();
+            assert!(bench.pass(0.1).another, "{outcome:?}");
+        }
 
         // The one that was in the way goes on.
         let mut bench = Bench::first();

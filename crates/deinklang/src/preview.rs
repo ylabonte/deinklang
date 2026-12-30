@@ -613,6 +613,24 @@ fn views_of_setting_up(language: Language) -> Vec<(&'static str, App)> {
             ),
         ),
         (
+            "over-sound-declined",
+            over(
+                Errand::StartSound,
+                &trouble(ProcessorTrouble::SoundOff),
+                Outcome::Declined,
+                &trouble(ProcessorTrouble::SoundOff),
+            ),
+        ),
+        (
+            "over-sound-setup-not-started",
+            over(
+                Errand::StartSound,
+                &trouble(ProcessorTrouble::SoundOff),
+                Outcome::NotStarted,
+                &trouble(ProcessorTrouble::SoundOff),
+            ),
+        ),
+        (
             "over-repeated",
             page(NotAttached, &|bench| {
                 for _ in 0..2 {

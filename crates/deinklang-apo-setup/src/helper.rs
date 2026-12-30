@@ -142,12 +142,17 @@ fn not_started(error: &io::Error) -> Outcome {
 }
 
 /// Has the setup do `job` and returns when it is over. That Windows' sound
-/// does not run goes before whatever else came of it, also where the setup
-/// was never started: it is what the user notices, and what helps is the
-/// same. Only another setup at work has stopped it for a reason.
+/// does not run goes before whatever else came of a setup that was at work: it
+/// is what the user notices, and the setup may have stopped it. Only another
+/// setup at work has done so for a reason.
+///
+/// One that never ran has stopped nothing. Its outcome stands also without
+/// sound, or whoever says no to a job that is to start the sound would read
+/// that the sound did not start, and nothing of the permission.
 pub fn run(starter: &mut dyn Starter, job: &Job, tell: &dyn Fn(Stage)) -> Outcome {
     let outcome = work(starter, job, tell);
-    if matches!(outcome, Outcome::AlreadyWorking | Outcome::SoundNotStarted)
+    if outcome.never_ran()
+        || matches!(outcome, Outcome::AlreadyWorking | Outcome::SoundNotStarted)
         || sound_runs(starter)
         || another_works(starter)
         // One that was at work may have ended while its beat was looked for.
@@ -266,6 +271,8 @@ mod tests {
         refused: Option<i32>,
         /// What the file says at each look; the setup ends after the last.
         progress: VecDeque<Option<Seen>>,
+        /// The same once the setup has ended.
+        left: VecDeque<Option<Seen>>,
         /// None if it cannot be waited for.
         code: Option<u32>,
         in_the_way: Option<String>,
@@ -282,6 +289,7 @@ mod tests {
                 started: None,
                 refused: None,
                 progress: VecDeque::new(),
+                left: VecDeque::new(),
                 code: Some(code),
                 in_the_way: None,
                 reach: Reach::NotEvery,
@@ -317,7 +325,8 @@ mod tests {
         }
 
         fn progress(&mut self) -> Option<Seen> {
-            self.progress.pop_front().flatten()
+            let next = self.progress.pop_front();
+            next.or_else(|| self.left.pop_front()).flatten()
         }
 
         fn in_the_way(&mut self) -> Option<String> {
@@ -506,14 +515,35 @@ mod tests {
             let kept = script.notes.iter().any(|note| note.contains("came to"));
             assert_eq!(kept, code != 7, "{:?}", script.notes);
         }
-        let mut declined = Script::ending_with(0);
-        declined.refused = Some(1223);
-        declined.sound = [Some(Sound::Stopped)].into();
-        assert_eq!(declined.does(&Job::StartSound).0, Outcome::SoundNotStarted);
         // Another one is at work and has stopped it.
         let mut busy = Script::ending_with(12);
         busy.sound = [Some(Sound::Stopped)].into();
         assert_eq!(busy.does(&Job::Remove).0, Outcome::AlreadyWorking);
+    }
+
+    #[test]
+    fn why_the_setup_never_ran_is_said_also_on_a_machine_without_sound() {
+        for (refused, outcome) in [
+            (1223, Outcome::Declined),
+            (2, Outcome::PartMissing),
+            (4551, Outcome::Blocked),
+            (5, Outcome::NotStarted),
+        ] {
+            for job in [Job::StartSound, Job::Remove, attach(None)] {
+                let mut script = Script::ending_with(0);
+                script.refused = Some(refused);
+                script.sound = [Some(Sound::Stopped)].into();
+                assert_eq!(script.does(&job).0, outcome, "{job:?}");
+                // Nobody waits for a sound that nobody has stopped.
+                assert_eq!(script.pauses, 0);
+            }
+        }
+        // The setup itself finds that it lacks the rights, or a part.
+        for (code, outcome) in [(18, Outcome::Declined), (11, Outcome::PartMissing)] {
+            let mut script = Script::ending_with(code);
+            script.sound = [Some(Sound::Stopped)].into();
+            assert_eq!(script.does(&Job::StartSound).0, outcome);
+        }
     }
 
     #[test]
@@ -543,25 +573,25 @@ mod tests {
                 stage: Stage::Testing,
             })
         };
-        let after_declining = |progress: &[Option<Seen>], sound: &[Sound]| {
-            let mut script = Script::ending_with(0);
-            script.refused = Some(1223);
+        // One that has refused, which leaves the sound alone.
+        let after_refusing = |left: &[Option<Seen>], sound: &[Sound]| {
+            let mut script = Script::ending_with(10);
             script.sound = sound.iter().copied().map(Some).collect();
-            script.progress = progress.to_vec().into();
+            script.left = left.to_vec().into();
             script.does(&Job::Remove).0
         };
         let working = [seen(7), None, seen(7), seen(8)];
         assert_eq!(
-            after_declining(&working, &[Sound::Stopped]),
-            Outcome::Declined
+            after_refusing(&working, &[Sound::Stopped]),
+            Outcome::NewerInstalled
         );
         // It was done before a second beat was seen.
         let done = [Sound::Stopped, Sound::Runs];
-        assert_eq!(after_declining(&[seen(7)], &done), Outcome::Declined);
+        assert_eq!(after_refusing(&[seen(7)], &done), Outcome::NewerInstalled);
         // Left by one that was ended.
         let left = [None, seen(7), None, seen(7)];
         assert_eq!(
-            after_declining(&left, &[Sound::Stopped]),
+            after_refusing(&left, &[Sound::Stopped]),
             Outcome::SoundNotStarted
         );
     }
