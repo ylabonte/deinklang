@@ -845,6 +845,13 @@ messages! {
              Control, ein Virenscanner oder eine Regel dieses Computers sein.",
     }
     /// `log` is the name of the window's own log file.
+    OverNotStarted { log: &'a str } => {
+        en: "Windows did not start the setup. What it said is in {log}. \
+             Nothing was changed.",
+        de: "Windows hat das Setup nicht gestartet. Was es dazu gesagt hat, \
+             steht in {log}. Es wurde nichts verändert.",
+    }
+    /// `log` is the name of the window's own log file.
     OverPlaceRefused { log: &'a str } => {
         en: "The setup cannot use its folder on this computer. What is in the \
              way is in {log}. Nothing was changed.",

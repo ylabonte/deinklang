@@ -186,7 +186,7 @@ pub enum Step {
     /// Measure the voice: the processing runs for the first time.
     Calibrate,
     /// The folder with the window's own log. The helper could not use its
-    /// own, so that says nothing.
+    /// own or was never started, so that says nothing.
     OwnLog,
     Remedy(Remedy),
 }
@@ -275,6 +275,9 @@ pub fn next(ended: &Ended, state: &AudioState, warning: Option<Warning>) -> Vec<
             [None, once(other.or(Some(Step::Again)))]
         }
         Outcome::PlaceRefused => [None, Some(Step::OwnLog)],
+        // The helper has no word on it.
+        Outcome::NotStarted if repeated => [None, Some(Step::OwnLog)],
+        Outcome::NotStarted => [Some(Step::OwnLog), Some(Step::Again)],
         Outcome::AlreadyThere
         | Outcome::AlreadyWorking
         | Outcome::NewerInstalled
@@ -399,7 +402,7 @@ mod tests {
         ]
     }
 
-    const OUTCOMES: [Outcome; 24] = [
+    const OUTCOMES: [Outcome; 25] = [
         Outcome::FINISHED,
         UNTESTED,
         Outcome::AlreadyThere,
@@ -419,6 +422,7 @@ mod tests {
         Outcome::NewerInstalled,
         Outcome::PartMissing,
         Outcome::Blocked,
+        Outcome::NotStarted,
         Outcome::AlreadyWorking,
         Outcome::Unreadable,
         Outcome::Stopped,
@@ -705,6 +709,13 @@ mod tests {
             (SetUp, Outcome::PartMissing, &none, &[], &[]),
             (SetUp, Outcome::Blocked, &none, &[], &[]),
             (SetUp, Outcome::PlaceRefused, &none, &[OwnLog], &[OwnLog]),
+            (
+                SetUp,
+                Outcome::NotStarted,
+                &none,
+                &[OwnLog, Again],
+                &[OwnLog],
+            ),
             (
                 Repair,
                 Outcome::Unreadable,

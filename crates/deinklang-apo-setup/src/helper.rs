@@ -36,17 +36,18 @@ pub(crate) mod windows_codes {
     pub const ERROR_PATH_NOT_FOUND: i32 = 3;
     pub const ERROR_CANCELLED: i32 = 1223;
 
-    /// What Windows says if it is a rule that keeps a program from starting:
+    /// What Windows says if it is a rule that keeps a program from starting.
     pub const BLOCKED: [i32; 11] = [
-        // a virus scanner (ERROR_VIRUS_INFECTED, ERROR_VIRUS_DELETED),
-        225, 226, // the administrator (ERROR_ACCESS_DISABLED_BY_POLICY),
+        // A virus scanner: ERROR_VIRUS_INFECTED and ERROR_VIRUS_DELETED.
+        225, 226, // The administrator: ERROR_ACCESS_DISABLED_BY_POLICY.
         1260,
-        // Smart App Control and whatever else goes by the integrity of code
-        // (ERROR_SYSTEM_INTEGRITY_POLICY_VIOLATION), and by what is known of a
-        // file: ERROR_SYSTEM_INTEGRITY_REPUTATION_ and MALICIOUS, PUA,
-        // DANGEROUS_EXT, OFFLINE, UNFRIENDLY_FILE, UNATTAINABLE and
-        // EXPLICIT_DENY_FILE.
-        4551, 4556, 4557, 4558, 4559, 4580, 4581, 4582,
+        // Smart App Control and whatever else goes by the integrity of code:
+        // ERROR_SYSTEM_INTEGRITY_POLICY_VIOLATION.
+        4551,
+        // The same, by what is known of a file:
+        // ERROR_SYSTEM_INTEGRITY_REPUTATION_ and MALICIOUS, PUA, DANGEROUS_EXT,
+        // OFFLINE, UNFRIENDLY_FILE, UNATTAINABLE and EXPLICIT_DENY_FILE.
+        4556, 4557, 4558, 4559, 4580, 4581, 4582,
     ];
 }
 
@@ -136,7 +137,7 @@ fn not_started(error: &io::Error) -> Outcome {
         Some(ERROR_CANCELLED) => Outcome::Declined,
         Some(ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND) => Outcome::PartMissing,
         Some(code) if BLOCKED.contains(&code) => Outcome::Blocked,
-        _ => Outcome::Failed,
+        _ => Outcome::NotStarted,
     }
 }
 
@@ -477,7 +478,7 @@ mod tests {
             (4551, Outcome::Blocked),
             (4556, Outcome::Blocked),
             // Access denied, which is no word on who denies it.
-            (5, Outcome::Failed),
+            (5, Outcome::NotStarted),
         ] {
             let mut script = Script::ending_with(0);
             script.refused = Some(code);

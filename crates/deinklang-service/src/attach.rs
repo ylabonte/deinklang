@@ -112,6 +112,10 @@ pub enum Outcome {
     /// The system did not let the helper start, by a rule of its own and not
     /// because the user said no; nothing changed.
     Blocked,
+    /// The system did not start the helper, for a reason that is not told apart;
+    /// nothing changed. The helper has written nothing: what the system says is
+    /// in the log of whoever wanted to start it.
+    NotStarted,
     /// Another helper is at work.
     AlreadyWorking,
     /// The record of an installation cannot be read.

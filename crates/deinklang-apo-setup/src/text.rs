@@ -644,6 +644,7 @@ pub fn came_to(outcome: Outcome) -> &'static str {
             "Windows did not let the setup start. Smart App Control, a virus scanner or a rule of \
              this computer can be the reason. Nothing was changed."
         }
+        Outcome::NotStarted => "Windows did not start the setup. Nothing was changed.",
         Outcome::AlreadyWorking => ALREADY_WORKING,
         Outcome::Unreadable => {
             "The backup of the installation cannot be read. Nothing was changed."
@@ -959,7 +960,7 @@ mod tests {
     fn the_first_terminal_hears_what_came_of_the_setup() {
         // Every exit code the setup with administrator rights can leave.
         let says = |code: u32| came_to(exit_code::outcome(code, Reach::NotEvery));
-        let known: Vec<_> = (0..=24).filter(|code| ![1, 2].contains(code)).collect();
+        let known: Vec<_> = (0..=25).filter(|code| ![1, 2].contains(code)).collect();
         for code in &known {
             let same = known.iter().filter(|other| says(**other) == says(*code));
             assert_eq!(same.count(), 1, "{code}: {}", says(*code));

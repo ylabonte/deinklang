@@ -256,14 +256,21 @@ const fn looks(errand: Errand, outcome: Outcome) -> bool {
         | Outcome::NewerInstalled
         | Outcome::PartMissing
         | Outcome::Blocked
+        | Outcome::NotStarted
         | Outcome::PlaceRefused => false,
     }
 }
 
-/// Whether a repair that ended like this has done what it can. If the
-/// microphone could not be tried, it may well help the next time.
+/// Whether a repair that ended like this has done what it can, by the word of
+/// the setup itself. It may well help the next time if the microphone could not
+/// be tried, if the record could not be read, so that nothing was begun, or if
+/// something ended the setup before it was done.
 const fn has_tried(outcome: Outcome) -> bool {
-    looks(Errand::Repair, outcome) && !matches!(outcome, Outcome::MicrophoneUnavailable)
+    let cut_short = matches!(
+        outcome,
+        Outcome::MicrophoneUnavailable | Outcome::Unreadable | Outcome::Stopped
+    );
+    looks(Errand::Repair, outcome) && !cut_short
 }
 
 /// Whether what is seen in this state is not to be relied on: it will be
@@ -897,13 +904,15 @@ impl SettingUp {
         if looks(errand, outcome) && !known {
             lines.push(self.what_is_there_now(over.looked, around));
         }
-        // That is what the folder stands for then, in place of another try.
+        // That is what the folder stands for then, or the window's own log, in
+        // place of another try.
         let first = Ended {
             repeated: false,
             ..over.ended
         };
         let new = repeated && next(&first, state, self.warning) != steps;
-        if new && folder && outcome != Outcome::SoundNotStarted {
+        let no_more = folder || outcome == Outcome::NotStarted;
+        if new && no_more && outcome != Outcome::SoundNotStarted {
             lines.push(words(Message::OverRepeated));
         }
         if folder {
@@ -1049,6 +1058,7 @@ fn cause(errand: Errand, outcome: Outcome, repeated: bool, stuck: bool) -> Messa
         Outcome::NewerInstalled => Message::OverNewerInstalled { name },
         Outcome::PartMissing => Message::OverPartMissing { name },
         Outcome::Blocked => Message::OverBlocked,
+        Outcome::NotStarted => Message::OverNotStarted { log: OWN_LOG },
         Outcome::PlaceRefused => Message::OverPlaceRefused { log: OWN_LOG },
         Outcome::Unreadable => Message::OverUnreadable,
         Outcome::Stopped => Message::OverStopped,
@@ -1124,7 +1134,7 @@ pub mod testing {
     use super::*;
 
     /// Every way a job can end, by the name of its picture.
-    pub const OUTCOMES: [(&str, Outcome); 25] = [
+    pub const OUTCOMES: [(&str, Outcome); 26] = [
         ("done", Outcome::FINISHED),
         (
             "done-not-every",
@@ -1160,6 +1170,7 @@ pub mod testing {
         ("newer-installed", Outcome::NewerInstalled),
         ("part-missing", Outcome::PartMissing),
         ("blocked", Outcome::Blocked),
+        ("not-started", Outcome::NotStarted),
         ("place-refused", Outcome::PlaceRefused),
         ("unreadable", Outcome::Unreadable),
         ("stopped", Outcome::Stopped),
@@ -1701,12 +1712,6 @@ mod tests {
         let mut bench = Bench::new(broken.clone());
         assert_eq!(bench.it.offer(&broken).remedy, Some(Remedy::Repair));
         bench.begin(Errand::Repair);
-        bench.end(Outcome::MicrophoneUnavailable, broken.clone());
-        bench.pass(LOOKS_AT_MOST_S);
-        assert!(!bench.it.is_in_vain(&broken), "it was not even tried");
-        bench.press(Press::Close);
-
-        bench.begin(Errand::Repair);
         bench.end(Outcome::FINISHED, broken.clone());
         assert!(!bench.it.is_in_vain(&broken), "nobody can know yet");
         bench.pass(LOOKS_AT_LEAST_S);
@@ -1726,6 +1731,45 @@ mod tests {
         bench.end(Outcome::FINISHED, AudioState::Ready);
         bench.pass(LOOKS_AT_MOST_S);
         assert!(!bench.it.is_in_vain(&broken));
+    }
+
+    #[test]
+    fn a_repair_that_did_not_get_to_work_was_not_in_vain() {
+        let broken = ProcessorTrouble::Incomplete.into_state();
+        for outcome in [
+            Outcome::NotStarted,
+            Outcome::Blocked,
+            Outcome::Declined,
+            Outcome::Stopped,
+            Outcome::Unreadable,
+            Outcome::MicrophoneUnavailable,
+        ] {
+            let mut bench = Bench::new(broken.clone());
+            bench.begin(Errand::Repair);
+            bench.end(outcome, broken.clone());
+            bench.pass(LOOKS_AT_MOST_S);
+            assert!(!bench.it.is_in_vain(&broken), "{outcome:?}");
+            bench.press(Press::Close);
+            let remedy = bench.it.offer(&broken).remedy;
+            assert_eq!(remedy, Some(Remedy::Repair), "{outcome:?}");
+        }
+    }
+
+    #[test]
+    fn a_setup_that_was_not_started_sends_nobody_to_its_log() {
+        let mut bench = Bench::first();
+        bench.begin(Errand::SetUp);
+        bench.end(Outcome::NotStarted, AudioState::NotAttached);
+        assert!(says(&bench, Message::OverNotStarted { log: OWN_LOG }));
+        let (log, again) = (Press::Step(Step::OwnLog), Press::Step(Step::Again));
+        assert_eq!(bench.presses(), [Press::Close, log.clone(), again.clone()]);
+        assert!(!says(&bench, Message::OverRepeated));
+        bench.script().state = State::Working(Stage::Asking);
+        assert_eq!(bench.press(again), Some(Act::Begun));
+        bench.end(Outcome::NotStarted, AudioState::NotAttached);
+        assert_eq!(bench.presses(), [Press::Close, log]);
+        assert!(says(&bench, Message::OverRepeated));
+        assert!(!says(&bench, Message::OverWithTheFolder { log: SETUP_LOG }));
     }
 
     #[test]
@@ -1756,6 +1800,13 @@ mod tests {
             bench.pass(0.1);
             assert!(!bench.it.is_in_vain(&broken));
         }
+        // One whose result nobody could see says nothing either.
+        let mut bench = in_vain();
+        bench.script().state = State::Working(Stage::Testing);
+        assert_eq!(bench.press(Press::Step(Step::Again)), Some(Act::Begun));
+        bench.end(Outcome::FINISHED, AudioState::Connecting);
+        bench.pass(LOOKS_AT_MOST_S);
+        assert!(bench.it.is_in_vain(&broken));
         // What passes by says nothing.
         let mut bench = in_vain();
         bench.state = AudioState::Connecting;
@@ -2021,6 +2072,7 @@ mod tests {
                             | Outcome::NoSuchMicrophone
                             | Outcome::NewerInstalled
                             | Outcome::PartMissing
+                            | Outcome::NotStarted
                             | Outcome::PlaceRefused
                             | Outcome::Unreadable
                     );
