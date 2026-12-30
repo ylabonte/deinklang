@@ -4,10 +4,11 @@
 //!
 //! The program uses parts of it as well, to look at what the setup has done:
 //! the microphones, the registry, the streams, and the setup's [`directory`].
+//! What has the setup work for it is [`crate::Setup`].
 
 mod elevation;
 pub mod endpoints;
-pub mod helper;
+pub(crate) mod helper;
 pub mod registry;
 mod services;
 mod session;

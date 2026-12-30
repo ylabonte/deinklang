@@ -335,7 +335,8 @@ watch it. What the two say to each other fits every platform and is in
 `crates/deinklang-service/src/attach.rs`: a `Job`, the `Stage` it is at, and
 the `Outcome`. An `Attacher` begins a job, on a thread of its own, and never
 keeps the window waiting. For Windows that is `Setup` in
-`crates/deinklang-apo-setup`, which is a library as well for this. The parts:
+`crates/deinklang-apo-setup`, which is a library as well, for this and for the
+[audio side for Windows](#the-audio-side-for-windows). The parts:
 
 | File | Has |
 | --- | --- |
@@ -404,9 +405,12 @@ with that program and is still open:
   had chosen, while the setup went on. That was a console program; how the
   window fares has to be tried. When it starts and finds `progress.toml`
   with a beat that goes up, a setup is at work that it did not begin, and the
-  backup says afterwards what is installed. The file can be empty for a moment
-  just after it is made. `progress::read` then returns nothing, as if there were
-  no file, so one look is not enough to say that no setup is at work.
+  backup says afterwards what is installed. The audio side goes by both
+  already: it is connecting while the backup names no slot and the beat goes
+  up, and then says how the installation is. It does not say what came of the
+  job, nor that it was a setup it waited for. The file can be empty for a
+  moment just after it is made. `progress::read` then returns nothing, as if
+  there were no file, so one look is not enough to say that no setup is at work.
 * **The question for administrator rights may open behind other windows**, as
   a button in the taskbar only. It then has no time-out (six minutes were
   seen), and the job stays at `Asking`. In front it is taken for declined
@@ -414,7 +418,8 @@ with that program and is still open:
   owner (`Setup::new`) has to be tried.
 * **`MicrophoneUnavailable` can also mean that the older effect is back**,
   because the new one could not be tested. Only the backup tells that from a
-  microphone without the effect.
+  microphone without the effect. The audio side goes by it, so its state is
+  another one in each of the two.
 * **`Done` after a removal does not say that a file is left**, because some
   program has the library open. It does no harm, the log says so, and the
   next `uninstall` removes it.

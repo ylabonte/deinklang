@@ -93,12 +93,17 @@ on Windows part of it runs inside the audio engine. So these matter most:
   writes, what it trusts when it runs again, and what it leaves behind. The
   window is to start it later, after Windows has asked the user. It then takes
   the identifier of a microphone and a few switches, and no path, and everybody
-  may read how far it is (`%ProgramData%\Deinklang\progress.toml`). The
-  window does not follow a file there that belongs to neither the
+  may read how far it is (`%ProgramData%\Deinklang\progress.toml`). What
+  starts it does not follow a file there that belongs to neither the
   administrators nor the system. It looks at that before it reads, and at the
   file only: as long as the directory is not the setup's own, as before the
   first installation, another user can exchange the file in between. What it
-  reads is never more than something to show;
+  reads is never more than something to show.
+  The window already reads that file and the setup's backup to know what is
+  installed, and does not look at whose they are. So as long as the directory
+  is not the setup's own, another user can have it show an installation that
+  is not there, record from the microphone named in it for its displays, and
+  write its settings into a file of the shared block in there;
 * files the program reads: a recording given to `deinklang process` or a
   configuration file that makes it crash, hang or do worse;
 * the way the project is built: the workflows in `.github/workflows` and the

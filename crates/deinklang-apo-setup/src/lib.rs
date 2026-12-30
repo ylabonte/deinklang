@@ -18,8 +18,9 @@
 //! platform against a registry in memory. Only the `win` module, which
 //! exists on Windows alone, touches the real machine.
 //!
-//! The crate is a library as well, for the window: it has the setup work
-//! for it through [`helper`].
+//! The crate is a library as well, for the window: `deinklang-effect` reads
+//! with it what is installed ([`journal`], [`progress`]), and [`helper`] is to
+//! have the setup work for the window.
 
 pub mod args;
 pub mod ending;
