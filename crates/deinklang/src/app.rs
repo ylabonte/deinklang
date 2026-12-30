@@ -3,6 +3,7 @@
 use std::io::Write;
 #[cfg(test)]
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -126,6 +127,9 @@ pub struct Pace {
     interval: Duration,
     /// When the window last looked after itself.
     passed: Arc<Mutex<Option<Instant>>>,
+    /// Whether a setup is at work, which needs the processor more than the
+    /// displays do.
+    spares: Arc<AtomicBool>,
 }
 
 impl Pace {
@@ -138,7 +142,13 @@ impl Pace {
                 FRAME_INTERVAL
             },
             passed: Arc::default(),
+            spares: Arc::default(),
         }
+    }
+
+    /// Tells it whether a setup is at work.
+    fn spare(&self, at_work: bool) {
+        self.spares.store(at_work, Ordering::Relaxed);
     }
 
     /// How long until the next picture of a setup at work.
@@ -163,7 +173,12 @@ impl Pace {
 
     /// What is left of the interval, `since` the last frame.
     fn left(&self, since: Option<Duration>) -> Duration {
-        since.map_or(Duration::ZERO, |since| self.interval.saturating_sub(since))
+        let interval = if self.spares.load(Ordering::Relaxed) {
+            self.of_a_setup()
+        } else {
+            self.interval
+        };
+        since.map_or(Duration::ZERO, |since| interval.saturating_sub(since))
     }
 
     fn last(&self) -> MutexGuard<'_, Option<Instant>> {
@@ -1135,6 +1150,7 @@ impl App {
         let now = (self.clock)();
         self.pass(seen, now);
         self.look_after_the_setup(ctx, seen, now);
+        self.pace.spare(self.has_a_setup());
         // A list that was open when the controls stopped being offered
         // goes with them: an entry in it is a control like any other,
         // and would set what nobody takes. Only the settings can be opened
@@ -1210,11 +1226,16 @@ impl App {
         !self.meters.shows(&self.measured) || self.spectrum.moves()
     }
 
+    /// Whether a setup is at work, or what came of it is still to be seen.
+    fn has_a_setup(&self) -> bool {
+        self.setting_up.as_ref().is_some_and(SettingUp::moves)
+    }
+
     /// How long the window can wait until it looks after itself again, if
     /// nothing arrives. What arrives wakes it, and so does the user.
     fn due_in(&self, seen: bool) -> Duration {
         let link = self.link.due_in();
-        let goes_on = self.setting_up.as_ref().is_some_and(SettingUp::moves);
+        let goes_on = self.has_a_setup();
         if !seen {
             let link = link.max(UNSEEN_INTERVAL);
             return if goes_on {
@@ -1223,7 +1244,9 @@ impl App {
                 link
             };
         }
-        if self.moving() {
+        // Before the displays: a removal does not stop the sound at once, and
+        // while Windows asks for the permission somebody can go on talking.
+        if self.moving() && !goes_on {
             return self.pace.interval;
         }
         let setup = if goes_on {
@@ -2243,7 +2266,7 @@ mod tests {
         // So long that no machine is too slow for it.
         let pace = Pace {
             interval: Duration::from_secs(3600),
-            passed: Arc::default(),
+            ..Pace::new(false)
         };
         let kept: Rc<RefCell<Option<Notify>>> = Rc::default();
         let keeper = kept.clone();
@@ -2289,7 +2312,30 @@ mod tests {
             bench.begin(Errand::SetUp);
             app.setting_up = Some(bench.it);
             assert_eq!(app.due_in(seen), wanted);
+            // Somebody talks meanwhile, and the displays would have to follow.
+            app.measured = moment(-20.0);
+            assert!(app.moving());
+            assert_eq!(app.due_in(seen), wanted);
         }
+
+        // Nor does what arrives, a new measurement each time, wake it sooner.
+        let pace = Pace::new(false);
+        let just_now = || pace.left(Some(Duration::ZERO));
+        pace.spare(true);
+        assert_eq!(just_now(), SETUP_INTERVAL);
+        pace.spare(false);
+        assert_eq!(just_now(), FRAME_INTERVAL);
+        // The window tells it.
+        let ctx = egui::Context::default();
+        let mut app = App::preview(Config::default(), Status::Offline(Outage::Ended));
+        let mut bench = Bench::first();
+        bench.begin(Errand::SetUp);
+        app.setting_up = Some(bench.it);
+        app.tick(&ctx);
+        assert_eq!(app.pace.left(Some(Duration::ZERO)), SETUP_INTERVAL);
+        app.setting_up = None;
+        app.tick(&ctx);
+        assert_eq!(app.pace.left(Some(Duration::ZERO)), FRAME_INTERVAL);
     }
 
     #[test]

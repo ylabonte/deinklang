@@ -426,7 +426,9 @@ that, and the card of the first start. The rules of the model:
 
 The model is looked after also while the window is not drawn. It asks for a
 picture four times a second while a setup works, and for one a second where the
-processor draws. If a job ends while the window is not in front, its button in
+processor draws. The displays do not get more than that either while somebody
+talks meanwhile; only what the user does with the pointer or the keyboard is
+answered at once. If a job ends while the window is not in front, its button in
 the taskbar flashes.
 
 The window has no page yet for another microphone, an older version, or an
