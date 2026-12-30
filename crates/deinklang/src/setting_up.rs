@@ -263,7 +263,7 @@ pub fn dialog(app: &mut App, ctx: &egui::Context) {
         last != Some(view.page)
     });
     let mut pressed = None;
-    let modal = panels::dialog("setting up", ctx, |ui| {
+    let put_away = panels::dialog("setting up", ctx, |ui| {
         title(ui, &view.title);
         for line in &view.lines {
             draw_line(ui, line, |ui| {
@@ -281,12 +281,8 @@ pub fn dialog(app: &mut App, ctx: &egui::Context) {
             pressed = buttons_with_keyboard(ui, buttons, new);
         }
     });
-    // Escape closes the page, a click beside it does not: that is also how the
-    // window is brought to the front, by whoever did something else during the
-    // minutes this takes, and what came of the job is on this page only. While a
-    // setup works, both come to nothing like any other press.
-    let beside = modal.backdrop_response.clicked();
-    if modal.should_close() && !beside && pressed.is_none() {
+    // While a setup works, this comes to nothing like any other press.
+    if put_away && pressed.is_none() {
         pressed = Some(Press::Close);
     }
     if let Some(press) = pressed {

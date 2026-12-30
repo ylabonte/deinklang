@@ -1381,25 +1381,27 @@ fn expert(app: &mut App, ui: &mut Ui) {
 
 /// A dialog on top of the window, which can do nothing else meanwhile. What the
 /// dialogs have in common is their look: this, [`title`], [`body`], [`hint`] and
-/// [`buttons`].
-pub fn dialog(
-    name: &str,
-    ctx: &egui::Context,
-    content: impl FnOnce(&mut Ui),
-) -> egui::ModalResponse<()> {
+/// [`buttons`]. Returns whether the user wants it gone.
+///
+/// Escape says so, a click beside it does not: that is also how the window is
+/// brought to the front, by whoever did something else meanwhile. What a
+/// calibration has measured, or what came of a setup that took minutes, is in
+/// its dialog only and would be lost.
+pub fn dialog(name: &str, ctx: &egui::Context, content: impl FnOnce(&mut Ui)) -> bool {
     let frame = egui::Frame::new()
         .fill(theme::PANEL)
         .stroke(Stroke::new(1.0, theme::BORDER))
         .corner_radius(16.0)
         .inner_margin(26.0);
-    egui::Modal::new(egui::Id::unique(name))
+    let modal = egui::Modal::new(egui::Id::unique(name))
         .frame(frame)
         .backdrop_color(theme::fade(Color32::BLACK, 0.62))
         .show(ctx, |ui| {
             ui.set_width(440.0);
             ui.spacing_mut().item_spacing.y = 10.0;
             content(ui);
-        })
+        });
+    modal.should_close() && !modal.backdrop_response.clicked()
 }
 
 pub fn title(ui: &mut Ui, text: &str) {
@@ -1436,7 +1438,7 @@ pub fn calibration(app: &mut App, ctx: &egui::Context) {
     let say = |message: Message<'_>| texts.say(message);
     let mut decision = None;
 
-    let modal = dialog("calibration", ctx, |ui| match &phase {
+    let put_away = dialog("calibration", ctx, |ui| match &phase {
         Phase::Intro => {
             title(ui, &say(Message::CalibrationTitle));
             body(
@@ -1528,7 +1530,7 @@ pub fn calibration(app: &mut App, ctx: &egui::Context) {
         }
     });
 
-    if modal.should_close() && decision.is_none() {
+    if put_away && decision.is_none() {
         decision = Some(Decision::Close);
     }
     match decision {

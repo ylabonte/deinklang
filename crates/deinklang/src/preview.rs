@@ -4679,6 +4679,41 @@ fn a_click_that_brings_the_window_to_the_front_does_not_put_the_result_away() {
 }
 
 #[test]
+fn a_click_beside_the_calibration_does_not_throw_away_what_was_measured() {
+    let phases = [
+        Phase::Intro,
+        Phase::Speech,
+        Phase::Finished(Ok(report(Hints::default()))),
+        Phase::Finished(Err(calibration::Error::NoSpeech)),
+    ];
+    for phase in phases {
+        let mut harness = started();
+        let mut wizard = Wizard::new();
+        wizard.show(phase.clone(), 0.5);
+        harness.state_mut().wizard = Some(wizard);
+        settle(&mut harness);
+        click_beside(&mut harness);
+        let there = harness.state().wizard.as_ref().map(|it| it.phase().clone());
+        assert_eq!(there, Some(phase));
+        harness.key_press(Key::Escape);
+        settle(&mut harness);
+        assert!(harness.state().wizard.is_none());
+    }
+    // And it can still be applied.
+    let mut harness = started();
+    let mut wizard = Wizard::new();
+    wizard.finish_with(Ok(report(Hints::default())));
+    harness.state_mut().wizard = Some(wizard);
+    settle(&mut harness);
+    click_beside(&mut harness);
+    let apply = said(&harness, Message::Apply);
+    harness.get_by_label(&apply).click();
+    settle(&mut harness);
+    let applied = &harness.state().config.calibration;
+    assert_eq!(applied.input_gain_db, 9.4);
+}
+
+#[test]
 fn what_a_press_brings_up_is_drawn_at_once() {
     let mut app = in_place(Language::En, AudioState::Ready);
     let ctx = egui::Context::default();
