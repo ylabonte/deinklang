@@ -238,9 +238,8 @@ const LOOK_AGAIN: Duration = Duration::from_millis(20);
 
 /// How often to look. That makes thirty seconds, as long as a service gets to
 /// stop ([`PATIENCE`]). Windows was seen to leave the program five at most. If
-/// the session goes on after all, the program ends by itself about ten seconds
-/// after its other thread has nothing more to do (`crate::win::services`), and
-/// until then a slow service may still stop.
+/// the session goes on after all, the program's other thread waits as long
+/// before it ends the program ([`Work::wait_for_the_rescue`]).
 const LOOKS: u32 = 1500;
 
 /// Whether the work is done, and with which exit code, and what the two
@@ -258,6 +257,8 @@ pub struct Work {
     code: AtomicU16,
     /// The console window is closing or the session ends.
     closing: AtomicBool,
+    /// What there was to do for the sound then is done, or was given up.
+    rescue_over: AtomicBool,
     /// This program has asked a service to stop. Before that, services that do
     /// not run are not its doing, and not its business.
     stopped_something: AtomicBool,
@@ -274,6 +275,7 @@ impl Work {
         Self {
             code: AtomicU16::new(Self::NOT_DONE),
             closing: AtomicBool::new(false),
+            rescue_over: AtomicBool::new(false),
             stopped_something: AtomicBool::new(false),
             stopping: [AtomicBool::new(false), AtomicBool::new(false)],
         }
@@ -319,7 +321,7 @@ impl Work {
     /// Notes that a service is about to be asked to stop, unless the last
     /// moments have begun. The note comes first: so either this sees that they
     /// have, or the thread that starts the sound sees the note.
-    fn begin_stop(&self, name: &str) -> io::Result<()> {
+    pub(crate) fn begin_stop(&self, name: &str) -> io::Result<()> {
         self.stopped_something.store(true, Ordering::SeqCst);
         let stopping = self.stopping(name);
         let before = stopping.map(|stopping| (stopping, stopping.swap(true, Ordering::SeqCst)));
@@ -377,6 +379,19 @@ impl Work {
         false
     }
 
+    /// For the thread that works, once the last moments have begun: waits
+    /// until the other one is through with [`Work::rescue`], which would end
+    /// with the program. Not longer than that looks for, so that the setup's
+    /// lock is released whatever holds it up.
+    pub fn wait_for_the_rescue(&self, mut pause: impl FnMut(Duration)) {
+        for _ in 0..LOOKS {
+            if self.rescue_over.load(Ordering::SeqCst) {
+                return;
+            }
+            pause(LOOK_AGAIN);
+        }
+    }
+
     /// Whether the user may log off without waiting for this program.
     pub fn may_go(&self) -> bool {
         self.code().is_some()
@@ -400,6 +415,7 @@ impl Work {
                 if self.stopped_something.load(Ordering::SeqCst) {
                     rescue();
                 }
+                self.rescue_over.store(true, Ordering::SeqCst);
                 // That takes seconds, in which the work may have ended.
                 self.code().map_or(Answer::LetGo, Answer::End)
             }
@@ -924,6 +940,21 @@ mod tests {
             assert!(!work.done(20));
         });
         assert_eq!(answer, Answer::End(20));
+    }
+
+    #[test]
+    fn the_rescue_is_waited_for_as_long_as_it_looks_and_no_longer() {
+        let work = Work::new();
+        work.begin_stop(AUDIO).unwrap();
+        let waited = || {
+            let mut waited = Duration::ZERO;
+            work.wait_for_the_rescue(|time| waited += time);
+            waited
+        };
+        work.answer(ConsoleEvent::Closing, || {
+            assert_eq!(waited(), LOOK_AGAIN * LOOKS);
+        });
+        assert_eq!(waited(), Duration::ZERO);
     }
 
     /// What is done about an event, and whether the sound was started.

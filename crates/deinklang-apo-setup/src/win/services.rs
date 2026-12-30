@@ -29,10 +29,11 @@ use crate::text;
 use crate::wrap::Wrapped;
 
 /// After how long a program whose last moments have begun ends by itself,
-/// counted from where its main thread has come to its next change
-/// ([`crate::ending`]). What that thread is in the middle of comes first: it
-/// does not wait for a stop any more, but a service that is starting has up to
-/// [`PATIENCE`], and a recording goes on to its end.
+/// counted from where its main thread has come to its next change and the
+/// other one is through with the sound ([`crate::ending`]). What the main
+/// thread is in the middle of comes first: a service that is starting has up to
+/// [`PATIENCE`], a recording goes on to its end, and a service that hangs while
+/// it takes up a stop holds the request for it (`request_stop`).
 ///
 /// A closed console window ends the program within five seconds (Learn,
 /// "HandlerRoutine callback function"), the end of the session as
@@ -176,6 +177,10 @@ impl Manager for ServiceManager {
             return Ok(());
         }
         let mut status = SERVICE_STATUS::default();
+        // Returns only once the service has taken the request up. With one that
+        // was held in the middle of that, it took the 2 to 20 seconds until the
+        // service was let go. The sound does not depend on it: the thread that
+        // starts it is another.
         // SAFETY: a place for the status.
         match unsafe { ControlService(service.0, SERVICE_CONTROL_STOP, &mut status) } {
             Ok(()) => Ok(()),

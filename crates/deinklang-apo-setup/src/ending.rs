@@ -8,7 +8,8 @@
 //! cut off after half of its files is no better than one that has not begun,
 //! and the backup, which is always written before the change it is about, lets
 //! `uninstall` and `install` go on from anywhere. Starting the sound is the one
-//! thing it may still begin.
+//! thing it may still begin. It ends the program if Windows does not, but not
+//! while the other thread is still at the sound.
 
 use std::io;
 
@@ -46,6 +47,7 @@ impl<'a> UntilTheEnd<'a> {
         if self.work.closing() {
             self.machine.say(text::NOTHING_MORE_IS_BEGUN);
             self.machine.keep_log();
+            self.work.wait_for_the_rescue(std::thread::sleep);
             (self.wait)();
         }
         self.machine
@@ -178,6 +180,9 @@ mod tests {
     use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
     use std::path::Path;
     use std::rc::Rc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::mpsc::channel;
+    use std::time::Duration;
 
     use super::*;
     use crate::chain_settings;
@@ -187,6 +192,7 @@ mod tests {
     use crate::install::{install, uninstall};
     use crate::journal::tests::Scratch;
     use crate::plan::Slot;
+    use crate::services::{AUDIO, ConsoleEvent};
 
     /// What the thread that works leaves when the program ends while it
     /// waits.
@@ -368,6 +374,31 @@ mod tests {
         }));
         assert_eq!(system.steps, ["stop audio"]);
         assert_eq!(system.kept, [text::NOTHING_MORE_IS_BEGUN]);
+    }
+
+    #[test]
+    fn the_program_does_not_end_itself_while_the_sound_is_on_its_way() {
+        let work = Work::new();
+        work.begin_stop(AUDIO).unwrap();
+        let sound = AtomicBool::new(false);
+        let (tell, begun) = channel();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                work.answer(ConsoleEvent::Closing, || {
+                    tell.send(()).unwrap();
+                    // The service takes its time to stop.
+                    std::thread::sleep(Duration::from_millis(200));
+                    sound.store(true, Ordering::SeqCst);
+                })
+            });
+            begun.recv().unwrap();
+            let mut system = FakeSystem::new(vendor_machine(), &[]);
+            let ended = catch_unwind(AssertUnwindSafe(|| {
+                let _ = UntilTheEnd::new(&mut system, &work, end).flush();
+            }));
+            assert!(ended.unwrap_err().is::<Ended>());
+            assert!(sound.load(Ordering::SeqCst), "ended too early");
+        });
     }
 
     #[test]
