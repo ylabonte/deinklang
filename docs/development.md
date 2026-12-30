@@ -154,8 +154,10 @@ before every one. How the window is to have the setup work is tested
 everywhere too, against a Windows that plays a script, down to a setup that is
 killed or leaves the machine without sound. Attaching to a real microphone is
 not tested automatically, nor is the question for administrator rights or what
-happens when somebody logs off; that is tried in a virtual machine. For the
-last two there is a program that has the setup work as the window will:
+happens when somebody logs off; that is tried in a virtual machine. What the
+window makes of it is tested with a setup that plays a script (`Scripted` in
+`attach.rs` of `crates/deinklang-service`): every outcome in every state, and
+every button. To have the setup work without the window there is a program:
 
 ```sh
 cargo build --release --locked -p deinklang-apo-setup --example for_window
@@ -175,9 +177,11 @@ with words. The computers of the CI have no microphone, so no recording is
 opened there.
 
 **What only a machine with a microphone shows** is in
-`ci/vm/windows-trial.ps1`, for a virtual machine: attaching, the window with its
+`ci/vm/windows-trial.ps1`, for a virtual machine: attaching from the window
+(somebody has to answer Windows' question), the window with its
 controls and a calibration, replacing the effect under it, a second start, what
-closing, quitting and logging off leave behind, and removing. No job runs it.
+closing, quitting and logging off leave behind, and removing, again from the
+window. No job runs it.
 Run it with the files of the package before a change to any of that is merged.
 Its head says how, why never on a computer somebody uses, and what it leaves to
 be tried by hand, among others what the window costs in silence and behind a

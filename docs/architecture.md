@@ -330,8 +330,8 @@ are written by plain code outside `src/win`, which the tests run on
 directories of their own.
 
 **The setup as a helper of the window.** The window has no administrator
-rights and gets none: it is to start the setup with them, out of sight, and to
-watch it. What the two say to each other fits every platform and is in
+rights and gets none: it starts the setup with them, out of sight, and watches
+it. What the two say to each other fits every platform and is in
 `crates/deinklang-service/src/attach.rs`: a `Job`, the `Stage` it is at, and
 the `Outcome`. An `Attacher` begins a job, on a thread of its own, and never
 keeps the window waiting. For Windows that is `Setup` in
@@ -395,17 +395,43 @@ that (`log.rs`), if it gets as far as writing there. It does not if the
 directory is not its own or another setup is at work, nor if it ends before
 there is a log it may write, for instance without administrator rights. Where
 the exit code leaves the reason open, the log of the window says how to learn
-it. What the window is to offer in which state, and what after a job, is one
+it. What the window offers in which state, and what after a job, is one
 table without a word or a line of drawing in it: `attach/offer.rs` in
 `crates/deinklang-service`. A test of the setup runs every errand in it on every
 machine its tests can make, by the command line the window uses. `Scripted` in
-`attach.rs` stands in for the setup where there is none. Nothing in the window
-begins a job yet.
-`crates/deinklang-apo-setup/examples/for_window.rs` does what the window will,
+`attach.rs` stands in for the setup where there is none.
+`crates/deinklang-apo-setup/examples/for_window.rs` does what the window does,
 from a terminal.
 
-For whoever has the window begin jobs, this was seen in a trial on Windows 11
-with that program and is still open:
+**The window's side** is in two files of `crates/deinklang`. `attach.rs` is the
+model, without a line of drawing: which page of the one dialog is on display,
+what it says, which buttons it has, and what a press does. `setting_up.rs` draws
+that, and the card of the first start. The rules of the model:
+
+* One thing at a time. While a setup works, its own or somebody else's, the page
+  has no button and cannot be closed, and no other job begins.
+* A page, and a button that turns up on one, takes no press for 0.6 seconds: the
+  second click of a double click must not agree to something.
+* What came of the job is the setup's word. What is in place now is only ever
+  read from the state, and not before the audio side can have seen the result:
+  after two seconds at the earliest, and after eight at the latest.
+* The consent to unsigned effects is given on its page, for that errand and for
+  trying the same again, and for nothing else.
+* What has come to the same twice is not offered a third time. A repair that
+  leaves the state it began from is not offered again until the window is
+  started anew.
+
+The model is looked after also while the window is not drawn. It asks for a
+picture four times a second while a setup works, and for one a second where the
+processor draws. If a job ends while the window is not in front, its button in
+the taskbar flashes.
+
+The window has no page yet for another microphone, an older version, or an
+effect that is switched off or does not run: `offer` gives those states no
+button, and their sentences name the command.
+
+This was seen in a trial on Windows 11 with `for_window` and has to be tried with
+the window:
 
 * **After "Cancel" nobody hears the outcome.** The program that had started the
   setup was ended about 0.2 seconds after the sign-out began, before the user
@@ -508,8 +534,8 @@ is refused the audio API.
 | --- | --- | --- | --- | --- |
 | Microphone in, virtual microphone out | `crates/deinklang-engine/src/backend` | PipeWire | none: the effect takes its place, see [above](#the-audio-side-for-windows) | none |
 | One service per user, the way to it, starting and ending it | `crates/deinklang-service/src/host` | lock file, Unix socket, signals | lock file, named pipe; not told to end yet, and only the lock in use | none |
-| Attaching to a microphone, where that is a step of its own (`Attacher`) | `crates/deinklang-apo-setup` | nothing to attach | the setup, started with administrator rights; not in use yet | none |
-| Console, dialog, window options, graphics adapter, showing the folder with the logs, whether the screen is locked; which audio side it is, and what makes a program without a service the only one | `crates/deinklang/src/native` | shared `other.rs` | `windows.rs` | shared `other.rs` |
+| Attaching to a microphone, where that is a step of its own (`Attacher`) | `crates/deinklang-apo-setup` | nothing to attach | the setup, started with administrator rights | none |
+| Console, dialog, window options, graphics adapter, showing the folder with the logs and pages of the system's settings, whether the screen is locked; which audio side it is, and what makes a program without a service the only one | `crates/deinklang/src/native` | shared `other.rs` | `windows.rs` | shared `other.rs` |
 | What Windows says of its microphones, its sessions and its user | `crates/deinklang-effect/src/threads.rs` (`Platform`) | none | `win.rs` | none |
 | Language the user wants | `crates/deinklang-text/src/locale.rs` | variables | Windows' list | variables on Unix, not macOS |
 | Place of the files | `crates/deinklang-service/src/paths.rs` | XDG directories | `%APPDATA%`, `%LOCALAPPDATA%` | macOS its own, else XDG |

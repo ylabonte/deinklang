@@ -536,11 +536,31 @@ changed and how it is taken back, and what to report.
 `deinklang.exe` is the window and the command line in one program, as on
 Linux. Its settings are kept in `%APPDATA%\deinklang\config\config.toml`.
 
-* As long as no microphone is set up, it shows the two commands that do it.
-  They are for `deinklang-apo-setup.exe`, which is in the same folder; the
-  window cannot do it itself yet. It shows how far the setup is, notices by
-  itself when it is done, and also when the effect is replaced or removed. It
-  says so if Windows' sound has been off for more than five seconds.
+* As long as no microphone is set up, it shows those there are and sets up the
+  one you choose. For that it starts `deinklang-apo-setup.exe`, which has to be
+  in the same folder, and Windows asks for permission. **All sound stops for a
+  few seconds, sometimes more than once**, and it usually takes a minute or two:
+  leave voice chats and calls first. The window shows how far the setup is,
+  which cannot be stopped half-way, says at the end what came of it and what
+  helps if it did not work, and leads into the calibration. You may close the
+  window meanwhile; what is in place then it shows when it is opened again, but
+  not any more what came of the setup.
+* If Windows does not run the effect, the window offers to allow unsigned
+  effects, says what that costs, and does nothing of it before you agree
+  ([more](#the-switch-for-unsigned-effects)).
+* The banner that says what is wrong with the microphone has a button where the
+  window can help: it repairs an installation that did not finish, starts
+  Windows' sound if that has been off for more than five seconds, and opens
+  the page of Windows' settings, or the folder with the setup's log, that is
+  needed. For the rest the banner says what to do.
+* **Removing** is in the settings behind the gear. It asks first, stops the
+  sound once more, and leaves your settings.
+* What the window cannot do yet, and the setup can from a terminal: put the
+  effect on another microphone, replace an older version, and repair an effect
+  that Windows does not run or that is switched off. See
+  [Installing and removing](#installing-and-removing).
+* It also shows a setup at work that somebody else has started, and notices
+  when the effect is replaced or removed.
 * From then on it looks after the effect: levels, spectrum, all controls,
   *Hear original* and *Calibrate* work as on Linux. What it sets counts for
   every program that records. If `deinklang-apo-setup mode` or another
@@ -637,6 +657,10 @@ the release build only: the audio engine calls the effect a few hundred
 times a second, and an unoptimised build does not keep up.
 
 ### Installing and removing
+
+The window does the first installation, the repair of one that did not finish,
+and the removal ([above](#the-window)). The setup it starts for that is a
+program for the terminal as well, which can do more and says more:
 
 ```
 deinklang-apo-setup list                    the microphones, numbered
@@ -756,6 +780,15 @@ If something goes wrong on the way:
   the disk too. If the file is empty or was cut off, the setup follows the
   copy and says so. If both are damaged, or a newer Deinklang wrote the
   file, nothing is changed.
+  To put that right by hand if both are damaged: as an administrator, move
+  `backup.toml` and `backup.toml.old` out of `%ProgramData%\Deinklang`, and
+  keep them. Then run `uninstall`. Without a backup it removes every entry that
+  names Deinklang's effect, its library and the shared file. What it cannot put
+  back then is what the entries replaced: an effect of the driver in the same
+  slot, the switch for unsigned effects, and "Audio enhancements" if it was
+  off. If the damaged file can still be read by eye, those values are in it;
+  installing the driver of the microphone anew brings back its effects. After
+  that the microphone can be set up again.
 * **The backup is in use.** If another program has the file open, the
   setup says so and changes nothing: close that program and try again. If it
   cannot be written only when neither the new nor the older installation can
@@ -866,7 +899,13 @@ was; `uninstall` puts that back.
 * Programs that open the microphone in exclusive mode bypass every effect
   of Windows, this one included.
 * Smart App Control (Windows 11) blocks unsigned libraries and has to be
-  off.
+  off. If it is on, the window says so before it sets anything up.
+* The window asks Windows for permission through a program without a signature,
+  so Windows names an unknown publisher. The question can open behind other
+  windows, as a flashing symbol in the taskbar. In front, Windows takes it for a
+  no after about two minutes.
+* Setting up, repairing and removing from the window has only been tested
+  against a setup that plays a script, not on Windows.
 * A driver update or a larger Windows update can rewrite the microphone's
   effects; then run `install` again.
 * If several programs record at once, the levels in the window and in
@@ -897,9 +936,9 @@ was; `uninstall` puts that back.
   `install` replaces it, the installed effect goes on as it was, also after
   a restart, in the mode and with the settings it has.
 * If the window of the setup is closed while it has the audio services
-  stopped, it starts them in the five seconds or so Windows leaves it. (Once it works
-  for Deinklang's window, it will do so at a sign-out too, where Windows was
-  seen to leave about one second.) An audio service that is slow to stop at
+  stopped, it starts them in the five seconds or so Windows leaves it. If it
+  works for Deinklang's window, it does so at a sign-out too, where Windows was
+  seen to leave about one second. An audio service that is slow to stop at
   that very moment, and takes longer than that, stays stopped: there is no
   sound after the next sign-in either. `deinklang-apo-setup
   start-audio` brings it back, as does the next `install` or `uninstall`, or a
