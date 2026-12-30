@@ -237,10 +237,10 @@ pub enum Answer {
 const LOOK_AGAIN: Duration = Duration::from_millis(20);
 
 /// How often to look. That makes thirty seconds, as long as a service gets to
-/// stop ([`PATIENCE`]), and is there only so that it ends at all: the program is
-/// gone before. Windows was seen to leave it five seconds at most. If the
-/// session goes on after all, the program ends by itself some ten seconds later
-/// (`crate::win::services`), and until then a slow service may still stop.
+/// stop ([`PATIENCE`]). Windows was seen to leave the program five at most. If
+/// the session goes on after all, the program ends by itself about ten seconds
+/// after its other thread has nothing more to do (`crate::win::services`), and
+/// until then a slow service may still stop.
 const LOOKS: u32 = 1500;
 
 /// Whether the work is done, and with which exit code, and what the two
