@@ -585,8 +585,10 @@ Linux. Its settings are kept in `%APPDATA%\deinklang\config\config.toml`.
   time, spread over several cores. The window therefore draws two pictures a
   second there while the levels move, and one while they do not, which keeps
   about one core busy even in silence. Minimised, or while the screen is
-  locked, it draws nothing. What this means for the controls is under
-  [Known limits](#known-limits).
+  locked, it draws nothing. There are two exceptions behind the lock: a window
+  that is opened while the screen is locked already draws and records until the
+  next time it is locked, and one whose size changes draws one picture. What
+  this means for the controls is under [Known limits](#known-limits).
 * It opens inside what the taskbar leaves of the screen, and stays inside
   when the scale of the screen changes. If it is minimised or maximised at
   that moment, it is fitted in as soon as it has its own size again. All
@@ -847,7 +849,7 @@ was; `uninstall` puts that back.
   unprocessed from then on, and `status` counts a fault.
 * Without a graphics card the window follows the hand slowly: with some four
   pictures a second, at times two or three. A control turns in jumps, and shows
-  where it was let go up to half a second later, after several quick turns
+  where it was let go up to about a second later, after several quick turns
   later still. In the last trial, in a virtual machine, quick turns were lost
   as well: of eight that took a tenth of a second three to all eight, in a
   fifth of a second one to seven, in half a second up to three, and in a whole

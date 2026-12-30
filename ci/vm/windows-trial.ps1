@@ -33,8 +33,11 @@
 #   back, and closes if it is told to meanwhile. All this depends on what eframe
 #   does when a picture it asked for does not come
 #   (crates/deinklang/src/native/messages.rs): try it after every update of it.
+#   It is the same if the screen is locked right after a click in the window.
 # * Quick turns of the controls, with a mouse, real or emulated, and not with a
-#   script that sets the pointer: each ends where the button was let go.
+#   script that sets the pointer: each ends where the button was let go, also
+#   if the same control is clicked right after it. Without a graphics card it
+#   can take about a second until that is seen.
 # * Another program that has the shared block to itself while the window opens,
 #   for some 45 seconds: the window stops complaining soon after that is over.
 param(
