@@ -32,7 +32,8 @@
 //! kind = 1
 //! data = "7b0030003000..."
 //!
-//! [[unseen]]          # got formats back and was not seen to work since
+//! [[unseen]]          # a recording failed, or no format was left; not all
+//!                     # kinds of recording were seen to open since
 //! endpoint = "{0.0.1.00000000}.{6b4e9d1c-...}"
 //! name = "Microphone (Scarlett 2i2 USB)"
 //!
@@ -192,7 +193,7 @@ impl Format {
     }
 }
 
-/// A microphone that got formats back ([`Journal::doubt`]). The name is for
+/// A microphone a recording failed on ([`Journal::doubt`]). The name is for
 /// the user: the effect may be on another one by now.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct Unseen {
@@ -264,8 +265,8 @@ pub struct Backup {
     /// The file of the shared block ([`Backup::block_file`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub block: Option<String>,
-    /// The microphones that got some of `formats` written back and were not
-    /// seen to work since ([`Journal::doubt`]).
+    /// The microphones a recording failed on, and that were not seen to work
+    /// in every way since ([`Journal::doubt`]).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     unseen: Vec<Unseen>,
     /// For which kinds of stream the self-test saw the object run. Missing
@@ -932,9 +933,10 @@ impl Journal {
             .retain(|known| !same_name(&known.endpoint, endpoint));
     }
 
-    /// Notes that a microphone is about to get values back. Until it was seen
-    /// to work with them they may be nowhere else, also for a later run, which
-    /// finds nothing missing. If this fails, they may not be written.
+    /// Notes that a recording from a microphone failed while the setup had to
+    /// do with it. Until all kinds were seen to open, its values may be nowhere
+    /// but in here, also for a later run, which may find nothing missing. If
+    /// this fails, none may be written.
     pub fn doubt(&mut self, endpoint: &str, name: Option<String>) -> io::Result<()> {
         let mut next = self.backup.clone();
         if !self.is_in_doubt(endpoint) {
@@ -944,6 +946,16 @@ impl Journal {
             });
         }
         self.rewrite(next)
+    }
+
+    /// Takes that back. In the file with the next [`Journal::save`] or now; one
+    /// that says it still is no harm.
+    pub fn trust(&mut self, endpoint: &str) {
+        if self.is_in_doubt(endpoint) {
+            let unseen = &mut self.backup.unseen;
+            unseen.retain(|known| !same_name(&known.endpoint, endpoint));
+            let _ = self.save();
+        }
     }
 
     /// Whether that is noted of a microphone.

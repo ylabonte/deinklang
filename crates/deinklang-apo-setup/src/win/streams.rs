@@ -17,8 +17,8 @@ use windows::core::HSTRING;
 use super::endpoints::{Com, enumerator};
 use crate::retry::within;
 use crate::selftest::{
-    ModeResult, NO_ANSWER, StreamFault, StreamMode, Verdict, delivers, not_opened, ran_enough,
-    stream_fault, verdict, waited_enough,
+    ModeResult, NO_ANSWER, StreamFault, StreamMode, Verdict, delivers, in_words, not_opened,
+    ran_enough, stream_fault, verdict, waited_enough,
 };
 use crate::text;
 
@@ -228,7 +228,11 @@ pub fn reason(error: &windows::core::Error) -> String {
             error.message()
         )
     } else {
-        format!("{} ({:#010X})", error.message(), error.code().0)
+        let words = match error.message() {
+            words if words.is_empty() => in_words(error.code().0 as u32).to_owned(),
+            words => words,
+        };
+        format!("{words} ({:#010X})", error.code().0)
     }
 }
 

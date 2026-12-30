@@ -481,28 +481,43 @@ pub fn other_file_stays(what: &str, error: &io::Error) -> String {
     )
 }
 
-/// Said when values Windows keeps of a microphone's formats were missing
-/// and are back ([`crate::formats`]).
+/// Said when what Windows keeps of a microphone's formats was missing after
+/// something had failed, and is back ([`crate::formats`]). On a microphone in
+/// order Windows drops some of it as well, and nobody has to hear of that.
 pub fn formats_put_back(name: &str, count: usize) -> String {
     format!(
-        "Windows had dropped {count} of the values it keeps of the formats of {name}. They are \
-         written back."
+        "Windows had lost {count} of its notes on the audio formats of {name}. Without them \
+         programs may not be able to record from it. They are put back from the backup."
     )
 }
 
-/// The same of a microphone without a record, for values that were there
-/// until the setup recorded from it.
+/// The same of a microphone without a record, for what was there until the
+/// setup tried effects on it or recorded from it.
 pub fn formats_given_back(name: &str, count: usize) -> String {
     format!(
-        "While this setup recorded from {name}, Windows dropped {count} of the values it keeps of \
-         its formats. They are written back as they were right before that. The backup has no \
-         record of them, and whether they last over the next start of Windows was not tried."
+        "While this setup tried {name}, Windows lost {count} of its notes on the microphone's \
+         audio formats. Without them programs may not be able to record from it. They are put back \
+         as they were before. The backup has no copy of them."
     )
 }
 
 /// Said when that fails.
 pub fn formats_not_put_back(name: &str, error: &io::Error) -> String {
-    format!("Could not put back what Windows keeps of the formats of {name}: {error}.")
+    format!("Could not put back Windows' notes on the audio formats of {name}: {error}.")
+}
+
+/// Said at the end of a microphone that opens now, although a recording that
+/// failed was just seen to cost it its formats. What helps was seen in a
+/// trial, with an effect that stood in for one of a driver.
+pub fn fragile(name: &str) -> String {
+    format!(
+        "{name} opens for ordinary recordings now, but may stop at the next voice chat. When this \
+         setup recorded the way voice chats do, that failed, and Windows lost its notes on the \
+         microphone's audio formats, without which no program can record. They are put back, but \
+         the same can happen again at any time. An effect of the driver is the likely cause. If no \
+         program gets the microphone any more, switch \"Audio enhancements\" off in its Windows \
+         sound settings: in a trial that made it open again. A newer driver may help too."
+    )
 }
 
 /// Said at the end of a microphone that did not open, or did not deliver, when
@@ -544,7 +559,7 @@ pub fn not_looked_at(name: &str, why: &str, on_record: bool) -> String {
 pub fn opened_since(name: &str) -> String {
     format!(
         "{name} opened for an ordinary recording when this setup last tried it. What is said above \
-         of its not opening, or not being looked at, was before that."
+         of its not opening, not being looked at, or being about to stop, was before that."
     )
 }
 
@@ -564,8 +579,8 @@ pub fn taken_back_without_a_record(names: &str, opens: bool) -> String {
         ""
     };
     format!(
-        "What the installation changed is taken back.{opens} Whether what Windows keeps of the \
-         microphone's formats is as it was is not known ({names}). {NO_RECORD}"
+        "What the installation changed is taken back.{opens} Whether Windows' notes on the \
+         microphone's audio formats are as they were is not known ({names}). {NO_RECORD}"
     )
 }
 
@@ -574,11 +589,13 @@ pub fn unnamed(endpoint: &str) -> String {
     format!("microphone {endpoint} (its name is not known)")
 }
 
-/// Added to the reason if the backup has nothing of the formats.
+/// Added to the reason if the backup has nothing of the formats: an earlier
+/// version did not record them, and until somebody records from a microphone
+/// Windows may have none.
 pub const NO_RECORD: &str = "\
-There is no record of what Windows keeps of the microphone's formats, as after \
-an installation by an earlier version of this setup. If Windows dropped that, \
-this setup cannot put it back.";
+The backup has no copy of Windows' notes on the microphone's audio formats: an \
+earlier version of this setup made none, or Windows had none yet when Deinklang \
+was installed. If Windows has lost them, this setup cannot put them back.";
 
 /// Added to the reason, unless Windows denies the access.
 pub const AFTER_SHUT: &str = "\
@@ -590,29 +607,29 @@ microphone's Windows sound settings.";
 /// only copy of the formats. [`stays_in_the_backup`] names every microphone
 /// that is about: it may be another one than the effect was on last.
 pub const FORMATS_KEPT: &str = "\
-Deinklang's effect is off the microphone, but the backup was kept. It holds \
-what Windows keeps of the microphone's formats, without which programs may be \
-without the microphone, and it is not certain that all of that is in place to \
-stay. The microphones this is about are named below. Run `uninstall` to try \
-again. If it comes to the same again, an effect of the driver may be the \
-cause: \"Audio enhancements\" switched off in the microphone's Windows sound \
-settings may help, or a newer driver. Only if every microphone named below is \
-gone for good, delete %ProgramData%\\Deinklang\\backup.toml instead: nothing \
-else in it is needed any more.";
+Deinklang's effect is off the microphone, but the backup was kept. It has a \
+copy of Windows' notes on the microphone's audio formats, which programs need \
+to record from it, and it is not certain yet that Windows keeps its own. The \
+microphones this is about are named below. What to do: connect them, close \
+programs that use them, and run `uninstall` again. If it says the same again, \
+switch \"Audio enhancements\" off in the microphone's Windows sound settings, \
+or look for a newer driver. Only if you do not have any of these microphones \
+any more, delete %ProgramData%\\Deinklang\\backup.toml: nothing else in it is \
+needed.";
 
 /// Said at the end of a microphone whose formats have to stay in the backup.
 pub fn stays_in_the_backup(name: &str, why: &str) -> String {
     format!(
-        "What Windows keeps of the formats of {name} stays in the backup: {why}. `uninstall` \
-         looks at it again."
+        "The copy of Windows' notes on the audio formats of {name} stays in the backup: {why}. \
+         `uninstall` looks at it again."
     )
 }
 
 /// Said when that was said of it, and is not so any more.
 pub fn need_not_stay(name: &str) -> String {
     format!(
-        "What Windows keeps of the formats of {name} does not have to stay in the backup after \
-         all, unlike said above."
+        "The copy of Windows' notes on the audio formats of {name} does not have to stay in the \
+         backup after all, unlike said above."
     )
 }
 
@@ -624,13 +641,14 @@ pub fn no_answer() -> String {
     )
 }
 
-/// Reasons for that.
-pub const NOT_SEEN: &str = "the microphone was not seen to open with it";
+/// Reasons for [`stays_in_the_backup`].
+pub const NOT_SEEN: &str = "a recording from the microphone had failed, or Windows had none of \
+    them left, and the microphone was not seen to open since";
 pub const DID_NOT_STOP: &str = "the audio services did not stop, so Windows has not read the \
     effects anew";
 pub const DID_NOT_START: &str = "the audio services did not start";
-pub const DROPPED_LATE: &str = "Windows dropped values after the audio services had started. They \
-    are written back, but the services have not started since to show whether they stay";
+pub const DROPPED_LATE: &str = "Windows lost some of them while the audio services ran. They are \
+    put back, but the services have not started since to show whether they stay";
 
 /// Said at the end of a removal that could not remove every file. Which one, and
 /// why, is said before.
@@ -752,8 +770,8 @@ pub fn came_to(outcome: Outcome) -> &'static str {
         }
         Outcome::WentBack => {
             "The new effect is not installed. The one before it is back in place. The end of \
-             %ProgramData%\\Deinklang\\setup.log says what its test showed, and if its mode and \
-             settings could not be put back."
+             %ProgramData%\\Deinklang\\setup.log says what its test showed, if its mode and \
+             settings could not be put back, and if the microphone needs attention."
         }
         Outcome::UndoIncomplete => {
             // What to do follows, see `in_the_first_terminal`.
@@ -853,6 +871,15 @@ The Windows audio services did not start again: there is no sound until \
 they run. `deinklang-apo-setup start-audio` tries it again, \
 `net start audiosrv` at an administrator's command prompt does the same, and \
 a restart of the computer starts them in any case.";
+
+/// Said when starting them failed although they run: Windows may have refused
+/// this program both to stop and to start them.
+pub fn audio_runs_all_the_same(error: &io::Error) -> String {
+    format!(
+        "Windows did not let this setup start the audio services: {error}. They run all the same, \
+         so there is sound."
+    )
+}
 
 /// Said when the value that switches a microphone's effects off was put
 /// back to what it held before the installation.

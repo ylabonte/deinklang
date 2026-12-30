@@ -50,9 +50,10 @@
 //! back, and never mistaken for its values.
 //!
 //! What Windows keeps of the microphone's formats is lost through some of
-//! these steps, although none of them writes it. It is in the backup before
-//! the first change too, and every way back gives it back where it is
-//! missing: [`crate::formats`].
+//! these steps, although none of them writes it. That is in order as long as
+//! Windows can work it out anew. It is in the backup before the first change
+//! too, and every way back gives it back where it is missing:
+//! [`crate::formats`].
 //!
 //! Every registry change goes through the [`Journal`], which writes it to
 //! the backup file first. The file is there before the sound stops for the
@@ -821,6 +822,7 @@ fn install_and_look(
     ));
     system.say(&text::sound_pauses(system.is_watched(), way_on(&journal)));
 
+    formats::remember(system, Some(&journal), seen);
     let stopped = system.stop_audio();
     if found {
         if let Err(error) = stopped {
@@ -1249,10 +1251,14 @@ fn attach(
         }
         system.start_audio()?;
         // What was wanting was a start, and what the test finds counts now.
-        seen.of(&job.endpoint).kept = None;
+        let microphone = seen.of(&job.endpoint);
+        microphone.kept = None;
+        microphone.fragile = false;
         if job.previous.is_some() {
             // Its test is about to say whether it stays.
             formats::look(system, journal, seen, &job.endpoint, None);
+        } else {
+            formats::put_back_after_a_failure(system, journal, seen, &job.endpoint);
         }
 
         match test(system, journal, seen, job)? {
@@ -1284,17 +1290,30 @@ fn attach(
 /// recordings cost a microphone without a record is written back.
 fn self_test(
     system: &mut dyn System,
-    journal: &Journal,
+    journal: &mut Journal,
     seen: &mut Seen,
     endpoint: &str,
 ) -> io::Result<Vec<ModeResult>> {
-    let held = formats::held(system, Some(journal), endpoint);
+    let held = formats::held(system, Some(journal), seen, endpoint);
     let results = system.self_test(endpoint, journal.backup.block_file())?;
     let microphone = seen.of(endpoint);
     microphone.tried(selftest::ordinary(&results));
     microphone.failed = !selftest::all_open(&results);
     if microphone.failed {
+        if selftest::an_effect_failed(&results) {
+            formats::note_failure(system, journal, seen, endpoint);
+        }
         formats::give_back_held(system, seen, endpoint, &held);
+    } else {
+        // Every kind opened with what was written back.
+        microphone.kept = None;
+        // In another slot the effect may stand in the way of the one of the
+        // driver that fails, and that is back with the removal.
+        if FxState::read(system, journal::guid_of(endpoint))
+            .is_ok_and(|state| Slot::Endpoint.holds_ours(&state))
+        {
+            journal.trust(endpoint);
+        }
     }
     Ok(results)
 }
@@ -1621,10 +1640,14 @@ fn if_it_sounds(started: bool, outcome: Outcome) -> Outcome {
 }
 
 /// Starts the audio services and says what to do if they do not start.
-/// Returns whether they run.
+/// Returns whether they run, which they may although starting them failed.
 fn start_audio(system: &mut dyn System) -> bool {
     match system.start_audio() {
         Ok(()) => true,
+        Err(error) if system.audio_runs() => {
+            system.say(&text::audio_runs_all_the_same(&error));
+            true
+        }
         Err(error) => {
             system.say(&format!("Starting the audio services failed: {error}"));
             system.say(text::AUDIO_NOT_STARTED);
@@ -1989,55 +2012,110 @@ pub(crate) mod tests {
     }
 
     /// Plays what Windows does with the values it keeps of a microphone's
-    /// formats, as it was seen to: with Deinklang's effect in some slots it
-    /// drops them, and works them out anew only when a recording opens with
-    /// every effect in order. Without them no recording opens.
+    /// formats, as it was seen to on Windows 11 ([`crate::formats`] tells it):
+    /// when the audio services start with other effects than the values were
+    /// made for, all go; the next recording makes them anew, one by one, and if
+    /// an effect fails meanwhile, all go again and nothing opens.
     #[derive(Clone, Default)]
     pub struct KeptFormats {
-        /// The slots in which the object costs them.
-        pub lost_in: Vec<Slot>,
-        /// Whether what was written while the audio services were stopped is
-        /// dropped as well.
-        pub again: LostAgain,
-        /// Whether an effect of the driver, in the mode slot, fails. It is
-        /// not in the way while the object has its place or the legacy one.
+        /// In what it differs from that.
+        pub windows: Windows,
+        /// Whether the driver's effect in the mode slot fails for the
+        /// recordings of voice chats. It is not in the way while the object has
+        /// its place or the legacy one.
         pub driver_fails: bool,
-        /// What a recording runs into without the values.
+        /// What a recording runs into then.
         pub fault: Option<StreamFault>,
-        /// The microphones whose values are gone since the last start.
-        pub cost: BTreeSet<String>,
     }
 
-    /// When Windows, started with other effects than the ones that cost the
-    /// formats, drops them once more. The first three fit what was seen.
+    /// The Windows of the trials, and others that would fit what is known.
     #[derive(Clone, Copy, Debug, Default, PartialEq)]
-    pub enum LostAgain {
+    pub enum Windows {
+        /// Values are made for a microphone with a stream effect, without one,
+        /// or without any effect.
         #[default]
-        Never,
-        AtTheStart,
-        /// When a recording of the kind fails that the driver's effect fails
-        /// for. Ordinary ones open until then.
-        WithTheRecordingThatFails,
-        /// The same every time. This was not seen.
-        WithEveryRecordingThatFails,
-        /// When an ordinary one fails, for whatever reason. Nor was this.
-        WithAnOrdinaryOneThatFails,
+        AsSeen,
+        /// They are made for the very effects before the mix. In the trials
+        /// they outlived it when Deinklang's took the place of the driver's
+        /// mode effect; elsewhere they may not.
+        MindsEveryEffectBeforeTheMix,
+        /// They also go when an ordinary recording fails, for whatever reason:
+        /// in the trials only an effect was one.
+        DropsThemWithAnyFailure,
+        /// They also go each time the recording of a voice chat fails, although
+        /// none was missing.
+        DropsThemWithEveryVoiceChat,
     }
 
     /// The values Windows keeps of the microphone's formats, as in the dumps
-    /// of a Windows 11, and the one it writes anew at every start.
+    /// of a Windows 11, in the order it makes them in, and one more that never
+    /// goes. Those of a driver with effects, but no stream effect.
     pub fn kept_values() -> Vec<(&'static str, Value)> {
-        let binary = |byte: u8, length: usize| Value {
-            kind: crate::registry::REG_BINARY,
-            data: vec![byte; length],
+        let binary = |byte: u8, length: usize| {
+            let mut data = vec![byte; length];
+            data[length - 1] = 0;
+            Value {
+                kind: crate::registry::REG_BINARY,
+                data,
+            }
         };
         vec![
             ("{3d6e1656-2e50-4c4c-8d85-d0acae3c6c68},3", binary(1, 48)),
             ("{e4870e26-3cc5-4cd2-ba46-ca0a9a70ed04},0", binary(2, 48)),
             ("{624f56de-fd24-473e-814a-de40aacaed16},3", binary(3, 48)),
             ("{33b83365-ab41-4b3b-8f32-ab8d96168070},5", binary(4, 26)),
-            (names::PERIOD, binary(5, 16)),
+            (VOICE_CHATS, binary(5, 48)),
+            (names::PERIOD, binary(6, 16)),
         ]
+    }
+
+    /// The one of them that is for the recordings of voice chats. With an
+    /// effect that fails for those, Windows cannot make it.
+    pub const VOICE_CHATS: &str = "{3d6e1656-2e50-4c4c-8d85-d0acae3c6c68},4";
+
+    /// What Windows makes the values for, which the last byte of each tells
+    /// here. How it knows is not known.
+    fn made_for(state: &FxState, windows: Windows) -> Option<u8> {
+        let named = |pid| state.get(&names::fx(pid)).and_then(Value::as_string);
+        let ours = |pid| named(pid).is_some_and(|class| is_ours(&class));
+        if [pid::PRE_MIX, pid::STREAM, pid::MODE, pid::ENDPOINT]
+            .iter()
+            .all(|pid| named(*pid).is_none())
+        {
+            return Some(0xB0);
+        }
+        if named(pid::STREAM).is_some() {
+            return Some(0x5F);
+        }
+        if windows == Windows::MindsEveryEffectBeforeTheMix {
+            if ours(pid::MODE) {
+                return Some(0x3F);
+            }
+            if ours(pid::PRE_MIX) {
+                return Some(0x1F);
+            }
+        }
+        None
+    }
+
+    /// The values as Windows makes them in that state.
+    pub fn values_for(state: &FxState, windows: Windows) -> Vec<(&'static str, Value)> {
+        let mark = made_for(state, windows);
+        let mut values = kept_values();
+        for (name, value) in &mut values {
+            if let Some(mark) = mark
+                && *name != names::PERIOD
+            {
+                *value.data.last_mut().unwrap() = mark;
+            }
+        }
+        // With Deinklang's as the only effect there is none for voice chats.
+        let class = |(_, value): &(String, Value)| value.as_string();
+        let mut effects = state.values.iter().filter_map(class);
+        if state.names_ours() && effects.all(|class| is_ours(&class) || !class.starts_with('{')) {
+            values.retain(|(name, _)| *name != VOICE_CHATS);
+        }
+        values
     }
 
     /// Something else in the same key, which is nobody's business here.
@@ -2045,7 +2123,8 @@ pub(crate) mod tests {
 
     /// Gives a microphone those values.
     pub fn with_formats(machine: MemoryRegistry, guid: &str) -> MemoryRegistry {
-        let mut values = kept_values();
+        let state = FxState::read(&machine, guid).unwrap();
+        let mut values = values_for(&state, Windows::AsSeen);
         values.push((NAME_OF_THE_MICROPHONE, Value::string("Microphone")));
         machine.with(&names::properties_key(guid), &values)
     }
@@ -2069,14 +2148,30 @@ pub(crate) mod tests {
             }
         }
 
-        /// Whether the values Windows keeps of the formats are all there. The
-        /// one it writes at every start tells nothing.
+        /// Whether the values an ordinary recording needs are all there. The one
+        /// that never goes tells nothing.
         pub fn has_formats(&self, endpoint: &str) -> bool {
             let key = names::properties_key(journal::guid_of(endpoint));
             kept_values()
                 .iter()
-                .filter(|(name, _)| *name != names::PERIOD)
+                .filter(|(name, _)| ![names::PERIOD, VOICE_CHATS].contains(name))
                 .all(|(name, _)| self.registry.get(&key, name).unwrap().is_some())
+        }
+
+        fn state_of(&self, endpoint: &str) -> FxState {
+            FxState::read(&self.registry, journal::guid_of(endpoint)).unwrap()
+        }
+
+        /// Writes the values anew as if they were made for other effects: with
+        /// the next start of the audio services they go.
+        pub fn make_formats_misfit(&mut self, endpoint: &str) {
+            let key = names::properties_key(journal::guid_of(endpoint));
+            for (name, mut value) in kept_values() {
+                if name != names::PERIOD {
+                    *value.data.last_mut().unwrap() = 0xFF;
+                    self.registry.set(&key, name, &value).unwrap();
+                }
+            }
         }
 
         pub fn drop_formats(&mut self, endpoint: &str) {
@@ -2091,63 +2186,79 @@ pub(crate) mod tests {
             self.registry.refuse = refuse;
         }
 
-        /// The audio services start: Windows looks at the effects.
+        /// The audio services start: Windows looks at the effects of the
+        /// microphones that are there.
         fn windows_starts(&mut self) {
-            let Some(mut formats) = self.formats.take() else {
+            let Some(windows) = self.formats.as_ref().map(|formats| formats.windows) else {
                 return;
             };
             for microphone in self.endpoints.clone() {
-                let attached = self.attached(&microphone.id);
-                if attached.iter().any(|slot| formats.lost_in.contains(slot)) {
-                    self.drop_formats(&microphone.id);
-                    formats.cost.insert(microphone.id);
-                } else if formats.again == LostAgain::AtTheStart
-                    && formats.cost.remove(&microphone.id)
-                {
+                if microphone.presence != Presence::Active {
+                    continue;
+                }
+                let fitting = values_for(&self.state_of(&microphone.id), windows);
+                let mark = |(name, value): &(&str, Value)| {
+                    let mark = *value.data.last().unwrap();
+                    (*name != names::PERIOD).then(|| (name.to_string(), mark))
+                };
+                let fitting: BTreeMap<_, _> = fitting.iter().filter_map(mark).collect();
+                let key = names::properties_key(microphone.guid());
+                let misfit = self
+                    .registry
+                    .values(&key)
+                    .unwrap()
+                    .iter()
+                    .any(|(name, value)| {
+                        let wanted = fitting.get(name);
+                        wanted.is_some_and(|wanted| value.data.last() != Some(wanted))
+                    });
+                if misfit {
                     self.drop_formats(&microphone.id);
                 }
             }
-            self.formats = Some(formats);
         }
 
         /// A recording asks for the formats: what it runs into if they are
-        /// gone and Windows cannot work them out.
+        /// gone and Windows cannot make them, or if the driver's effect fails.
         fn without_formats(&mut self, endpoint: &str, mode: StreamMode) -> Option<StreamFault> {
-            let formats = self.formats.as_mut()?;
-            let fails = mode == StreamMode::Communications && formats.cost.contains(endpoint);
-            let drops = match formats.again {
-                LostAgain::Never
-                | LostAgain::AtTheStart
-                | LostAgain::WithAnOrdinaryOneThatFails => false,
-                LostAgain::WithTheRecordingThatFails => fails && formats.cost.remove(endpoint),
-                LostAgain::WithEveryRecordingThatFails => fails,
-            };
-            if drops {
-                self.drop_formats(endpoint);
-            }
             let formats = self.formats.clone()?;
-            if self.has_formats(endpoint) {
+            let state = self.state_of(endpoint);
+            let class = state.get(&names::fx(pid::MODE)).and_then(Value::as_string);
+            let fails = formats.driver_fails
+                && class.is_some_and(|class| !is_ours(&class))
+                && !state.effects_disabled();
+            let key = names::properties_key(journal::guid_of(endpoint));
+            let mut missing = values_for(&state, formats.windows);
+            missing.retain(|(name, _)| self.registry.get(&key, name).unwrap().is_none());
+            let chats = mode == StreamMode::Communications;
+            if !self.has_formats(endpoint) || (chats && !missing.is_empty()) {
+                if fails {
+                    self.drop_formats(endpoint);
+                    return formats.fault;
+                }
+                // As when it drops them: only the setup is refused.
+                let refuse = std::mem::take(&mut self.registry.refuse);
+                for (name, value) in missing {
+                    self.registry.set(&key, name, &value).unwrap();
+                }
+                self.registry.refuse = refuse;
+            }
+            if !(chats && fails) {
                 return None;
             }
-            let attached = self.attached(endpoint);
-            let aside = [Slot::Mode, Slot::PreMix];
-            let in_force = !attached.iter().any(|slot| aside.contains(slot));
-            let costs = attached.iter().any(|slot| formats.lost_in.contains(slot));
-            if costs || (formats.driver_fails && in_force) {
-                return formats.fault;
+            if formats.windows == Windows::DropsThemWithEveryVoiceChat {
+                self.drop_formats(endpoint);
             }
-            let key = names::properties_key(journal::guid_of(endpoint));
-            for (name, value) in kept_values() {
-                self.registry.set(&key, name, &value).unwrap();
-            }
-            None
+            formats.fault
         }
 
-        /// Whether recordings open now, and go on to.
+        /// Whether ordinary recordings open now, and go on to whatever other
+        /// programs record.
         pub fn opens(&mut self, endpoint: &str) -> bool {
-            StreamMode::ALL
-                .into_iter()
-                .all(|mode| self.without_formats(endpoint, mode).is_none())
+            for mode in StreamMode::ALL {
+                self.without_formats(endpoint, mode);
+            }
+            !self.is_dead(endpoint)
         }
 
         /// Whether an ordinary recording fails now for want of the formats.
@@ -2189,7 +2300,7 @@ pub(crate) mod tests {
 
         fn recording(&mut self, endpoint: &str, mode: StreamMode) -> Result<(), StreamFault> {
             let came_to = self.recording_only(endpoint, mode);
-            let costs = |it: &KeptFormats| it.again == LostAgain::WithAnOrdinaryOneThatFails;
+            let costs = |it: &KeptFormats| it.windows == Windows::DropsThemWithAnyFailure;
             if mode == StreamMode::Default {
                 if came_to.is_err() && self.formats.as_ref().is_some_and(costs) {
                     self.drop_formats(endpoint);
@@ -2379,9 +2490,11 @@ pub(crate) mod tests {
 
         fn set(&mut self, key: &str, name: &str, value: &Value) -> io::Result<()> {
             // What Windows keeps in the other key is its own, and only takes
-            // effect with the audio services running.
+            // effect with the audio services running. A removal goes on if they
+            // cannot be stopped, and says so.
+            let goes_on = self.fail_at.is_some() || self.failing.contains(&"stop audio");
             assert!(
-                !self.audio_running || self.fail_at.is_some() || names::is_format(name),
+                !self.audio_running || goes_on || names::is_format(name),
                 "the engine may see half a change"
             );
             self.change()?;
@@ -4285,7 +4398,12 @@ pub(crate) mod tests {
         assert!(system.audio_running);
         assert_eq!(system.steps, ["start audio"]);
 
+        // Refused, but it runs all the same, as Windows was seen to do.
+        system.fresh();
         system.failing.push("start audio");
+        assert_eq!(start_sound(&mut system), Outcome::FINISHED);
+        assert!(system.said("They run all the same") && !system.said("no sound"));
+        system.audio_running = false;
         assert_eq!(start_sound(&mut system), Outcome::SoundNotStarted);
         assert!(system.said("net start audiosrv"));
     }
@@ -4401,7 +4519,12 @@ pub(crate) mod tests {
     /// ended.
     pub fn ended(system: &mut FakeSystem, at: usize, act: impl FnOnce(&mut FakeSystem)) -> bool {
         system.end_at = Some(system.changes + at);
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| act(system))).is_err()
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| act(system))) {
+            Ok(()) => false,
+            // Anything else is a finding of the test.
+            Err(why) if why.is::<Ended>() => true,
+            Err(why) => std::panic::resume_unwind(why),
+        }
     }
 
     /// Machines to do one thing to over and over: untouched, or with the

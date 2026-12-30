@@ -665,8 +665,8 @@ Then it
 3. stores the library in `%ProgramFiles%\Deinklang`, under a name that
    tells its build, and registers it,
 4. writes the effect into one slot of the chosen microphone, after
-   recording every registry value it is about to change, and those Windows
-   keeps of the microphone's formats, in
+   recording every registry value it is about to change, and Windows' notes
+   on the microphone's audio formats, in
    `%ProgramData%\Deinklang\backup.toml`,
 5. starts the services and opens the microphone in four ways (plain, as a
    voice chat does, "raw", and both) to see whether the audio engine
@@ -797,45 +797,56 @@ If something goes wrong on the way:
   effect that is put back, or with `--no-verify`, which tests nothing), it
   switches the effects on, and with them the driver's own; `uninstall`
   puts back what the switch was before the first installation.
-* **Windows dropped what it keeps of the microphone's formats.** It does
-  that when effects change, and works the formats out anew at the next
-  recording. With an effect of the driver that fails, it cannot, and then
-  no program gets the microphone any more, whatever is put back otherwise.
-  So the setup notes these values down before the first installation on a
-  microphone, as Windows held them without Deinklang's effect. It never
-  replaces them by values from the time the effect is there. When it takes a
+* **Windows lost its notes on the microphone's audio formats.** Windows notes
+  down which formats a microphone works with, and programs need these notes to
+  record. It drops them when it starts with other effects, and makes them anew
+  at the next recording. That is in order, and the setup says nothing of it.
+  With an effect of the driver that fails, Windows cannot make them anew, and
+  then no program gets the microphone any more, whatever is put back otherwise.
+  So the setup copies these notes into its backup before the first installation
+  on a microphone, as Windows held them without Deinklang's effect. It never
+  replaces them by notes from the time the effect is there. When it takes a
   slot or the installation back, puts an older effect back, or goes on after
-  an interruption, it leaves each value that is there as it is and writes the
-  missing ones from that record. So a format chosen since stays where Windows
-  kept its values, and where Windows dropped them, those from before the first
+  an interruption, it leaves each note that is there as it is and writes the
+  missing ones from that copy. So a format chosen since stays where Windows
+  kept its notes, and where Windows dropped them, those from before the first
   installation come. Then it opens the microphone in the four ways of step 5,
-  looks once more, and opens it a last time as a plain recording does. What it
-  says of the microphone goes by that last recording. If it has to write again,
-  `uninstall` starts the audio services a second time to see whether the values
-  last. So `uninstall`, too, records for a moment; nothing of it is kept. The
-  setup looks at the microphone in the same way if an effect stays although one
-  of the four recordings of its test did not open. That includes an effect that
-  only stays because the services did not stop, or the backup could not be
-  updated, when it was to be replaced. The command `selftest` makes the same
-  four recordings, but has no rights to write anything back. If no program gets
-  the microphone after it, run `install` or `uninstall`: both bring the values
-  back that are on record.
+  writes back what a recording that failed has cost, and opens it a last time as
+  a plain recording does. What it says of the microphone goes by that last
+  recording. If it has to write again, `uninstall` starts the audio services a
+  second time to see whether the notes last. So `uninstall`, too, records for a
+  moment; nothing of it is kept. The setup looks at the microphone in the same
+  way if an effect stays although one of the four recordings of its test did not
+  open. That includes an effect that only stays because the services did not
+  stop, or the backup could not be updated, when it was to be replaced. The
+  command `selftest` makes the same four recordings, but has no rights to write
+  anything back. If no program gets the microphone after it, run `install` or
+  `uninstall`: both bring back the notes the backup has.
 
-  Once values were missing, the backup only goes after an ordinary recording
-  opened with the audio services started since the values were written. If one
-  cannot be written, the services do not stop or start, or the microphone is
-  not there or does not open, the setup says that the backup was kept and for
-  which microphone, and `uninstall` or `install` tries again. The backup itself
-  notes that microphone, so the next run does not give it up either because
-  nothing is missing any more. Such a microphone has to be plugged in for
-  `uninstall` to finish. If it is gone for good, delete
-  `%ProgramData%\Deinklang\backup.toml` once `uninstall` has said that the
-  effect is off and the backup was kept: nothing else in it is needed then. If
-  `uninstall` names several microphones there, delete it only if all of them
-  are gone for good: it may hold the only copy of what the others need. If
-  nothing was missing, nobody has to see the microphone work, and the backup
-  goes also while it is unplugged; it only stays if the services did not stop
-  or start.
+  Without such a copy, as after an installation by an earlier version of the
+  setup, it goes by the notes Windows holds when it begins. After an update that
+  is refused, they are put back with the older effect. This copy is only in
+  memory: it is lost if the setup is ended before that.
+
+  If a microphone opens, but a recording as voice chats make them was just seen
+  to cost it these notes, the setup says that it
+  `may stop at the next voice chat`, and what helps.
+
+  Once a recording from a microphone had failed, or Windows had none of the
+  notes left, the backup only goes after an ordinary recording opened with the
+  audio services started since the notes were written. If one cannot be written,
+  the services do not stop or start, or the microphone is not there or does not
+  open, the setup says that the backup was kept and for which microphone, and
+  `uninstall` or `install` tries again. The backup itself notes that microphone,
+  so the next run does not give it up either because nothing is missing any
+  more. Such a microphone has to be plugged in for `uninstall` to finish. If it
+  is gone for good, delete `%ProgramData%\Deinklang\backup.toml` once
+  `uninstall` has said that the effect is off and the backup was kept: nothing
+  else in it is needed then. If `uninstall` names several microphones there,
+  delete it only if all of them are gone for good: it may hold the only copy of
+  what the others need. In every other case nobody has to see the microphone
+  work, and the backup goes also while it is unplugged; it only stays if the
+  services did not stop or start.
 
   At its end, a run names every microphone it recorded from or changed that did
   not open the last time, that nobody looked at after the last change, or whose
@@ -852,11 +863,11 @@ If something goes wrong on the way:
   it was before only if all the microphones it knows the effect was on opened
   and there is such a record of each. If one did not open or could not be tried,
   it speaks of the registry alone; without a record it says that it is not known
-  whether the formats are as they were. When it does not know of a microphone at
+  whether Windows' notes are as they were. When it does not know of a microphone at
   all is under "Known limits".
 
   Remove Deinklang with this version of the setup or a later one. An earlier
-  one does not know of these values, and its `uninstall` deletes the backup
+  one does not know of these notes, and its `uninstall` deletes the backup
   with them, also one that was kept because it may hold the only copy.
 * **`%ProgramData%\Deinklang` is refused.** `install` and `uninstall` work
   with administrator rights and follow the backup they find there. So the
@@ -928,21 +939,25 @@ was; `uninstall` puts that back.
   of Windows, this one included.
 * Smart App Control (Windows 11) blocks unsigned libraries and has to be
   off.
-* A microphone that an earlier version of this setup left without the formats
-  Windows keeps of it (no program can open it, not even after `uninstall` and a
-  restart) cannot be repaired by this one, because that version did not note
-  them down. With "Audio enhancements" switched off in the microphone's Windows
+* A microphone that an earlier version of this setup left without Windows'
+  notes on its audio formats (no program can open it, not even after `uninstall`
+  and a restart) cannot be repaired by this one, because that version did not
+  copy them. Nor can one that opens but has lost the one note voice chats need:
+  the next voice chat may cost it the others, and all this setup can do is to say
+  so. With "Audio enhancements" switched off in the microphone's Windows
   sound settings it was seen to open, and for good once the driver's effect
   worked again, for instance with another driver.
-* An installation made by such an earlier version has no record of these
-  formats either, and an update does not add one, because Windows may hold
-  others while the effect is there. The setup still looks whether the
-  microphone opens once the effect is off, also if the effect moved to another
-  one, and says so if it does not, or if it could not look. What its own
-  recordings cost such a microphone it writes back, from what was there right
-  before them. That is not kept in the backup, and the setup does not try
-  whether it lasts over another start of Windows. `uninstall` and then
-  `install` makes a record, if the microphone works in between.
+* An installation made by such an earlier version has no copy of these notes
+  either, and an update does not add one, because Windows may hold others while
+  the effect is there. Nor is there one if nobody had recorded from the
+  microphone since Windows started and `install --no-verify` was the first to
+  touch it. The setup still looks whether the microphone opens once the effect
+  is off, also if the effect moved to another one, and says so if it does not, or
+  if it could not look. What its own work costs such a microphone it writes back
+  from memory, where the same effects of the driver are back. That is not kept
+  in the backup, and the setup does not try whether it lasts over another start
+  of Windows; in the trials such notes did. `uninstall` and then `install` makes
+  a copy, if the microphone works in between.
 * A run knows only the microphones the backup names: the one the effect was on
   last, the one an unfinished update took it from, and those on record. So a
   microphone without a record can be forgotten in two ways: the setup is ended
@@ -957,9 +972,14 @@ was; `uninstall` puts that back.
   was not seen in the trials. When the setup only looks whether the microphone
   opens, as during `uninstall`, it gives each recording up after 10 seconds.
   The self-test has no such limit for the opening itself.
-* The repair of these formats was worked out from trials in which the values
-  were written back by hand. The setup's own way of doing it is tested against
-  a machine in memory and not on Windows yet.
+* The repair of these notes was tried on Windows 11 in a virtual machine, with a
+  stand-in for a driver's effect that fails and not with a real one. An earlier
+  state of this setup brought microphones back there that the version before had
+  left dead, also after a restart of the computer. What was changed since then
+  is tested only against a machine in memory that behaves as Windows was seen to:
+  that a refused update leaves a microphone without a copy as sound as before,
+  that a microphone in order hears nothing of all this, and the warning before
+  the next voice chat.
 * A driver update or a larger Windows update can rewrite the microphone's
   effects; then run `install` again.
 * If several programs record at once, the levels in the window and in

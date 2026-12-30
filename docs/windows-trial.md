@@ -97,8 +97,8 @@ What happens:
 
 * First your microphone is opened once for a moment, before anything is
   changed. If it cannot be recorded from, the setup says why and ends with
-  `Nothing was changed.`, or `Nothing else was changed.` if it had to write
-  something back that Windows had dropped.
+  `Nothing was changed.`, or `Nothing else was changed.` if it had to put
+  something back that Windows had lost.
 * **All sound stops** for a few seconds, at least once and again for every
   place in which the effect is tried (four at most). Programs that were
   playing or recording may have to be started again.
@@ -161,17 +161,25 @@ Then it says `The audio engine did not run the effect in any slot.` and
 `Everything is as it was before.` You can stop here; that is a result.
 `The registry is as it was before.` in place of the second line means that a
 microphone did not open or could not be tried, and
-`What the installation changed is taken back.` that nothing was noted down that
-its formats could be compared with. Lines near the end then name each microphone
+`What the installation changed is taken back.` that the setup cannot tell
+whether Windows still has all its notes on the microphone. Lines near the end then name each microphone
 and what was seen of it: that it
 `did not open for an ordinary recording when this setup last tried it`, with
 the reason, or `Not looked at in the end`. If a later line says that the
 microphone `opened for an ordinary recording when this setup last tried it`, that
 one counts. After
 `Deinklang's effect is off the microphone, but the backup was kept` it is not
-certain that every microphone will open; the last lines say of each this is
-about that something `stays in the backup`. Send `setup.log` (section 9); if the
+certain that every microphone will open; the last lines name each this is about
+(`stays in the backup`). Send `setup.log` (section 10); if the
 backup was kept, run `uninstall` too.
+
+Windows keeps notes on the audio formats of every microphone, and without them no
+program can record from it. If an effect of the driver is broken, Windows can lose
+them. The setup has a copy, puts them back and says so: `Windows had lost`, with
+their number. If a line at the end says that the microphone
+`may stop at the next voice chat`, they are back, but that effect can make Windows
+lose them again. That line says what to do then. Send `setup.log` (section 10)
+in both cases.
 
 If it says `The audio engine ran the effect, but in no slot that leaves every
 kind of recording working` instead, everything was taken back as well, but the
@@ -318,11 +326,11 @@ If it says `Not everything could be put back` or
 `uninstall` again, with the microphone plugged in and no other program using
 it; the record of what is left is kept. The last lines name every microphone
 this is about, which may be one the effect was on before. If it says so a second
-time, send `setup.log` (section 9). While it works, it records from the
+time, send `setup.log` (section 10). While it works, it records from the
 microphone for a moment, to see whether it opens, and the sound may stop a
 second time. If a line at the end says that a microphone
 `did not open for an ordinary recording when this setup last tried it`, it has
-the reason too. Send `setup.log` (section 9). `Not looked at in the end` names a
+the reason too. Send `setup.log` (section 10). `Not looked at in the end` names a
 microphone that nobody tried, mostly because Windows did not offer it: plug it
 in and try it in another program.
 
@@ -337,7 +345,7 @@ What the installation changes, and what `uninstall` does with it:
 | `%ProgramData%\Deinklang\setup.log` | **stays**, see below |
 | `%ProgramData%\Deinklang\setup.lock` (empty) | **stays** |
 | Registry: the effects of this one microphone (`FxProperties`) | as before |
-| Registry: what Windows keeps of the microphone's formats (`Properties`) | not changed by the setup, but Windows can drop it; what is missing is written back |
+| Registry: Windows' notes on the microphone's audio formats (`Properties`) | Windows makes them and can lose them; the setup only puts back what is missing |
 | Registry: two keys that make the effect known to Windows | removed |
 | Registry: `DisableProtectedAudioDG`, with `--allow-unsigned` only | as before |
 

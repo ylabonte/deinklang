@@ -318,7 +318,9 @@ attach the effect. The rules, in the heads of `lib.rs` and `install.rs`: every
 change is in the backup file before it is made; the audio engine is shown to
 run the effect by a self-test, and the registry is never taken as proof;
 whatever fails is taken back, together with what Windows itself keeps of the
-microphone's formats and drops when effects change (`formats.rs`). What a run
+microphone's formats, drops when it starts with other effects, and cannot make
+anew while an effect fails (`formats.rs`, which tells what was seen on
+Windows). What a run
 sees of each microphone, in whichever of its recordings, goes into one list,
 from which every run says at its end what is not plainly good (`seen.rs`). In
 an update the installation that was there then comes back, also if the

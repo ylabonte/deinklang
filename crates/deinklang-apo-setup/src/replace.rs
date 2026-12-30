@@ -1838,7 +1838,10 @@ mod tests {
                 Outcome::MicrophoneDenied,
             ),
             (
-                |system| system.failing.push("start audio"),
+                |system| {
+                    system.failing.push("start audio");
+                    system.audio_running = false;
+                },
                 None,
                 Outcome::SoundNotStarted,
             ),
@@ -2482,6 +2485,7 @@ mod tests {
             system.failing.push("stop audio");
             if silent {
                 system.failing.push("start audio");
+                system.stops_halfway = true;
             }
             let wanted = if silent {
                 Outcome::SoundNotStarted
@@ -2523,6 +2527,7 @@ mod tests {
         assert_eq!(journal.backup.slot, None);
         // Without sound no microphone can be tried.
         system.failing.push("start audio");
+        system.audio_running = false;
         assert_eq!(
             install(&mut system, &scratch.file(), &plain()),
             Outcome::SoundNotStarted

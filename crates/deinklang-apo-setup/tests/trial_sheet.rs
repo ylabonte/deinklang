@@ -231,6 +231,8 @@ fn the_sheet_names_what_the_setup_names() {
             text::shut("", &denied, true),
         ),
         ("stays in the backup", text::stays_in_the_backup("", "")),
+        ("Windows had lost", text::formats_put_back("", 1)),
+        ("may stop at the next voice chat", text::fragile("")),
         (
             "opened for an ordinary recording when this setup last tried it",
             text::opened_since(""),

@@ -8,7 +8,10 @@
 //! too. The end of the run, whichever it is, says of every entry what is not
 //! plainly good ([`Seen::tell`]), and what is said of the whole ("everything is
 //! as it was before") goes by the whole list. Some of it is said earlier; what
-//! has become good since is then said to be good. Handed from step to step as a
+//! has become good since is then said to be good. That Windows drops what it
+//! keeps of the formats and makes it anew is no finding: a microphone in order
+//! does that all the time ([`crate::formats`]). That one opens, and the next
+//! recording that fails may end that, is one. Handed from step to step as a
 //! result, the finding about one microphone took the place of that about
 //! another, and nobody heard of it.
 //!
@@ -17,14 +20,22 @@
 //! Should one that fails cost a microphone its formats, `install` or
 //! `uninstall` brings them back if the backup has them.
 
-use crate::endpoint::NO_NAME;
+use crate::endpoint::{BeforeTheMix, NO_NAME};
 use crate::install::System;
-use crate::journal::{Journal, guid_of};
+use crate::journal::{Format, Journal, guid_of};
 use crate::registry::same_name;
 use crate::selftest::StreamFault;
 use crate::text;
 
-/// One microphone. With none of the three findings it is plainly good, or
+/// What Windows held of a microphone's formats before the run changed anything
+/// ([`crate::formats::remember`]), and the effects it had worked them out with.
+#[derive(Clone, Debug)]
+pub struct AtFirst {
+    pub values: Vec<Format>,
+    pub effects: BeforeTheMix,
+}
+
+/// One microphone. With none of the four findings it is plainly good, or
 /// the run had nothing to do with it.
 #[derive(Clone, Debug, Default)]
 pub struct Microphone {
@@ -40,16 +51,28 @@ pub struct Microphone {
     pub unlooked: Option<&'static str>,
     /// Why the backup has to keep its formats.
     pub kept: Option<String>,
+    /// Whether it opens, but a recording that failed was seen to cost it its
+    /// formats, and nothing suggests that the next one does not.
+    pub fragile: bool,
+    /// How many values were written back without a word, because nothing
+    /// spoke of harm yet.
+    pub unsaid: usize,
     /// Whether some kind of recording did not open in the last self-test: if
     /// the effect stays, somebody has to look at what that cost.
     pub failed: bool,
+    /// Whether the backup notes a doubt only since this run found none of its
+    /// values left. Windows leaves a microphone in order like that too, until
+    /// somebody records from it, so it is no sign of harm.
+    pub none_left: bool,
+    /// None before the first stop of the audio services.
+    pub at_first: Option<AtFirst>,
     /// Whether what came of the last recording was said, and the same of the
     /// backup; both no longer once somebody looked again.
     told: bool,
     told_kept: bool,
     /// Whether the user was told something bad that was not taken back since:
-    /// that it does not open or was not looked at, and that its formats stay
-    /// in the backup.
+    /// that it does not open, may stop to, or was not looked at, and that its
+    /// formats stay in the backup.
     complained: bool,
     complained_of_the_backup: bool,
 }
@@ -80,7 +103,7 @@ impl Microphone {
     /// Notes that the user hears by other words what came of the recording.
     pub fn is_told(&mut self) {
         self.told = true;
-        self.complained = !self.opens();
+        self.complained = !self.opens() || self.fragile;
     }
 
     pub fn opens(&self) -> bool {
@@ -211,8 +234,11 @@ impl Seen {
                 if let Some(why) = before.unlooked {
                     system.say(&text::not_looked_at(&name, why, before.on_record));
                 }
-                if before.complained && before.opens() {
+                if before.complained && before.opens() && !before.fragile {
                     system.say(&text::opened_since(&name));
+                }
+                if before.fragile && before.opens() {
+                    system.say(&text::fragile(&name));
                 }
             }
             if !before.told_kept {

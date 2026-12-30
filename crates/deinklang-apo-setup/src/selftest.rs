@@ -303,6 +303,25 @@ pub fn all_open(results: &[ModeResult]) -> bool {
     })
 }
 
+/// What an error of the audio API means, for those Windows has no words for.
+pub fn in_words(code: u32) -> &'static str {
+    match code {
+        0x8889_0004 | 0x8889_0026 => "it was unplugged or its settings were changed meanwhile",
+        0x8889_000A => "another program uses it alone",
+        0x8889_000F => "Windows could not set it up for a recording",
+        0x8889_0010 => "the audio services do not run",
+        _ => "Windows gives no reason, only a number",
+    }
+}
+
+/// Whether an effect may have kept some kind of recording from opening. Not
+/// what came of raw ones alone: many microphones offer no raw mode.
+pub fn an_effect_failed(results: &[ModeResult]) -> bool {
+    results.iter().any(|result| {
+        !result.mode.raw() && matches!(result.verdict, Verdict::Refused(_) | Verdict::Unclear(_))
+    })
+}
+
 /// Whether an ordinary recording did not open and the error does not tell why.
 pub fn unclear(results: &[ModeResult]) -> bool {
     results.iter().any(|result| {
@@ -566,6 +585,15 @@ pub(crate) mod tests {
         assert_eq!(judged([Ran, NoAudio, NoAudio, NoAudio]), Judgement::Loaded);
         for unheard in [NoAudio, gone()] {
             assert_eq!(judged([unheard, Ran, Ran, Ran]), Judgement::Untestable);
+        }
+    }
+
+    #[test]
+    fn an_error_windows_has_no_words_for_gets_some() {
+        assert_eq!(in_words(0x8889_000A), "another program uses it alone");
+        let known = [0x8889_0004, 0x8889_000A, 0x8889_000F, 0x8889_0010];
+        for code in known {
+            assert_ne!(in_words(code), in_words(1), "{code:#X}");
         }
     }
 

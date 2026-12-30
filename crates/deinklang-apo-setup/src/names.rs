@@ -57,8 +57,8 @@ const DERIVED: &str = "{e4870e26-3cc5-4cd2-ba46-ca0a9a70ed04},0";
 
 /// Not one of the formats: a number of eight bytes, 101587 on the machine of
 /// the dumps, which fits the length of a block of audio in units of 100 ns.
-/// It was there also when all others were gone, and changed when the audio
-/// services were merely restarted.
+/// It was there also when all others were gone. It is not what tells Windows
+/// which effects the others were made for: it was the same with all of them.
 #[cfg(test)]
 pub const PERIOD: &str = "{e4870e26-3cc5-4cd2-ba46-ca0a9a70ed04},1";
 

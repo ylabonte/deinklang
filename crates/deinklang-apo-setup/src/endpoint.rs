@@ -154,6 +154,14 @@ pub struct FxState {
     pub values: Vec<(String, Value)>,
 }
 
+/// See [`FxState::before_the_mix`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BeforeTheMix {
+    any: bool,
+    before: [Option<Value>; 5],
+    off: bool,
+}
+
 impl FxState {
     pub fn read(registry: &dyn Registry, guid: &str) -> io::Result<Self> {
         let key = names::fx_key(guid);
@@ -199,6 +207,33 @@ impl FxState {
         ]
         .into_iter()
         .any(|pid| self.get(&names::fx(pid)).is_some())
+    }
+
+    /// What decides whether the formats Windows has worked out for the
+    /// microphone still fit when the audio services start, as far as the
+    /// trials on Windows showed ([`crate::formats`]): the effects that run
+    /// before the endpoint's own, whether there is any effect at all, and
+    /// whether they are switched off. States of which this is the same are the
+    /// same to it; it may differ where Windows would not mind.
+    pub fn before_the_mix(&self) -> BeforeTheMix {
+        let named = |pids: &[u32]| {
+            let values = pids.iter().filter_map(|pid| self.get(&names::fx(*pid)));
+            values.cloned().collect::<Vec<_>>()
+        };
+        let after = [pid::POST_MIX, pid::ENDPOINT, pid::COMPOSITE_ENDPOINT];
+        let before = [
+            pid::PRE_MIX,
+            pid::STREAM,
+            pid::MODE,
+            pid::COMPOSITE_STREAM,
+            pid::COMPOSITE_MODE,
+        ]
+        .map(|pid| self.get(&names::fx(pid)).cloned());
+        BeforeTheMix {
+            any: before.iter().any(Option::is_some) || !named(&after).is_empty(),
+            before,
+            off: self.effects_disabled(),
+        }
     }
 
     /// How `later` differs from this state, one line each; nothing if the
