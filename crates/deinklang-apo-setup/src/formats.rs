@@ -4694,6 +4694,55 @@ pub(crate) mod tests {
         }
     }
 
+    /// What is said instead of "as it was before" if nothing differs but that the
+    /// effects are off.
+    const ITS_OWN_CHANGES: &str = "The installation's own changes are taken back.";
+
+    #[test]
+    fn effects_windows_switched_off_in_the_last_look_are_not_called_as_before() {
+        // The installation ends before it has read what the microphone's key
+        // holds, so nothing can be held against that.
+        let scratch = Scratch::new();
+        let mut system = system(&faults()[0], Windows::AsSeen);
+        system.fail_at = Some(system.changes + 2);
+        system.gives_up_after = Some(1);
+        let outcome = install(&mut system, &scratch.file(), &request(&microphone()));
+        assert_eq!(outcome, Outcome::Failed);
+        assert!(effects_are_off(&system) && system.said(&left_off(&microphone())));
+        assert!(system.said(ITS_OWN_CHANGES), "{:#?}", system.said);
+        assert!(!system.said("as it was before"), "{:#?}", system.said);
+    }
+
+    #[test]
+    fn effects_windows_switched_off_in_the_first_look_are_not_called_as_before() {
+        // The look at what an earlier removal had left comes before the checks,
+        // and what it finds from then on is what the installation goes back to.
+        for off_before in [false, true] {
+            for failures in 1..=4 {
+                let scratch = Scratch::new();
+                let mut system = system(&faults()[0], Windows::AsSeen);
+                in_the_stream_slot(&mut system, &scratch.file());
+                system.endpoints[0].presence = Presence::Unplugged;
+                assert_eq!(uninstall(&mut system, &scratch.file()), Outcome::Failed);
+                system.endpoints[0].presence = Presence::Active;
+                if off_before {
+                    switch_effects(&mut system, &microphone(), false);
+                }
+                driver_fails(&mut system, true);
+                lose(&mut system, &microphone());
+                system.fresh();
+                system.broken = vec![BUILD];
+                system.gives_up_after = Some(failures);
+                install(&mut system, &scratch.file(), &request(&microphone()));
+                let when = format!("{off_before}, {failures}: {:#?}", system.said);
+                assert!(effects_are_off(&system), "{when}");
+                assert!(system.said(&left_off(&microphone())), "{when}");
+                assert_eq!(system.said("is as it was before"), off_before, "{when}");
+                assert_eq!(system.said(ITS_OWN_CHANGES), !off_before, "{when}");
+            }
+        }
+    }
+
     #[test]
     fn values_made_while_the_effects_were_off_are_no_copy_of_those_on_record() {
         // Nobody recorded and no sound was started since they were switched on
@@ -5594,6 +5643,25 @@ pub(crate) mod tests {
             let journal = Journal::load(&scratch.file()).unwrap().unwrap();
             assert_eq!(journal.is_in_doubt(&microphone().id), !stopped);
         }
+    }
+
+    #[test]
+    fn a_doubt_stays_if_the_audio_services_only_stopped_for_the_first_try() {
+        // They started anew for the test of the update, but on the way back from
+        // it only one of them stops. What opens then proves nothing.
+        let scratch = Scratch::new();
+        let mut system = system(&faults()[0], Windows::AsSeen);
+        with_an_older_one_in(&mut system, Slot::Stream, &scratch.file());
+        driver_fails(&mut system, false);
+        system.failing_after_test = vec!["stop audio"];
+        system.stops_halfway = true;
+        let outcome = install(&mut system, &scratch.file(), &plain());
+        assert_eq!(outcome, Outcome::Failed);
+        assert!(system.attached(&microphone().id).is_empty());
+        assert_eq!(system.history[&microphone().id].opened, Some(true));
+        assert!(system.said(&because(Kept::NotRestarted)));
+        let journal = Journal::load(&scratch.file()).unwrap().unwrap();
+        assert!(journal.is_in_doubt(&microphone().id), "{:#?}", system.said);
     }
 
     #[test]
