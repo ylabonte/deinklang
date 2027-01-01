@@ -1164,7 +1164,7 @@ fn cause(errand: Errand, outcome: Outcome, repeated: bool, stuck: bool) -> Messa
         Outcome::Stopped | Outcome::CutShort => Message::OverStopped,
         // Without that it need not even have begun: Windows may not have started
         // the setup, or the record could not be written.
-        Outcome::Failed if removing && stuck => Message::OverFailedRemoving,
+        Outcome::Failed if removing && stuck => Message::OverFailedRemoving { name },
         Outcome::Failed => Message::OverFailed,
     }
 }
@@ -2089,7 +2089,10 @@ mod tests {
             assert_eq!(bench.presses(), [Press::Close]);
             bench.pass(LOOKS_AT_LEAST_S);
             assert!(says(&bench, Message::OverNotRemoved));
-            assert!(says(&bench, Message::OverFailedRemoving));
+            assert!(says(
+                &bench,
+                Message::OverFailedRemoving { name: "Deinklang" }
+            ));
             let again = Press::Step(Step::Again);
             assert_eq!(bench.presses(), [Press::Close, again.clone()]);
             bench.script().state = State::Working(Stage::Asking);
@@ -2513,9 +2516,15 @@ mod tests {
         let mut bench = at(Errand::Remove);
         bench.begin(Errand::Remove);
         bench.end(Outcome::Failed, ProcessorTrouble::Incomplete.into_state());
-        assert!(!says(&bench, Message::OverFailedRemoving), "not seen yet");
+        assert!(
+            !says(&bench, Message::OverFailedRemoving { name: "Deinklang" }),
+            "not seen yet"
+        );
         bench.pass(LOOKS_AT_LEAST_S);
-        assert!(says(&bench, Message::OverFailedRemoving));
+        assert!(says(
+            &bench,
+            Message::OverFailedRemoving { name: "Deinklang" }
+        ));
     }
 
     #[test]
