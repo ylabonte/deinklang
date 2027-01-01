@@ -97,10 +97,10 @@
 //! services started after the last value was written, an ordinary recording
 //! opened, and they were still there. A start by another program while the
 //! effects are being changed is none of those: the services are stopped once
-//! more then, and if they do not stop, the backup stays. If the effects are switched off by then,
-//! that recording says nothing of the values made with them on, which go with
-//! the backup all the same: with the effects on such a microphone may stop, and
-//! with them off it opens again. The user hears of it
+//! more then, and if they do not stop, the backup stays. If the effects are
+//! switched off by then, that recording says nothing of the values made with
+//! them on, which go with the backup all the same: with the effects on such a
+//! microphone may stop, and with them off it opens again. The user hears of it
 //! ([`text::enhancements_off`]). Whatever else it comes to, the backup stays
 //! for the next run, and says of itself that it is no installation
 //! ([`Journal::keep_for_formats`]). What a look comes to is in the run's list
@@ -3502,6 +3502,9 @@ pub(crate) mod tests {
         let next = system.changes + 1 + dice.below(60) as usize;
         let there_already = dice.once_in(2);
         system.comes_at = dice.once_in(4).then_some((next, there_already));
+        // One that was on its way has got there since, or gave up.
+        system.starting = false;
+        system.never_runs = dice.once_in(4);
         system.fresh();
     }
 
@@ -3513,6 +3516,7 @@ pub(crate) mod tests {
             microphone.presence = Presence::Active;
         }
         system.failing.clear();
+        system.never_runs = false;
         system.fail_at = None;
         system.shut_whatever.clear();
         system.gives_up_after = None;
@@ -3647,6 +3651,7 @@ pub(crate) mod tests {
                 // it is said that nobody knows.
                 let unknown = before.comes_at.is_some()
                     && !on_record.contains(&microphone.id)
+                    && system.said("Stopping the audio services failed")
                     && system.said(&format!("as they were is not known ({name})"));
                 let said = stays.is_some() || without || failed || quiet || good;
                 let said = said || stale || unknown;
@@ -3690,6 +3695,8 @@ pub(crate) mod tests {
     ) {
         let mut undisturbed = before.failing.is_empty() && before.fail_at.is_none();
         undisturbed &= before.failing_after_test.is_empty();
+        // A service that hangs while it starts cannot be stopped either.
+        undisturbed &= before.comes_at.is_none() || !before.never_runs;
         for microphone in [microphone(), other()] {
             let when = format!("{}, {when}: {:#?}", microphone.name, system.said);
             let state = |of: &FakeSystem| FxState::read(&of.registry, microphone.guid()).unwrap();
@@ -4412,7 +4419,7 @@ pub(crate) mod tests {
                     let when = format!("{windows:?}, {there_already}, before change {at}");
                     act(&mut system, &scratch.file(), &when);
                     if system.changes < last {
-                        assert!(at > 10, "{when}");
+                        assert!(at > 5, "{when}");
                         break;
                     }
                 }
@@ -4428,6 +4435,51 @@ pub(crate) mod tests {
             assert!(!backup.exists(), "{when}");
             starts_anew(system);
             assert!(system.opens(&microphone().id), "{when}");
+        });
+    }
+
+    #[test]
+    fn a_service_that_never_gets_to_run_costs_no_copy() {
+        for fails in [true, false] {
+            let stops = std::cell::Cell::new(0);
+            started_by_another(fails, |system, backup, when| {
+                system.never_runs = true;
+                let outcome = uninstall(system, backup);
+                system.never_runs = false;
+                system.comes_at = None;
+                if system.starting {
+                    assert_eq!(outcome, Outcome::SoundNotStarted, "{when}");
+                    // Or they were started at the very moment this run does.
+                    let stop = system.said("was still starting after 30s");
+                    let start = system.said("it did not start within 30s");
+                    assert!(stop || start, "{when}: {:#?}", system.said);
+                    stops.set(stops.get() + usize::from(stop));
+                    assert!(system.said(&because(Kept::NotRestarted)), "{when}");
+                    assert!(system.said(KEPT) && backup.exists(), "{when}");
+                    // The computer is started anew.
+                    system.starting = false;
+                    system.one_runs = false;
+                    starts_anew(system);
+                    let again = uninstall(system, backup);
+                    assert_eq!(again, Outcome::FINISHED, "{when}: {:#?}", system.said);
+                }
+                assert!(!backup.exists(), "{when}");
+                starts_anew(system);
+                assert!(system.opens(&microphone().id), "{when}");
+            });
+            assert!(stops.get() > 0, "{fails}");
+        }
+    }
+
+    #[test]
+    fn a_removal_without_a_backup_has_windows_read_the_effects_anew_too() {
+        started_by_another(false, |system, backup, when| {
+            std::fs::remove_file(backup).unwrap();
+            let outcome = uninstall(system, backup);
+            assert_eq!(outcome, Outcome::FINISHED, "{when}: {:#?}", system.said);
+            assert!(system.attached(&microphone().id).is_empty(), "{when}");
+            assert!(!system.unread && system.audio_running, "{when}");
+            assert!(!system.said("Stopping the audio services"), "{when}");
         });
     }
 

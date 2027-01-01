@@ -19,8 +19,9 @@
 //! 3. Create the shared block, copy the library, register its COM class and
 //!    the processing object, and set the switch for unsigned effects if the
 //!    user asked for it, now or the last time.
-//! 4. Attach the object to one slot of the microphone, start the audio
-//!    services, and run the self-test. If the audio engine did not run the
+//! 4. Attach the object to one slot of the microphone, stop the audio
+//!    services once more if another program has started them meanwhile, start
+//!    them, and run the self-test. If the audio engine did not run the
 //!    object, take the slot back and try the next
 //!    ([`crate::plan::order`]). The same if some kind of recording does not
 //!    open because Windows could not load or start an effect, even if the
@@ -1728,6 +1729,16 @@ fn stop_again(system: &mut dyn System) -> io::Result<()> {
     system.stop_audio()
 }
 
+/// [`stop_again`] where the work goes on if that fails. Before its first change a
+/// run has stopped nothing, and leaves them alone.
+fn see_them_down(system: &mut dyn System, seen: &mut Seen) {
+    if seen.changing && !seen.not_stopped {
+        let again = stop_again(system);
+        seen.not_stopped = again.is_err();
+        report(system, "Stopping the audio services", again);
+    }
+}
+
 /// The same as [`start_audio`], and the second step of giving back the formats
 /// ([`formats::look`]) for every microphone in the list. The formats of all of
 /// them stay in the backup if the services did not stop before or do not start
@@ -1737,12 +1748,7 @@ fn start_audio_and_look(
     journal: &mut Journal,
     seen: &mut Seen,
 ) -> (bool, bool) {
-    // Before its first change a run has stopped nothing, and leaves them alone.
-    if seen.changing && !seen.not_stopped {
-        let again = stop_again(system);
-        seen.not_stopped = again.is_err();
-        report(system, "Stopping the audio services", again);
-    }
+    see_them_down(system, seen);
     let stopped = !seen.not_stopped && (seen.changing || system.audio_is_down());
     let started = start_audio(system);
     seen.started_since = stopped && started;
@@ -1901,7 +1907,10 @@ fn uninstall_and_look(system: &mut dyn System, backup: &Path, seen: &mut Seen) -
         Some(journal) if complete => settle(system, journal, seen),
         // The effect may be off the microphone, and the next run may be far.
         Some(journal) => start_audio_and_look(system, journal, seen).0,
-        None => start_audio(system),
+        None => {
+            see_them_down(system, seen);
+            start_audio(system)
+        }
     };
     if !complete {
         if let Some(journal) = &mut journal {
@@ -1946,6 +1955,7 @@ pub(crate) mod tests {
     use crate::report::{Snapshot, status};
     use crate::selftest::tests::{no_library, results};
     use crate::selftest::{Verdict, not_opened, stream_fault};
+    use crate::services::tests::stop_while_starting;
     use crate::services::{ConsoleEvent, Work};
     use crate::shared_block::Installation;
     use deinklang_windows::identity::library_name;
@@ -2065,6 +2075,12 @@ pub(crate) mod tests {
         pub comes_at: Option<(usize, bool)>,
         /// One of the two runs, and the other does not.
         pub one_runs: bool,
+        /// The other is starting, which another program asked for.
+        pub starting: bool,
+        /// It never gets to run.
+        pub never_runs: bool,
+        /// The effects were changed since Windows read them.
+        pub unread: bool,
         pub work: Rc<Work>,
         /// What was begun after that, but for starting the sound.
         pub after_the_end: Vec<String>,
@@ -2440,6 +2456,8 @@ pub(crate) mod tests {
 
         /// Notes a change in one of the keys of a microphone.
         fn happened(&mut self, key: &str) {
+            let of_effects = |it: &Endpoint| same_name(key, &names::fx_key(it.guid()));
+            self.unread |= self.endpoints.iter().any(of_effects);
             for microphone in &self.endpoints {
                 let guid = microphone.guid();
                 let one = self.history.entry(microphone.id.clone()).or_default();
@@ -2529,11 +2547,13 @@ pub(crate) mod tests {
                 self.first_service_comes();
             }
             self.one_runs = false;
+            self.starting = false;
             self.audio_running = true;
         }
 
         fn first_service_comes(&mut self) {
             self.coming_back = true;
+            self.unread = false;
             for one in self.history.values_mut() {
                 one.written = one.written.map(|_| true);
             }
@@ -2547,6 +2567,7 @@ pub(crate) mod tests {
             } else if self.audio_is_down() {
                 self.first_service_comes();
                 self.one_runs = true;
+                self.starting = true;
             }
         }
 
@@ -2748,12 +2769,19 @@ pub(crate) mod tests {
     impl System for FakeSystem {
         fn stop_audio(&mut self) -> io::Result<()> {
             self.time_passes();
-            let stopped = self.step("stop audio");
+            let looks = if self.never_runs { u32::MAX } else { 3 };
+            let stopped = if self.starting {
+                // What Windows refuses then, the real sequence has to get by.
+                stop_while_starting(looks).and_then(|()| self.step("stop audio"))
+            } else {
+                self.step("stop audio")
+            };
             if stopped.is_ok() && self.work.closing() {
                 return Err(io::Error::other("the program is being closed"));
             }
             if stopped.is_ok() {
                 self.one_runs = false;
+                self.starting = false;
             } else if self.stops_halfway {
                 self.one_runs |= self.audio_running;
             }
@@ -2766,6 +2794,9 @@ pub(crate) mod tests {
             let started = self.step("start audio");
             self.after_the_end.truncate(before);
             started?;
+            if self.starting && self.never_runs {
+                return Err(io::Error::other("it did not start within 30s"));
+            }
             self.services_come();
             Ok(())
         }

@@ -847,17 +847,13 @@ If something goes wrong on the way:
   last recording. After one that failed it waits until Windows has dropped what
   it drops, which takes a moment. If it has to write again, `uninstall` starts
   the audio services a second time to see whether the notes last. So
-  `uninstall`, too, records for a moment; nothing of it is kept. If another
-  program started the audio services while the effects were being changed, the
-  setup stops them once more before all that, because Windows only reads the
-  effects when they start. The setup
-  looks at the microphone in the same way if an effect stays although one of
-  the four recordings of its test did not open. That includes an effect that
-  only stays because the services did not stop, or the backup could not be
-  updated, when it was to be replaced. The command `selftest` makes the same
-  four recordings, but has no rights to write anything back. If no program gets
-  the microphone after it, run `install` or `uninstall`: both bring back the
-  notes the backup has.
+  `uninstall`, too, records for a moment; nothing of it is kept. The setup looks
+  at the microphone in the same way if an effect stays although one of the four
+  recordings of its test did not open. That includes an effect that only stays
+  because the services did not stop, or the backup could not be updated, when it
+  was to be replaced. The command `selftest` makes the same four recordings, but
+  has no rights to write anything back. If no program gets the microphone after
+  it, run `install` or `uninstall`: both bring back the notes the backup has.
 
   Without such a copy, as after an installation by an earlier version of the
   setup, or with one that was made while "Audio enhancements" were switched off
@@ -866,6 +862,15 @@ If something goes wrong on the way:
   with the driver's own if Deinklang's was in its place (as MFX or LFX) and
   does not come back. This copy is only in memory: it is lost if the setup is
   ended before that.
+
+  Windows only reads the effects when its audio services start. So if another
+  program starts them while the setup changes the effects, the setup stops them
+  once more before it starts them itself. A service that is just starting cannot
+  be stopped; the setup waits for it, for up to 30 seconds. If they do not stop,
+  `uninstall` takes the effect off all the same and keeps the backup if it has
+  such notes, and an installation has failed: it is taken back, and an older
+  effect is put back. If that fails for the same reason, it goes as under "The
+  older effect cannot be put back".
 
   If a microphone opens, but a recording as voice chats make them was just seen
   to cost it these notes, the setup says that it
@@ -915,7 +920,8 @@ If something goes wrong on the way:
   audio services: then it only speaks of those it recorded from, and says
   nothing of the others. Should only one of the two services have stopped,
   Windows reads the effects anew when it starts again, and nobody looks after
-  that either, unless a recording of the test before that had not opened.
+  that either, unless one of the four recordings of the self-test had not opened
+  before, which `install` makes if the same build is installed already.
 
   After an installation that is taken back, the setup says that everything is as
   it was before only if all the microphones it knows the effect was on opened

@@ -7,7 +7,8 @@ use std::time::{Duration, Instant};
 
 use deinklang_service::attach::Outcome;
 use windows::Win32::Foundation::{
-    ERROR_MORE_DATA, ERROR_SERVICE_ALREADY_RUNNING, ERROR_SERVICE_NOT_ACTIVE,
+    ERROR_DEPENDENT_SERVICES_RUNNING, ERROR_MORE_DATA, ERROR_SERVICE_ALREADY_RUNNING,
+    ERROR_SERVICE_CANNOT_ACCEPT_CTRL, ERROR_SERVICE_NOT_ACTIVE,
 };
 use windows::Win32::System::Console::SetConsoleCtrlHandler;
 use windows::Win32::System::Services::{
@@ -174,12 +175,12 @@ impl Manager for ServiceManager {
         }
     }
 
-    fn request_stop(&mut self, name: &str) -> io::Result<()> {
+    fn request_stop(&mut self, name: &str) -> io::Result<bool> {
         let service = open(&self.0, name)?;
         // One that is stopping already (stopping what it depends on can
         // do that) takes no second request.
         if state(&service)? == SERVICE_STOP_PENDING {
-            return Ok(());
+            return Ok(true);
         }
         let mut status = SERVICE_STATUS::default();
         // Returns only once the service has taken the request up. With one that
@@ -188,8 +189,20 @@ impl Manager for ServiceManager {
         // starts it is another.
         // SAFETY: a place for the status.
         match unsafe { ControlService(service.0, SERVICE_CONTROL_STOP, &mut status) } {
-            Ok(()) => Ok(()),
-            Err(error) if error.code() == ERROR_SERVICE_NOT_ACTIVE.to_hresult() => Ok(()),
+            Ok(()) => Ok(true),
+            Err(error) if error.code() == ERROR_SERVICE_NOT_ACTIVE.to_hresult() => Ok(true),
+            // It is starting, or what depends on it is, since somebody looked
+            // (Learn, "ControlService function", return value).
+            Err(error)
+                if [
+                    ERROR_SERVICE_CANNOT_ACCEPT_CTRL,
+                    ERROR_DEPENDENT_SERVICES_RUNNING,
+                ]
+                .iter()
+                .any(|not_yet| error.code() == not_yet.to_hresult()) =>
+            {
+                Ok(false)
+            }
             Err(error) => Err(io::Error::other(format!("stopping {name}: {error}"))),
         }
     }
