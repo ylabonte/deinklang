@@ -110,6 +110,11 @@ impl ServiceManager {
 
     /// Whether the machine has sound. Every user may ask that.
     pub fn sound(&self) -> io::Result<Sound> {
+        self.services().map(Sound::of)
+    }
+
+    /// The builder and the audio service, each as [`Sound::of`] takes it.
+    pub fn services(&self) -> io::Result<[Option<bool>; 2]> {
         let look = |name| -> io::Result<Option<bool>> {
             let service = open_for(&self.0, name, SERVICE_QUERY_STATUS)?;
             Ok(match state(&service)? {
@@ -118,7 +123,7 @@ impl ServiceManager {
                 _ => None,
             })
         };
-        Ok(Sound::of([look(BUILDER)?, look(AUDIO)?]))
+        Ok([look(BUILDER)?, look(AUDIO)?])
     }
 }
 

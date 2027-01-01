@@ -114,7 +114,8 @@ impl Microphone {
 pub struct Seen {
     microphones: Vec<Microphone>,
     /// Whether the audio services went on running while the effects were put
-    /// back: then Windows has not read them anew, whatever a look shows.
+    /// back, or came back meanwhile and did not stop again: then Windows has not
+    /// read them anew, whatever a look shows.
     pub not_stopped: bool,
     /// Whether this run started the audio services and has written none of the
     /// values since. Until then Windows still goes by what it read before, and

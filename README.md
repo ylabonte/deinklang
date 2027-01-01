@@ -847,7 +847,10 @@ If something goes wrong on the way:
   last recording. After one that failed it waits until Windows has dropped what
   it drops, which takes a moment. If it has to write again, `uninstall` starts
   the audio services a second time to see whether the notes last. So
-  `uninstall`, too, records for a moment; nothing of it is kept. The setup
+  `uninstall`, too, records for a moment; nothing of it is kept. If another
+  program started the audio services while the effects were being changed, the
+  setup stops them once more before all that, because Windows only reads the
+  effects when they start. The setup
   looks at the microphone in the same way if an effect stays although one of
   the four recordings of its test did not open. That includes an effect that
   only stays because the services did not stop, or the backup could not be

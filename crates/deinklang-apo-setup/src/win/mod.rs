@@ -387,6 +387,12 @@ impl System for Machine<'_> {
             .is_ok_and(|sound| sound == Sound::Runs)
     }
 
+    fn audio_is_down(&mut self) -> bool {
+        ServiceManager::connect()
+            .and_then(|manager| manager.services())
+            .is_ok_and(|services| services == [Some(false); 2])
+    }
+
     fn endpoints(&mut self) -> io::Result<Vec<Endpoint>> {
         endpoints::capture(self.com.clone()?)
     }

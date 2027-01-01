@@ -110,6 +110,10 @@ impl System for UntilTheEnd<'_> {
         self.machine.audio_runs()
     }
 
+    fn audio_is_down(&mut self) -> bool {
+        self.machine.audio_is_down()
+    }
+
     fn endpoints(&mut self) -> io::Result<Vec<Endpoint>> {
         self.machine.endpoints()
     }
@@ -312,7 +316,8 @@ mod tests {
         for runs in [true, false] {
             system.audio_running = runs;
             let work = system.work.clone();
-            assert_eq!(UntilTheEnd::new(&mut system, &work, end).audio_runs(), runs);
+            let mut until = UntilTheEnd::new(&mut system, &work, end);
+            assert_eq!((until.audio_runs(), until.audio_is_down()), (runs, !runs));
         }
     }
 

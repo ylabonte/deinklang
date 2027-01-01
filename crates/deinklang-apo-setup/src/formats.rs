@@ -95,7 +95,9 @@
 //! that say something about those that will be there without Deinklang
 //! ([`trust`]). The backup only goes if there is no note, or if the audio
 //! services started after the last value was written, an ordinary recording
-//! opened, and they were still there. If the effects are switched off by then,
+//! opened, and they were still there. A start by another program while the
+//! effects are being changed is none of those: the services are stopped once
+//! more then, and if they do not stop, the backup stays. If the effects are switched off by then,
 //! that recording says nothing of the values made with them on, which go with
 //! the backup all the same: with the effects on such a microphone may stop, and
 //! with them off it opens again. The user hears of it
@@ -3496,6 +3498,10 @@ pub(crate) mod tests {
         system.away_after = dice.once_in(8).then(|| 1 + dice.below(3) as usize);
         let next = system.changes + 1 + dice.below(60) as usize;
         system.fail_at = dice.once_in(4).then_some(next);
+        // Another program starts the audio services.
+        let next = system.changes + 1 + dice.below(60) as usize;
+        let there_already = dice.once_in(2);
+        system.comes_at = dice.once_in(4).then_some((next, there_already));
         system.fresh();
     }
 
@@ -3630,7 +3636,14 @@ pub(crate) mod tests {
                 // was no good before the setup came either, and it opens.
                 let stale = !one.changed && one.last == Some(true);
                 let stale = stale && !on_record.contains(&microphone.id);
-                let said = stays.is_some() || without || failed || quiet || good || stale;
+                // Written while services ran that somebody else had started and
+                // that did not stop: without a copy there is nothing to keep, and
+                // it is said that nobody knows.
+                let unknown = before.comes_at.is_some()
+                    && !on_record.contains(&microphone.id)
+                    && system.said(&format!("as they were is not known ({name})"));
+                let said = stays.is_some() || without || failed || quiet || good;
+                let said = said || stale || unknown;
                 assert!(said, "not seen to last, and not said: {when}");
                 // Only one change fails in a run, so while the effects are as
                 // they were, one value is lost at most. If a start costs more,
@@ -4376,6 +4389,159 @@ pub(crate) mod tests {
             }
         }
         assert_eq!(second_stops, 1);
+    }
+
+    /// The ways another program can start the audio services at a change: they
+    /// run by the next one, or are still on their way.
+    const SOMEBODY: [bool; 2] = [true, false];
+
+    /// Has `act` done on a machine with Deinklang's in the stream slot, whose
+    /// audio services another program starts before one change after the other.
+    /// `fails` is whether the driver's effect does by then.
+    fn started_by_another(fails: bool, act: impl Fn(&mut FakeSystem, &Path, &str)) {
+        for windows in [AGAIN[0], AGAIN[1], AGAIN[2], Windows::TellsNothing] {
+            for there_already in SOMEBODY {
+                for at in 1.. {
+                    let scratch = Scratch::new();
+                    let mut system = system(&faults()[0], windows);
+                    in_the_stream_slot(&mut system, &scratch.file());
+                    driver_fails(&mut system, fails);
+                    let last = system.changes + at;
+                    system.comes_at = Some((last, there_already));
+                    let when = format!("{windows:?}, {there_already}, before change {at}");
+                    act(&mut system, &scratch.file(), &when);
+                    if system.changes < last {
+                        assert!(at > 10, "{when}");
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_removal_during_which_somebody_starts_the_sound_loses_no_copy() {
+        started_by_another(true, |system, backup, when| {
+            let outcome = uninstall(system, backup);
+            assert_eq!(outcome, Outcome::FINISHED, "{when}: {:#?}", system.said);
+            assert!(!backup.exists(), "{when}");
+            starts_anew(system);
+            assert!(system.opens(&microphone().id), "{when}");
+        });
+    }
+
+    #[test]
+    fn a_microphone_in_order_hears_nothing_of_somebody_who_starts_the_sound() {
+        started_by_another(false, |system, backup, when| {
+            let outcome = uninstall(system, backup);
+            assert_eq!(outcome, Outcome::FINISHED, "{when}: {:#?}", system.said);
+            assert!(!backup.exists(), "{when}");
+            for alarm in ["notes on", "Stopping the audio services", "did not open"] {
+                assert!(!system.said(alarm), "{when}: {:#?}", system.said);
+            }
+            starts_anew(system);
+            assert!(system.opens(&microphone().id), "{when}");
+            assert!(system.has_formats(&microphone().id), "{when}");
+        });
+    }
+
+    #[test]
+    fn a_backup_kept_because_the_sound_did_not_stop_again_goes_with_the_next_removal() {
+        for fails in [true, false] {
+            let kept = std::cell::Cell::new(0);
+            for later in 1..25 {
+                started_by_another(fails, |system, backup, when| {
+                    let when = format!("{when}, {later} later one fails, {fails}");
+                    let (at, _) = system.comes_at.unwrap();
+                    system.fail_at = Some(at + later);
+                    let outcome = uninstall(system, backup);
+                    system.fail_at = None;
+                    system.comes_at = None;
+                    // If values have to be written, another stop makes up for it.
+                    if system.said(&because(Kept::NotRestarted)) {
+                        let stop = system.said("Stopping the audio services failed");
+                        let start = system.said("Starting the audio services failed");
+                        assert!(stop || start, "{when}: {:#?}", system.said);
+                        kept.set(kept.get() + usize::from(stop));
+                        let expected = if system.audio_running {
+                            Outcome::Failed
+                        } else {
+                            Outcome::SoundNotStarted
+                        };
+                        assert_eq!(outcome, expected, "{when}: {:#?}", system.said);
+                        assert!(system.said(KEPT) && backup.exists(), "{when}");
+                    }
+                    // The computer is started anew.
+                    starts_anew(system);
+                    if backup.exists() {
+                        let again = uninstall(system, backup);
+                        assert_eq!(again, Outcome::FINISHED, "{when}: {:#?}", system.said);
+                        assert!(!backup.exists(), "{when}");
+                        starts_anew(system);
+                    }
+                    assert!(system.opens(&microphone().id), "{when}");
+                });
+            }
+            assert!(kept.get() > 0, "{fails}");
+        }
+    }
+
+    #[test]
+    fn an_installation_during_which_somebody_starts_the_sound_loses_no_copy() {
+        // Refused, and moved to the other microphone at the first try, so that
+        // there is only one start.
+        let to = other();
+        let moves = Request {
+            slot: Some(Slot::Stream),
+            ..request(&to)
+        };
+        for (asked, runs) in [(plain(), false), (moves, true)] {
+            started_by_another(false, |system, backup, when| {
+                system.carries = 0xAB00;
+                if !runs {
+                    system.broken = vec![system.carries];
+                }
+                let outcome = install(system, backup, &asked);
+                system.comes_at = None;
+                let moved = matches!(outcome, Outcome::Done { .. });
+                let when = format!("{when}, {outcome:?}");
+                assert_eq!(moved, runs, "{when}: {:#?}", system.said);
+                // The driver's effect fails from the next start on, when the one
+                // who removes Deinklang's cannot look.
+                driver_fails(system, true);
+                system.endpoints[0].presence = Presence::Unplugged;
+                system.fresh();
+                uninstall(system, backup);
+                system.endpoints[0].presence = Presence::Active;
+                starts_anew(system);
+                if backup.exists() {
+                    let again = uninstall(system, backup);
+                    assert_eq!(again, Outcome::FINISHED, "{when}: {:#?}", system.said);
+                    starts_anew(system);
+                }
+                assert!(system.opens(&microphone().id), "{when}: {:#?}", system.said);
+            });
+        }
+    }
+
+    #[test]
+    fn a_start_of_only_one_of_the_audio_services_says_nothing_of_a_copy() {
+        // The other one is there from before a removal that was ended.
+        for one_runs in [true, false] {
+            let scratch = Scratch::new();
+            let mut system = system(&faults()[0], Windows::TellsNothing);
+            in_the_stream_slot(&mut system, &scratch.file());
+            system.endpoints[0].presence = Presence::Unplugged;
+            assert_eq!(uninstall(&mut system, &scratch.file()), Outcome::Failed);
+            system.endpoints[0].presence = Presence::Active;
+            system.audio_running = false;
+            system.one_runs = one_runs;
+            system.library_missing = true;
+            install(&mut system, &scratch.file(), &plain());
+            assert_eq!(system.history[&microphone().id].last, Some(true));
+            let journal = Journal::load(&scratch.file()).unwrap().unwrap();
+            assert_eq!(journal.is_in_doubt(&microphone().id), one_runs);
+        }
     }
 
     #[test]

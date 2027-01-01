@@ -129,6 +129,10 @@ pub trait System: Registry {
     /// Whether the audio services run. False if that cannot be told.
     fn audio_runs(&mut self) -> bool;
 
+    /// Whether both audio services are down. False if one of them runs or is
+    /// on its way, or if that cannot be told.
+    fn audio_is_down(&mut self) -> bool;
+
     /// The microphones Windows knows. While the audio services are down, that
     /// one is not listed as active says nothing.
     fn endpoints(&mut self) -> io::Result<Vec<Endpoint>>;
@@ -1285,6 +1289,7 @@ fn attach(
             // without that the start would leave it with nothing.
             formats::put_back(system, journal, seen);
         }
+        stop_again(system)?;
         system.start_audio()?;
         seen.started_since = true;
         // What was wanting was a start, and what the test finds counts now.
@@ -1710,7 +1715,20 @@ fn start_audio(system: &mut dyn System) -> bool {
     }
 }
 
-/// The same, and the second step of giving back the formats
+/// Stops the audio services once more if they are not down any more, to be
+/// asked between the last change to the effects and the start. Another program
+/// can start them while this run is at work, and then Windows has read the
+/// effects as they were at that moment: starting what runs would change nothing,
+/// and a microphone that opens would prove nothing. If somebody starts them
+/// after this, that is as good as this program doing it.
+fn stop_again(system: &mut dyn System) -> io::Result<()> {
+    if system.audio_is_down() {
+        return Ok(());
+    }
+    system.stop_audio()
+}
+
+/// The same as [`start_audio`], and the second step of giving back the formats
 /// ([`formats::look`]) for every microphone in the list. The formats of all of
 /// them stay in the backup if the services did not stop before or do not start
 /// now. Returns also whether a look had to write values.
@@ -1719,7 +1737,13 @@ fn start_audio_and_look(
     journal: &mut Journal,
     seen: &mut Seen,
 ) -> (bool, bool) {
-    let stopped = !seen.not_stopped && !system.audio_runs();
+    // Before its first change a run has stopped nothing, and leaves them alone.
+    if seen.changing && !seen.not_stopped {
+        let again = stop_again(system);
+        seen.not_stopped = again.is_err();
+        report(system, "Stopping the audio services", again);
+    }
+    let stopped = !seen.not_stopped && (seen.changing || system.audio_is_down());
     let started = start_audio(system);
     seen.started_since = stopped && started;
     let mut late = false;
@@ -2036,6 +2060,11 @@ pub(crate) mod tests {
         pub slow_from_test: Option<usize>,
         /// The session ends while this change is made, counted from 1.
         pub closes_at: Option<usize>,
+        /// Before this change another program starts the audio services, which
+        /// are on their way only if this is false.
+        pub comes_at: Option<(usize, bool)>,
+        /// One of the two runs, and the other does not.
+        pub one_runs: bool,
         pub work: Rc<Work>,
         /// What was begun after that, but for starting the sound.
         pub after_the_end: Vec<String>,
@@ -2495,14 +2524,30 @@ pub(crate) mod tests {
 
         /// The audio services run, whoever started them.
         fn services_come(&mut self) {
-            if !self.audio_running {
-                self.coming_back = true;
-                for one in self.history.values_mut() {
-                    one.written = one.written.map(|_| true);
-                }
-                self.windows_starts();
+            // The first of them reads the effects, unless it did already.
+            if !self.audio_running && (!self.one_runs || self.stops_halfway) {
+                self.first_service_comes();
             }
+            self.one_runs = false;
             self.audio_running = true;
+        }
+
+        fn first_service_comes(&mut self) {
+            self.coming_back = true;
+            for one in self.history.values_mut() {
+                one.written = one.written.map(|_| true);
+            }
+            self.windows_starts();
+        }
+
+        /// Another program starts the audio services, if they are down.
+        fn somebody_starts_them(&mut self, there_already: bool) {
+            if there_already {
+                self.services_come();
+            } else if self.audio_is_down() {
+                self.first_service_comes();
+                self.one_runs = true;
+            }
         }
 
         /// The session ends. The other thread has started the sound then;
@@ -2528,6 +2573,9 @@ pub(crate) mod tests {
                 std::fs::create_dir(path).unwrap();
             }
             self.begin(&format!("change {}", self.changes));
+            if let Some((_, there)) = self.comes_at.filter(|(at, _)| *at == self.changes) {
+                self.somebody_starts_them(there);
+            }
             if self.closes_at == Some(self.changes) {
                 self.let_the_end_begin();
             }
@@ -2654,7 +2702,10 @@ pub(crate) mod tests {
             // What Windows keeps in the other key is its own, and only takes
             // effect with the audio services running. A removal goes on if they
             // cannot be stopped, and says so.
-            let goes_on = self.fail_at.is_some() || self.failing.contains(&"stop audio");
+            // Nor does it look at every change whether somebody started them.
+            let goes_on = self.fail_at.is_some()
+                || self.comes_at.is_some()
+                || self.failing.contains(&"stop audio");
             assert!(
                 !self.audio_running || goes_on || names::is_format(name),
                 "the engine may see half a change"
@@ -2701,6 +2752,11 @@ pub(crate) mod tests {
             if stopped.is_ok() && self.work.closing() {
                 return Err(io::Error::other("the program is being closed"));
             }
+            if stopped.is_ok() {
+                self.one_runs = false;
+            } else if self.stops_halfway {
+                self.one_runs |= self.audio_running;
+            }
             self.audio_running &= stopped.is_err() && !self.stops_halfway;
             stopped
         }
@@ -2716,6 +2772,10 @@ pub(crate) mod tests {
 
         fn audio_runs(&mut self) -> bool {
             self.audio_running
+        }
+
+        fn audio_is_down(&mut self) -> bool {
+            !self.audio_running && !self.one_runs
         }
 
         fn endpoints(&mut self) -> io::Result<Vec<Endpoint>> {
@@ -2776,7 +2836,8 @@ pub(crate) mod tests {
         }
 
         fn install_library(&mut self) -> io::Result<String> {
-            assert!(!self.audio_running, "the engine may hold the library");
+            let free = !self.audio_running || self.comes_at.is_some();
+            assert!(free, "the engine may hold the library");
             self.step("install library")?;
             let library = library_of(self.carries);
             self.libraries.insert(library.clone());
