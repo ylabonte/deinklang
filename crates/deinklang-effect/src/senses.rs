@@ -9,6 +9,8 @@ use std::task::Poll;
 use std::time::Duration;
 
 use deinklang_apo_setup::endpoint::{Endpoint, FxState};
+use deinklang_engine::InputDevice;
+use deinklang_service::attach::Stage;
 use deinklang_service::client::Notify;
 use deinklang_windows::{Block, Control};
 
@@ -59,6 +61,18 @@ pub trait Senses {
     fn wait(&mut self, time: Duration);
 }
 
+/// Whether the sound of Windows is off, for every program.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Silence {
+    /// It runs, or that is not known.
+    No,
+    /// It is off, and that may be over in a moment: a setup stops it for its
+    /// work, and services are started anew now and then.
+    Brief,
+    /// It has been off for a while, and no setup is at work.
+    Lasting,
+}
+
 /// The machine as it was a moment ago.
 #[derive(Clone, Debug)]
 pub struct Seen {
@@ -68,11 +82,19 @@ pub struct Seen {
     /// Whether this user is the one in front of the machine.
     pub session_active: bool,
     pub installation: Installation,
+    /// The microphone the record of it names
+    /// ([`crate::installation::Records::microphone`]).
+    pub recorded: Option<InputDevice>,
     /// Which one that is: [`crate::installation::Records::changes`].
     pub changes: u32,
+    /// How far a setup is that is at work, whatever it does.
+    pub at_work: Option<Stage>,
+    pub silence: Silence,
     /// All microphones, also those that cannot be used; or why they cannot be
     /// listed, in Windows' words.
     pub endpoints: Result<Vec<Endpoint>, String>,
+    /// The microphone a voice chat gets that names none, if there is one.
+    pub default_input: Option<String>,
     /// What the registry says about the effects of the installation's
     /// microphone. None if it could not be read or nothing is installed.
     pub effects: Option<FxState>,

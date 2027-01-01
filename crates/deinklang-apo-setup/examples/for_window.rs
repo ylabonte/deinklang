@@ -2,13 +2,14 @@
 //! would learn of it. For trying that on a Windows machine without the window:
 //!
 //! ```text
-//! for_window PATH\TO\deinklang-apo-setup.exe install [--endpoint GUID] [--replace] [--allow-unsigned]
+//! for_window PATH\TO\deinklang-apo-setup.exe install [--endpoint GUID] [--allow-unsigned]
 //! for_window PATH\TO\deinklang-apo-setup.exe uninstall
 //! for_window PATH\TO\deinklang-apo-setup.exe start-audio
 //! ```
 //!
 //! It takes what the setup itself takes, as far as the window can ask for it, and
-//! refuses the rest. This changes the machine, as the setup does.
+//! refuses the rest. `install` always means `--replace`, given or not, because the
+//! window has no way to ask for less. This changes the machine, as the setup does.
 
 #[cfg(windows)]
 fn main() {
@@ -24,7 +25,7 @@ fn main() {
     let job = match args::parse(arguments).map(|read| read.command) {
         Ok(Command::Install {
             endpoint: microphone,
-            replace,
+            replace: _,
             allow_unsigned: consent,
             mode: None,
             slot: None,
@@ -33,7 +34,6 @@ fn main() {
             library: None,
         }) => Job::Attach {
             microphone,
-            replace,
             consent,
         },
         Ok(Command::Uninstall) => Job::Remove,
@@ -46,6 +46,11 @@ fn main() {
     let owner = unsafe { GetConsoleWindow() };
     let setup = Setup::new(program, owner.0 as isize, |line| println!("log: {line}"));
 
+    println!(
+        "warning: {:?}, folder: {:?}",
+        setup.warning(),
+        setup.folder()
+    );
     let begun = Instant::now();
     let mut attaching = setup.begin(job);
     let mut before = None;

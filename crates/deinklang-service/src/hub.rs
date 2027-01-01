@@ -219,8 +219,10 @@ impl<A: Audio> Hub<A> {
             Request::ListInputs => {
                 // If they cannot be listed, the status already says what is
                 // wrong, and the client keeps the list it has.
-                if let Some(inputs) = self.core.inputs() {
-                    self.events.push_back((client, Event::Inputs(inputs)));
+                if let Some(devices) = self.core.inputs() {
+                    let default = self.core.default_input();
+                    let inputs = Event::Inputs { devices, default };
+                    self.events.push_back((client, inputs));
                 }
             }
             Request::StartCalibration { id } => {
@@ -551,7 +553,7 @@ mod tests {
     use deinklang_engine::{InputDevice, MeterSnapshot, SAMPLE_RATE};
 
     use super::*;
-    use crate::attach::Reach;
+    use crate::attach::{Reach, Stage};
     use crate::audio::Scripted;
     use crate::config::Config;
     use crate::core::{SAVE_DELAY_S, SIGNAL_PATIENCE_S};
@@ -879,8 +881,13 @@ mod tests {
             name: "USB microphone".into(),
         }];
         audio.script().inputs = Some(devices.clone());
-        hub.handle(one, Request::ListInputs);
-        assert_eq!(events(&mut hub), [(one, Event::Inputs(devices))]);
+        for default in [None, Some("usb-mic".to_owned())] {
+            audio.script().default_input.clone_from(&default);
+            hub.handle(one, Request::ListInputs);
+            let devices = devices.clone();
+            let listed = Event::Inputs { devices, default };
+            assert_eq!(events(&mut hub), [(one, listed)]);
+        }
         // If they cannot be listed, nothing is said: the list stays.
         audio.script().inputs = None;
         hub.handle(one, Request::ListInputs);
@@ -1461,6 +1468,7 @@ mod tests {
             (AudioState::Failed(ProcessorTrouble::Faulted.into()), true),
             (AudioState::Failed(ProcessorTrouble::Outdated.into()), false),
             (AudioState::NotAttached, false),
+            (AudioState::SettingUp(Stage::Testing), false),
         ];
         for (state, measured) in states {
             let audio = Scripted::new(state.clone());

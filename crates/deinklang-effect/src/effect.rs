@@ -278,7 +278,7 @@ impl<S: Senses> Effect<S> {
         let microphone = ours
             .filter(|_| self.listening)
             .zip(seen.endpoints.as_ref().ok())
-            .and_then(|(whole, endpoints)| Some((whole, microphone(endpoints, whole)?)))
+            .and_then(|(whole, endpoints)| Some((whole, microphone(endpoints, &whole.endpoint)?)))
             .filter(|(_, microphone)| microphone.presence == Presence::Active);
         let wanted = microphone.map(|(whole, microphone)| Recording {
             installation: seen.changes,
@@ -431,7 +431,7 @@ impl<S: Senses> Effect<S> {
                 // left unfinished counts as at work in the first seconds.
                 Installation::Changing
                 | Installation::Unfinished { .. }
-                | Installation::Unreadable => true,
+                | Installation::Unreadable(_) => true,
                 Installation::Whole(whole) => whole.block != Some(VERSION),
             };
             there && seen.claimed && seen.session_active
@@ -463,6 +463,20 @@ fn in_our_care(seen: &Seen) -> Option<&Whole> {
     }
 }
 
+/// The name of a microphone as it can be put on display. The user can call one
+/// anything, and a program can too: what breaks a line or turns the direction of
+/// the text around would spoil the sentences the name stands in.
+fn readable(name: &str) -> String {
+    /// More than any window has room for.
+    const LONGEST: usize = 200;
+    let disturbs = |c: char| {
+        let turns = matches!(c, '\u{61c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}');
+        c.is_control() || turns || matches!(c, '\u{2028}' | '\u{2029}')
+    };
+    let plain = name.chars().take(LONGEST);
+    plain.map(|c| if disturbs(c) { ' ' } else { c }).collect()
+}
+
 /// The microphones a program can record from.
 pub fn usable(endpoints: &[Endpoint]) -> Vec<InputDevice> {
     let usable = endpoints
@@ -470,7 +484,7 @@ pub fn usable(endpoints: &[Endpoint]) -> Vec<InputDevice> {
         .filter(|endpoint| endpoint.presence == Presence::Active);
     let device = usable.map(|endpoint| InputDevice {
         id: endpoint.id.clone(),
-        name: endpoint.name.clone(),
+        name: readable(&endpoint.name),
     });
     device.collect()
 }
@@ -573,20 +587,31 @@ impl<S: Senses> Audio for Effect<S> {
         Some(usable(endpoints))
     }
 
+    fn default_input(&self) -> Option<String> {
+        self.seen.as_ref()?.default_input.clone()
+    }
+
     fn delivery(&self) -> Delivery {
         Delivery::Direct
     }
 
     fn processed(&self) -> Option<InputDevice> {
-        let whole = self.whole()?;
-        let endpoints = self.seen.as_ref()?.endpoints.as_ref().ok();
+        let seen = self.seen.as_ref()?;
+        let recorded = match seen.installation {
+            Installation::Whole(_) | Installation::Unfinished { .. } => seen.recorded.as_ref()?,
+            // While a setup is at work it can become another at any moment.
+            Installation::Nothing | Installation::Changing | Installation::Unreadable(_) => {
+                return None;
+            }
+        };
+        let endpoints = seen.endpoints.as_ref().ok();
         // By the name it has now, if it is there: the user can change it.
         let name = endpoints
-            .and_then(|endpoints| microphone(endpoints, whole))
-            .map_or(&whole.name, |endpoint| &endpoint.name);
+            .and_then(|endpoints| microphone(endpoints, &recorded.id))
+            .map_or(&recorded.name, |endpoint| &endpoint.name);
         Some(InputDevice {
-            id: whole.endpoint.clone(),
-            name: name.clone(),
+            id: recorded.id.clone(),
+            name: readable(name),
         })
     }
 

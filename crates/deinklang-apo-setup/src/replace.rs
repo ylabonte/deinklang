@@ -35,6 +35,21 @@ pub fn is_newer(program: &str, ours: &str) -> bool {
     numbers(program).is_none_or(|installed| Some(installed) > numbers(ours))
 }
 
+/// The version of the program that `there` is of, or that it was replacing, if
+/// that is newer than `ours`: this program puts nothing in its place then,
+/// unless it is told to with `--downgrade`. Both count, because an unfinished
+/// replacement by a newer one names that one, and going back from it leaves the
+/// other.
+pub fn newer_than<'a>(there: &'a Backup, ours: &str) -> Option<&'a str> {
+    let previous = there.previous.as_ref();
+    let programs = [
+        there.program.as_deref(),
+        previous.and_then(|previous| previous.program.as_deref()),
+    ];
+    let mut known = programs.into_iter().flatten();
+    known.find(|program| is_newer(program, ours))
+}
+
 /// An installation in a few words.
 pub fn described(program: Option<&str>, build: Option<&str>) -> String {
     let unknown = "unknown";
@@ -104,14 +119,15 @@ pub fn why_replace(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::args::Command;
+    use crate::args::{self, Command};
     use crate::endpoint::tests::{GUID, endpoint};
     use crate::endpoint::{FxState, Presence};
+    use crate::helper;
     use crate::install::tests::{
         BUILD, EVERY_STREAM, FakeSystem, OURS, bare_machine, ended, library_of, microphone,
         removed, request, vendor_machine,
     };
-    use crate::install::{install, uninstall};
+    use crate::install::{install, start_sound, uninstall};
     use crate::journal::{self, Journal, tests::Scratch};
     use crate::names;
     use crate::registry::{Registry, Value};
@@ -121,7 +137,11 @@ mod tests {
     use crate::shared_block::Installation;
     use crate::text;
     use deinklang_dsp::Settings;
-    use deinklang_service::attach::{Outcome, Reach, Stage};
+    use deinklang_service::attach::offer::{
+        Ended, Errand, Remedy, Step, job, next, offer, once_more,
+    };
+    use deinklang_service::attach::{Job, Outcome, Reach, Stage};
+    use deinklang_service::proto::{AudioState, ProcessorTrouble, Unread};
     use deinklang_windows::Mode;
     use deinklang_windows::identity::UNNUMBERED_BLOCK_FILE;
 
@@ -577,8 +597,9 @@ mod tests {
         }
     }
 
-    #[test]
-    fn an_installation_that_is_not_in_order_is_never_called_already_there() {
+    /// Installations of this build that are not in order, each with what the
+    /// setup says about it.
+    fn spoilt() -> Vec<(&'static str, FakeSystem, Scratch)> {
         type Spoil = fn(&mut FakeSystem);
         let effects = |system: &mut FakeSystem, name: &str, value: &Value| {
             let key = names::fx_key(GUID);
@@ -600,7 +621,7 @@ mod tests {
             ("something else has changed", |_| {}),
             ("does not run it", |system| system.working.clear()),
         ];
-        for (reason, spoil) in spoilt {
+        let machines = spoilt.into_iter().map(|(reason, spoil)| {
             let (mut system, scratch) = up_to_date();
             spoil(&mut system);
             match reason {
@@ -615,6 +636,14 @@ mod tests {
                 }
                 _ => {}
             }
+            (reason, system, scratch)
+        });
+        machines.collect()
+    }
+
+    #[test]
+    fn an_installation_that_is_not_in_order_is_never_called_already_there() {
+        for (reason, mut system, scratch) in spoilt() {
             let outcome = install(&mut system, &scratch.file(), &plain());
             assert!(system.said(reason), "{reason}: {:?}", system.said);
             // One that runs in no slot is no worse than before.
@@ -626,6 +655,273 @@ mod tests {
             assert_eq!(outcome, wanted, "{reason}");
             assert_installed(&system, &scratch.file(), BUILD, reason);
         }
+    }
+
+    /// Every kind of machine a window can find itself on. By name, whether a
+    /// repair has to succeed on it.
+    fn machines_of_all_kinds() -> Vec<(String, bool, FakeSystem, Scratch)> {
+        let mut machines = Vec::new();
+        for (name, registry) in [("bare", bare_machine()), ("vendor", vendor_machine())] {
+            let mut system = FakeSystem::new(registry, &[(Slot::Stream, EVERY_STREAM)]);
+            system.registry.flush().unwrap();
+            machines.push((name.to_owned(), false, system, Scratch::new()));
+        }
+        for block in BLOCKS {
+            let (system, scratch) = Older::new(block).another();
+            machines.push((format!("older, {block:?}"), true, system, scratch));
+        }
+        let (system, scratch) = up_to_date();
+        machines.push(("healthy".to_owned(), true, system, scratch));
+        let (mut system, scratch) = up_to_date();
+        system.endpoints.clear();
+        machines.push(("no microphone".to_owned(), false, system, scratch));
+        let (mut system, scratch) = up_to_date();
+        system.endpoints[0].presence = Presence::Unplugged;
+        machines.push(("unplugged".to_owned(), false, system, scratch));
+        for (reason, system, scratch) in spoilt() {
+            let runs = !system.working.is_empty();
+            machines.push((reason.to_owned(), runs, system, scratch));
+        }
+        // And wherever a setup that installs, replaces or removes can end.
+        let microphone = microphone();
+        let first = || {
+            let working = [(Slot::Stream, EVERY_STREAM), (Slot::Mode, EVERY_STREAM)];
+            let mut system = FakeSystem::new(vendor_machine(), &working);
+            system.registry.flush().unwrap();
+            (system, Scratch::new())
+        };
+        let older = Older::new(BlockOf::Before);
+        type Work<'a> = &'a dyn Fn(&mut FakeSystem, &std::path::Path);
+        type Begin<'a> = &'a dyn Fn() -> (FakeSystem, Scratch);
+        let installs: Work = &|system, backup| _ = install(system, backup, &request(&microphone));
+        let replaces: Work = &|system, backup| _ = install(system, backup, &plain());
+        let removes: Work = &|system, backup| _ = uninstall(system, backup);
+        let works: [(&str, Begin, Work); 3] = [
+            ("installing", &first, installs),
+            ("replacing", &|| older.another(), replaces),
+            ("removing", &up_to_date, removes),
+        ];
+        for (what, begin, work) in works {
+            for at in 1.. {
+                let (mut system, scratch) = begin();
+                if !ended(&mut system, at, |system| work(system, &scratch.file())) {
+                    assert!(at > 8, "{what}: {at}");
+                    break;
+                }
+                system.end_at = None;
+                system.fresh();
+                let recorded = Journal::load(&scratch.file()).unwrap().is_some();
+                machines.push((format!("{what} until {at}"), recorded, system, scratch));
+            }
+        }
+        machines
+    }
+
+    /// Does the job as the window has it done: by the command line that the
+    /// setup reads.
+    fn done(system: &mut FakeSystem, backup: &std::path::Path, job: &Job) -> Outcome {
+        let arguments = helper::arguments(job).unwrap();
+        let command = args::parse(arguments).unwrap().command;
+        match Request::of(&command) {
+            Some(request) => install(system, backup, &request),
+            None if command == Command::Uninstall => uninstall(system, backup),
+            None => {
+                assert_eq!(command, Command::StartAudio);
+                start_sound(system)
+            }
+        }
+    }
+
+    /// The values, each beside the pattern it goes by. The patterns have to be
+    /// all there are: what is new does not compile until it has a value here.
+    macro_rules! one_of_each {
+        ($($pattern:pat => $value:expr,)*) => {{
+            let all = [$($value),*];
+            for value in &all {
+                match value {
+                    $($pattern => (),)*
+                }
+            }
+            all
+        }};
+    }
+
+    /// Every state that has a button that sends the setup.
+    fn states_with_a_job() -> Vec<(AudioState, Errand)> {
+        use ProcessorTrouble::*;
+        let troubles = one_of_each![
+            Outdated => Outdated,
+            Newer => Newer,
+            Incomplete => Incomplete,
+            HalfReplaced => HalfReplaced,
+            Unreadable(Unread::InUse) => Unreadable(Unread::InUse),
+            Unreadable(Unread::Newer) => Unreadable(Unread::Newer),
+            Unreadable(Unread::Foreign) => Unreadable(Unread::Foreign),
+            Unreadable(Unread::Damaged) => Unreadable(Unread::Damaged),
+            SoundOff => SoundOff,
+            SwitchedOff => SwitchedOff,
+            NotRunning => NotRunning,
+            WrongRate(_) => WrongRate(384_000),
+            Faulted => Faulted,
+            AccessDenied => AccessDenied,
+            ExclusiveUse => ExclusiveUse,
+            MicrophoneGone => MicrophoneGone,
+            OtherUser => OtherUser,
+            OutOfReach(_) => OutOfReach(String::new()),
+            System(_) => System(String::new()),
+        ];
+        let states = one_of_each![
+            AudioState::Connecting => AudioState::Connecting,
+            AudioState::Running => AudioState::Running,
+            AudioState::Ready => AudioState::Ready,
+            AudioState::NotAttached => AudioState::NotAttached,
+            AudioState::SettingUp(_) => AudioState::SettingUp(Stage::Testing),
+            // The others follow.
+            AudioState::Failed(_) => AudioState::Failed(Incomplete.into()),
+        ];
+        let failed = troubles.map(|trouble| AudioState::Failed(trouble.into()));
+        let mut jobs = Vec::new();
+        for state in states.into_iter().chain(failed) {
+            let offer = offer(&state);
+            let errands = [
+                offer.remedy.and_then(Remedy::errand),
+                offer.moves.then_some(Errand::Move),
+                offer.removes.then_some(Errand::Remove),
+            ];
+            jobs.extend(
+                errands
+                    .into_iter()
+                    .flatten()
+                    .map(|errand| (state.clone(), errand)),
+            );
+        }
+        jobs
+    }
+
+    #[test]
+    fn no_button_of_the_window_ends_in_already_there() {
+        // The machine on which that could happen is among them.
+        let (mut system, scratch) = up_to_date();
+        let by_hand = install(&mut system, &scratch.file(), &plain());
+        assert_eq!(by_hand, Outcome::AlreadyThere);
+
+        let mut errands: Vec<Errand> = Vec::new();
+        for (_, errand) in states_with_a_job() {
+            if !errands.contains(&errand) {
+                errands.push(errand);
+            }
+        }
+        assert_eq!(errands.len(), 4, "{errands:?}");
+        // Whatever the state said: the machine can be another by the time the
+        // user has agreed. So every errand is run on every machine.
+        let chosen = microphone().id;
+        for (name, repairs, system, scratch) in machines_of_all_kinds() {
+            let files = journal::files(&scratch.file()).map(|file| std::fs::read(file).ok());
+            let journal = Journal::load(&scratch.file()).unwrap();
+            let unfinished = journal.is_some_and(|journal| journal.backup.slot.is_none());
+            for &errand in &errands {
+                for consent in [false, true] {
+                    for sound in [true, false] {
+                        let attaches = matches!(errand, Errand::SetUp | Errand::Repair);
+                        if attaches && !sound && !unfinished {
+                            // Not offered without sound. Where a setup was
+                            // interrupted, the next one starts it first.
+                            continue;
+                        }
+                        let when = format!("{errand:?} on {name}, {consent}, {sound}");
+                        let there = Scratch::new();
+                        for (to, holds) in journal::files(&there.file()).iter().zip(&files) {
+                            if let Some(holds) = holds {
+                                std::fs::write(to, holds).unwrap();
+                            }
+                        }
+                        let mut system = system.clone();
+                        system.audio_running = sound;
+                        let job = job(errand, Some(&chosen), consent).unwrap();
+                        let outcome = done(&mut system, &there.file(), &job);
+                        assert_ne!(outcome, Outcome::AlreadyThere, "{when}");
+                        assert!(system.audio_running, "{when}");
+                        if errand == Errand::Repair && repairs || errand == Errand::Remove {
+                            let went_well = matches!(outcome, Outcome::Done { .. });
+                            assert!(went_well, "{when}: {outcome:?}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// What the window makes of the machine when the setup is done with it, as
+    /// far as the backup tells.
+    fn state_after(system: &FakeSystem, backup: &std::path::Path) -> AudioState {
+        let trouble = |trouble: ProcessorTrouble| AudioState::Failed(trouble.into());
+        match Journal::load(backup).unwrap() {
+            _ if !system.audio_running => trouble(ProcessorTrouble::SoundOff),
+            None => AudioState::NotAttached,
+            Some(journal) if journal.backup.slot.is_some() => AudioState::Ready,
+            Some(journal) if journal.backup.keeps_older() => {
+                trouble(ProcessorTrouble::HalfReplaced)
+            }
+            Some(_) => trouble(ProcessorTrouble::Incomplete),
+        }
+    }
+
+    #[test]
+    fn what_the_window_offers_after_a_job_is_no_job_that_must_fail() {
+        // The window goes on by what it is offered. A repair that has taken
+        // everything back leaves no record, and what is then to be done once
+        // more has to name the microphone.
+        let mut taken_back = 0;
+        for (name, _, system, scratch) in machines_of_all_kinds() {
+            let Some(before) = Journal::load(&scratch.file()).unwrap() else {
+                continue;
+            };
+            let microphone = before.backup.endpoint.clone();
+            let there = system.endpoints.iter().any(|it| it.id == microphone);
+            let files =
+                journal::files(&scratch.file()).map(|path| (std::fs::read(&path).ok(), path));
+            for in_time in [true, false] {
+                for (text, path) in &files {
+                    match text {
+                        Some(text) => std::fs::write(path, text).unwrap(),
+                        None => drop(std::fs::remove_file(path)),
+                    }
+                }
+                let mut system = system.clone();
+                // Whatever is tried, nothing of ours runs.
+                system.working.clear();
+                system.slow_from_test = (!in_time).then_some(1);
+                let mut attempt = (Errand::Repair, false);
+                let mut last = None;
+                for step in 0..6 {
+                    let when = format!("{name}, in time: {in_time}, {step}: {attempt:?}");
+                    let (errand, consent) = attempt;
+                    let job = job(errand, Some(&microphone), consent).unwrap();
+                    let outcome = done(&mut system, &scratch.file(), &job);
+                    if there {
+                        assert_ne!(outcome, Outcome::NoSuchMicrophone, "{when}");
+                    }
+                    let state = state_after(&system, &scratch.file());
+                    let ended = Ended {
+                        errand,
+                        outcome,
+                        repeated: last == Some((consent, outcome)),
+                    };
+                    last = Some((consent, outcome));
+                    let steps = next(&ended, &state, None);
+                    attempt = if steps.contains(&Step::Unsigned) {
+                        (once_more(errand, &state), true)
+                    } else if steps.contains(&Step::Again) {
+                        (once_more(errand, &state), consent)
+                    } else {
+                        break;
+                    };
+                    let nothing_left = state == AudioState::NotAttached;
+                    taken_back += usize::from(errand == Errand::Repair && nothing_left);
+                }
+            }
+        }
+        assert!(taken_back > 20, "{taken_back}");
     }
 
     #[test]
@@ -1158,7 +1454,7 @@ mod tests {
                 assert!(!system.said(text::BACK_UNTESTED));
                 assert_installed(&system, &scratch.file(), OLDER, "back");
             } else {
-                assert_eq!(outcome, Outcome::NothingLoaded { consent: true });
+                assert_eq!(outcome, Outcome::ShutsOut);
                 assert_original(&system, "locked out");
             }
         }
@@ -2386,7 +2682,7 @@ mod tests {
 
     #[test]
     fn nothing_loaded_is_not_said_if_the_one_before_was_seen_to_run() {
-        for some_run in [false, true] {
+        for (some_run, slow) in [(false, false), (true, false), (false, true), (true, true)] {
             let (mut system, scratch) = Older::new(BlockOf::This).another();
             if some_run {
                 system.broken.push(BUILD);
@@ -2395,8 +2691,15 @@ mod tests {
             } else {
                 refuse_both(&mut system);
             }
+            // Then the new one is tried in one slot only.
+            system.slow_from_test = slow.then_some(1);
             let outcome = install(&mut system, &scratch.file(), &plain());
-            assert_eq!(outcome, Outcome::NothingLoaded { consent: true });
+            let came_to = match (some_run, slow) {
+                (true, _) => Outcome::ShutsOut,
+                (false, true) => Outcome::OutOfTime { consent: true },
+                (false, false) => Outcome::NothingLoaded { consent: true },
+            };
+            assert_eq!(outcome, came_to);
             assert!(system.said(text::BACK_SHUT) && system.said(text::NONE_LEFT));
             assert_eq!(system.said(text::nothing_loaded(true)), !some_run);
             assert_original(&system, "neither");

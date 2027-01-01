@@ -79,6 +79,7 @@
 //! (`crate::win`), so whoever could write here could write to the registry as
 //! well.
 
+use std::fmt;
 use std::fs::File;
 #[cfg(not(windows))]
 use std::fs::rename;
@@ -582,6 +583,34 @@ pub fn files(path: &Path) -> [PathBuf; 3] {
     [path.to_owned(), copy(path), newer(path)]
 }
 
+/// Why the copy of a damaged backup could not be read either, in words that name
+/// both files. What the system said stays with it ([`is_the_system_s`]).
+#[derive(Debug)]
+struct CopyUnread {
+    words: String,
+    cause: io::Error,
+}
+
+impl fmt::Display for CopyUnread {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.words)
+    }
+}
+
+impl std::error::Error for CopyUnread {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.cause)
+    }
+}
+
+/// Whether an error of [`Journal::load`] is the system's own, of the file or of
+/// its copy. What looks at whose a file is refuses with the same kind of error,
+/// but that one has no number of the system.
+pub fn is_the_system_s(error: &io::Error) -> bool {
+    let cause = std::error::Error::source(error).and_then(|cause| cause.downcast_ref());
+    cause.unwrap_or(error).raw_os_error().is_some()
+}
+
 /// Removes what may lie next to the file: its copy, which must not outlive
 /// the installation, because a later one would fall back to it, and a
 /// version that was never finished.
@@ -773,17 +802,18 @@ impl Journal {
                         // The copy is named next to what was wrong with the
                         // backup, which names its own file except where its
                         // bytes are no text. Otherwise the user looks for the
-                        // other program at the wrong one. The system's number
-                        // for a file in use does not survive that, so the
-                        // kind has to say it.
+                        // other program at the wrong one. The error itself
+                        // has no number of the system any more, so the kind
+                        // has to say that a file is in use.
                         let kind = if in_use(&error) {
                             io::ErrorKind::ResourceBusy
                         } else {
                             error.kind()
                         };
                         let copy = copy.display();
-                        let reason = format!("{damage}; its copy {copy}: {error}");
-                        return Err(io::Error::new(kind, reason));
+                        let words = format!("{damage}; its copy {copy}: {error}");
+                        let cause = error;
+                        return Err(io::Error::new(kind, CopyUnread { words, cause }));
                     }
                     _ => return Err(damage),
                 };
@@ -1570,6 +1600,7 @@ pub(crate) mod tests {
         std::fs::create_dir(copy(&scratch.file())).unwrap();
         let error = Journal::load(&scratch.file()).unwrap_err();
         assert_ne!(error.kind(), io::ErrorKind::InvalidData);
+        assert!(is_the_system_s(&error), "{error:?}");
         for file in [scratch.file(), copy(&scratch.file())] {
             let named = format!("{}: ", file.display());
             assert!(error.to_string().contains(&named), "{error}");

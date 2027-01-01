@@ -8,6 +8,7 @@
 #![deny(clippy::print_stdout, clippy::print_stderr)]
 
 mod app;
+mod attach;
 mod cli;
 mod explain;
 mod icon;
@@ -19,6 +20,7 @@ mod native;
 mod panels;
 #[cfg(test)]
 mod preview;
+mod setting_up;
 mod spectrum;
 mod strokes;
 mod theme;

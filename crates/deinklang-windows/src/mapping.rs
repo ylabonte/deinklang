@@ -20,6 +20,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 use windows::Win32::Foundation::{
     CloseHandle, ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, HANDLE,
+    WIN32_ERROR,
 };
 use windows::Win32::Security::Authorization::{SE_FILE_OBJECT, SetSecurityInfo};
 use windows::Win32::Security::{
@@ -132,6 +133,15 @@ impl Drop for Owned {
         // SAFETY: the handle came from a successful call and is closed once.
         // There is nothing to do about a failure.
         let _ = unsafe { CloseHandle(self.0) };
+    }
+}
+
+/// An error of Windows by its plain number. Rust knows the kind of those, and
+/// not of the number they are wrapped into on their way through COM.
+fn plain(error: &windows::core::Error) -> io::Error {
+    match WIN32_ERROR::from_error(error) {
+        Some(code) => io::Error::from_raw_os_error(code.0 as i32),
+        None => io::Error::from_raw_os_error(error.code().0),
     }
 }
 
@@ -259,27 +269,32 @@ pub fn secure_directory(path: &Path) -> io::Result<()> {
 /// there is something at `path`, [`trust::judge`] has to accept it as a
 /// file. Nothing there is fine.
 pub fn verify_file(path: &Path) -> io::Result<()> {
-    verify(path, Expected::File)
+    verify(path, Expected::File).map(drop)
 }
 
 /// The look of [`secure_directory`] without its changes, for a program that
 /// has no administrator rights. Nothing there is fine.
 pub fn verify_directory(path: &Path) -> io::Result<()> {
-    verify(path, Expected::Directory)
+    verify(path, Expected::Directory).map(drop)
 }
 
-fn verify(path: &Path, expected: Expected) -> io::Result<()> {
+/// Checks, with no more than the right to read, that [`trust::judge`] accepts
+/// what is at `path` as what is `expected` there. Nothing there is fine too, and
+/// the answer says which of the two it is: whoever goes on to open the path has
+/// to know, because something can be put there after this look.
+pub fn verify(path: &Path, expected: Expected) -> io::Result<bool> {
     let handle = match open_itself(path, (READ_CONTROL | FILE_READ_ATTRIBUTES).0) {
         Ok(handle) => handle,
         Err(error)
             if error.code() == ERROR_FILE_NOT_FOUND.to_hresult()
                 || error.code() == ERROR_PATH_NOT_FOUND.to_hresult() =>
         {
-            return Ok(());
+            return Ok(false);
         }
-        Err(error) => return Err(error.into()),
+        Err(error) => return Err(plain(&error)),
     };
-    trust::judge(expected, &inspect(&handle)?).map_err(|refusal| refused(path, refusal))
+    trust::judge(expected, &inspect(&handle)?).map_err(|refusal| refused(path, refusal))?;
+    Ok(true)
 }
 
 /// Opens the file at `path`, and creates it if it is missing, so that only
@@ -541,4 +556,21 @@ pub fn watch(path: &Path) -> io::Result<Pulse> {
     let (bytes, at) = older::calls(version).ok_or_else(|| unusable(Mismatch::Version(version)))?;
     let view = map(path, Taking::AsItIs, bytes)?;
     Ok(Pulse { view, at })
+}
+
+#[cfg(test)]
+mod tests {
+    use windows::Win32::Foundation::{E_FAIL, ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION};
+
+    use super::*;
+
+    #[test]
+    fn what_windows_refuses_is_of_the_kind_rust_knows() {
+        let of = |code: WIN32_ERROR| plain(&code.to_hresult().into());
+        let denied = of(ERROR_ACCESS_DENIED);
+        assert_eq!(denied.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(of(ERROR_SHARING_VIOLATION).raw_os_error(), Some(32));
+        // What is none of those stays what it was.
+        assert_eq!(plain(&E_FAIL.into()).raw_os_error(), Some(E_FAIL.0));
+    }
 }

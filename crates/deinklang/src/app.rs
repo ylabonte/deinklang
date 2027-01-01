@@ -3,28 +3,32 @@
 use std::io::Write;
 #[cfg(test)]
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use deinklang_dsp::util::SILENCE_DB;
 use deinklang_engine::identity::{ID, NAME};
 use deinklang_engine::{InputDevice, MeterSnapshot, SAMPLE_RATE};
-use deinklang_service::attach::Reach;
+use deinklang_service::attach::offer::Remedy;
+use deinklang_service::attach::{Attacher, Call, Occasion, Reach, Sight, Stage, call};
 use deinklang_service::client::Notify;
 use deinklang_service::link::{Line, Link, Outage};
 use deinklang_service::proto::{
-    self, AudioState, Delivery, Event, Everything, HandOver, Notice, Request, Trouble, Welcome,
+    self, AudioState, Delivery, Event, Everything, HandOver, Notice, ProcessorTrouble, Request,
+    Trouble, Welcome,
 };
 use deinklang_text::{Amount, Language, Message, Preference, Texts};
 use eframe::egui::{self, Align, Align2, Color32, Layout, Rect, Sense, Ui, UiBuilder, pos2, vec2};
 use eframe::egui_wgpu::WgpuError;
 
+use crate::attach::{self, Act, Around, Press, SettingUp, View};
 use crate::config::Config;
 use crate::spectrum::Spectrum;
 use crate::strokes::Strokes;
 use crate::widgets::{self, ButtonKind, METER_FLOOR_DB};
 use crate::wizard::{Phase, Wizard};
-use crate::{explain, icon, logbook, menu, names, native, panels, theme};
+use crate::{explain, icon, logbook, menu, names, native, panels, setting_up, theme};
 
 /// Space around and between the cards.
 pub const GAP: f32 = 14.0;
@@ -50,6 +54,9 @@ const TAGLINE_CLEARANCE: f32 = 24.0;
 /// How wide the name of the microphone in the top bar is.
 const INPUT_WIDTH: f32 = 310.0;
 
+/// How wide the button on the banner is at the least.
+const LEAST_REMEDY_WIDTH: f32 = 134.0;
+
 /// How long after one frame the next one comes while meters or spectrum move.
 const FRAME_INTERVAL: Duration = Duration::from_millis(33);
 /// The same where the processor draws the window, for want of a graphics
@@ -57,6 +64,18 @@ const FRAME_INTERVAL: Duration = Duration::from_millis(33);
 /// of processor time, spread over several processors, and the voice chain and
 /// whatever the user is playing need that more.
 const SLOW_FRAME_INTERVAL: Duration = Duration::from_millis(500);
+/// How often the window is drawn at the least while a setup works or what it did
+/// is looked for: a bar moves then, and the page says how far things are. That
+/// goes on for minutes.
+const SETUP_INTERVAL: Duration = Duration::from_millis(250);
+/// The same where the processor draws the window. The setup is measuring sound
+/// meanwhile, and needs it more.
+const SLOW_SETUP_INTERVAL: Duration = Duration::from_secs(1);
+/// How often a window that nobody can see looks for what becomes of a setup.
+const UNSEEN_SETUP_INTERVAL: Duration = Duration::from_secs(1);
+/// How often the microphones are listed anew while the card to choose one from
+/// is on display, in seconds: one that is plugged in appears by itself.
+const LISTS_EVERY_S: f64 = 2.0;
 /// How soon a window that nobody can see looks after itself again, at the
 /// soonest. eframe lets a minimised one do so no more often than this.
 const UNSEEN_INTERVAL: Duration = Duration::from_millis(100);
@@ -108,6 +127,9 @@ pub struct Pace {
     interval: Duration,
     /// When the window last looked after itself.
     passed: Arc<Mutex<Option<Instant>>>,
+    /// Whether a setup is at work, which needs the processor more than the
+    /// displays do.
+    spares: Arc<AtomicBool>,
 }
 
 impl Pace {
@@ -120,6 +142,21 @@ impl Pace {
                 FRAME_INTERVAL
             },
             passed: Arc::default(),
+            spares: Arc::default(),
+        }
+    }
+
+    /// Tells it whether a setup is at work.
+    fn spare(&self, at_work: bool) {
+        self.spares.store(at_work, Ordering::Relaxed);
+    }
+
+    /// How long until the next picture of a setup at work.
+    fn of_a_setup(&self) -> Duration {
+        if self.interval < SETUP_INTERVAL {
+            SETUP_INTERVAL
+        } else {
+            SLOW_SETUP_INTERVAL
         }
     }
 
@@ -136,7 +173,12 @@ impl Pace {
 
     /// What is left of the interval, `since` the last frame.
     fn left(&self, since: Option<Duration>) -> Duration {
-        since.map_or(Duration::ZERO, |since| self.interval.saturating_sub(since))
+        let interval = if self.spares.load(Ordering::Relaxed) {
+            self.of_a_setup()
+        } else {
+            self.interval
+        };
+        since.map_or(Duration::ZERO, |since| interval.saturating_sub(since))
     }
 
     fn last(&self) -> MutexGuard<'_, Option<Instant>> {
@@ -292,6 +334,8 @@ pub enum Status {
     Connecting,
     /// No microphone has been set up yet.
     NotAttached,
+    /// A setup is at work on the microphone, whoever began it.
+    SettingUp(Stage),
     Failed(Trouble),
     /// There is no line to the service that does the processing.
     Offline(Outage),
@@ -313,6 +357,9 @@ enum Help {
     Line(Message<'static>),
     /// Open the microphone again.
     Microphone,
+    /// What the table of [`attach::offer`](deinklang_service::attach::offer)
+    /// has for it.
+    Remedy(Remedy),
     /// Nothing but to have read it: a click puts it away.
     PutAway(Read),
     /// Nothing. It goes when what it speaks of does.
@@ -325,6 +372,9 @@ enum Help {
 enum Read {
     /// That the system did not show the folder with the logs.
     Logs,
+    /// That the system did not show another place the window has sent the user
+    /// to.
+    Place,
     /// [`App::notice`].
     Notice,
     /// [`App::left_behind`].
@@ -415,6 +465,13 @@ pub struct App {
     pub tray: bool,
     /// Where the logs are, if this program keeps any.
     pub logs: Option<native::Logs>,
+    /// What sets a microphone up, where that is a step of its own and can be
+    /// done from here.
+    pub setting_up: Option<SettingUp>,
+    /// What shows the user the places where they put something right.
+    pub guide: Option<native::Guide>,
+    /// When the microphones were listed last for the card to choose one from.
+    listed_at: Option<f64>,
     pub devices: Vec<InputDevice>,
     /// What the service has measured last. It stands until the service says
     /// something else: of what does not change it says little.
@@ -501,6 +558,9 @@ impl App {
             reach: Reach::Every,
             tray: false,
             logs: None,
+            setting_up: None,
+            guide: None,
+            listed_at: None,
             devices: Vec::new(),
             measured: NOTHING,
             meters: MeterView::default(),
@@ -565,6 +625,7 @@ impl App {
             Status::Ready => AudioState::Ready,
             Status::Connecting => AudioState::Connecting,
             Status::NotAttached => AudioState::NotAttached,
+            Status::SettingUp(stage) => AudioState::SettingUp(stage),
             Status::Failed(trouble) => AudioState::Failed(trouble),
             Status::Offline(outage) => return Self::offline(config, outage),
         };
@@ -677,6 +738,7 @@ impl App {
             (Line::Up, AudioState::Running) => Status::Running,
             (Line::Up, AudioState::Ready) => Status::Ready,
             (Line::Up, AudioState::NotAttached) => Status::NotAttached,
+            (Line::Up, AudioState::SettingUp(stage)) => Status::SettingUp(*stage),
             (Line::Up, AudioState::Failed(trouble)) => Status::Failed(trouble.clone()),
         }
     }
@@ -688,9 +750,96 @@ impl App {
     }
 
     /// Whether there is no microphone the window could do anything with:
-    /// none to measure, and none whose original could be heard.
+    /// none to measure, and none whose original could be heard. One that is
+    /// processed in place can only be heard through what processes it.
     pub fn without_microphone(&self) -> bool {
-        self.without_sound() || self.status() == Status::NotAttached
+        let status = self.status();
+        let in_place = || {
+            let faulted = Status::Failed(ProcessorTrouble::Faulted.into());
+            let heard = matches!(status, Status::Ready | Status::Running) || status == faulted;
+            !heard || self.setting_up.as_ref().is_some_and(SettingUp::is_at_work)
+        };
+        self.without_sound()
+            || status == Status::NotAttached
+            || (self.delivery == Delivery::Direct && in_place())
+    }
+
+    /// How the audio side is doing, as far as the window can know.
+    fn audio_now(&self) -> &AudioState {
+        match self.line {
+            Line::Up => &self.audio,
+            Line::Connecting | Line::Down(_) => &AudioState::Connecting,
+        }
+    }
+
+    /// What to call the way to take the processing off the microphone, if that
+    /// can be done from here now.
+    pub fn removal(&self) -> Option<Message<'static>> {
+        let setting_up = self.setting_up.as_ref()?;
+        let offered = !setting_up.is_at_work() && setting_up.offer(self.audio_now()).removes;
+        offered.then(|| setting_up.label(&Press::Remove))
+    }
+
+    /// The page of the dialog around setting up, if one is on display.
+    pub fn page(&self) -> Option<View> {
+        let around = Around {
+            texts: self.texts,
+            state: self.audio_now(),
+            processed: self.processed.as_ref(),
+        };
+        self.setting_up.as_ref()?.view((self.clock)(), &around)
+    }
+
+    /// Does what the user has pressed on the card, on the banner, behind the
+    /// gear or in the dialog around setting up.
+    pub fn press(&mut self, ctx: &egui::Context, press: Press) {
+        let (now, state) = ((self.clock)(), self.audio_now().clone());
+        let Some(setting_up) = &mut self.setting_up else {
+            return;
+        };
+        let act = setting_up.press(press, now, &state, self.processed.as_ref());
+        // It is drawn as it is now, whatever comes of the press.
+        ctx.request_repaint();
+        let place = match act {
+            None => None,
+            // The setup needs the microphone, and stops the sound.
+            Some(Act::Begun) => return self.close_calibration(),
+            Some(Act::Calibrate) => {
+                self.close_calibration();
+                self.wizard = Some(Wizard::new());
+                return;
+            }
+            Some(Act::OwnLog) => return self.logs.iter().for_each(|logs| logs.open(ctx)),
+            Some(Act::SetupFolder) => setting_up.folder().map(native::Place::SetupFolder),
+            Some(Act::SoundSettings) => Some(native::Place::SoundSettings),
+            Some(Act::PrivacySettings) => Some(native::Place::PrivacySettings),
+        };
+        for (guide, place) in self.guide.iter().zip(place) {
+            guide.show(place, ctx);
+        }
+    }
+
+    /// What there is to say about a folder or a page that the system did not
+    /// show when the user asked for it a moment ago.
+    pub fn not_shown(&self) -> Option<String> {
+        self.what_was_not_shown().map(|(words, _)| words)
+    }
+
+    fn what_was_not_shown(&self) -> Option<(String, Read)> {
+        let texts = self.texts;
+        if let Some(logs) = self.logs.as_ref().filter(|logs| logs.not_shown()) {
+            let folder = &logs.folder().display().to_string();
+            return Some((texts.say(Message::LogFolderNotShown { folder }), Read::Logs));
+        }
+        let words = match self.guide.as_ref()?.not_shown()? {
+            native::Place::SetupFolder(folder) => {
+                let folder = &folder.display().to_string();
+                texts.say(Message::SetupFolderNotShown { folder })
+            }
+            native::Place::SoundSettings => texts.say(Message::SoundSettingsNotShown),
+            native::Place::PrivacySettings => texts.say(Message::PrivacySettingsNotShown),
+        };
+        Some((words, Read::Place))
     }
 
     /// What the microphone that is processed in place is called.
@@ -998,7 +1147,10 @@ impl App {
         let seen = self.can_be_seen(visible);
         self.pace.pass();
         let offered = self.offer == Offer::Usable;
-        self.pass(seen, (self.clock)());
+        let now = (self.clock)();
+        self.pass(seen, now);
+        self.look_after_the_setup(ctx, seen, now);
+        self.pace.spare(self.has_a_setup());
         // A list that was open when the controls stopped being offered
         // goes with them: an entry in it is a control like any other,
         // and would set what nobody takes. Only the settings can be opened
@@ -1007,6 +1159,43 @@ impl App {
             egui::Popup::close_all(ctx);
         }
         ctx.request_repaint_after(self.due_in(seen));
+    }
+
+    /// Goes on with what the window does about setting up a microphone, also
+    /// while nobody sees it.
+    fn look_after_the_setup(&mut self, ctx: &egui::Context, seen: bool, now: f64) {
+        let state = self.audio_now().clone();
+        let own_log = self.logs.is_some();
+        let Some(setting_up) = &mut self.setting_up else {
+            return;
+        };
+        let news = setting_up.pass(now, &state, own_log);
+        let choosing = seen && state == AudioState::NotAttached;
+        if news.ended {
+            // Whoever does something else meanwhile finds out that it is over.
+            let in_front = ctx.input(|i| i.viewport().focused) == Some(true);
+            let sight = if seen && in_front {
+                Sight::InFront
+            } else {
+                Sight::Behind
+            };
+            if call(Occasion::Over, sight) == Call::AskForAttention {
+                let kind = egui::UserAttentionType::Informational;
+                ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(kind));
+            }
+        }
+        if news.another {
+            // There is no sound to measure, and nothing in a list that is still
+            // open can be used.
+            self.close_calibration();
+            egui::Popup::close_all(ctx);
+        }
+        if !choosing {
+            self.listed_at = None;
+        } else if self.listed_at.is_none_or(|at| now - at >= LISTS_EVERY_S) {
+            self.listed_at = Some(now);
+            self.refresh_devices();
+        }
     }
 
     /// Whether somebody can see the window, as far as can be known. The
@@ -1042,24 +1231,52 @@ impl App {
         !self.meters.shows(&self.measured) || self.spectrum.moves()
     }
 
+    /// Whether a setup is at work, or its page still looks for what came of it.
+    fn has_a_setup(&self) -> bool {
+        self.setting_up.as_ref().is_some_and(SettingUp::moves)
+    }
+
+    /// The same, or what a repair came to is to be seen without a page.
+    fn awaits_a_setup(&self) -> bool {
+        self.setting_up.as_ref().is_some_and(SettingUp::is_awaited)
+    }
+
     /// How long the window can wait until it looks after itself again, if
     /// nothing arrives. What arrives wakes it, and so does the user.
     fn due_in(&self, seen: bool) -> Duration {
         let link = self.link.due_in();
         if !seen {
-            return link.max(UNSEEN_INTERVAL);
+            let link = link.max(UNSEEN_INTERVAL);
+            return if self.awaits_a_setup() {
+                link.min(UNSEEN_SETUP_INTERVAL)
+            } else {
+                link
+            };
         }
-        if self.moving() {
+        let goes_on = if self.has_a_setup() {
+            // Instead of the displays and not beside them: a removal does not
+            // stop the sound at once, and while Windows asks for the permission
+            // somebody can go on talking. The service in this process would
+            // have its displays drawn as well for as long as there is sound.
+            // Whatever else it has to do can wait for so long.
+            self.pace.of_a_setup()
+        } else if self.moving() {
             return self.pace.interval;
-        }
-        // The controls of a window without a line are dimmed after a while.
-        let dimming = match (self.offer, self.without_line_since, self.passed_at) {
-            (Offer::Held, Some(since), Some(now)) => {
-                Duration::from_secs_f64((since + DIM_AFTER_S - now).max(0.0))
-            }
-            _ => link,
+        } else if self.awaits_a_setup() {
+            link.min(self.pace.of_a_setup())
+        } else if self.listed_at.is_some() {
+            link.min(Duration::from_secs_f64(LISTS_EVERY_S))
+        } else {
+            link
         };
-        link.min(dimming).max(self.pace.interval)
+        // The controls of a window without a line are dimmed after a while.
+        let next = match (self.offer, self.without_line_since, self.passed_at) {
+            (Offer::Held, Some(since), Some(now)) => goes_on.min(Duration::from_secs_f64(
+                (since + DIM_AFTER_S - now).max(0.0),
+            )),
+            _ => goes_on,
+        };
+        next.max(self.pace.interval)
     }
 
     /// Tells the service whether to report what the displays show: only
@@ -1128,7 +1345,13 @@ impl App {
                     self.unsaved = notice.is_some();
                     self.notice = notice;
                 }
-                Event::Inputs(devices) => self.devices = devices,
+                Event::Inputs { devices, default } => {
+                    let now = (self.clock)();
+                    if let Some(setting_up) = &mut self.setting_up {
+                        setting_up.take_inputs(&devices, default, now);
+                    }
+                    self.devices = devices;
+                }
                 Event::Live(live) => {
                     self.measured = live.meters.unwrap_or(NOTHING);
                     let new = self.measured;
@@ -1195,10 +1418,16 @@ impl App {
         ui.painter().rect_filled(window, 0.0, theme::BACKGROUND);
         let content = window.shrink(MARGIN);
 
+        // Behind a dialog nothing can be used. egui sees to that for the pointer
+        // and the keyboard, but would still offer it to a screen reader.
+        if self.wizard.is_some() || self.page().is_some() {
+            ui.disable();
+            ui.set_opacity(1.0);
+        }
+
         let (top, mut rest) = split_top(content, TOP_BAR_HEIGHT);
         place(ui, top, |ui| self.top_bar(ui));
 
-        let texts = self.texts;
         if let Some(problem) = self.problem() {
             let (banner, below) = split_top(rest, 40.0);
             rest = below;
@@ -1213,10 +1442,22 @@ impl App {
 
         // The controls would work on nothing, and say nothing about why.
         if self.status() == Status::NotAttached {
-            place(ui, main, |ui| panels::set_up(self, ui));
-            return;
+            place(ui, main, |ui| setting_up::card(self, ui));
+        } else {
+            self.controls(ui, main);
         }
 
+        // One at a time: a calibration is over when a setup begins.
+        if self.wizard.is_some() {
+            panels::calibration(self, ui.ctx());
+        } else {
+            setting_up::dialog(self, ui.ctx());
+        }
+    }
+
+    /// The tone curve, the chain and what turns it, in `main`.
+    fn controls(&mut self, ui: &mut Ui, main: Rect) {
+        let texts = self.texts;
         let controls_height = if self.config.expert {
             let others = CHAIN_HEIGHT + 2.0 * GAP + MIN_TONE_HEIGHT;
             EXPERT_CONTROLS_HEIGHT.min(main.height() - others)
@@ -1240,10 +1481,6 @@ impl App {
             self.withhold(ui);
             panels::controls(self, ui);
         });
-
-        if self.wizard.is_some() {
-            panels::calibration(self, ui.ctx());
-        }
     }
 
     /// What the banner has to say, if anything: first the answer to a click
@@ -1252,14 +1489,17 @@ impl App {
     /// processed, what became of the settings, and last what is no fault.
     fn problem(&self) -> Option<Problem> {
         let texts = self.texts;
-        if let Some(logs) = self.logs.as_ref().filter(|logs| logs.not_shown()) {
-            let folder = &logs.folder().display().to_string();
+        if let Some((words, read)) = self.what_was_not_shown() {
             return Some(Problem {
-                words: texts.say(Message::LogFolderNotShown { folder }),
+                words,
                 color: theme::BAD,
-                help: Help::PutAway(Read::Logs),
+                help: Help::PutAway(read),
             });
         }
+        // While a job of this window works the state goes through all kinds of
+        // things, and the dialog says what is going on.
+        let own = self.setting_up.as_ref();
+        let at_work = own.is_some_and(|it| it.working().is_some());
         let (color, words, help) = match (self.status(), &self.notice) {
             (Status::Offline(outage), _) => {
                 let reason = &explain::outage(texts, &outage);
@@ -1276,9 +1516,25 @@ impl App {
                 let words = texts.say(Message::NoSound { reason });
                 (theme::BAD, words, Help::Microphone)
             }
-            (Status::Failed(Trouble::Processor(trouble)), _) => {
-                let words = explain::processor(texts, &trouble, self.processed.as_ref());
-                (theme::BAD, words, Help::Nothing)
+            (Status::Failed(Trouble::Processor(trouble)), _) if !at_work => {
+                let microphone = self.processed.as_ref();
+                let state = self.audio_now();
+                let (words, remedy) = match &self.setting_up {
+                    Some(it) if it.is_in_vain(state) => {
+                        let words = texts.say(Message::ProcessorRepairInVain);
+                        (words, it.offer(state).remedy)
+                    }
+                    Some(it) => {
+                        let words = explain::processor_here(texts, &trouble, microphone);
+                        (words, it.offer(state).remedy)
+                    }
+                    None => (explain::processor(texts, &trouble, microphone), None),
+                };
+                (
+                    theme::BAD,
+                    words,
+                    remedy.map_or(Help::Nothing, Help::Remedy),
+                )
             }
             (_, Some(Notice::NotSaved(error))) => {
                 let reason = &explain::configuration(texts, error);
@@ -1289,13 +1545,16 @@ impl App {
                 let words = texts.say(Message::LeftBehind);
                 (theme::BAD, words, Help::PutAway(Read::LeftBehind))
             }
+            (Status::Failed(_), None) if at_work => return None,
             (Status::Failed(_), None) => {
                 let words = texts.say(Message::NoSoundYet);
                 (theme::TEXT_DIM, words, Help::Nothing)
             }
             // A card says what there is to do about it.
             (Status::NotAttached, None) => return None,
-            (Status::Running | Status::Ready | Status::Connecting, None) => return None,
+            (Status::Running | Status::Ready | Status::Connecting | Status::SettingUp(_), None) => {
+                return None;
+            }
         };
         Some(Problem { words, color, help })
     }
@@ -1463,7 +1722,10 @@ impl App {
 
     fn status_display(&self, ui: &mut Ui) {
         let texts = self.texts;
+        let own = self.setting_up.as_ref().and_then(SettingUp::working);
         let (color, text) = match self.status() {
+            // What the window does itself it knows better than the state does.
+            _ if let Some(title) = own => (theme::WARN, title),
             Status::Running => (
                 theme::GOOD,
                 Message::StatusActive {
@@ -1472,6 +1734,7 @@ impl App {
             ),
             Status::Ready => (theme::GOOD, Message::StatusReady),
             Status::Connecting => (theme::WARN, Message::StatusConnecting),
+            Status::SettingUp(_) => (theme::WARN, Message::StatusSettingUp),
             Status::NotAttached => (theme::TEXT_MUTED, Message::StatusNotSetUp),
             Status::Failed(_) if self.without_sound() => {
                 (theme::TEXT_MUTED, Message::StatusNoSoundYet)
@@ -1549,13 +1812,19 @@ impl App {
         let remedy = match help {
             Help::Line(message) => Some(*message),
             Help::Microphone => Some(Message::Reconnect),
+            Help::Remedy(remedy) => Some(attach::label_of(*remedy)),
             Help::PutAway(_) | Help::Nothing => None,
         };
+        // As wide as what is on it, and none narrower than another.
+        let label = remedy.map(|remedy| self.texts.say(remedy));
+        let width = label.as_ref().map_or(0.0, |text| {
+            widgets::button_width(ui, text).max(LEAST_REMEDY_WIDTH)
+        });
         let button = Rect::from_min_max(
-            pos2(rect.right() - 138.0, rect.top() + 4.0),
+            pos2(rect.right() - 4.0 - width, rect.top() + 4.0),
             pos2(rect.right() - 4.0, rect.bottom() - 4.0),
         );
-        let text_right = if remedy.is_some() {
+        let text_right = if label.is_some() {
             button.left() - 10.0
         } else {
             rect.right() - 14.0
@@ -1580,7 +1849,7 @@ impl App {
         // Where the message stands; a click anywhere on the banner puts
         // away one that can be.
         let (area, sense) = match help {
-            Help::Line(_) | Help::Microphone => {
+            Help::Line(_) | Help::Microphone | Help::Remedy(_) => {
                 let beside_the_button = pos2(text_right, rect.bottom());
                 (
                     Rect::from_min_max(rect.min, beside_the_button),
@@ -1594,14 +1863,15 @@ impl App {
         if shortened {
             response = response.on_hover_text(words);
         }
-        if let Some(remedy) = remedy {
-            let text = self.texts.say(remedy);
+        if let Some(text) = label {
             if widgets::button(ui, button, &text, ButtonKind::Secondary).clicked() {
-                if matches!(help, Help::Line(_)) {
-                    self.link.retry();
-                } else {
-                    self.refresh_devices();
-                    self.link.send(Request::RestartAudio);
+                match help {
+                    Help::Line(_) => self.link.retry(),
+                    Help::Remedy(remedy) => self.press(ui.ctx(), Press::Remedy(*remedy)),
+                    Help::Microphone | Help::PutAway(_) | Help::Nothing => {
+                        self.refresh_devices();
+                        self.link.send(Request::RestartAudio);
+                    }
                 }
             }
         } else if let Help::PutAway(read) = help
@@ -1609,6 +1879,7 @@ impl App {
         {
             match read {
                 Read::Logs => self.logs.iter().for_each(native::Logs::put_away),
+                Read::Place => self.guide.iter().for_each(native::Guide::put_away),
                 Read::Notice => self.notice = None,
                 Read::LeftBehind => self.left_behind = false,
             }
@@ -1720,6 +1991,7 @@ pub fn run(
 pub struct Furnishing {
     link: Box<dyn Link>,
     pace: Pace,
+    attacher: Option<Box<dyn Attacher>>,
 }
 
 impl Furnishing {
@@ -1734,6 +2006,8 @@ impl Furnishing {
         App {
             pace: self.pace,
             logs: native::logs(),
+            setting_up: self.attacher.map(SettingUp::new),
+            guide: native::guide(),
             ..App::new(self.link, config, file, input, wanted)
         }
     }
@@ -1759,7 +2033,11 @@ fn furnished_at(
     theme::install(&context.egui_ctx);
     let (window, paced) = (context.egui_ctx.clone(), pace.clone());
     let link = line(Arc::new(move || window.request_repaint_after(paced.wait())));
-    Furnishing { link, pace }
+    Furnishing {
+        link,
+        pace,
+        attacher: native::attacher(context),
+    }
 }
 
 #[cfg(test)]
@@ -2008,7 +2286,7 @@ mod tests {
         // So long that no machine is too slow for it.
         let pace = Pace {
             interval: Duration::from_secs(3600),
-            passed: Arc::default(),
+            ..Pace::new(false)
         };
         let kept: Rc<RefCell<Option<Notify>>> = Rc::default();
         let keeper = kept.clone();
@@ -2034,6 +2312,50 @@ mod tests {
         // ... and the news comes with that frame, not on top of it.
         let waits = news().unwrap();
         assert!(waits > Duration::ZERO && waits <= Duration::from_secs(3600));
+    }
+
+    #[test]
+    fn a_setup_at_work_is_looked_after_seldom_enough_to_leave_it_the_processor() {
+        use crate::attach::testing::Bench;
+        use deinklang_service::attach::offer::Errand;
+
+        for (by_the_processor, seen, wanted) in [
+            (false, true, SETUP_INTERVAL),
+            (true, true, SLOW_SETUP_INTERVAL),
+            (false, false, UNSEEN_SETUP_INTERVAL),
+        ] {
+            // Nothing else has this window look after itself any sooner.
+            let mut app = App::preview(Config::default(), Status::Offline(Outage::Ended));
+            app.pace = Pace::new(by_the_processor);
+            assert!(app.due_in(seen) > wanted, "{:?}", app.due_in(seen));
+            let mut bench = Bench::first();
+            bench.begin(Errand::SetUp);
+            app.setting_up = Some(bench.it);
+            assert_eq!(app.due_in(seen), wanted);
+            // Somebody talks meanwhile, and the displays would have to follow.
+            app.measured = moment(-20.0);
+            assert!(app.moving());
+            assert_eq!(app.due_in(seen), wanted);
+        }
+
+        // Nor does what arrives, a new measurement each time, wake it sooner.
+        let pace = Pace::new(false);
+        let just_now = || pace.left(Some(Duration::ZERO));
+        pace.spare(true);
+        assert_eq!(just_now(), SETUP_INTERVAL);
+        pace.spare(false);
+        assert_eq!(just_now(), FRAME_INTERVAL);
+        // The window tells it.
+        let ctx = egui::Context::default();
+        let mut app = App::preview(Config::default(), Status::Offline(Outage::Ended));
+        let mut bench = Bench::first();
+        bench.begin(Errand::SetUp);
+        app.setting_up = Some(bench.it);
+        app.tick(&ctx);
+        assert_eq!(app.pace.left(Some(Duration::ZERO)), SETUP_INTERVAL);
+        app.setting_up = None;
+        app.tick(&ctx);
+        assert_eq!(app.pace.left(Some(Duration::ZERO)), FRAME_INTERVAL);
     }
 
     #[test]
@@ -2129,6 +2451,170 @@ mod tests {
         assert_eq!(app.due_in(true), FRAME_INTERVAL);
         app.spectrum.update(60.0);
         assert_ne!(app.due_in(true), FRAME_INTERVAL);
+    }
+
+    /// How often a window with a job under way is drawn in ten seconds. The
+    /// effect is in `audio`, and its microphone delivers `meters`.
+    fn frames_beside_a_setup(
+        (by_the_processor, sound_wakes): (bool, bool),
+        audio: AudioState,
+        meters: impl Fn(f64) -> Option<MeterSnapshot>,
+    ) -> usize {
+        use crate::attach::testing::Bench;
+        use deinklang_service::attach::offer::Errand;
+
+        let microphone = Some(crate::attach::testing::microphone("in place"));
+        let mut app =
+            App::preview_in_place(Config::default(), audio.clone(), microphone, Reach::Every);
+        app.pace = Pace::new(by_the_processor);
+        app.script().wakes = sound_wakes;
+        let mut bench = Bench::new(AudioState::Ready);
+        bench.begin(Errand::Remove);
+        app.setting_up = Some(bench.it);
+        let time = Rc::new(std::cell::Cell::new(0.0));
+        let clock = time.clone();
+        app.clock = Box::new(move || clock.get());
+        let ctx = egui::Context::default();
+        let mut frames = 0;
+        while time.get() < 15.0 {
+            app.script().meters = meters(time.get());
+            app.tick(&ctx);
+            app.is_drawn(&ctx);
+            frames += usize::from(time.get() >= 5.0);
+            time.set(time.get() + app.due_in(true).as_secs_f64());
+        }
+        assert!(app.setting_up.as_ref().unwrap().working().is_some());
+        frames
+    }
+
+    #[test]
+    fn a_window_with_a_job_under_way_is_drawn_for_that_and_not_for_the_sound() {
+        let silence = |_| Some(moment(-90.0));
+        let voice = |now: f64| Some(moment(-20.0 - (now * 10.0 % 20.0) as f32));
+        for audio in [
+            AudioState::Running,
+            AudioState::Ready,
+            AudioState::Connecting,
+            AudioState::SettingUp(deinklang_service::attach::Stage::Testing),
+        ] {
+            // Four a second, and one where the processor draws.
+            for (by_the_processor, wanted) in [(false, 40..=41), (true, 10..=11)] {
+                for wakes in [true, false] {
+                    let kind = (by_the_processor, wakes);
+                    let counted = [
+                        frames_beside_a_setup(kind, audio.clone(), voice),
+                        frames_beside_a_setup(kind, audio.clone(), silence),
+                        frames_beside_a_setup(kind, audio.clone(), |_| None),
+                    ];
+                    let right = counted.iter().all(|frames| wanted.contains(frames));
+                    assert!(right, "{audio:?} {kind:?}: {counted:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_displays_move_again_as_soon_as_the_page_of_a_repair_is_closed() {
+        use crate::attach::testing::Bench;
+        use deinklang_service::attach::{Outcome, State, offer::Errand};
+
+        let broken = || AudioState::Failed(ProcessorTrouble::Incomplete.into());
+        let mut bench = Bench::new(broken());
+        bench.begin(Errand::Repair);
+        bench.script().state = State::Over(Outcome::Failed);
+        bench.pass(0.1);
+        let just_after = bench.now + 0.1;
+        let mut app = App::preview(Config::default(), Status::Running);
+        app.measured = moment(-20.0);
+        app.setting_up = Some(bench.it);
+        assert_eq!(app.due_in(true), SETUP_INTERVAL);
+        let setting_up = app.setting_up.as_mut().unwrap();
+        setting_up.press(Press::Close, 0.0, &broken(), None);
+        assert!(setting_up.is_awaited() && app.page().is_none());
+        assert_eq!(app.due_in(true), FRAME_INTERVAL);
+        // What the repair came to is looked for all the same.
+        app.measured = NOTHING;
+        assert!(!app.moving() && app.due_in(true) <= SETUP_INTERVAL);
+        // What the service has to do sooner does not wait for that.
+        app.script().wakes = false;
+        app.pass(true, just_after);
+        app.pace = Pace::new(true);
+        assert!(app.link.due_in() < SLOW_FRAME_INTERVAL && !app.moving());
+        assert_eq!(app.due_in(true), SLOW_FRAME_INTERVAL);
+        // Nor does what arrives wait as it does beside a setup.
+        app.pace = Pace::new(false);
+        app.clock = Box::new(move || just_after);
+        app.tick(&egui::Context::default());
+        assert!(app.awaits_a_setup());
+        assert_eq!(app.pace.left(Some(Duration::ZERO)), FRAME_INTERVAL);
+
+        // Unseen, and with a service that has nothing to do itself.
+        let mut quiet = App::preview(Config::default(), Status::Offline(Outage::Ended));
+        assert!(quiet.due_in(false) > UNSEEN_SETUP_INTERVAL);
+        quiet.setting_up = app.setting_up.take();
+        assert_eq!(quiet.due_in(false), UNSEEN_SETUP_INTERVAL);
+        assert_eq!(quiet.due_in(true), SETUP_INTERVAL);
+    }
+
+    #[test]
+    fn the_card_does_not_keep_the_service_waiting_for_the_list_of_microphones() {
+        let mut app = App::preview(Config::default(), Status::NotAttached);
+        app.pass(true, 0.0);
+        app.setting_up = Some(crate::attach::testing::Bench::first().it);
+        let service = app.link.due_in();
+        app.listed_at = Some(0.0);
+        assert!(service < Duration::from_secs_f64(LISTS_EVERY_S));
+        assert_eq!(app.due_in(true), service);
+    }
+
+    #[test]
+    fn beside_a_job_of_the_window_nothing_is_offered_and_no_fault_is_told_of() {
+        use crate::attach::testing::Bench;
+        use deinklang_service::attach::offer::Errand;
+
+        let window = |state: AudioState, errand| {
+            let mut app =
+                App::preview_in_place(Config::default(), state.clone(), None, Reach::Every);
+            app.pass(true, 0.0);
+            let mut bench = Bench::new(state);
+            let idle = Bench::new(AudioState::Ready).it;
+            bench.begin(errand);
+            app.setting_up = Some(idle);
+            (app, bench.it)
+        };
+        // Windows still asks, and the effect runs as before.
+        let (mut app, working) = window(AudioState::Ready, Errand::Remove);
+        assert!(!app.without_microphone());
+        app.setting_up = Some(working);
+        assert!(app.without_microphone());
+        // The dialog says what is going on.
+        for (trouble, errand) in [
+            (ProcessorTrouble::Incomplete, Errand::Repair),
+            (ProcessorTrouble::SoundOff, Errand::StartSound),
+        ] {
+            let (mut app, working) = window(AudioState::Failed(trouble.into()), errand);
+            assert!(app.problem().is_some());
+            app.setting_up = Some(working);
+            assert!(app.problem().is_none(), "{errand:?}");
+        }
+    }
+
+    #[test]
+    fn nothing_is_offered_by_a_state_from_before_the_line_went_down() {
+        let microphone = Some(crate::attach::testing::microphone("in place"));
+        let mut app = App::preview_in_place(
+            Config::default(),
+            AudioState::Ready,
+            microphone,
+            Reach::Every,
+        );
+        app.pass(true, 0.0);
+        app.setting_up = Some(crate::attach::testing::Bench::new(AudioState::Ready).it);
+        assert!(app.removal().is_some());
+        for line in [Line::Connecting, Line::Down(Outage::Ended)] {
+            app.line = line;
+            assert!(app.removal().is_none());
+        }
     }
 
     /// A moment with this level at the microphone and in what goes out, where

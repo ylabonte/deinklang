@@ -123,7 +123,11 @@ fn report(
                 return Err(processor(texts, trouble, &status));
             }
             AudioState::NotAttached => return Err(not_set_up(texts)),
-            AudioState::Connecting | AudioState::Running | AudioState::Ready => told = None,
+            // It goes on by itself when the setup is done.
+            AudioState::Connecting
+            | AudioState::SettingUp(_)
+            | AudioState::Running
+            | AudioState::Ready => told = None,
         }
         while let Some(report) = core.next_report() {
             let heard = match report {
@@ -344,6 +348,7 @@ pub fn status<H: Host>(texts: Texts, host: &H, out: &mut dyn Write) -> Result<bo
             },
             AudioState::Ready => Message::StatusSoundReady { microphone },
             AudioState::Connecting => Message::StatusSoundConnecting,
+            AudioState::SettingUp(_) => Message::StatusSoundSettingUp,
             AudioState::NotAttached => {
                 failed = not_set_up(texts);
                 Message::StatusSoundFailed { reason: &failed }
@@ -590,6 +595,7 @@ mod tests {
     use std::io::Read;
 
     use deinklang_engine::MeterSnapshot;
+    use deinklang_service::attach::Stage;
     use deinklang_service::audio::Scripted;
     use deinklang_service::config::OnClose;
     use deinklang_service::host::memory::Memory;
@@ -1088,6 +1094,13 @@ mod tests {
                 Language::De => {
                     "Ton: bereit, mit „Scarlett 2i2“; gerade nimmt kein anderes Programm auf"
                 }
+            };
+            assert_eq!(line, expected);
+        }
+        for (language, line) in both(|| AudioState::SettingUp(Stage::Testing)) {
+            let expected = match language {
+                Language::En => "Sound: a setup is at work on the microphone",
+                Language::De => "Ton: ein Setup arbeitet gerade am Mikrofon",
             };
             assert_eq!(line, expected);
         }

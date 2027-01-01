@@ -67,8 +67,15 @@ two of them would write each other's settings over, it takes the lock of the
 service first (`arranged` in `crates/deinklang/src/line.rs`), and a second one
 says that the program is open already and ends. The settings are read once the
 lock is held (`claimed_then_read` in `crates/deinklang/src/main.rs`), because
-until then another one may still save them. It cannot attach the effect
-either; that is the setup's. The steps to both are the checklist in
+until then another one may still save them.
+
+The window has the setup do what takes administrator rights: put the effect on a
+microphone, finish an installation that did not get to its end, start Windows'
+sound and take the effect off again
+([how](#the-setup-as-a-helper-of-the-window)). It cannot yet move the effect to
+another microphone, replace an older version, or repair one that is switched off
+or that Windows does not run; those take the setup in a terminal. The steps to
+that and to the service are the checklist in
 [a comment on issue 9](https://github.com/ylabonte/deinklang/issues/9#issuecomment-8139740682).
 
 **The two ways of delivery.** A virtual microphone does not need a driver
@@ -335,8 +342,8 @@ are written by plain code outside `src/win`, which the tests run on directories
 of their own.
 
 **The setup as a helper of the window.** The window has no administrator
-rights and gets none: it is to start the setup with them, out of sight, and to
-watch it. What the two say to each other fits every platform and is in
+rights and gets none: it starts the setup with them, out of sight, and watches
+it. What the two say to each other fits every platform and is in
 `crates/deinklang-service/src/attach.rs`: a `Job`, the `Stage` it is at, and
 the `Outcome`. An `Attacher` begins a job, on a thread of its own, and never
 keeps the window waiting. For Windows that is `Setup` in
@@ -345,20 +352,24 @@ keeps the window waiting. For Windows that is `Setup` in
 
 | File | Has |
 | --- | --- |
-| `helper.rs` | The order of it: the command line, waiting, the stages, what the exit code means, what is in the way if the setup refuses its directory, and at the end whether Windows' sound runs |
+| `helper.rs` | The order of it: the command line, waiting, the stages, what the exit code means, what is in the way if the setup refuses its directory, and at the end whether Windows' sound runs, unless the setup never ran |
 | `exit_code.rs` | The number for each outcome |
 | `progress.rs` | The file `progress.toml`, which a setup at work keeps up to date, at least once a second. A setup in a terminal does that too |
+| `place.rs` | Reading in the setup's directory without administrator rights: only what the setup itself can have put there. The audio side reads through it too |
+| `paths.rs` | The files the setup keeps. Their paths are only to be had after a look at whose they are, by every command: `read` in `win/mod.rs` is the way in for those that change nothing, `enter` for the others |
 | `win/helper.rs` | Starting the setup, its process, and the audio services, asked without special rights |
+| `win/foreground.rs` | Where the window is, and bringing it to the front |
 | `services.rs` | Stopping and starting the audio services, and getting them going in the last moments of the setup |
 | `ending.rs` | What the setup does not begin any more once those have begun |
 | `win/session.rs` | The window nobody sees through which Windows tells the setup that the user logs off |
 
 With `--for-window` the setup shows nothing and waits for no key, takes a
 microphone by its GUID only and no library but its own, and begins no further
-slot after three minutes. That is looked at between two slots only, so the
-whole can take longer: five minutes were seen with a library that was slow to
-load. While the older effect is put back, the stage is `putting-back`
-throughout, its test included.
+slot after three minutes. What it then comes to is `OutOfTime`, or `ShutsOut`
+if the effect ran in one of those that were tried. That is looked at between
+two slots only, so the whole can take longer: five minutes were seen with a
+library that was slow to load. While the older effect is put back, the stage
+is `putting-back` throughout, its test included.
 
 If the user logs off meanwhile, the setup asks Windows to wait. On Windows 11
 that was seen to work for logging off, restarting and shutting down: Windows
@@ -398,29 +409,115 @@ that (`log.rs`), if it gets as far as writing there. It does not if the
 directory is not its own or another setup is at work, nor if it ends before
 there is a log it may write, for instance without administrator rights. Where
 the exit code leaves the reason open, the log of the window says how to learn
-it. Nothing in the window begins a job yet.
-`crates/deinklang-apo-setup/examples/for_window.rs` does what the window will,
+it. What the window offers in which state, and what after a job, is one
+table without a word or a line of drawing in it: `attach/offer.rs` in
+`crates/deinklang-service`. A test of the setup runs every errand in it on every
+machine its tests can make, by the command line the window uses. `Scripted` in
+`attach.rs` stands in for the setup where there is none.
+`crates/deinklang-apo-setup/examples/for_window.rs` does what the window does,
 from a terminal.
 
-For whoever has the window begin jobs, this was seen in a trial on Windows 11
-with that program and is still open:
+**The window's side** is in two files of `crates/deinklang`. `attach.rs` is the
+model, without a line of drawing: which page of the one dialog is on display,
+what it says, which buttons it has, and what a press does. `setting_up.rs` draws
+that, and the card of the first start. The rules of the model:
 
-* **After "Cancel" nobody hears the outcome.** The program that had started the
-  setup was ended about 0.2 seconds after the sign-out began, before the user
-  had chosen, while the setup went on. That was a console program; how the
-  window fares has to be tried. When it starts and finds `progress.toml`
+* One thing at a time. While a setup works, its own or somebody else's, the page
+  has no button and cannot be closed, and no other job begins.
+* A page, and a button that turns up on one, takes no press for 0.6 seconds: the
+  second click of a double click must not agree to something.
+* What came of the job is the setup's word. What is in place now is only ever
+  read from the state, and not before the audio side can have seen the result:
+  after two seconds at the earliest, and after eight at the latest. There is one
+  exception: a removal after which the state still speaks of an unfinished
+  installation has not worked, whatever the setup said.
+* A removal can take the effect off and keep the backup all the same, because of
+  the microphone's formats. The setup leaves the code of a failure then, and the
+  state says that nothing is attached. So the helper looks into the backup and
+  makes an outcome of its own of it (`Outcome::RecordKept`), and the page says
+  what is kept and what to do. If Windows' sound is off as well, only that is
+  said. After a set-up that failed and left such a backup, the page does not
+  speak of it; the next one goes on from it.
+* That Windows' sound does not run goes before whatever else came of a setup,
+  with two exceptions. One that was cut short (`Outcome::CutShort`) is said to
+  have been, with the sound beside it, because the job is still to be done. And
+  the reason why a setup never ran (`Outcome::never_ran`) comes first: no
+  permission, a part missing, or Windows did not start it. The page then gives
+  that reason, and says beside it that there is no sound, and that a restart of
+  the computer can bring it back.
+* If the state then tells that the sound does run, whoever has started it, the
+  page says that instead, and offers what helps in that state
+  (`Ended::with_sound`). Not every state tells: one that is unfinished is told
+  before the sound that is off (`tells_of_sound`).
+* A question goes when there is nothing left to ask about, for instance because
+  Deinklang was removed in a terminal meanwhile.
+* A click beside the dialog closes no page. It is how the window comes to the
+  front, and what came of a job is nowhere else. The same goes for the
+  calibration and what it has measured (`panels::dialog`), also on Linux.
+* The consent to unsigned effects is given on its page, for that errand and for
+  trying the same again, and for nothing else.
+* A repair goes by the setup's own record. If one has taken everything back,
+  there is none any more, and to try it again is to set up the same microphone,
+  by its name (`once_more` in `offer.rs`).
+* What has come to the same twice is not offered a third time, but for three
+  things that are up to the user: the permission (`Declined`) and the access to
+  the microphone (`MicrophoneDenied`) can be given at any time, and a microphone
+  whose formats are kept (`RecordKept`) can be connected at any time, so *Try
+  again* stays. A repair that
+  leaves the state it began from is not offered again until another repair has
+  changed something, or the effect works or is gone. One that Windows did not
+  start, or that was ended from outside, does not count: it has tried nothing,
+  or nobody knows what.
+
+The model is looked after also while the window is not drawn. It asks for a
+picture four times a second while a setup works, and for one a second where the
+processor draws. The displays do not get more than that either while somebody
+talks meanwhile, whatever the state is: Windows may still be asking, and the
+effect running as before; only what the user does with the pointer or the keyboard is
+answered at once.
+
+**When the window comes to the front** is one small table, `call` in
+`attach.rs` of `crates/deinklang-service`. Right after Windows' question it takes
+the front, whatever the answer was, because Windows gives that to whatever had it
+before, such as the folder the window was started from. The thread that waits for
+the setup does this as soon as the question is gone (`show_the_window` in
+`helper.rs`, `win/foreground.rs`), and not the window, whose next picture can be
+a second away. It looks once more a quarter of a second later, because the other
+window can come up late. If the window is minimised, if it is still not seen in
+front, or if a job ends while it is not there, its button in the taskbar flashes,
+and nothing else happens: the user may be typing somewhere. The window's log
+tells whether Windows refused, or agreed and did not show the window in front yet.
+
+The window has no page yet for another microphone, an older version, or an
+effect that is switched off or does not run: `offer` gives those states no
+button, and their sentences name the command.
+
+This was seen in trials on Windows 11, with `for_window` and with the window:
+
+* **After "Cancel" nobody hears the outcome.** The program that had started
+  the setup was ended about 0.2 seconds after the sign-out began, before the
+  user had chosen, while the setup went on. The window goes the same way: it has
+  nothing to say against the sign-out, and Windows ends such a program without
+  waiting for the others. It could only stay by holding the sign-out up itself,
+  for which it has no reason. When it starts and finds `progress.toml`
   with a beat that goes up, a setup is at work that it did not begin, and the
   backup says afterwards what is installed. The audio side goes by both
-  already: it is connecting while the backup names no slot and the beat goes
-  up, and then says how the installation is. It does not say what came of the
-  job, nor that it was a setup it waited for. The file can be empty for a
-  moment just after it is made. `progress::read` then returns nothing, as if
-  there were no file, so one look is not enough to say that no setup is at work.
+  already: once it has seen the beat go up, it says that a setup is at work
+  and how far that is, while the backup names no slot or the sound is off.
+  Before that it is connecting, because the file may have been left behind.
+  Then it says how the installation is. It does not say what came of the job.
+  The file can be empty for a moment just after it is made. `progress::read`
+  then returns nothing, as if there were no file, so one look is not enough to
+  say that no setup is at work.
 * **The question for administrator rights may open behind other windows**, as
   a button in the taskbar only. It then has no time-out (six minutes were
   seen), and the job stays at `Asking`. In front it is taken for declined
-  after about two minutes. Whether it comes in front with the window as its
-  owner (`Setup::new`) has to be tried.
+  after about two minutes. With the window as its owner (`Setup::new`) it came
+  in front every time.
+* **After the question another window is in front.** The owner does not get the
+  front back by itself. `SetForegroundWindow` right after `ShellExecuteExW` has
+  returned gave it back in a small program; in the window itself this has still
+  to be tried.
 * **`MicrophoneUnavailable` can also mean that the older effect is back**,
   because the new one could not be tested. Only the backup tells that from a
   microphone without the effect. The audio side goes by it, so its state is
@@ -451,14 +548,23 @@ is refused the audio API.
   front of the machine, and only while the installation is whole. Everybody
   else holds neither the block nor a recording. What somebody else wrote there
   is put right within a second or so.
-* **What is installed** is read from the setup's backup (`installation.rs`).
+* **What is installed** is read from the setup's backup (`installation.rs`),
+  if directory and file are the setup's (`place.rs` in the setup's crate).
   One that names no slot is being changed as long as that file has changed, or
   the beat in `progress.toml` next to it has gone up, within five seconds, and
-  was left behind otherwise.
+  was left behind otherwise. One that a newer version has made or left is told
+  by the rule by which the setup refuses to touch it (`replace::newer_than`).
+  One that is only kept for a microphone's formats is no installation.
 * **Its own recording** runs only while somebody looks or calibrates, because
   the effect works only while a program records. It is of a kind the self-test
   saw go through the effect (`recording.rs`), and the spectrum is made of it.
   The calibration takes the effect's frames instead.
+* **Sound that is off** (`Silence`) is said once it has been off for five
+  seconds with no setup at work, and before whatever is wrong with the
+  microphone, which nobody can judge without sound. Only an installation that is
+  unfinished goes before it: the setup that repairs it starts the sound first.
+  While a setup starts the sound, the state says that a setup is at work, also
+  if it is the window's own.
 * **How it is doing** is one table (`state.rs`), read from the top. What stands
   still is only known by watching it (`motion.rs`): that Windows does not run
   the effect is said after two seconds in which it should have run. If Windows
@@ -497,8 +603,8 @@ is refused the audio API.
 | --- | --- | --- | --- | --- |
 | Microphone in, virtual microphone out | `crates/deinklang-engine/src/backend` | PipeWire | none: the effect takes its place, see [above](#the-audio-side-for-windows) | none |
 | One service per user, the way to it, starting and ending it | `crates/deinklang-service/src/host` | lock file, Unix socket, signals | lock file, named pipe; not told to end yet, and only the lock in use | none |
-| Attaching to a microphone, where that is a step of its own (`Attacher`) | `crates/deinklang-apo-setup` | nothing to attach | the setup, started with administrator rights; not in use yet | none |
-| Console, dialog, window options, graphics adapter, showing the folder with the logs, whether the screen is locked; which audio side it is, and what makes a program without a service the only one | `crates/deinklang/src/native` | shared `other.rs` | `windows.rs` | shared `other.rs` |
+| Attaching to a microphone, where that is a step of its own (`Attacher`) | `crates/deinklang-apo-setup` | nothing to attach | the setup, started with administrator rights | none |
+| Console, dialog, window options, graphics adapter, showing the folder with the logs and pages of the system's settings, whether the screen is locked; which audio side it is, and what makes a program without a service the only one | `crates/deinklang/src/native` | shared `other.rs` | `windows.rs` | shared `other.rs` |
 | What Windows says of its microphones, its sessions and its user | `crates/deinklang-effect/src/threads.rs` (`Platform`) | none | `win.rs` | none |
 | Language the user wants | `crates/deinklang-text/src/locale.rs` | variables | Windows' list | variables on Unix, not macOS |
 | Place of the files | `crates/deinklang-service/src/paths.rs` | XDG directories | `%APPDATA%`, `%LOCALAPPDATA%` | macOS its own, else XDG |
@@ -533,6 +639,7 @@ So that every platform gets it, put it as far inside as it will go:
 | What is remembered, or how a control works on the parameters | `Config` in `deinklang-service`, `Macros` in `deinklang-dsp` |
 | What the program does without being asked, or for several windows | `core.rs`, or `hub.rs` if it depends on who is connected |
 | What is shown | `deinklang`, with its words in `deinklang-text` |
+| Which button a state has, and what follows a job of the setup | `attach/offer.rs` in `deinklang-service` |
 | Something only one system does | Behind the interface of the layer above, with the same question answered for every system |
 
 **A new parameter of the chain** touches the most places. The compiler

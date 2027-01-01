@@ -12,7 +12,7 @@ use deinklang_windows::block::{Entry, State, Trouble, VERSION};
 
 use crate::installation::{Installation, Whole};
 use crate::recording::{Hearing, Refusal};
-use crate::senses::Seen;
+use crate::senses::{Seen, Silence};
 
 /// How the way to the shared block is.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -49,23 +49,53 @@ pub fn state(facts: &Facts) -> AudioState {
     if !seen.claimed {
         return AudioState::Failed(Error::AlreadyRunning.into());
     }
-    let whole = match &seen.installation {
-        Installation::Nothing => return AudioState::NotAttached,
-        Installation::Changing => return AudioState::Connecting,
-        Installation::Unreadable => return failed(ProcessorTrouble::Unreadable),
-        Installation::Unfinished { older_kept: true } => {
-            return failed(ProcessorTrouble::HalfReplaced);
+    let whole = match (&seen.installation, without_sound(seen)) {
+        (Installation::Changing, _) => {
+            return seen
+                .at_work
+                .map_or(AudioState::Connecting, AudioState::SettingUp);
         }
-        Installation::Unfinished { older_kept: false } => {
-            return failed(ProcessorTrouble::Incomplete);
+        // Before the sound: whoever finishes it starts that first.
+        (
+            Installation::Unfinished {
+                older_kept,
+                newer: false,
+            },
+            _,
+        ) => {
+            return failed(match older_kept {
+                true => ProcessorTrouble::HalfReplaced,
+                false => ProcessorTrouble::Incomplete,
+            });
         }
-        Installation::Whole(whole) => whole,
+        (Installation::Whole(_), _) if !seen.session_active => {
+            return failed(ProcessorTrouble::OtherUser);
+        }
+        (_, Some(state)) => return state,
+        (Installation::Nothing, None) => return AudioState::NotAttached,
+        (Installation::Unreadable(why), None) => {
+            return failed(ProcessorTrouble::Unreadable(*why));
+        }
+        (Installation::Unfinished { .. }, None) => return failed(ProcessorTrouble::Newer),
+        (Installation::Whole(whole), None) => whole,
     };
     match trouble(facts, whole) {
         Some(trouble) => failed(trouble),
         None if *facts.way == Way::Opening => AudioState::Connecting,
         None if serves_another(facts, whole) => AudioState::Running,
         None => AudioState::Ready,
+    }
+}
+
+/// What there is to say if the sound is off. Without it nothing can be said of
+/// the microphone.
+fn without_sound(seen: &Seen) -> Option<AudioState> {
+    match (seen.silence, seen.at_work) {
+        (Silence::No, _) => None,
+        // One that starts the sound again, or has stopped it.
+        (_, Some(stage)) => Some(AudioState::SettingUp(stage)),
+        (Silence::Lasting, None) => Some(failed(ProcessorTrouble::SoundOff)),
+        (Silence::Brief, None) => Some(AudioState::Connecting),
     }
 }
 
@@ -78,13 +108,14 @@ fn trouble(facts: &Facts, whole: &Whole) -> Option<ProcessorTrouble> {
     let seen = facts.seen;
     let build = facts.build.map(build_name);
     if whole.block != Some(VERSION) || build.is_some() && whole.build != build {
-        return Some(ProcessorTrouble::Outdated);
-    }
-    if !seen.session_active {
-        return Some(ProcessorTrouble::OtherUser);
+        return Some(if whole.newer {
+            ProcessorTrouble::Newer
+        } else {
+            ProcessorTrouble::Outdated
+        });
     }
     let microphone = match &seen.endpoints {
-        Ok(endpoints) => microphone(endpoints, whole),
+        Ok(endpoints) => microphone(endpoints, &whole.endpoint),
         Err(words) => return Some(ProcessorTrouble::System(words.clone())),
     };
     if microphone.is_none_or(|microphone| microphone.presence != Presence::Active) {
@@ -147,10 +178,10 @@ fn serves_another(facts: &Facts, whole: &Whole) -> bool {
     }
 }
 
-/// The installation's microphone among those there are.
-pub fn microphone<'a>(endpoints: &'a [Endpoint], whole: &Whole) -> Option<&'a Endpoint> {
+/// The installation's microphone, by its `id`, among those there are.
+pub fn microphone<'a>(endpoints: &'a [Endpoint], id: &str) -> Option<&'a Endpoint> {
     let mut endpoints = endpoints.iter();
-    endpoints.find(|endpoint| same_name(&endpoint.id, &whole.endpoint))
+    endpoints.find(|endpoint| same_name(&endpoint.id, id))
 }
 
 /// Whether the registry still has the effect where the setup put it.
@@ -164,6 +195,8 @@ fn names_us(effects: &FxState, whole: &Whole) -> bool {
 #[cfg(test)]
 mod tests {
     use deinklang_apo_setup::selftest::Reaches;
+    use deinklang_service::attach::Stage;
+    use deinklang_service::proto::Unread;
 
     use super::*;
     use crate::scripted::{BUILD, OURS, endpoint, healthy, slots, switched_off, whole};
@@ -253,6 +286,35 @@ mod tests {
                 AudioState::Failed(Error::AlreadyRunning.into()),
             ),
             (
+                "session",
+                |case| case.seen.session_active = false,
+                failed(OtherUser),
+            ),
+            (
+                "a setup that has the sound off",
+                |case| {
+                    case.seen.silence = Silence::Brief;
+                    case.seen.at_work = Some(Stage::Preparing);
+                },
+                AudioState::SettingUp(Stage::Preparing),
+            ),
+            (
+                "sound",
+                |case| {
+                    case.seen.silence = Silence::Lasting;
+                    case.seen.at_work = None;
+                },
+                failed(SoundOff),
+            ),
+            (
+                "newer build",
+                |case| {
+                    case.whole.build = Some("00000000000000cd".to_owned());
+                    case.whole.newer = true;
+                },
+                failed(Newer),
+            ),
+            (
                 "older build",
                 |case| case.whole.build = Some("00000000000000cd".to_owned()),
                 failed(Outdated),
@@ -261,11 +323,6 @@ mod tests {
                 "older block",
                 |case| case.whole.block = Some(2),
                 failed(Outdated),
-            ),
-            (
-                "session",
-                |case| case.seen.session_active = false,
-                failed(OtherUser),
             ),
             (
                 "no list of microphones",
@@ -354,35 +411,121 @@ mod tests {
 
     #[test]
     fn without_a_whole_installation_that_is_all_there_is_to_say() {
-        for (installation, expected) in [
-            (Installation::Nothing, AudioState::NotAttached),
-            (Installation::Changing, AudioState::Connecting),
+        let unfinished = |older_kept, newer| Installation::Unfinished { older_kept, newer };
+        let unreadable = |why| {
+            let state = failed(ProcessorTrouble::Unreadable(why));
+            (Installation::Unreadable(why), state)
+        };
+        // And whether that goes before the sound that is off.
+        for ((installation, expected), before_the_sound) in [
+            ((Installation::Nothing, AudioState::NotAttached), false),
+            ((Installation::Changing, AudioState::Connecting), true),
+            (unreadable(Unread::InUse), false),
+            (unreadable(Unread::Newer), false),
+            (unreadable(Unread::Damaged), false),
+            (unreadable(Unread::Foreign), false),
             (
-                Installation::Unreadable,
-                failed(ProcessorTrouble::Unreadable),
+                (
+                    unfinished(false, false),
+                    failed(ProcessorTrouble::Incomplete),
+                ),
+                true,
             ),
             (
-                Installation::Unfinished { older_kept: false },
-                failed(ProcessorTrouble::Incomplete),
+                (
+                    unfinished(true, false),
+                    failed(ProcessorTrouble::HalfReplaced),
+                ),
+                true,
             ),
             (
-                Installation::Unfinished { older_kept: true },
-                failed(ProcessorTrouble::HalfReplaced),
+                (unfinished(false, true), failed(ProcessorTrouble::Newer)),
+                false,
+            ),
+            (
+                (unfinished(true, true), failed(ProcessorTrouble::Newer)),
+                false,
             ),
         ] {
-            let everything_wrong = with(|case| {
-                for (_, change, _) in rows().iter().skip(1).rev() {
-                    change(case);
-                }
-                case.seen.installation = installation.clone();
-            });
-            assert_eq!(everything_wrong, expected, "{installation:?}");
-            let not_ours = with(|case| {
-                case.seen.installation = installation;
-                case.seen.claimed = false;
-            });
-            assert_eq!(not_ours, AudioState::Failed(Error::AlreadyRunning.into()));
+            let mut everything_wrong = Case::new();
+            for (_, change, _) in rows().iter().skip(1).rev() {
+                change(&mut everything_wrong);
+            }
+            everything_wrong.seen.installation = installation.clone();
+            everything_wrong.seen.at_work = None;
+            everything_wrong.seen.silence = Silence::No;
+            assert_eq!(everything_wrong.state(), expected, "{installation:?}");
+            everything_wrong.seen.silence = Silence::Lasting;
+            let silent = match before_the_sound {
+                true => expected,
+                false => failed(ProcessorTrouble::SoundOff),
+            };
+            assert_eq!(everything_wrong.state(), silent, "{installation:?}");
+            everything_wrong.seen.claimed = false;
+            let not_ours = AudioState::Failed(Error::AlreadyRunning.into());
+            assert_eq!(everything_wrong.state(), not_ours);
         }
+    }
+
+    #[test]
+    fn no_state_is_taken_for_word_of_the_sound_that_can_be_told_without_it() {
+        use deinklang_service::attach::offer::tells_of_sound;
+
+        let unfinished = |older_kept, newer| Installation::Unfinished { older_kept, newer };
+        let installations = [
+            Installation::Whole(whole()),
+            Installation::Nothing,
+            Installation::Changing,
+            Installation::Unreadable(Unread::Damaged),
+            unfinished(false, false),
+            unfinished(true, false),
+            unfinished(false, true),
+        ];
+        let unchanged: (_, Change, _) = ("healthy", |_| {}, AudioState::Ready);
+        for (name, change, _) in rows().into_iter().chain([unchanged]) {
+            for installation in &installations {
+                for silence in [Silence::Brief, Silence::Lasting] {
+                    for at_work in [None, Some(Stage::Preparing)] {
+                        let state = with(|case| {
+                            change(case);
+                            case.seen.installation = installation.clone();
+                            case.seen.silence = silence;
+                            case.seen.at_work = at_work;
+                        });
+                        assert!(
+                            !tells_of_sound(&state),
+                            "{name}, {installation:?}: {state:?}"
+                        );
+                    }
+                }
+            }
+        }
+        assert!(tells_of_sound(&with(|_| {})));
+    }
+
+    #[test]
+    fn a_setup_at_work_is_shown_while_the_record_is_open_or_the_sound_is_off() {
+        let stage = Stage::Trying { n: 2, of: 4 };
+        let working = |installation, silence| {
+            with(|case| {
+                case.seen.installation = installation;
+                case.seen.silence = silence;
+                case.seen.at_work = Some(stage);
+            })
+        };
+        let whole = || Installation::Whole(whole());
+        let shown = AudioState::SettingUp(stage);
+        assert_eq!(working(Installation::Changing, Silence::No), shown);
+        assert_eq!(working(whole(), Silence::Brief), shown);
+        // It has begun, or tidies up: what is there still counts.
+        assert_eq!(working(whole(), Silence::No), AudioState::Ready);
+        assert_eq!(
+            working(Installation::Nothing, Silence::No),
+            AudioState::NotAttached
+        );
+        // The sound went away a moment ago, and nobody knows why.
+        let brief = with(|case| case.seen.silence = Silence::Brief);
+        assert_eq!(brief, AudioState::Connecting);
     }
 
     #[test]

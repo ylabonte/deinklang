@@ -260,6 +260,11 @@ impl<A: Audio> Core<A> {
         self.audio.inputs()
     }
 
+    /// Which of them a program gets that names none, if the system says so.
+    pub fn default_input(&self) -> Option<String> {
+        self.audio.default_input()
+    }
+
     /// Records the room and then the voice, and works out the calibration.
     pub fn start_calibration(&mut self) {
         let mut wizard = Wizard::new();

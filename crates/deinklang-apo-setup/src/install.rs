@@ -97,6 +97,7 @@ use deinklang_windows::identity::{
 };
 use deinklang_windows::{Control, Mode};
 
+use crate::args::Command;
 use crate::chain_settings;
 use crate::endpoint::{
     self, BeforeTheMix, Endpoint, FxState, Presence, Unselected, is_ours, is_registered,
@@ -106,7 +107,7 @@ use crate::journal::{self, Backup, Change, Format, Journal, Previous, Stored, Un
 use crate::names;
 use crate::plan::{self, Slot};
 use crate::registry::{Registry, Value, same_name};
-use crate::replace::{self, PROGRAM, is_newer};
+use crate::replace::{self, PROGRAM};
 use crate::seen::{Kept, Seen};
 use crate::selftest::{self, Judgement, ModeResult, Reaches, StreamFault, StreamMode};
 use crate::shared_block::NotPrepared;
@@ -236,6 +237,34 @@ pub struct Request<'a> {
     pub replace: bool,
     /// Also in the place of a newer version.
     pub downgrade: bool,
+}
+
+impl<'a> Request<'a> {
+    /// What `command` asks for, if that is an installation.
+    pub fn of(command: &'a Command) -> Option<Self> {
+        let Command::Install {
+            endpoint,
+            allow_unsigned,
+            mode,
+            slot,
+            verify,
+            replace,
+            downgrade,
+            library: _,
+        } = command
+        else {
+            return None;
+        };
+        Some(Self {
+            microphone: endpoint.as_deref(),
+            allow_unsigned: *allow_unsigned,
+            mode: *mode,
+            slot: *slot,
+            verify: *verify,
+            replace: *replace,
+            downgrade: *downgrade,
+        })
+    }
 }
 
 /// The values that register the library as a COM class and as an audio
@@ -368,22 +397,53 @@ fn found(backup: io::Result<Option<Journal>>) -> Result<Option<Journal>, Refusal
 
 /// Refuses to put an older effect in the place of a newer one.
 fn not_older(there: &Backup) -> Result<(), Refusal> {
-    let previous = there.previous.as_ref();
-    let programs = [
-        there.program.as_deref(),
-        previous.and_then(|previous| previous.program.as_deref()),
-    ];
-    match programs
-        .into_iter()
-        .flatten()
-        .find(|program| is_newer(program, PROGRAM))
-    {
+    match replace::newer_than(there, PROGRAM) {
         Some(program) => Err((
             Outcome::NewerInstalled,
             text::newer_installed(program, PROGRAM, there.slot.is_some()),
         )),
         None => Ok(()),
     }
+}
+
+fn none_named() -> Refusal {
+    (
+        Outcome::NoSuchMicrophone,
+        text::NO_MICROPHONE_NAMED.to_owned(),
+    )
+}
+
+fn not_selected(refused: Unselected) -> Refusal {
+    match refused {
+        Unselected::NotActive(reason) => (Outcome::MicrophoneUnavailable, reason),
+        Unselected::Unknown(reason) => (Outcome::NoSuchMicrophone, reason),
+    }
+}
+
+/// What `install` would be refused for because of the microphone, as far as that
+/// shows without administrator rights: nobody is to grant those only to learn
+/// that a name was missing. `backup` is what loading it came to. The setup that
+/// has the rights checks all of it once more ([`install`]).
+///
+/// None where it is not certain: if the backup cannot be read, the effect may be
+/// on a microphone already; after an interruption the sound may have to be
+/// started before any microphone shows; and a list that Windows does not give
+/// is for the setup to explain.
+pub fn in_vain(
+    request: &Request,
+    backup: &io::Result<Option<Journal>>,
+    endpoints: impl FnOnce() -> io::Result<Vec<Endpoint>>,
+) -> Option<(Outcome, String)> {
+    let there = backup.as_ref().ok()?.as_ref();
+    if there.is_some_and(|journal| journal.backup.slot.is_none()) {
+        return None;
+    }
+    let (outcome, reason) = match (request.microphone, there) {
+        (Some(wanted), _) => not_selected(endpoint::select(&endpoints().ok()?, wanted).err()?),
+        (None, None) => none_named(),
+        (None, Some(_)) => return None,
+    };
+    Some((outcome, format!("{reason} Nothing was changed.")))
 }
 
 /// The microphone to install on: the one the user names, or else the one
@@ -405,12 +465,7 @@ fn choose(
     let wanted = match (request.microphone, there) {
         (Some(wanted), _) => wanted,
         (None, Some(there)) => there.endpoint_guid(),
-        (None, None) => {
-            return Err((
-                Outcome::NoSuchMicrophone,
-                text::NO_MICROPHONE_NAMED.to_owned(),
-            ));
-        }
+        (None, None) => return Err(none_named()),
     };
     // After an interruption the sound was started just now.
     if there.is_some_and(|there| there.slot.is_none())
@@ -423,12 +478,11 @@ fn choose(
     }
     let endpoint =
         endpoint::select(&endpoints, wanted).map_err(|refused| match (refused, there) {
-            (Unselected::NotActive(reason), _) => (Outcome::MicrophoneUnavailable, reason),
             (Unselected::Unknown(_), Some(there)) if request.microphone.is_none() => (
                 Outcome::NoSuchMicrophone,
                 text::microphone_gone(&there.endpoint_name),
             ),
-            (Unselected::Unknown(reason), _) => (Outcome::NoSuchMicrophone, reason),
+            (refused, _) => not_selected(refused),
         })?;
     if !is_registered(system, endpoint.guid()).map_err(unreadable)? {
         return Err(failed(format!(
@@ -870,9 +924,8 @@ fn install_and_look(
     }
 
     let mut original = None;
-    let mut ran = false;
     let attempt = stopped.and_then(|()| attach(system, &mut journal, seen, &job, &mut original));
-    let ended = match attempt {
+    let mut ended = match attempt {
         Ok(Attempt::Installed { slot, .. }) => {
             tidy(system, &journal.backup);
             system.say(&format!("Installed as {}.", slot.title()));
@@ -886,11 +939,16 @@ fn install_and_look(
                 tested: request.verify,
             };
         }
-        Ok(Attempt::NotLoaded { locks_out }) => {
-            ran = locks_out;
-            system.say(text::no_slot(ran, job.only.is_some()));
-            Outcome::NothingLoaded {
-                consent: switch_is_set(system),
+        Ok(Attempt::NotLoaded {
+            locks_out,
+            out_of_time,
+        }) => {
+            system.say(text::no_slot(locks_out, job.only.is_some()));
+            let consent = switch_is_set(system);
+            match (locks_out, out_of_time) {
+                (true, _) => Outcome::ShutsOut,
+                (false, true) => Outcome::OutOfTime { consent },
+                (false, false) => Outcome::NothingLoaded { consent },
             }
         }
         Ok(Attempt::Untestable) => {
@@ -911,13 +969,19 @@ fn install_and_look(
     if replaced {
         match go_back(system, &mut journal, seen, before, &mut original, ended) {
             Ok(outcome) => return outcome,
-            Err(older_ran) => ran |= older_ran,
+            // Windows runs an effect of ours here: that is not what is in the
+            // way.
+            Err(older_ran) => {
+                if older_ran
+                    && let Outcome::NothingLoaded { .. } | Outcome::OutOfTime { .. } = ended
+                {
+                    ended = Outcome::ShutsOut;
+                }
+            }
         }
     }
     let back = roll_back(system, journal, seen, original.as_ref(), replaced);
-    if let Outcome::NothingLoaded { consent } = ended
-        && !ran
-    {
+    if let Outcome::NothingLoaded { consent } | Outcome::OutOfTime { consent } = ended {
         system.say(text::nothing_loaded(consent));
     }
     back.unwrap_or(ended)
@@ -1049,7 +1113,13 @@ fn put_back(
     Ok(match attach(system, journal, seen, &job, original)? {
         Attempt::Installed { settings, .. } => Back::InPlace { settings },
         other => Back::Shut {
-            ran: matches!(other, Attempt::NotLoaded { locks_out: true }),
+            ran: matches!(
+                other,
+                Attempt::NotLoaded {
+                    locks_out: true,
+                    ..
+                }
+            ),
         },
     })
 }
@@ -1160,8 +1230,9 @@ enum Attempt {
         settings: Result<(), NotPrepared>,
     },
     /// No slot works. The audio services are stopped. `locks_out` is whether
-    /// the object ran in one, but some kind of recording did not open there.
-    NotLoaded { locks_out: bool },
+    /// the object ran in one, but some kind of recording did not open there,
+    /// and `out_of_time` whether some were left out because it took too long.
+    NotLoaded { locks_out: bool, out_of_time: bool },
     /// The microphone did not open for the test, or hardly delivered.
     Untestable,
     /// It did not open, and that may be the effect's fault or its own.
@@ -1267,7 +1338,7 @@ fn attach(
         wanted.values.retain(|(name, _)| !is_the_switch(name));
     }
     let of = slots.len() as u32;
-    let mut locks_out = false;
+    let (mut locks_out, mut out_of_time) = (false, false);
     for (n, slot) in (1..).zip(slots) {
         // The one that is put back is not tried: until it is there again, the
         // work goes back.
@@ -1326,10 +1397,14 @@ fn attach(
         formats::put_back(system, journal, seen);
         if n < of && system.time_is_up() {
             system.say(text::TIME_IS_UP);
+            out_of_time = true;
             break;
         }
     }
-    Ok(Attempt::NotLoaded { locks_out })
+    Ok(Attempt::NotLoaded {
+        locks_out,
+        out_of_time,
+    })
 }
 
 /// Runs the self-test and notes what came of the ordinary recording. What its
@@ -4127,6 +4202,75 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_microphone_that_cannot_be_meant_is_told_before_rights_are_asked_for() {
+        let scratch = Scratch::new();
+        let machine = || {
+            let mut system = FakeSystem::new(vendor_machine(), &[(Slot::Endpoint, EVERY_STREAM)]);
+            let more = [(2, Presence::Active), (3, Presence::Unplugged)];
+            let more = more.map(|(number, presence)| endpoint(number, "Headset", presence));
+            system.endpoints.extend(more);
+            system
+        };
+        let any = microphone();
+        let asked = |microphone| Request {
+            microphone,
+            ..request(&any)
+        };
+        let list = || Ok(machine().endpoints);
+        for (wanted, outcome, part) in [
+            (None, Outcome::NoSuchMicrophone, text::NO_MICROPHONE_NAMED),
+            (Some("webcam"), Outcome::NoSuchMicrophone, "No microphone"),
+            (Some("headset"), Outcome::NoSuchMicrophone, "more than one"),
+            (Some("3"), Outcome::MicrophoneUnavailable, "is unplugged"),
+        ] {
+            let (early, reason) = in_vain(&asked(wanted), &Ok(None), list).unwrap();
+            assert_eq!(early, outcome, "{reason}");
+            assert!(reason.contains(part), "{reason}");
+            // The setup with the rights says the same, in the same words.
+            let mut system = machine();
+            let late = install(&mut system, &scratch.file(), &asked(wanted));
+            assert_eq!((late, system.said), (early, vec![reason]));
+        }
+        assert_eq!(in_vain(&asked(Some("1")), &Ok(None), list), None);
+        // Why there is no list is for the setup to say.
+        let no_list = || Err(io::Error::other("no audio service"));
+        assert_eq!(in_vain(&asked(Some("webcam")), &Ok(None), no_list), None);
+    }
+
+    #[test]
+    fn what_is_installed_or_cannot_be_read_is_left_to_the_setup_with_the_rights() {
+        let scratch = Scratch::new();
+        let list = || Ok(vec![endpoint(1, "Mic", Presence::Active)]);
+        let any = microphone();
+        let named = |microphone| Request {
+            microphone,
+            ..request(&any)
+        };
+        // Nobody knows whether the effect is on a microphone already.
+        for kind in [
+            io::ErrorKind::InvalidData,
+            io::ErrorKind::PermissionDenied,
+            io::ErrorKind::ResourceBusy,
+        ] {
+            for wanted in [None, Some("webcam")] {
+                assert_eq!(in_vain(&named(wanted), &Err(kind.into()), list), None);
+            }
+        }
+        // Interrupted: the sound may have to be started first.
+        let mut journal = Journal::create(&scratch.file(), &any.id, "Mic", None).unwrap();
+        let load = || Journal::load(&scratch.file());
+        for wanted in [None, Some("webcam")] {
+            assert_eq!(in_vain(&named(wanted), &load(), list), None);
+        }
+        // Whole: it stays where it is, unless another one is named.
+        journal.backup.slot = Some("efx".to_owned());
+        journal.save().unwrap();
+        assert_eq!(in_vain(&named(None), &load(), list), None);
+        let (outcome, _) = in_vain(&named(Some("webcam")), &load(), list).unwrap();
+        assert_eq!(outcome, Outcome::NoSuchMicrophone);
+    }
+
+    #[test]
     fn without_the_test_the_microphone_is_not_tried_either() {
         let scratch = Scratch::new();
         let mut system = FakeSystem::new(bare_machine(), &[]);
@@ -4350,7 +4494,7 @@ pub(crate) mod tests {
             request.allow_unsigned = consent;
             assert_eq!(
                 install(&mut system, &scratch.file(), &request),
-                Outcome::NothingLoaded { consent }
+                Outcome::ShutsOut
             );
             assert_eq!(system.tests, 4, "every slot was tried");
             assert!(system.said(text::ONLY_LOCKS_OUT));
@@ -4379,7 +4523,10 @@ pub(crate) mod tests {
             asked.slot = Some(Slot::Endpoint);
             assert_eq!(
                 install(&mut system, &scratch.file(), &asked),
-                Outcome::NothingLoaded { consent: false }
+                match locks_out {
+                    true => Outcome::ShutsOut,
+                    false => Outcome::NothingLoaded { consent: false },
+                }
             );
             assert_eq!(system.tests, 1);
             assert!(system.said(text::no_slot(locks_out, true)));
@@ -4399,7 +4546,7 @@ pub(crate) mod tests {
         system.slow_from_test = Some(2);
         let microphone = microphone();
         let outcome = install(&mut system, &scratch.file(), &request(&microphone));
-        assert_eq!(outcome, Outcome::NothingLoaded { consent: false });
+        assert_eq!(outcome, Outcome::OutOfTime { consent: false });
         assert_eq!(system.tests, 2);
         assert!(system.said(text::TIME_IS_UP));
         assert_eq!(system.registry.contents(), original);
@@ -4408,7 +4555,8 @@ pub(crate) mod tests {
         // After the last slot there is nothing left out to speak of.
         let mut system = FakeSystem::new(vendor_machine(), &[]);
         system.slow_from_test = Some(4);
-        install(&mut system, &scratch.file(), &request(&microphone));
+        let outcome = install(&mut system, &scratch.file(), &request(&microphone));
+        assert_eq!(outcome, Outcome::NothingLoaded { consent: false });
         assert_eq!(system.tests, 4);
         assert!(!system.said(text::TIME_IS_UP));
     }
@@ -4423,7 +4571,7 @@ pub(crate) mod tests {
         system.slow_from_test = Some(1);
         let microphone = microphone();
         let outcome = install(&mut system, &scratch.file(), &request(&microphone));
-        assert_eq!(outcome, Outcome::NothingLoaded { consent: false });
+        assert_eq!(outcome, Outcome::ShutsOut);
         assert_eq!(system.tests, 1);
         let said = |text| system.said.iter().position(|line| line == text);
         assert!(said(text::TIME_IS_UP).unwrap() < said(text::ONLY_LOCKS_OUT).unwrap());
@@ -4533,6 +4681,12 @@ pub(crate) mod tests {
         for consent in [false, true] {
             let nothing = Outcome::NothingLoaded { consent };
             assert_eq!(run(&[], consent, false), nothing);
+            let mut slow = FakeSystem::new(bare_machine(), &[]);
+            slow.slow_from_test = Some(1);
+            let mut asked = request(&microphone);
+            asked.allow_unsigned = consent;
+            let outcome = install(&mut slow, &Scratch::new().file(), &asked);
+            assert_eq!(outcome, Outcome::OutOfTime { consent });
         }
         assert_eq!(run(every, false, true), Outcome::SoundNotStarted);
     }

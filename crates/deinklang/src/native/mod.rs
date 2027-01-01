@@ -17,6 +17,10 @@
 //! * `plain(path)`: a path that was looked up, the way users write it.
 //! * `folders()`: how to show a folder to the user, if this program has any
 //!   to show there.
+//! * `guide()`: how to show the user a place outside of this program where
+//!   something about a microphone is put right, if there is any.
+//! * `attacher(context)`: what sets a microphone up, where that is a step of
+//!   its own. None as well if the system does not say what it needs for that.
 //! * `version()`: the system and its version, for a report.
 //! * `claim()`: what a program has to hold that does the processing itself,
 //!   with no service, because only one of a user's may.
@@ -30,9 +34,10 @@
 //! on.
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 
+use deinklang_service::attach::Attacher;
 use eframe::{egui, wgpu};
 
 use crate::logbook;
@@ -113,6 +118,75 @@ impl Logs {
     pub fn put_away(&self) {
         self.not_shown.store(false, Ordering::Relaxed);
     }
+}
+
+/// A place outside of this program where the user can put something right, or
+/// find out more.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Place {
+    /// The folder with the log of the setup.
+    SetupFolder(PathBuf),
+    /// The system's settings: of its sound, and of which programs may use the
+    /// microphone.
+    SoundSettings,
+    PrivacySettings,
+}
+
+/// Shows such a place to the user, in the way of [`ShowFolder`].
+pub type ShowPlace = fn(&Place, NotShown);
+
+/// What shows them, and what became of that.
+pub struct Guide {
+    show: ShowPlace,
+    /// The place that was not shown when it was last asked for, until the user
+    /// has put the word about it away.
+    not_shown: Arc<Mutex<Option<Place>>>,
+}
+
+impl Guide {
+    pub fn new(show: ShowPlace) -> Self {
+        Self {
+            show,
+            not_shown: Arc::default(),
+        }
+    }
+
+    /// Has the system show `place`. If it does not, the window of `ctx` is
+    /// drawn anew, to say so.
+    pub fn show(&self, place: Place, ctx: &egui::Context) {
+        self.put_away();
+        let (not_shown, ctx, asked) = (self.not_shown.clone(), ctx.clone(), place.clone());
+        let tell = move || {
+            *not_shown.lock().unwrap_or_else(PoisonError::into_inner) = Some(asked.clone());
+            ctx.request_repaint();
+        };
+        (self.show)(&place, Arc::new(tell));
+    }
+
+    /// What there is something to say about.
+    pub fn not_shown(&self) -> Option<Place> {
+        let not_shown = self.not_shown.lock();
+        not_shown.unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
+    /// The user has read it, or tries once more.
+    pub fn put_away(&self) {
+        *self
+            .not_shown
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = None;
+    }
+}
+
+/// What shows such places here, if the system has any.
+pub fn guide() -> Option<Guide> {
+    platform::guide().map(Guide::new)
+}
+
+/// What sets a microphone up for the window of `context`, if that is a step of
+/// its own here.
+pub fn attacher(context: &eframe::CreationContext<'_>) -> Option<Box<dyn Attacher>> {
+    platform::attacher(context)
 }
 
 /// Where the logs of this program are, if it keeps any.
@@ -267,6 +341,38 @@ mod tests {
         // Asked once more, nothing is known yet.
         logs.open(&ctx);
         assert!(!logs.not_shown());
+    }
+
+    #[test]
+    fn a_place_that_the_system_does_not_show_is_remembered_until_the_next_try() {
+        let guide = Guide::new(|place, not_shown| {
+            if *place != Place::PrivacySettings {
+                not_shown();
+            }
+        });
+        for place in [Place::SetupFolder("setup".into()), Place::SoundSettings] {
+            let ctx = egui::Context::default();
+            let asked = Arc::new(AtomicBool::new(false));
+            let heard = asked.clone();
+            ctx.set_request_repaint_callback(move |_| heard.store(true, Ordering::Relaxed));
+            guide.show(place.clone(), &ctx);
+            assert_eq!(guide.not_shown(), Some(place));
+            assert!(asked.load(Ordering::Relaxed), "it is not drawn anew");
+        }
+        let ctx = egui::Context::default();
+        guide.show(Place::PrivacySettings, &ctx);
+        assert_eq!(guide.not_shown(), None);
+        guide.show(Place::SoundSettings, &ctx);
+        guide.put_away();
+        assert_eq!(guide.not_shown(), None);
+    }
+
+    #[test]
+    fn a_microphone_is_set_up_from_the_window_only_where_that_is_a_step_of_its_own() {
+        // There is no window behind this one that Windows could ask in front of.
+        let context = eframe::CreationContext::_new_kittest(egui::Context::default());
+        assert!(attacher(&context).is_none());
+        assert_eq!(guide().is_some(), cfg!(windows));
     }
 
     #[test]

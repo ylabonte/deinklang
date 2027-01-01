@@ -162,6 +162,13 @@ pub mod pid {
     pub const COMPOSITE_ENDPOINT: u32 = 15;
 }
 
+/// Where Windows keeps how it is set about the integrity of code.
+pub const CODE_INTEGRITY: &str = r"SYSTEM\CurrentControlSet\Control\CI\Policy";
+
+/// How Smart App Control is set, below [`CODE_INTEGRITY`]: 0 is off, 1 on, and
+/// 2 that Windows is still making up its mind and blocks nothing.
+pub const SMART_APP_CONTROL: &str = "VerifiedAndReputablePolicyState";
+
 /// Name of the value that holds the effect with property id `pid`.
 pub fn fx(pid: u32) -> String {
     format!("{FX},{pid}")

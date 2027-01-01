@@ -9,7 +9,7 @@ use deinklang_windows::block::{Counter, Levels, SERVICE_PATIENCE_S};
 use deinklang_windows::{Block, Control, Mode, State, Status};
 
 use crate::args::Command;
-use crate::endpoint::{Endpoint, FxState};
+use crate::endpoint::{Endpoint, FxState, Presence};
 use crate::journal::{self, Journal};
 use crate::names;
 use crate::plan::Slot;
@@ -18,7 +18,8 @@ use crate::selftest::{self, Judgement, ModeResult};
 use crate::shared_block::Installation;
 use crate::text;
 
-/// The microphones, numbered the way `install --endpoint` counts them.
+/// The microphones, numbered the way `install --endpoint` counts them, and how to
+/// say that for the first one it would take.
 pub fn list(registry: &dyn Registry, endpoints: &[Endpoint]) -> io::Result<Vec<String>> {
     if endpoints.is_empty() {
         return Ok(vec!["Windows knows no microphone.".to_owned()]);
@@ -35,6 +36,10 @@ pub fn list(registry: &dyn Registry, endpoints: &[Endpoint]) -> io::Result<Vec<S
         for line in FxState::read(registry, endpoint.guid())?.describe() {
             lines.push(format!("   {line}"));
         }
+    }
+    let usable = |endpoint: &Endpoint| endpoint.presence == Presence::Active;
+    if let Some(index) = endpoints.iter().position(usable) {
+        lines.push(text::by_number(index + 1, &endpoints[index].name));
     }
     Ok(lines)
 }
@@ -387,7 +392,8 @@ fn block(report: &BlockReport, lines: &mut Vec<String>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::endpoint::Presence;
+    use crate::args;
+    use crate::endpoint::select;
     use crate::endpoint::tests::{GUID, endpoint};
     use crate::install::Request;
     use crate::install::tests::{FakeSystem, bare_machine, installed, microphone, request};
@@ -463,20 +469,32 @@ mod tests {
             &[(&names::fx(pid::STREAM), Value::string("{vendor}"))],
         );
         let endpoints = [
-            endpoint(1, "Microphone (Scarlett 2i2 USB)", Presence::Active),
-            endpoint(2, "Headset (A50)", Presence::Unplugged),
+            endpoint(1, "Headset (A50)", Presence::Unplugged),
+            endpoint(2, "Microphone (Scarlett 2i2 USB)", Presence::Active),
         ];
+        let lines = list(&registry, &endpoints).unwrap();
         assert_eq!(
-            list(&registry, &endpoints).unwrap(),
+            lines,
             [
-                "1. Microphone (Scarlett 2i2 USB) (active)",
+                "1. Headset (A50) (unplugged)",
                 "   {6b4e9d1c-0001-4a5b-8c7d-112233445566}",
                 "   stream effect (SFX): {vendor}",
-                "2. Headset (A50) (unplugged)",
+                "2. Microphone (Scarlett 2i2 USB) (active)",
                 "   {6b4e9d1c-0002-4a5b-8c7d-112233445566}",
                 "   no effects (the driver registers none: no FxProperties key)",
+                "To name a microphone, use its number: `install --endpoint 2` is for \
+                 Microphone (Scarlett 2i2 USB).",
             ]
         );
+        // What it shows is understood, and means that microphone.
+        let shown = lines.last().unwrap().split('`').nth(1).unwrap();
+        let asked = args::parse(shown.split(' ').map(str::to_owned)).unwrap();
+        let request = Request::of(&asked.command).unwrap();
+        let meant = select(&endpoints, request.microphone.unwrap()).unwrap();
+        assert_eq!(meant, &endpoints[1]);
+        // None that could be named.
+        let lines = list(&registry, &endpoints[..1]).unwrap();
+        assert_eq!(lines.len(), 3, "{lines:?}");
         assert_eq!(
             list(&registry, &[]).unwrap(),
             ["Windows knows no microphone."]

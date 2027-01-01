@@ -19,8 +19,8 @@
 //! exists on Windows alone, touches the real machine.
 //!
 //! The crate is a library as well, for the window: `deinklang-effect` reads
-//! with it what is installed ([`journal`], [`progress`]), and [`helper`] is to
-//! have the setup work for the window.
+//! with it what is installed ([`place`], [`journal`], [`progress`]), and [`helper`]
+//! has the setup work for the window.
 
 pub mod args;
 pub mod ending;
@@ -36,6 +36,8 @@ pub mod lock;
 pub mod log;
 pub mod mode;
 pub mod names;
+pub mod paths;
+pub mod place;
 pub mod plan;
 pub mod progress;
 pub mod registry;

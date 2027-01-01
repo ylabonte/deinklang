@@ -11,6 +11,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use deinklang_effect::win::{self, OnWindows};
 use deinklang_engine::identity::NAME;
 use deinklang_engine::{Error, InputDevice, Names};
+use deinklang_service::attach::Attacher;
 use deinklang_service::host::windows::{Lock, Windows};
 use deinklang_service::host::{Fault, Host};
 use deinklang_text::Texts;
@@ -38,6 +39,7 @@ use windows::Win32::System::RemoteDesktop::{
 };
 use windows::Win32::System::SystemInformation::{GetTickCount, OSVERSIONINFOW};
 use windows::Win32::System::Threading::GetCurrentThreadId;
+use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi};
 use windows::Win32::UI::Shell::{
     SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SHELLEXECUTEINFOW, ShellExecuteExW,
@@ -58,7 +60,7 @@ use windows::core::{HSTRING, PCWSTR, w};
 
 use super::messages::{self, Way, somebody_is_there, way};
 use super::placement::{Edges, Refit, Shown, within};
-use super::{Dialog, NotShown, ShowFolder, graphics, paths};
+use super::{Dialog, NotShown, Place, ShowFolder, ShowPlace, graphics, paths};
 use crate::logbook;
 
 /// The number of the icon among the resources of the program file, as the
@@ -157,18 +159,37 @@ fn has_graphics_hardware() -> bool {
 
 /// What is left to do while the window is there and not yet on the screen.
 pub fn opened(context: &eframe::CreationContext<'_>) {
-    let Ok(handle) = context.window_handle() else {
+    let Some(window) = window_of(context) else {
         return;
     };
-    let RawWindowHandle::Win32(handle) = handle.as_raw() else {
-        return;
-    };
-    let window = HWND(handle.hwnd.get() as *mut c_void);
     put_icons(window);
     mind_the_settings(window);
     hear_of_the_lock(window);
     fit(window);
     wake_after_a_crash();
+}
+
+fn window_of(context: &eframe::CreationContext<'_>) -> Option<HWND> {
+    let handle = context.window_handle().ok()?;
+    match handle.as_raw() {
+        RawWindowHandle::Win32(handle) => Some(HWND(handle.hwnd.get() as *mut c_void)),
+        _ => None,
+    }
+}
+
+/// The setup next to this program. Windows asks for administrator rights in
+/// front of the window.
+pub fn attacher(context: &eframe::CreationContext<'_>) -> Option<Box<dyn Attacher>> {
+    let owner = window_of(context)?.0 as isize;
+    match win::Setup::beside_this_program(owner, logbook::note) {
+        Ok(setup) => Some(Box::new(setup)),
+        Err(error) => {
+            logbook::note(&format!(
+                "Windows does not say where this program is: {error}"
+            ));
+            None
+        }
+    }
 }
 
 /// Gives the window the icon of the program file, in the sizes that its
@@ -224,6 +245,9 @@ thread_local! {
     /// What changes of the scale have left to be done about the window.
     static REFIT: RefCell<Refit> = const { RefCell::new(Refit::new()) };
 
+    /// Whether the pointer has left the window and not come back yet.
+    static LEFT: Cell<bool> = const { Cell::new(false) };
+
     /// When the window was told last that the screen is locked, in the
     /// milliseconds that messages have as their time.
     static LOCKED_AT: Cell<u32> = const { Cell::new(0) };
@@ -261,6 +285,7 @@ const _: () = assert!(
     messages::PAINT == WM_PAINT
         && messages::SETTING_CHANGE == WM_SETTINGCHANGE
         && messages::MOUSE_MOVE == WM_MOUSEMOVE
+        && messages::MOUSE_LEAVE == WM_MOUSELEAVE
 );
 
 /// Handles the window's messages: as before, but for those that [`way`]
@@ -292,6 +317,13 @@ unsafe extern "system" fn minding_settings(
     }
     let way = way(message, locked());
     let before = BEFORE.get();
+    if message == WM_MOUSELEAVE {
+        LEFT.set(true);
+    } else if messages::brings_the_pointer(message) && LEFT.take() {
+        let beside = LPARAM(messages::beside(l.0));
+        // SAFETY: As below.
+        unsafe { CallWindowProcW(before, window, WM_MOUSEMOVE, WPARAM(w.0 & 0xFFFF), beside) };
+    }
     if way == Way::ToolkitAfterTheMove {
         // SAFETY: It goes to what the window had for this before. A move has
         // its place where that of a button is, and in the lower half of the
@@ -522,19 +554,72 @@ pub fn folders() -> Option<ShowFolder> {
     Some(show_folder)
 }
 
+fn show_folder(folder: &Path, not_shown: NotShown) {
+    show("The log folder", Order::explore(folder), not_shown);
+}
+
+pub fn guide() -> Option<ShowPlace> {
+    Some(show_place)
+}
+
+/// The names of the two pages are those Microsoft documents (Learn, "Launch
+/// Windows Settings").
+fn show_place(place: &Place, not_shown: NotShown) {
+    let (what, order) = match place {
+        Place::SetupFolder(folder) => ("The setup folder", Order::explore(folder)),
+        Place::SoundSettings => (
+            "The page ms-settings:sound",
+            Order::open("ms-settings:sound"),
+        ),
+        Place::PrivacySettings => (
+            "The page ms-settings:privacy-microphone",
+            Order::open("ms-settings:privacy-microphone"),
+        ),
+    };
+    show(what, order, not_shown);
+}
+
+/// What Windows is to do with something.
+struct Order {
+    verb: PCWSTR,
+    what: HSTRING,
+}
+
+// SAFETY: The verb is one of the constants below, which are there for as long
+// as the program is.
+unsafe impl Send for Order {}
+
+impl Order {
+    /// Something only folders can do. With "open", Windows could take the name
+    /// for that of a program next to the folder.
+    fn explore(folder: &Path) -> Self {
+        Self {
+            verb: w!("explore"),
+            what: HSTRING::from(folder),
+        }
+    }
+
+    /// For an address that this program knows, and nobody else has a say in.
+    fn open(address: &'static str) -> Self {
+        Self {
+            verb: w!("open"),
+            what: HSTRING::from(address),
+        }
+    }
+}
+
 /// On a thread of its own: Windows may take its time, load what other
 /// programs have added to its file manager and hand out messages
 /// meanwhile, and the window is in the middle of a frame.
-fn show_folder(folder: &Path, not_shown: NotShown) {
-    let folder = HSTRING::from(folder);
+fn show(what: &'static str, order: Order, not_shown: NotShown) {
     let failed = move |error: &dyn std::fmt::Display| {
-        logbook::note(&format!("The log folder was not shown: {error}"));
+        logbook::note(&format!("{what} was not shown: {error}"));
         not_shown();
     };
     let there = failed.clone();
     // Dropped, the thread goes on by itself.
     let started = std::thread::Builder::new().spawn(move || {
-        if let Err(error) = explore(&folder) {
+        if let Err(error) = carry_out(&order) {
             there(&error);
         }
     });
@@ -543,13 +628,13 @@ fn show_folder(folder: &Path, not_shown: NotShown) {
     }
 }
 
-/// Has the file manager show `folder`, and returns once it has been told.
-fn explore(folder: &HSTRING) -> windows::core::Result<()> {
+/// Has Windows carry out `order`, and returns once it has been told.
+fn carry_out(order: &Order) -> windows::core::Result<()> {
     // What the file manager is made of may ask for this.
     // SAFETY: The thread is ours, and nothing on it has asked for another
     // kind before. It is given back below if it was granted.
     let ready = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) };
-    let mut order = SHELLEXECUTEINFOW {
+    let mut execute = SHELLEXECUTEINFOW {
         cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
         // The thread ends right after the call and hands out no messages,
         // so nothing may be left to be done behind its back. And what goes
@@ -557,16 +642,14 @@ fn explore(folder: &HSTRING) -> windows::core::Result<()> {
         // would come up beside the window, from a thread that knows
         // nothing of it.
         fMask: SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI,
-        // Something only folders can do. With "open", Windows could take
-        // the name for that of a program next to the folder.
-        lpVerb: w!("explore"),
-        lpFile: PCWSTR(folder.as_ptr()),
+        lpVerb: order.verb,
+        lpFile: PCWSTR(order.what.as_ptr()),
         nShow: SW_SHOWNORMAL.0,
         ..Default::default()
     };
     // SAFETY: The structure says how long it is, and both texts in it end in
     // a zero and outlive the call.
-    let told = unsafe { ShellExecuteExW(&mut order) };
+    let told = unsafe { ShellExecuteExW(&mut execute) };
     if ready.is_ok() {
         // SAFETY: The counterpart of the call above, on the same thread.
         unsafe { CoUninitialize() };
@@ -645,8 +728,8 @@ mod tests {
     #[test]
     fn a_folder_that_is_gone_is_not_taken_for_shown() {
         let name = format!("deinklang-no-such-folder-{}", std::process::id());
-        let folder = HSTRING::from(std::env::temp_dir().join(name).as_path());
-        let answer = std::thread::spawn(move || explore(&folder));
+        let order = Order::explore(&std::env::temp_dir().join(name));
+        let answer = std::thread::spawn(move || carry_out(&order));
         assert!(answer.join().unwrap().is_err());
     }
 
@@ -655,9 +738,13 @@ mod tests {
         let name = format!("deinklang-no-such-folder-{}", std::process::id());
         let (tell, told) = std::sync::mpsc::channel();
         let not_shown = Arc::new(move || tell.send(()).unwrap());
-        show_folder(&std::env::temp_dir().join(name), not_shown);
+        let folder = std::env::temp_dir().join(name);
+        show_folder(&folder, not_shown.clone());
+        show_place(&Place::SetupFolder(folder), not_shown);
         let patience = std::time::Duration::from_secs(60);
-        assert_eq!(told.recv_timeout(patience), Ok(()));
+        for _ in 0..2 {
+            assert_eq!(told.recv_timeout(patience), Ok(()));
+        }
     }
 
     /// A window that is never shown, `width` and `height` pixels large, of a
@@ -753,6 +840,45 @@ mod tests {
         let of_the_mouse = WM_MOUSEMOVE..=WM_XBUTTONUP;
         got.retain(|(message, ..)| of_the_mouse.contains(message));
         assert_eq!(got, expected.concat());
+        // SAFETY: As above.
+        unsafe { DestroyWindow(window) }.unwrap();
+    }
+
+    #[test]
+    fn a_pointer_that_comes_back_to_where_it_left_the_window_has_moved_there() {
+        let _alone = alone();
+        let window = hidden_window(200, 100);
+        listen_in(window);
+        GOT.take();
+        let place = 30 | 40 << 16;
+        let beside = 31 | 40 << 16;
+        let send = |message, w, l| {
+            // SAFETY: The window is this thread's own and there.
+            unsafe { SendMessageW(window, message, Some(WPARAM(w)), Some(LPARAM(l))) };
+        };
+        let got = || {
+            let mut got = GOT.take();
+            got.retain(|(message, ..)| (WM_MOUSEMOVE..=WM_LBUTTONUP).contains(message));
+            got
+        };
+        let moved = |place| (WM_MOUSEMOVE, 0, place);
+        // Nothing is added while it stays, and nothing when it leaves: the
+        // toolkit would take that for its return, and Windows say at once that
+        // it has left, without end.
+        send(WM_MOUSEMOVE, 0, place);
+        assert_eq!(got(), [moved(place)]);
+        send(WM_MOUSELEAVE, 0, 0);
+        assert_eq!(got(), []);
+        send(WM_MOUSEMOVE, 0, place);
+        assert_eq!(got(), [moved(beside), moved(place)]);
+        send(WM_MOUSEMOVE, 0, place);
+        assert_eq!(got(), [moved(place)]);
+        // Also if the first thing that is heard of it is a click.
+        send(WM_MOUSELEAVE, 0, 0);
+        send(WM_LBUTTONDOWN, 1, place);
+        let held = |place| (WM_MOUSEMOVE, 1, place);
+        let pressed = (WM_LBUTTONDOWN, 1, place);
+        assert_eq!(got(), [held(beside), held(place), pressed]);
         // SAFETY: As above.
         unsafe { DestroyWindow(window) }.unwrap();
     }
