@@ -851,6 +851,12 @@ If something goes wrong on the way:
   an update or a repair, nothing of the installation is changed. **What to
   do:** restart the computer and run `uninstall`, or remove it in the window. If
   an older effect was to be replaced, `install` can still bring that one back.
+  If it ends like this every time, `setup.log` in `%ProgramData%\Deinklang` names
+  the service that does not stop. If that is one that depends on the audio
+  services, for instance of the sound card's maker, set it to "Disabled" in
+  Windows' list of services (`services.msc`), restart, and try once more. Set it
+  back afterwards. If it is `Audiosrv` or `AudioEndpointBuilder`, which Windows
+  needs for the sound, look for a program that keeps starting them.
 * **The older effect cannot be put back.** If that fails twice, because a
   file is in use or the sound does not start, the microphone is left
   without Deinklang, but the older library and the note of what was
@@ -970,18 +976,21 @@ If something goes wrong on the way:
   stops after you switch the effects on, switch them off again.
 
   If that recording does not open, the microphone is not there, a note cannot be
-  written, or the services do not stop or start, the setup says that the backup
-  was kept and for which microphone. **What to do:** connect the microphone,
-  close programs that use it, and run `uninstall` again, or press **Try again**
-  in the window if you removed it there. `status` says the same,
-  and that nothing is installed. The backup itself notes that microphone, so the
+  written, or the services do not start, or do not stop once more after the
+  effect's files are gone, the setup says that the backup was kept and for which
+  microphone. If they did not stop before that, the files are still there, and it
+  goes as under "The Windows audio services do not stop". **What to do:**
+  connect the microphone, close programs that use it, and run `uninstall` again,
+  or press **Try again** in the window if you removed it there. `status` says
+  the same, and that nothing is installed. The backup itself notes that microphone, so the
   next run does not give it up either because nothing is missing any more.
 
   If the microphone is gone for good, delete
-  `%ProgramData%\Deinklang\backup.toml` once `uninstall` has said that the effect
-  is off and the backup was kept: nothing else in it is needed then. If
-  `uninstall` names several microphones there, delete it only if all of them are
-  gone for good. In every other case nobody has to see the microphone work, and
+  `%ProgramData%\Deinklang\backup.toml`, but only if `status` begins with
+  `Not installed. The backup is only kept`: nothing else in it is needed then. In
+  any other case files of the effect may still be there, and the backup is what
+  tells `status` and the window about them. If `uninstall` names several
+  microphones there, delete it only if all of them are gone for good. In every other case nobody has to see the microphone work, and
   the backup goes also while it is unplugged, or if a recording fails only when
   `uninstall` looks and all notes are there: then the setup names the
   microphone, and the copy could not help it.
@@ -1133,6 +1142,11 @@ was; `uninstall` puts that back.
   another microphone, is ended too, after it has begun its own backup. The next
   run then says nothing of the forgotten one, and "everything" and "the
   registry" do not include it.
+* If the audio services can never be stopped, because a service that depends on
+  them takes no stop, a removal takes the effect off the microphone but does not
+  finish, not even after a restart: the setup does not recognise that they have
+  started anew since. What to do is under "The Windows audio services do not
+  stop". That disabling such a service helps has not been tried.
 * Where there is no backup at all, `uninstall` removes the effect, names the
   microphone and does not look whether it opens.
 * An effect of the driver could keep a recording from ever coming back; this

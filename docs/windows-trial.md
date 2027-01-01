@@ -366,12 +366,12 @@ is removed.` should appear. If it says `Not everything could be put back` or
 `Deinklang's effect is off the microphone, but the backup was kept`, run
 `uninstall` again, with the microphone plugged in and no other program using
 it; the record of what is left is kept, and `status` begins with
-`Not installed. The backup is only kept` if it is only that. If it says that the Windows audio services
-did not stop, restart the computer before that. The second line can
-also come if the microphone is in order but unplugged. The last lines name every
-microphone this is about, which may be one the effect was on before. If it says
-so a second time, send `setup.log` (section 10). While it works, it records from the
-microphone for a moment, to see whether it opens, and the sound may stop a
+`Not installed. The backup is only kept` if it is only that. If it says that
+the Windows audio services did not stop, restart the computer before that. The
+second line can also come if the microphone is in order but unplugged. The last
+lines name every microphone this is about, which may be one the effect was on
+before. If it says so a second time, send `setup.log` (section 10). While it
+works, it records from the microphone for a moment, to see whether it opens, and the sound may stop a
 second time. If a line at the end says that a microphone
 `did not open for an ordinary recording when this setup last tried it`, it has
 the reason too. Send `setup.log` (section 10). `Not looked at in the end` names a
@@ -505,9 +505,11 @@ trial, switch it on again.
   then installs anew. `uninstall` only puts it back. If there is no sound, run
   `start-audio`.
 * **`The effect is off the microphone, but the Windows audio services did not
-  stop`.** Restart the computer, then run `uninstall`. Until then the
-  rest of the effect stays, because Windows may still be using it. Send
-  `setup.log` (section 10).
+  stop`.** Restart the computer, then run `uninstall`. If it also says that
+  the installation that was there before is kept, run `install` instead (next
+  point). Until then the rest of the effect stays, because Windows may still be
+  using it. Send `setup.log` (section 10): if it ends like this again, the log
+  names the service that does not stop.
 * **`The installation that was there before is kept`.** An earlier package
   was being replaced. Run `install`: it brings the earlier one back if the
   new one does not stay. `uninstall` removes both. Once you have run that, the

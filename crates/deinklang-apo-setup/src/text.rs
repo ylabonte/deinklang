@@ -97,8 +97,9 @@ pub fn undo_incomplete(way_on: &str) -> String {
 }
 
 /// Said where the effect is off every microphone, but the audio services were
-/// not seen to stop after that. A restart of the computer is what helps in any
-/// case: whatever kept them running is gone then.
+/// not seen to stop after that. A restart of the computer helps if what kept them
+/// running is gone then. It does not if a service that depends on them never takes a
+/// stop: then nothing finishes before that one is out of the way.
 pub fn still_held(older_kept: bool) -> String {
     let way_on = if older_kept {
         OLDER_KEPT
@@ -109,7 +110,9 @@ pub fn still_held(older_kept: bool) -> String {
         "The effect is off the microphone, but the Windows audio services did not stop after \
          that, so they may still be using it. Its registration and its library stay for now: \
          without them no program might be able to record from the microphone. The backup was \
-         kept. Restart the computer. {way_on}"
+         kept. Restart the computer. {way_on} If it ends like this again, `setup.log` names the \
+         service that does not stop. If it is not one of Windows' own, disable it in the list \
+         of services, restart, and try once more."
     )
 }
 
