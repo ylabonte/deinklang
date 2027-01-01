@@ -22,7 +22,8 @@ Attaches Deinklang's voice processing to a microphone as an effect of Windows.
       another build that is installed is replaced; if the new one does not
       run, the one before comes back.
       --endpoint WHICH  the number, the GUID or a part of the name from
-                        `list`. If the effect is installed, it stays on its
+                        `list`. PowerShell needs quotes around a GUID:
+                        \"{...}\". If the effect is installed, it stays on its
                         microphone without this, and moves with it.
       --allow-unsigned  set the switch that lets Windows load effects that
                         are not signed by Microsoft (see below)
@@ -344,6 +345,12 @@ pub fn testing(enhancements_off: bool) -> &'static str {
     } else {
         "Everything is in place. Testing whether it runs."
     }
+}
+
+/// The last line of `list`. The GUIDs above it invite to be copied, and without
+/// quotes PowerShell takes the braces for code and hands over something else.
+pub fn by_number(number: usize, name: &str) -> String {
+    format!("To name a microphone, use its number: `install --endpoint {number}` is for {name}.")
 }
 
 pub const NO_MICROPHONE_NAMED: &str = "\
@@ -1074,5 +1081,11 @@ mod tests {
                 "{command}"
             );
         }
+    }
+
+    #[test]
+    fn the_usage_says_that_powershell_needs_quotes_around_a_guid() {
+        let usage = USAGE.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(usage.contains("PowerShell needs quotes around a GUID: \"{...}\"."));
     }
 }

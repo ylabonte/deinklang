@@ -77,6 +77,7 @@ each is active and which effects its driver has registered:
 1. Microphone (Scarlett 2i2 USB) (active)
    {6b4e9d1c-0001-4a5b-8c7d-112233445566}
    no effects (the driver registers none: no FxProperties key)
+To name a microphone, use its number: `install --endpoint 1` is for Microphone (Scarlett 2i2 USB).
 ```
 
 `status` should begin with `Not installed (there is no backup).` Look at the
