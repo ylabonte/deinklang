@@ -106,6 +106,10 @@ impl System for UntilTheEnd<'_> {
         self.machine.start_audio()
     }
 
+    fn audio_is_down(&mut self) -> bool {
+        self.machine.audio_is_down()
+    }
+
     fn endpoints(&mut self) -> io::Result<Vec<Endpoint>> {
         self.machine.endpoints()
     }
@@ -296,6 +300,17 @@ mod tests {
         ended
             .map_err(|reason| assert!(reason.is::<Ended>()))
             .is_ok()
+    }
+
+    #[test]
+    fn whether_the_sound_is_down_is_asked_of_the_machine() {
+        let mut system = FakeSystem::new(vendor_machine(), &[]);
+        for runs in [true, false] {
+            system.audio_running = runs;
+            let work = system.work.clone();
+            let mut until = UntilTheEnd::new(&mut system, &work, end);
+            assert_eq!(until.audio_is_down(), !runs);
+        }
     }
 
     #[test]

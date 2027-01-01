@@ -19,8 +19,9 @@
 //! 3. Create the shared block, copy the library, register its COM class and
 //!    the processing object, and set the switch for unsigned effects if the
 //!    user asked for it, now or the last time.
-//! 4. Attach the object to one slot of the microphone, start the audio
-//!    services, and run the self-test. If the audio engine did not run the
+//! 4. Attach the object to one slot of the microphone, stop the audio
+//!    services once more if another program has started them meanwhile, start
+//!    them, and run the self-test. If the audio engine did not run the
 //!    object, take the slot back and try the next
 //!    ([`crate::plan::order`]). The same if some kind of recording does not
 //!    open because Windows could not load or start an effect, even if the
@@ -103,6 +104,10 @@ pub trait System: Registry {
     /// Only the audio services themselves count: one of the others that
     /// does not come back is said and passed.
     fn start_audio(&mut self) -> io::Result<()>;
+
+    /// Whether both audio services are down. False if one of them runs or is
+    /// on its way, or if that cannot be told.
+    fn audio_is_down(&mut self) -> bool;
 
     /// The microphones Windows knows.
     fn endpoints(&mut self) -> io::Result<Vec<Endpoint>>;
@@ -1260,6 +1265,7 @@ fn attach(
         for edit in plan::edits(slot, original) {
             journal.set(system, &fx_key, &edit.name, edit.value.as_ref())?;
         }
+        stop_again(system)?;
         system.start_audio()?;
 
         match test(system, journal, job)? {
@@ -1523,6 +1529,19 @@ fn start_audio(system: &mut dyn System) -> bool {
     }
 }
 
+/// Stops the audio services once more if they are not down any more, to be
+/// asked between the last change to the effects and the start. Another program
+/// can start them while this run is at work, and then Windows has read the
+/// effects as they were at that moment: starting what runs would change nothing,
+/// and a microphone that opens would prove nothing. If somebody starts them
+/// after this, that is as good as this program doing it.
+fn stop_again(system: &mut dyn System) -> io::Result<()> {
+    if system.audio_is_down() {
+        return Ok(());
+    }
+    system.stop_audio()
+}
+
 /// Passes on what undoing came to; returns whether nothing is left to undo.
 fn tell(system: &mut dyn System, undone: &Undone) -> bool {
     for note in &undone.notes {
@@ -1667,6 +1686,7 @@ pub(crate) mod tests {
     use crate::report::{Snapshot, status};
     use crate::selftest::tests::{no_library, results};
     use crate::selftest::{Verdict, not_opened, stream_fault};
+    use crate::services::tests::stop_while_starting;
     use crate::services::{ConsoleEvent, Work};
     use crate::shared_block::Installation;
     use deinklang_windows::identity::library_name;
@@ -1754,6 +1774,19 @@ pub(crate) mod tests {
         /// From the end of the self-test of this number (from 1) on, the
         /// work has taken too long.
         pub slow_from_test: Option<usize>,
+        /// Another program starts the audio services before the change of this
+        /// number (from 1), if they are down then. With the flag before every
+        /// one after it too.
+        pub comes_at: Option<(usize, Comes, bool)>,
+        /// One of the two audio services runs, and has read the effects.
+        pub one_runs: bool,
+        /// The other one is on its way, so that Windows refuses it a stop.
+        pub starting: bool,
+        /// The effects were changed since Windows read them.
+        pub unread: bool,
+        /// The times the audio services started while a microphone named the
+        /// effect and nothing registered it, by the last step before.
+        pub dangling_starts: Vec<String>,
         /// The session ends while this change is made, counted from 1.
         pub closes_at: Option<usize>,
         pub work: Rc<Work>,
@@ -1764,6 +1797,21 @@ pub(crate) mod tests {
         /// Before this change a directory comes to be at this path, where
         /// the setup wants to write a file.
         pub obstacle: Option<(usize, PathBuf)>,
+    }
+
+    /// How far the audio services have come when another program has just asked
+    /// for sound.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub enum Comes {
+        Both,
+        /// The builder alone: nobody has asked for the other one.
+        One,
+        /// The builder runs, and the audio service is starting.
+        Starting,
+    }
+
+    impl Comes {
+        pub const ALL: [Self; 3] = [Self::Both, Self::One, Self::Starting];
     }
 
     /// What a program that was ended leaves in place of an outcome.
@@ -1789,7 +1837,72 @@ pub(crate) mod tests {
         /// `services` has the tests of that.
         pub fn let_the_end_begin(&mut self) {
             self.work.answer(ConsoleEvent::Closing, Default::default);
+            self.services_come();
+        }
+
+        /// The audio services run, whoever started them.
+        fn services_come(&mut self) {
+            if self.is_down() {
+                self.first_service_comes();
+            }
+            self.one_runs = false;
+            self.starting = false;
             self.audio_running = true;
+        }
+
+        fn is_down(&self) -> bool {
+            !self.audio_running && !self.one_runs
+        }
+
+        /// The first of them reads what is on the microphones.
+        fn first_service_comes(&mut self) {
+            self.coming_back = true;
+            self.unread = false;
+            if self.names_ours() && !self.is_registered() {
+                self.dangling_starts
+                    .push(format!("after {:?}", self.steps.last()));
+            }
+        }
+
+        /// Another program starts the audio services, if they are down.
+        fn somebody_starts_them(&mut self, comes: Comes) {
+            if !self.is_down() {
+                return;
+            }
+            if comes == Comes::Both {
+                return self.services_come();
+            }
+            self.first_service_comes();
+            self.one_runs = true;
+            self.starting = comes == Comes::Starting;
+        }
+
+        fn names_ours(&self) -> bool {
+            let mut all = self.endpoints.iter();
+            all.any(|microphone| !self.attached(&microphone.id).is_empty())
+        }
+
+        /// Whether Windows finds the effect, whole and with its library.
+        fn is_registered(&self) -> bool {
+            self.registered().is_some_and(|library| {
+                let there = |(key, name, value): (String, _, _)| {
+                    self.registry.get(&key, name).unwrap() == Some(value)
+                };
+                self.libraries.contains(&library) && registration(&library).into_iter().all(there)
+            })
+        }
+
+        /// What the setup does to a key of the registry, before it does. What
+        /// Windows notes about a microphone is none of its business: a note
+        /// that fits no more can keep the microphone shut.
+        fn touches(&mut self, key: &str) {
+            let key = key.to_ascii_lowercase();
+            let of_a_microphone = key.strip_prefix(&names::CAPTURE.to_ascii_lowercase());
+            if let Some(rest) = of_a_microphone {
+                let what = rest.split('\\').nth(2);
+                assert_eq!(what, Some("fxproperties"), "{key} is Windows' own");
+                self.unread = true;
+            }
         }
 
         /// Notes what is begun although the end has.
@@ -1808,6 +1921,11 @@ pub(crate) mod tests {
                 std::fs::create_dir(path).unwrap();
             }
             self.begin(&format!("change {}", self.changes));
+            if let Some((at, comes, again)) = self.comes_at
+                && (at == self.changes || again && at < self.changes)
+            {
+                self.somebody_starts_them(comes);
+            }
             if self.closes_at == Some(self.changes) {
                 self.let_the_end_begin();
             }
@@ -1926,10 +2044,11 @@ pub(crate) mod tests {
 
         fn set(&mut self, key: &str, name: &str, value: &Value) -> io::Result<()> {
             assert!(
-                !self.audio_running || self.fail_at.is_some(),
+                !self.audio_running || self.fail_at.is_some() || self.comes_at.is_some(),
                 "the engine may see half a change"
             );
             self.change()?;
+            self.touches(key);
             if self.failing.contains(&"registry set") {
                 return Err(io::Error::other(format!("set {key}: went wrong")));
             }
@@ -1938,16 +2057,19 @@ pub(crate) mod tests {
 
         fn delete_value(&mut self, key: &str, name: &str) -> io::Result<()> {
             self.change()?;
+            self.touches(key);
             self.registry.delete_value(key, name)
         }
 
         fn create_key(&mut self, key: &str) -> io::Result<()> {
             self.change()?;
+            self.touches(key);
             self.registry.create_key(key)
         }
 
         fn delete_key(&mut self, key: &str) -> io::Result<()> {
             self.change()?;
+            self.touches(key);
             self.registry.delete_key(key)
         }
 
@@ -1959,11 +2081,17 @@ pub(crate) mod tests {
 
     impl System for FakeSystem {
         fn stop_audio(&mut self) -> io::Result<()> {
+            if self.starting {
+                // What Windows refuses then, the real sequence has to get by.
+                stop_while_starting(3)?;
+            }
             self.step("stop audio")?;
             if self.work.closing() {
                 return Err(io::Error::other("the program is being closed"));
             }
             self.audio_running = false;
+            self.one_runs = false;
+            self.starting = false;
             Ok(())
         }
 
@@ -1972,9 +2100,12 @@ pub(crate) mod tests {
             let started = self.step("start audio");
             self.after_the_end.truncate(before);
             started?;
-            self.coming_back |= !self.audio_running;
-            self.audio_running = true;
+            self.services_come();
             Ok(())
+        }
+
+        fn audio_is_down(&mut self) -> bool {
+            self.is_down()
         }
 
         fn endpoints(&mut self) -> io::Result<Vec<Endpoint>> {
@@ -2024,7 +2155,8 @@ pub(crate) mod tests {
         }
 
         fn install_library(&mut self) -> io::Result<String> {
-            assert!(!self.audio_running, "the engine may hold the library");
+            let free = !self.audio_running || self.comes_at.is_some();
+            assert!(free, "the engine may hold the library");
             self.step("install library")?;
             let library = library_of(self.carries);
             self.libraries.insert(library.clone());
@@ -2074,6 +2206,7 @@ pub(crate) mod tests {
         fn self_test(&mut self, endpoint: &str, block: &str) -> io::Result<Vec<ModeResult>> {
             self.begin("a self-test");
             assert!(self.audio_running, "nothing to test without audio");
+            assert!(!self.unread, "the test would judge what was there before");
             if self.read_block(block).is_none() {
                 return Err(io::Error::other(format!("{block} is of another version")));
             }
@@ -3199,6 +3332,51 @@ pub(crate) mod tests {
         assert!(!system.libraries.is_empty());
         assert!(system.audio_running);
         assert!(!system.said("is removed"));
+    }
+
+    /// Runs `act` on a copy of a machine, over and over: another program starts
+    /// the audio services, one or both, once or again and again, before one
+    /// change after the other. `check` looks at what came of it.
+    fn started_by_another(
+        machine: impl Fn() -> (FakeSystem, Scratch),
+        act: impl Fn(&mut FakeSystem, &Path) -> Outcome,
+        check: impl Fn(FakeSystem, &Path, Outcome, &str),
+    ) {
+        for comes in Comes::ALL {
+            for again in [false, true] {
+                for at in 1.. {
+                    let (mut system, scratch) = machine();
+                    let last = system.changes + at;
+                    system.comes_at = Some((last, comes, again));
+                    let outcome = act(&mut system, &scratch.file());
+                    if system.changes < last {
+                        assert!(at > 5, "{at}");
+                        break;
+                    }
+                    system.comes_at = None;
+                    let when = format!("{comes:?}, again: {again}, before change {at}");
+                    let when = format!("{when}: {outcome:?}, {:#?}", system.said);
+                    check(system, &scratch.file(), outcome, &when);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_start_by_another_program_meanwhile_does_not_change_what_the_test_judges() {
+        // The machine itself holds that the self-test sees what was changed.
+        // The second slot works, so there is a start after a slot is taken back.
+        started_by_another(
+            || Machines::new(false).another(),
+            |system, backup| install_all(system, backup, None),
+            |mut system, backup, outcome, when| {
+                assert_eq!(outcome, Outcome::FINISHED, "{when}");
+                assert_eq!(system.attached(&microphone().id), [Slot::Stream], "{when}");
+                assert!(!system.unread && system.audio_running, "{when}");
+                assert!(system.dangling_starts.is_empty(), "{when}");
+                assert_put_right(&mut system, backup, when);
+            },
+        );
     }
 
     /// Asserts that an installation is refused with `outcome` before it

@@ -57,6 +57,20 @@ pub enum State {
     Stopping,
 }
 
+/// What came of asking a service to stop.
+#[derive(Debug)]
+pub enum Asked {
+    /// It stops, or did so already.
+    Taken,
+    /// Not now, for this reason: look at it again, and ask again if it runs.
+    /// Windows says that it is not running, or cannot take the request at the
+    /// moment, or that something that depends on it runs.
+    NotYet(io::Error),
+    /// It takes no stop, for this reason. That is final if it runs, and means
+    /// nothing if it was starting.
+    Refused(io::Error),
+}
+
 /// The service manager, as far as stopping and starting needs it.
 pub trait Manager {
     fn state(&mut self, name: &str) -> io::Result<State>;
@@ -65,9 +79,8 @@ pub trait Manager {
     fn active_dependents(&mut self, name: &str) -> io::Result<Vec<String>>;
 
     /// Asks a service that nothing running depends on to stop, without
-    /// waiting for it. One that does not run, or is stopping already, is not
-    /// an error.
-    fn request_stop(&mut self, name: &str) -> io::Result<()>;
+    /// waiting for it.
+    fn request_stop(&mut self, name: &str) -> io::Result<Asked>;
 
     /// Starts a service and waits for it; one that runs is not an error.
     fn start(&mut self, name: &str) -> io::Result<()>;
@@ -79,6 +92,10 @@ pub trait Manager {
 
     /// Waits a moment before the next look.
     fn pause(&mut self, time: Duration);
+
+    /// The time on a clock that only goes forward. It counts the requests too,
+    /// which can take many seconds.
+    fn now(&self) -> Duration;
 }
 
 /// How long a service gets to stop or to start.
@@ -87,53 +104,119 @@ pub const PATIENCE: Duration = Duration::from_secs(30);
 /// How long to wait between two looks at a service that is to stop or to start.
 pub const NEXT_LOOK: Duration = Duration::from_millis(100);
 
-/// Waits until a service that was asked to stop has done so. Not once the last
-/// moments of the program have begun: the other thread starts the service again
-/// as soon as it is down, so this one would most likely miss that moment, and
-/// wait in vain for one that runs again.
-fn wait_until_stopped(manager: &mut dyn Manager, work: &Work, name: &str) -> io::Result<()> {
-    let mut waited = Duration::ZERO;
-    while manager.state(name)? != State::Stopped {
-        if work.closing() {
-            return Err(being_closed());
-        }
-        if waited >= PATIENCE {
-            return Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                format!("service {name} did not stop within {PATIENCE:?}"),
-            ));
-        }
-        manager.pause(NEXT_LOOK);
-        waited += NEXT_LOOK;
-    }
-    Ok(())
-}
-
 fn being_closed() -> io::Error {
     io::Error::other("the program is being closed")
 }
 
+/// Stops a service and what depends on it, and waits until it is down. What is
+/// to be done is decided anew at each look, because another program can start the
+/// service at any moment: before this asks, while it does, and right after the
+/// service has stopped, which this then does not get to see.
+///
+/// Seen on Windows 11, with a program that started the services a few
+/// milliseconds after this one had stopped them: `Audiosrv` was starting for
+/// about 25 ms and the builder for 12 ms, and the builder ran before `Audiosrv`
+/// began to. A stop asked for in that time was answered with
+/// `ERROR_INVALID_SERVICE_CONTROL` (1052), and once, in the first millisecond,
+/// with `ERROR_SERVICE_NOT_ACTIVE` (1062), although the service went on to run.
+/// That Windows answers with `ERROR_SERVICE_CANNOT_ACCEPT_CTRL` (1061) then is
+/// only documented (Learn, "ControlService function"), and never came.
+///
+/// So one that is starting is not asked, one that runs is asked at every look,
+/// and only if it refuses twice in a row while it says that it runs, and has not
+/// taken a stop before, it is believed.
+///
+/// Once [`PATIENCE`] is over, the service is given up at the next look. That can
+/// be later than that: a request that Windows has not answered is not cut short,
+/// and what depends on the service has as long for itself. The time that takes
+/// counts for the service too, but for the first time, before it was asked.
+///
+/// It is not waited for once the last moments of the program have begun: the
+/// other thread starts the service again as soon as it is down.
 fn stop(
     manager: &mut dyn Manager,
     work: &Work,
     name: &str,
     stopped: &mut Vec<String>,
 ) -> io::Result<()> {
-    if manager.state(name)? == State::Stopped {
-        // Perhaps only now, after a stop that was given up waiting for.
-        work.has_stopped(name);
-        return Ok(());
+    let mut since = manager.now();
+    let mut first = true;
+    let mut taken = false;
+    let mut refused_before = false;
+    // What Windows said last when it did not take a stop.
+    let mut answer = None;
+    loop {
+        let state = manager.state(name)?;
+        let mut refused = false;
+        match state {
+            State::Stopped => break,
+            // Whatever it was asked before is over.
+            State::Starting => {
+                work.has_stopped(name);
+                taken = false;
+            }
+            State::Stopping => {}
+            State::Running => {
+                for dependent in manager.active_dependents(name)? {
+                    stop(manager, work, &dependent, stopped)?;
+                }
+                if first {
+                    since = manager.now();
+                }
+                let before = work.begin_stop(name)?;
+                // After an error nobody knows whether the service still takes
+                // it up, so the note stays.
+                match manager.request_stop(name)? {
+                    Asked::Taken => {
+                        taken = true;
+                        answer = None;
+                    }
+                    Asked::NotYet(error) => {
+                        work.was_not_taken(name, before);
+                        answer = Some(error);
+                    }
+                    Asked::Refused(error) => {
+                        work.was_not_taken(name, before);
+                        // One that took a stop before may say for a while
+                        // that it runs, and need not take another.
+                        refused = !taken && !before;
+                        if refused && refused_before {
+                            return Err(error);
+                        }
+                        answer = Some(error);
+                    }
+                }
+            }
+        }
+        first = false;
+        refused_before = refused;
+        // Seen down once is enough: a service that comes back again and again
+        // would keep this here for ever. The setup looks again after its last
+        // change whether they are down, and a start after that does no harm.
+        if manager.state(name)? == State::Stopped {
+            break;
+        }
+        if work.closing() {
+            return Err(being_closed());
+        }
+        if manager.now().saturating_sub(since) >= PATIENCE {
+            let what = match state {
+                State::Starting => "was still starting after",
+                _ if taken => "did not stop within",
+                _ => "could not be stopped within",
+            };
+            let answer = answer.map_or_else(String::new, |it| format!("; the last answer: {it}"));
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!("service {name} {what} {PATIENCE:?}{answer}"),
+            ));
+        }
+        manager.pause(NEXT_LOOK);
     }
-    for dependent in manager.active_dependents(name)? {
-        stop(manager, work, &dependent, stopped)?;
-    }
-    work.begin_stop(name)?;
-    // After an error nobody knows whether the service still takes it up, so
-    // the note stays.
-    manager.request_stop(name)?;
-    wait_until_stopped(manager, work, name)?;
+    // Perhaps only now, after a stop that was given up waiting for.
     work.has_stopped(name);
-    if !stopped.iter().any(|known| known == name) {
+    // One that was down from the start was not stopped by this.
+    if !first && !stopped.iter().any(|known| known == name) {
         stopped.push(name.to_owned());
     }
     Ok(())
@@ -154,12 +237,19 @@ impl AudioServices {
     /// more once the last moments of the program have begun (`work`).
     pub fn stop(&mut self, manager: &mut dyn Manager, work: &Work) -> io::Result<Vec<String>> {
         self.down = true;
-        let before = self.stopped.len();
-        stop(manager, work, BUILDER, &mut self.stopped)?;
-        // Stops with the builder as one of its dependents, unless the
-        // dependency is not there for some reason.
-        stop(manager, work, AUDIO, &mut self.stopped)?;
-        Ok(self.stopped[before..].to_vec())
+        let mut stopped = Vec::new();
+        // The audio service stops with the builder as one of its dependents,
+        // unless the dependency is not there for some reason.
+        let came_to = [BUILDER, AUDIO]
+            .into_iter()
+            .try_for_each(|name| stop(manager, work, name, &mut stopped));
+        // One that came back by itself is known already.
+        for name in &stopped {
+            if !self.stopped.contains(name) {
+                self.stopped.push(name.clone());
+            }
+        }
+        came_to.map(|()| stopped)
     }
 
     /// Whether the audio services were to be stopped and have not been
@@ -320,8 +410,9 @@ impl Work {
 
     /// Notes that a service is about to be asked to stop, unless the last
     /// moments have begun. The note comes first: so either this sees that they
-    /// have, or the thread that starts the sound sees the note.
-    pub(crate) fn begin_stop(&self, name: &str) -> io::Result<()> {
+    /// have, or the thread that starts the sound sees the note. Returns whether
+    /// there was one from an earlier stop.
+    pub(crate) fn begin_stop(&self, name: &str) -> io::Result<bool> {
         self.stopped_something.store(true, Ordering::SeqCst);
         let stopping = self.stopping(name);
         let before = stopping.map(|stopping| (stopping, stopping.swap(true, Ordering::SeqCst)));
@@ -331,7 +422,15 @@ impl Work {
             }
             return Err(being_closed());
         }
-        Ok(())
+        Ok(before.is_some_and(|(_, before)| before))
+    }
+
+    /// Takes the note back if the service certainly did not take the stop, but
+    /// for one that was there `before`.
+    fn was_not_taken(&self, name: &str, before: bool) {
+        if let Some(stopping) = self.stopping(name) {
+            stopping.store(before, Ordering::SeqCst);
+        }
     }
 
     /// Whether this service will run without further ado. One that was asked
@@ -430,7 +529,7 @@ impl Default for Work {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::rc::Rc;
 
@@ -454,7 +553,26 @@ mod tests {
         on_its_way: Option<Slow>,
         /// Asking this service to stop fails.
         refuses: Option<&'static str>,
-        /// How long was waited so far.
+        /// Services on their way up, one after the other, and how many more
+        /// looks each says so. Windows refuses them a stop.
+        starting: Vec<(&'static str, u32)>,
+        meanwhile: Vec<Meanwhile>,
+        /// This one begins to start right after it has stopped, for so many
+        /// looks. With none it runs again at the next look.
+        comes_back: Option<(&'static str, u32)>,
+        /// This one runs and answers so to every stop, but for one that `slow`
+        /// has it take.
+        takes_none: Option<(&'static str, Answers)>,
+        /// One that runs has just not taken a stop.
+        not_taken: bool,
+        /// How often a service was asked to stop that said it was starting.
+        asked_in_vain: usize,
+        /// How long Windows takes to answer a request to stop.
+        request_takes: Duration,
+        /// Runs at every other look, and is down at those between: how often
+        /// it was looked at.
+        flickers: Option<(&'static str, u32)>,
+        /// How long was waited so far, for requests too.
         waited: Duration,
     }
 
@@ -469,6 +587,64 @@ mod tests {
         stops: u32,
     }
 
+    /// What Windows was seen to answer to a stop while a service is starting.
+    #[derive(Clone, Copy, Debug)]
+    enum Answers {
+        /// `ERROR_INVALID_SERVICE_CONTROL`.
+        Invalid,
+        /// `ERROR_SERVICE_NOT_ACTIVE`, which also stands for the one that is
+        /// only documented.
+        NotActive,
+    }
+
+    /// Right when this service is asked to stop, these begin to start, and it
+    /// answers so.
+    struct Meanwhile {
+        name: &'static str,
+        answer: Answers,
+        starting: Vec<(&'static str, u32)>,
+    }
+
+    fn invalid(name: &str) -> Asked {
+        Asked::Refused(io::Error::other(format!(
+            "stopping {name}: the control is not valid"
+        )))
+    }
+
+    impl Answers {
+        const ALL: [Self; 2] = [Self::Invalid, Self::NotActive];
+
+        fn about(self, name: &str) -> Asked {
+            match self {
+                Self::Invalid => invalid(name),
+                Self::NotActive => {
+                    Asked::NotYet(io::Error::other(format!("stopping {name}: not active")))
+                }
+            }
+        }
+    }
+
+    /// What comes of a stop right after another program asked for sound: the
+    /// builder runs, and the audio service says for so many looks that it is
+    /// starting. For the machine in memory of `install`.
+    pub(crate) fn stop_while_starting(looks: u32) -> io::Result<()> {
+        let mut manager = Fake::typical();
+        manager.running = vec![BUILDER];
+        manager.starting = vec![(AUDIO, looks)];
+        manager.stop_all(&mut AudioServices::default())?;
+        // Or it begins to only when it is asked.
+        for answer in Answers::ALL {
+            let mut manager = Fake::typical();
+            manager.meanwhile = vec![Meanwhile {
+                name: AUDIO,
+                answer,
+                starting: vec![(AUDIO, looks)],
+            }];
+            manager.stop_all(&mut AudioServices::default())?;
+        }
+        Ok(())
+    }
+
     impl Fake {
         /// The service has come to rest, and what depends on it with it.
         fn rest(&mut self, name: &str) {
@@ -477,6 +653,12 @@ mod tests {
             for dependent in dependents {
                 self.rest(&dependent);
             }
+        }
+
+        fn is_starting(&self, name: &str) -> bool {
+            self.starting
+                .first()
+                .is_some_and(|(first, _)| *first == name)
         }
 
         fn stop_all(&mut self, services: &mut AudioServices) -> io::Result<Vec<String>> {
@@ -502,8 +684,15 @@ mod tests {
 
     impl Manager for Fake {
         fn state(&mut self, name: &str) -> io::Result<State> {
+            if let Some((_, looks)) = self.flickers.as_mut().filter(|it| it.0 == name) {
+                *looks += 1;
+                assert!(*looks < 100, "{name} is looked at for ever");
+                let down = looks.is_multiple_of(2);
+                return Ok(if down { State::Stopped } else { State::Running });
+            }
             Ok(match self.on_its_way {
                 Some(slow) if slow.name == name && slow.runs == 0 => State::Stopping,
+                _ if self.is_starting(name) => State::Starting,
                 _ if self.running.contains(&name) => State::Running,
                 _ => State::Stopped,
             })
@@ -515,12 +704,30 @@ mod tests {
                 .iter()
                 .filter(|(service, _)| *service == name)
                 .flat_map(|(_, dependents)| dependents)
-                .filter(|dependent| self.running.contains(dependent))
+                .filter(|it| self.running.contains(it) || self.is_starting(it))
                 .map(|dependent| (*dependent).to_owned())
                 .collect())
         }
 
-        fn request_stop(&mut self, name: &str) -> io::Result<()> {
+        fn request_stop(&mut self, name: &str) -> io::Result<Asked> {
+            self.waited += self.request_takes;
+            if self.meanwhile.first().is_some_and(|it| it.name == name) {
+                let now = self.meanwhile.remove(0);
+                let starting = now.starting;
+                let begins = |known: &str| starting.iter().any(|(it, _)| *it == known);
+                self.running.retain(|known| !begins(known));
+                self.starting = starting;
+                self.not_taken = true;
+                return Ok(now.answer.about(name));
+            }
+            if self.is_starting(name) {
+                self.asked_in_vain += 1;
+                return Ok(invalid(name));
+            }
+            // Nobody saw what Windows answers then; this is the worse answer.
+            if self.on_its_way.is_some_and(|slow| slow.name == name) {
+                return Ok(invalid(name));
+            }
             assert!(
                 self.active_dependents(name)?.is_empty(),
                 "{name} is still depended on"
@@ -538,11 +745,15 @@ mod tests {
                     self.rescued = rescued;
                     self.waited = Duration::ZERO;
                 }
-                return Ok(());
+                return Ok(Asked::Taken);
+            }
+            if let Some((_, answer)) = self.takes_none.filter(|(known, _)| *known == name) {
+                self.not_taken = true;
+                return Ok(answer.about(name));
             }
             self.running.retain(|running| *running != name);
             self.log.push(format!("stop {name}"));
-            Ok(())
+            Ok(Asked::Taken)
         }
 
         fn start(&mut self, name: &str) -> io::Result<()> {
@@ -586,8 +797,24 @@ mod tests {
             Ok(true)
         }
 
+        fn now(&self) -> Duration {
+            self.waited
+        }
+
         fn pause(&mut self, time: Duration) {
             self.waited += time;
+            if let Some((name, looks)) = self.starting.first_mut() {
+                self.not_taken = false;
+                *looks = looks.saturating_sub(1);
+                if *looks == 0 {
+                    self.running.push(name);
+                    self.starting.remove(0);
+                }
+                return;
+            }
+            if std::mem::take(&mut self.not_taken) && self.on_its_way.is_none() {
+                return;
+            }
             let slow = self.on_its_way.as_mut().expect("nothing to wait for");
             let left = if slow.runs > 0 {
                 &mut slow.runs
@@ -599,6 +826,11 @@ mod tests {
                 let name = slow.name;
                 self.on_its_way = None;
                 self.rest(name);
+                let back = self.comes_back.take_if(|(known, _)| *known == name);
+                match back {
+                    Some((name, 0)) => self.running.push(name),
+                    back => self.starting.extend(back),
+                }
             }
         }
     }
@@ -669,8 +901,8 @@ mod tests {
         manager.running.extend([BUILDER, AUDIO, "VendorAudio"]);
         assert_eq!(
             manager.stop_all(&mut services).unwrap(),
-            Vec::<String>::new(),
-            "nothing that was not known as stopped already"
+            ["VendorAudio", AUDIO, BUILDER],
+            "the log says what was stopped this time"
         );
         assert_eq!(manager.running, ["Unrelated"]);
 
@@ -830,6 +1062,251 @@ mod tests {
         let error = manager.stop_all(&mut AudioServices::default());
         assert_eq!(error.unwrap_err().kind(), io::ErrorKind::TimedOut);
         assert_eq!(manager.waited, PATIENCE);
+    }
+
+    #[test]
+    fn a_service_that_is_starting_is_stopped_once_it_takes_a_stop() {
+        // As when another program asks for sound: the builder comes first. Or
+        // only the audio service is not there yet.
+        for (running, starting, looks) in [
+            (vec![], vec![(BUILDER, 3), (AUDIO, 4)], 7),
+            (vec![BUILDER], vec![(AUDIO, 4)], 4),
+            (vec![], vec![(BUILDER, 300)], 300),
+        ] {
+            let mut manager = Fake::typical();
+            manager.running = running;
+            manager.starting = starting;
+            let stopped = manager.stop_all(&mut AudioServices::default());
+            assert!(stopped.is_ok(), "{stopped:?}");
+            assert!(manager.running.is_empty() && manager.starting.is_empty());
+            assert_eq!(manager.waited, NEXT_LOOK * looks);
+            assert_eq!(manager.asked_in_vain, 0);
+        }
+    }
+
+    #[test]
+    fn a_service_that_begins_to_start_when_it_is_asked_is_asked_again() {
+        for answer in Answers::ALL {
+            for (asked, starting, looks) in [
+                (AUDIO, vec![(AUDIO, 4)], 4),
+                // It says that it is starting for less than it takes to look.
+                (AUDIO, vec![], 1),
+                (BUILDER, vec![], 1),
+                // What depends on it came to run, so it cannot stop.
+                (BUILDER, vec![(AUDIO, 4)], 5),
+                (BUILDER, vec![(BUILDER, 2), (AUDIO, 2)], 4),
+            ] {
+                let when = format!("{asked}, {answer:?}, {starting:?}");
+                let mut manager = Fake::typical();
+                manager.running = vec![BUILDER, AUDIO];
+                manager.meanwhile = vec![Meanwhile {
+                    name: asked,
+                    answer,
+                    starting,
+                }];
+                let stopped = manager.stop_all(&mut AudioServices::default());
+                let mut stopped = stopped.unwrap_or_else(|error| panic!("{when}: {error}"));
+                stopped.sort_unstable();
+                assert_eq!(stopped, [BUILDER, AUDIO], "{when}");
+                assert!(manager.running.is_empty() && manager.starting.is_empty());
+                assert!(manager.waited <= NEXT_LOOK * looks, "{when}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_service_that_comes_back_before_it_was_seen_to_be_down_is_asked_again() {
+        for name in AUDIO_SERVICES {
+            for looks in [0, 1, 4] {
+                let mut manager = Fake::typical();
+                let (runs, stops) = (1, 2);
+                manager.slow = Some(Slow { name, runs, stops });
+                manager.comes_back = Some((name, looks));
+                manager.stop_all(&mut AudioServices::default()).unwrap();
+                assert_eq!(manager.running, ["Unrelated"]);
+                assert!(manager.comes_back.is_none() && manager.starting.is_empty());
+                assert_eq!(manager.waited, NEXT_LOOK * (runs + stops + looks));
+            }
+        }
+    }
+
+    #[test]
+    fn a_service_that_runs_and_takes_no_stop_is_an_error_at_once() {
+        for name in AUDIO_SERVICES {
+            let mut manager = Fake::typical();
+            manager.takes_none = Some((name, Answers::Invalid));
+            let mut services = AudioServices::default();
+            let error = manager.stop_all(&mut services).unwrap_err();
+            assert!(error.to_string().contains("not valid"), "{error}");
+            assert_eq!(manager.waited, NEXT_LOOK);
+            assert!(manager.running.contains(&name));
+            assert!(manager.work.comes(name, State::Running), "it was not taken");
+            // What had stopped by then is not forgotten.
+            services.start(&mut manager).unwrap();
+            assert!(manager.running.contains(&"VendorAudio"));
+        }
+    }
+
+    #[test]
+    fn a_service_that_took_a_stop_and_still_runs_is_waited_for_though_it_takes_no_other() {
+        for name in AUDIO_SERVICES {
+            let mut manager = Fake::typical();
+            let (runs, stops) = (350, 2);
+            manager.slow = Some(Slow { name, runs, stops });
+            let mut services = AudioServices::default();
+            let error = manager.stop_all(&mut services).unwrap_err();
+            assert!(error.to_string().contains("did not stop"), "{error}");
+            assert_eq!(manager.waited, PATIENCE);
+            // The next one still waits for what the first has asked for.
+            manager.stop_all(&mut services).unwrap();
+            assert_eq!(manager.waited, NEXT_LOOK * (runs + stops));
+        }
+    }
+
+    #[test]
+    fn a_service_that_came_back_and_takes_no_stop_is_an_error_at_once() {
+        for name in AUDIO_SERVICES {
+            let mut manager = Fake::typical();
+            let (runs, stops, looks) = (1, 1, 3);
+            manager.slow = Some(Slow { name, runs, stops });
+            manager.comes_back = Some((name, looks));
+            manager.takes_none = Some((name, Answers::Invalid));
+            let error = manager.stop_all(&mut AudioServices::default()).unwrap_err();
+            assert!(error.to_string().contains("not valid"), "{error}");
+            assert_eq!(manager.waited, NEXT_LOOK * (runs + stops + looks + 1));
+            assert!(manager.work.comes(name, State::Running), "the stop is over");
+        }
+    }
+
+    #[test]
+    fn a_service_that_is_never_ready_for_a_stop_is_not_asked_forever() {
+        for name in AUDIO_SERVICES {
+            let mut manager = Fake::typical();
+            manager.takes_none = Some((name, Answers::NotActive));
+            let error = manager.stop_all(&mut AudioServices::default()).unwrap_err();
+            let error = error.to_string();
+            assert!(error.contains("could not be stopped within 30s"), "{error}");
+            assert!(error.ends_with("not active"), "the last answer: {error}");
+            assert_eq!(manager.waited, PATIENCE);
+            assert!(manager.work.comes(name, State::Running), "it was not taken");
+        }
+    }
+
+    #[test]
+    fn the_time_that_requests_take_counts() {
+        let second = Duration::from_secs(1);
+        for name in AUDIO_SERVICES {
+            let mut manager = Fake::typical();
+            // What depends on it is down, so that all requests are its own.
+            manager.running = vec![name];
+            manager.request_takes = second;
+            manager.takes_none = Some((name, Answers::NotActive));
+            manager.stop_all(&mut AudioServices::default()).unwrap_err();
+            let latest = PATIENCE + second + NEXT_LOOK;
+            assert!((PATIENCE..latest).contains(&manager.waited));
+        }
+    }
+
+    #[test]
+    fn the_first_stop_of_what_depends_on_a_service_does_not_shorten_its_time() {
+        let mut manager = Fake::typical();
+        manager.running = vec![BUILDER];
+        manager.starting = vec![(AUDIO, 250)];
+        let (name, runs, stops) = (BUILDER, 0, 100);
+        manager.slow = Some(Slow { name, runs, stops });
+        manager.stop_all(&mut AudioServices::default()).unwrap();
+        assert_eq!(manager.waited, NEXT_LOOK * 350);
+    }
+
+    #[test]
+    fn a_service_that_refuses_now_and_again_is_still_asked() {
+        for name in AUDIO_SERVICES {
+            let mut manager = Fake::typical();
+            let answers = [Answers::Invalid, Answers::NotActive, Answers::Invalid];
+            let meanwhile = answers.map(|answer| Meanwhile {
+                name,
+                answer,
+                starting: vec![],
+            });
+            manager.meanwhile = meanwhile.into();
+            manager.stop_all(&mut AudioServices::default()).unwrap();
+            assert_eq!(manager.running, ["Unrelated"]);
+        }
+    }
+
+    #[test]
+    fn a_service_that_was_seen_to_be_down_is_not_looked_at_for_ever() {
+        for name in AUDIO_SERVICES {
+            let mut manager = Fake::typical();
+            manager.flickers = Some((name, 0));
+            let stopped = manager.stop_all(&mut AudioServices::default()).unwrap();
+            assert!(stopped.iter().any(|known| known == name), "{stopped:?}");
+            assert_eq!(manager.waited, Duration::ZERO);
+        }
+    }
+
+    #[test]
+    fn what_comes_back_has_no_time_of_its_own_to_stop() {
+        let mut manager = Fake::typical();
+        manager.meanwhile = vec![Meanwhile {
+            name: BUILDER,
+            answer: Answers::NotActive,
+            starting: vec![(AUDIO, 200)],
+        }];
+        manager.takes_none = Some((BUILDER, Answers::NotActive));
+        manager.stop_all(&mut AudioServices::default()).unwrap_err();
+        assert_eq!(manager.waited, PATIENCE);
+    }
+
+    #[test]
+    fn a_service_that_never_gets_to_run_is_not_waited_for_forever() {
+        for name in AUDIO_SERVICES {
+            let mut manager = Fake::typical();
+            manager.running.clear();
+            manager.starting = vec![(name, u32::MAX)];
+            let error = manager.stop_all(&mut AudioServices::default()).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+            assert!(error.to_string().contains("still starting"), "{error}");
+            assert_eq!(manager.waited, PATIENCE);
+            // It never took a stop, so it is believed that it comes.
+            assert!(manager.work.comes(name, State::Starting));
+        }
+        // Nor if it was asked right when it began to.
+        for answer in Answers::ALL {
+            let mut manager = Fake::typical();
+            manager.meanwhile = vec![Meanwhile {
+                name: AUDIO,
+                answer,
+                starting: vec![(AUDIO, u32::MAX)],
+            }];
+            let error = manager.stop_all(&mut AudioServices::default()).unwrap_err();
+            assert!(error.to_string().contains("still starting"), "{error}");
+            assert!(manager.work.comes(AUDIO, State::Starting));
+        }
+    }
+
+    #[test]
+    fn a_stop_that_was_not_taken_leaves_no_doubt_but_that_of_an_earlier_one() {
+        for before in [false, true] {
+            let work = Work::new();
+            if before {
+                work.begin_stop(AUDIO).unwrap();
+            }
+            let noted = work.begin_stop(AUDIO).unwrap();
+            work.was_not_taken(AUDIO, noted);
+            assert_eq!(work.comes(AUDIO, State::Running), !before);
+        }
+    }
+
+    #[test]
+    fn a_program_that_is_closed_does_not_wait_for_a_service_to_start() {
+        let mut manager = Fake::typical();
+        manager.starting = vec![(AUDIO, 50)];
+        manager.running = vec![BUILDER];
+        answered(&manager.work.clone(), ConsoleEvent::Closing);
+        let error = manager.stop_all(&mut AudioServices::default()).unwrap_err();
+        assert_eq!(error.to_string(), being_closed().to_string());
+        assert_eq!(manager.waited, Duration::ZERO);
     }
 
     /// Whether the services are believed at the first look when the program is
