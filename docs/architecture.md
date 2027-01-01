@@ -435,9 +435,12 @@ that, and the card of the first start. The rules of the model:
   the microphone's formats. The setup leaves the code of a failure then, and the
   state says that nothing is attached. So the helper looks into the backup, if
   that setup got as far as removing, and makes an outcome of its own of it
-  (`Outcome::RecordKept`), and the page says what is kept and what to do. If
-  Windows' sound is off as well, only that is said. After a set-up that failed and left such a backup, the page does not
-  speak of it; the next one goes on from it.
+  (`Outcome::RecordKept`), and the page says what is kept and what to do. A
+  second removal from that page can come to nothing, for instance for want of
+  the permission. The page then says why, but also still that the effect is off
+  and what is kept (`Ended::kept`). If Windows' sound is off after the first one,
+  only that is said. After a set-up that failed and left such a backup, the page
+  does not speak of it; the next one goes on from it.
 * That Windows' sound does not run goes before whatever else came of a setup,
   with two exceptions. One that was cut short (`Outcome::CutShort`) is said to
   have been, with the sound beside it, because the job is still to be done. And
@@ -462,12 +465,11 @@ that, and the card of the first start. The rules of the model:
 * What has come to the same twice is not offered a third time, but for three
   things that are up to the user: the permission (`Declined`) and the access to
   the microphone (`MicrophoneDenied`) can be given at any time, and a microphone
-  whose formats are kept (`RecordKept`) can be connected at any time, so *Try
-  again* stays. A repair that
-  leaves the state it began from is not offered again until another repair has
-  changed something, or the effect works or is gone. One that Windows did not
-  start, or that was ended from outside, does not count: it has tried nothing,
-  or nobody knows what.
+  whose formats are kept (`Ended::keeps_record`) can be connected at any time, so
+  *Try again* stays. A repair that leaves the state it began from is not offered
+  again until another repair has changed something, or the effect works or is
+  gone. One that Windows did not start, or that was ended from outside, does not
+  count: it has tried nothing, or nobody knows what.
 
 The model is looked after also while the window is not drawn. It asks for a
 picture four times a second while a setup works, and for one a second where the

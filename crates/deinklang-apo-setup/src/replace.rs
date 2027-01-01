@@ -906,6 +906,7 @@ mod tests {
                         errand,
                         outcome,
                         repeated: last == Some((consent, outcome)),
+                        kept: false,
                     };
                     last = Some((consent, outcome));
                     let steps = next(&ended, &state, None);

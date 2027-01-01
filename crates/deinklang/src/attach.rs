@@ -181,6 +181,8 @@ struct Attempt {
     /// then, but if a repair takes everything back there is none any more.
     microphone: Option<InputDevice>,
     consent: bool,
+    /// Whether the setup had kept its record before this ([`Ended::kept`]).
+    kept: bool,
 }
 
 impl Attempt {
@@ -595,7 +597,7 @@ impl SettingUp {
         let Working {
             attempt, before, ..
         } = working;
-        let errand = attempt.errand;
+        let (errand, kept) = (attempt.errand, attempt.kept);
         // Whoever says no twice has not found out anything about the setup.
         let mut repeated = false;
         if outcome != Outcome::Declined
@@ -618,6 +620,7 @@ impl SettingUp {
             errand,
             outcome,
             repeated,
+            kept,
         };
         let over = Over {
             attempt,
@@ -690,6 +693,7 @@ impl SettingUp {
             errand,
             microphone: processed.cloned(),
             consent: false,
+            kept: false,
         };
         match press {
             Press::Pick(id) => {
@@ -717,7 +721,10 @@ impl SettingUp {
                         consent: true,
                         ..over.attempt.again(state)
                     },
-                    Some(Page::Over(over)) => over.attempt.again(state),
+                    Some(Page::Over(over)) => Attempt {
+                        kept: over.ended.keeps_record(state),
+                        ..over.attempt.again(state)
+                    },
                     Some(Page::Working(_)) | None => return None,
                 };
                 self.begin(attempt, now, state)
@@ -885,6 +892,7 @@ impl SettingUp {
             errand,
             outcome,
             repeated,
+            kept: _,
         } = over.ended;
         let named = over.attempt.microphone.as_ref().or(around.processed);
         let microphone = &explain::processed(texts, named);
@@ -898,6 +906,7 @@ impl SettingUp {
         }
         let in_order = in_order(state);
         let silent = *state == AudioState::Failed(ProcessorTrouble::SoundOff.into());
+        let kept = over.looked && over.ended.keeps_record(state);
         // A setup that was ended may have been done with the removal by then.
         let ended_early = matches!(outcome, Outcome::Stopped | Outcome::Failed);
         let title = match (errand, outcome) {
@@ -917,7 +926,8 @@ impl SettingUp {
                 Message::OverRemoved { name: NAME }
             }
             (Errand::Remove, Outcome::RecordKept) if !over.looked => title_of(errand),
-            (Errand::Remove, _) if done || outcome == Outcome::RecordKept => {
+            // It was off before a later try that has come to nothing.
+            (Errand::Remove, _) if done || kept || outcome == Outcome::RecordKept => {
                 Message::OverRemoved { name: NAME }
             }
             (Errand::StartSound, _) if done && !silent => Message::OverSound,
@@ -956,6 +966,9 @@ impl SettingUp {
             }
             Outcome::Done { .. } => {}
             other => lines.push(words(cause(errand, other, repeated, stuck))),
+        }
+        if kept && outcome != Outcome::RecordKept {
+            lines.push(words(Message::OverRecordKept { name: NAME }));
         }
         if outcome == Outcome::CutShort {
             lines.push(words(Message::OverSoundNotStarted));
@@ -1002,7 +1015,7 @@ impl SettingUp {
         // Where trying again is still on offer, a restart would end that: the
         // page is gone after it, and no other has the button.
         let no_more = match outcome {
-            Outcome::RecordKept => false,
+            _ if kept => false,
             Outcome::NotStarted => true,
             _ => folder,
         };
@@ -2126,6 +2139,59 @@ mod tests {
         bench.pass(LOOKS_AT_MOST_S);
         assert!(says(&bench, Message::OverNotRemoved));
         assert!(says(&bench, Message::OverFailedRemoving));
+    }
+
+    #[test]
+    fn what_was_kept_is_not_forgotten_when_a_later_try_comes_to_nothing() {
+        let kept = Message::OverRecordKept { name: NAME };
+        let off = TEXTS.say(Message::OverRemoved { name: NAME });
+        let again = Press::Step(Step::Again);
+        for (label, outcome) in OUTCOMES {
+            let done = matches!(outcome, Outcome::Done { .. } | Outcome::AlreadyThere);
+            let mut bench = at(Errand::Remove);
+            bench.begin(Errand::Remove);
+            bench.end(Outcome::RecordKept, AudioState::NotAttached);
+            bench.pass(LOOKS_AT_MOST_S);
+            for time in 1..=3 {
+                bench.script().state = State::Working(Stage::Asking);
+                assert_eq!(bench.press(again.clone()), Some(Act::Begun), "{label}");
+                assert_eq!(bench.script().begun.last(), Some(&Job::Remove));
+                bench.end(outcome, AudioState::NotAttached);
+                bench.pass(LOOKS_AT_MOST_S);
+                let view = bench.view(TEXTS).unwrap();
+                assert_eq!(view.title, off, "{label} {time}");
+                assert_eq!(says(&bench, kept), !done, "{label} {time}");
+                let presses = bench.presses();
+                assert_eq!(presses.contains(&again), !done, "{label}: {presses:?}");
+                if done {
+                    break;
+                }
+                // The button would be gone after a restart.
+                assert!(!says(&bench, Message::OverRepeated), "{label} {time}");
+                // Also if the window has no log of its own to offer instead.
+                bench.it.pass(bench.now, &bench.state, false);
+                assert!(!says(&bench, Message::OverRepeated), "{label} {time}");
+                bench.pass(0.0);
+                // And why it came to nothing is said as well, unless that was
+                // the sound, which runs by now.
+                let why = match outcome {
+                    Outcome::SoundNotStarted => kept,
+                    other => cause(Errand::Remove, other, false, false),
+                };
+                assert!(says(&bench, why), "{label} {time}");
+            }
+        }
+        // Whoever removes it anew begins anew.
+        let mut bench = at(Errand::Remove);
+        bench.begin(Errand::Remove);
+        bench.end(Outcome::RecordKept, AudioState::NotAttached);
+        bench.pass(LOOKS_AT_MOST_S);
+        bench.press(Press::Close);
+        bench.state = AudioState::Ready;
+        bench.begin(Errand::Remove);
+        bench.end(Outcome::Failed, AudioState::NotAttached);
+        bench.pass(LOOKS_AT_MOST_S);
+        assert!(!says(&bench, kept));
     }
 
     #[test]
