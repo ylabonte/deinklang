@@ -145,8 +145,8 @@ impl Outcome {
     };
 
     /// Whether the helper did not get to work: it was not started, or it gave
-    /// up at once for want of the rights or of what it is to attach. The
-    /// machine is as it was, and the reason is all there is to say.
+    /// up at once for want of the rights or of what it is to attach. What is
+    /// attached is as it was, and the reason is all there is to say.
     pub const fn never_ran(self) -> bool {
         matches!(
             self,

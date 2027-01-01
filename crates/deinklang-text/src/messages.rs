@@ -810,9 +810,9 @@ messages! {
              behalten. Ist es angeschlossen, und benutzt es kein anderes \
              Programm allein?",
     }
-    /// Not that nothing was changed, here and in the next one and where a newer
-    /// one is installed: by then the setup can have given a microphone back what
-    /// Windows had lost of its formats.
+    /// Not that nothing was changed, here and in the next one, where a newer one
+    /// is installed and where a part is missing: by then the setup can have given
+    /// a microphone back what Windows had lost of its formats.
     OverMicrophoneDenied => {
         en: "Windows does not let the setup use the microphone. Nothing new \
              was installed. Allow it for desktop apps in the privacy \
@@ -894,9 +894,10 @@ messages! {
     }
     OverPartMissing { name: &'a str } => {
         en: "A part of {name} is missing. Unpack the whole package into one \
-             folder and start it from there. Nothing was changed.",
+             folder and start it from there. Nothing new was installed.",
         de: "Ein Teil von {name} fehlt. Entpacke das ganze Paket in einen \
-             Ordner und starte es von dort. Es wurde nichts verändert.",
+             Ordner und starte es von dort. Es wurde nichts Neues \
+             eingerichtet.",
     }
     OverBlocked => {
         en: "Windows did not let the setup start. Smart App Control, a virus \

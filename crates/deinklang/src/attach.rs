@@ -2597,10 +2597,6 @@ mod tests {
                     let refused = matches!(
                         outcome,
                         Outcome::Declined
-                            | Outcome::MicrophoneDenied
-                            | Outcome::NoSuchMicrophone
-                            | Outcome::NewerInstalled
-                            | Outcome::PartMissing
                             | Outcome::NotStarted
                             | Outcome::PlaceRefused
                             | Outcome::Unreadable
