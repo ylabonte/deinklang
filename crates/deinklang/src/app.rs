@@ -1521,7 +1521,10 @@ impl App {
                 let state = self.audio_now();
                 let (words, remedy) = match &self.setting_up {
                     Some(it) if it.is_in_vain(state) => {
-                        let words = texts.say(Message::ProcessorRepairInVain);
+                        let words = texts.say(match trouble {
+                            ProcessorTrouble::Outdated => Message::ProcessorUpdateInVain,
+                            _ => Message::ProcessorRepairInVain,
+                        });
                         (words, it.offer(state).remedy)
                     }
                     Some(it) => {

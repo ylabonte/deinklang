@@ -487,6 +487,25 @@ messages! {
         en: "If you are in a call right now, it will be interrupted.",
         de: "Falls du gerade in einem Gespräch bist, wird es unterbrochen.",
     }
+    Update => {
+        en: "Update",
+        de: "Aktualisieren",
+    }
+    AskUpdateTitle { name: &'a str } => {
+        en: "Update {name} on the microphone",
+        de: "{name} am Mikrofon aktualisieren",
+    }
+    /// The one before is not promised: it can go as well, if Windows cannot load
+    /// it or its library is gone.
+    AskUpdate { name: &'a str, microphone: &'a str } => {
+        en: "Another version of {name} is on “{microphone}”. This program puts \
+             its own in its place; your settings are kept. If that does not \
+             run, the setup tries to bring the previous one back.",
+        de: "An „{microphone}“ ist eine andere Version von {name}. Dieses \
+             Programm setzt seine eigene an ihre Stelle; deine Einstellungen \
+             bleiben. Läuft sie nicht, versucht das Setup, die bisherige \
+             zurückzuholen.",
+    }
     AskRepairTitle { name: &'a str } => {
         en: "Repair {name} on the microphone",
         de: "{name} am Mikrofon reparieren",
@@ -1000,11 +1019,11 @@ messages! {
     /// If the one that is installed is newer, the setup says that it takes
     /// `--downgrade` as well.
     ProcessorOutdated { name: &'a str, setup: &'a str } => {
-        en: "This microphone was set up with another version of {name}, which \
-             your settings do not reach. Run {setup} install to replace it",
-        de: "Das Mikrofon wurde mit einer anderen Version von {name} \
-             eingerichtet; Einstellungen wirken nicht. Führe {setup} install \
-             aus, um sie zu ersetzen",
+        en: "Another version of {name} is on this microphone, so some of what \
+             you set may not work. Run {setup} install to replace it",
+        de: "An diesem Mikrofon ist eine andere Version von {name}; womöglich \
+             wirken nicht alle Einstellungen. Führe {setup} install aus, um \
+             sie zu ersetzen",
     }
     /// The setup of this program would not replace it either.
     ProcessorNewer { name: &'a str, setup: &'a str } => {
@@ -1144,6 +1163,14 @@ messages! {
         de: "Es gibt ein Problem mit dem Mikrofon. Mehr sagt vielleicht \
              {setup} status",
     }
+    /// "May": one of another build takes all settings as long as it reads the
+    /// same shared block.
+    ProcessorOutdatedHere { name: &'a str } => {
+        en: "Another version of {name} is on this microphone, so some of what \
+             you set may not work",
+        de: "An diesem Mikrofon ist eine andere Version von {name}; womöglich \
+             wirken nicht alle Einstellungen",
+    }
     ProcessorIncompleteHere { name: &'a str } => {
         en: "{name} is only partly set up on this microphone, so others may \
              hear you unprocessed",
@@ -1166,6 +1193,26 @@ messages! {
         en: "Windows' sound is not running",
         de: "Der Ton von Windows läuft nicht",
     }
+    /// The page of Windows that the button opens lists the devices. The switch
+    /// is on the page of the microphone.
+    ProcessorSwitchedOffHere => {
+        en: "Others hear you unprocessed: open this microphone in the sound \
+             settings and switch on its audio enhancements",
+        de: "Andere hören dich unbearbeitet: Wähle in den Soundeinstellungen \
+             dieses Mikrofon und schalte die Audioverbesserungen ein",
+    }
+    ProcessorNotRunningHere { name: &'a str } => {
+        en: "Windows does not run {name} on this microphone, so others hear \
+             you unprocessed",
+        de: "Windows führt {name} an diesem Mikrofon nicht aus; andere hören \
+             dich unbearbeitet",
+    }
+    ProcessorUnknownProblemHere => {
+        en: "There is a problem with the microphone. If it does not go away, \
+             restart the computer",
+        de: "Es gibt ein Problem mit dem Mikrofon. Wenn es nicht weggeht, \
+             starte den Computer neu",
+    }
     /// `sheet` is a file of the package, which lies next to the program.
     ProcessorUnreadableHere { sheet: &'a str } => {
         en: "The record of this microphone is damaged. {sheet}, next to this \
@@ -1185,6 +1232,14 @@ messages! {
              has the log for a report",
         de: "Reparieren hat nicht geholfen. Starte den Computer neu; im \
              Setup-Ordner liegt das Protokoll",
+    }
+    /// The same after an update. It names the next try, since a window that is
+    /// started anew offers it.
+    ProcessorUpdateInVain => {
+        en: "Updating did not work. Restart the computer and try again; the \
+             setup's folder has the log",
+        de: "Aktualisieren hat nicht geklappt. Starte den Computer neu und \
+             versuch es noch einmal; im Setup-Ordner liegt das Protokoll",
     }
     /// The configuration could not be written. `reason` is one of the two
     /// below.

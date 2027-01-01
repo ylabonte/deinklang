@@ -264,10 +264,12 @@ fn speaks(language: Language) -> Config {
 
 /// The microphone of a view in which it is processed in place, by the name
 /// Windows gives one.
+const SCARLETT: &str = "Mikrofon (Scarlett 2i2 USB)";
+
 fn scarlett() -> InputDevice {
     InputDevice {
         id: "{0.0.1.00000000}.{6cf0a8b1}".into(),
-        name: "Mikrofon (Scarlett 2i2 USB)".into(),
+        name: SCARLETT.into(),
     }
 }
 
@@ -315,13 +317,17 @@ fn on_the_card(message: Message<'_>, texts: Texts) -> String {
 }
 
 /// What else there is to say about setting up, on one page or another.
-const ABOUT_SETTING_UP: [Message<'_>; 27] = [
+const ABOUT_SETTING_UP: [Message<'_>; 29] = [
     Message::SetUpNoMicrophone,
     Message::SetUpUnpackTitle,
     Message::SetUpBlocksUnsigned { name: NAME },
     Message::AskPrice,
     Message::AskInACall,
     Message::AskIfInACall,
+    Message::AskUpdate {
+        name: NAME,
+        microphone: SCARLETT,
+    },
     Message::AskRepair { name: NAME },
     Message::AskRemove { name: NAME },
     Message::RemoveFromMicrophone,
@@ -342,6 +348,7 @@ const ABOUT_SETTING_UP: [Message<'_>; 27] = [
     Message::NowLooking,
     Message::NowOnNone { name: NAME },
     Message::ProcessorRepairInVain,
+    Message::ProcessorUpdateInVain,
     Message::SoundSettingsNotShown,
 ];
 
@@ -433,6 +440,7 @@ fn views_of_setting_up(language: Language) -> Vec<(&'static str, App)> {
     let page = |state, prepare: &dyn Fn(&mut Bench)| at_a_page(language, state, prepare);
     let trouble = |trouble: ProcessorTrouble| AudioState::Failed(trouble.into());
     let incomplete = || trouble(ProcessorTrouble::Incomplete);
+    let outdated = || trouble(ProcessorTrouble::Outdated);
 
     // `seconds` after Windows has got the permission.
     let working = |errand, stage, seconds: f64| {
@@ -486,6 +494,12 @@ fn views_of_setting_up(language: Language) -> Vec<(&'static str, App)> {
             first(some, Some(Warning::BlocksUnsigned)),
         ),
         ("set-up-package", first(some, Some(Warning::PartMissing))),
+        (
+            "update",
+            page(outdated(), &|bench| {
+                bench.press(Press::Remedy(Remedy::Update));
+            }),
+        ),
         (
             "repair",
             page(incomplete(), &|bench| {
@@ -558,6 +572,14 @@ fn views_of_setting_up(language: Language) -> Vec<(&'static str, App)> {
         (
             "over-repaired",
             over(Errand::Repair, &incomplete(), Outcome::FINISHED, &Ready),
+        ),
+        (
+            "over-updated",
+            over(Errand::Update, &outdated(), Outcome::FINISHED, &Ready),
+        ),
+        (
+            "over-update-went-back",
+            over(Errand::Update, &outdated(), Outcome::WentBack, &outdated()),
         ),
         (
             "over-removed",
@@ -686,6 +708,14 @@ fn views_of_setting_up(language: Language) -> Vec<(&'static str, App)> {
             page(incomplete(), &|bench| {
                 bench.begin(Errand::Repair);
                 bench.end(Outcome::FINISHED, incomplete());
+                bench.pass(10.0);
+                bench.press(Press::Close);
+            })
+        }),
+        ("trouble-update-in-vain", {
+            page(outdated(), &|bench| {
+                bench.begin(Errand::Update);
+                bench.end(Outcome::WentBack, outdated());
                 bench.pass(10.0);
                 bench.press(Press::Close);
             })
@@ -4870,6 +4900,10 @@ fn the_banner_that_names_a_trouble_has_the_button_that_helps() {
             match remedy {
                 Remedy::Repair => {
                     let title = Message::AskRepairTitle { name: NAME };
+                    assert_eq!(page, Some(said(&harness, title)));
+                }
+                Remedy::Update => {
+                    let title = Message::AskUpdateTitle { name: NAME };
                     assert_eq!(page, Some(said(&harness, title)));
                 }
                 Remedy::StartSound => {

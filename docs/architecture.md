@@ -70,11 +70,10 @@ lock is held (`claimed_then_read` in `crates/deinklang/src/main.rs`), because
 until then another one may still save them.
 
 The window has the setup do what takes administrator rights: put the effect on a
-microphone, finish an installation that did not get to its end, start Windows'
-sound and take the effect off again
-([how](#the-setup-as-a-helper-of-the-window)). It cannot yet move the effect to
-another microphone, replace an older version, or repair one that is switched off
-or that Windows does not run; those take the setup in a terminal. The steps to
+microphone, replace one of another version, repair one that did not get to its
+end or that Windows does not run, start Windows' sound and take the effect off
+again ([how](#the-setup-as-a-helper-of-the-window)). It cannot yet move the
+effect to another microphone; that takes the setup in a terminal. The steps to
 that and to the service are the checklist in
 [a comment on issue 9](https://github.com/ylabonte/deinklang/issues/9#issuecomment-8139740682).
 
@@ -452,11 +451,10 @@ that, and the card of the first start. The rules of the model:
 * What has come to the same twice is not offered a third time, but for two
   things that are up to the user: the permission (`Declined`) and the access to
   the microphone (`MicrophoneDenied`) can be given at any time, so *Try again*
-  stays. A repair that
-  leaves the state it began from is not offered again until another repair has
-  changed something, or the effect works or is gone. One that Windows did not
-  start, or that was ended from outside, does not count: it has tried nothing,
-  or nobody knows what.
+  stays. A repair or an update that leaves the state it began from is not
+  offered again until another one has changed something, or the effect works or
+  is gone. One that Windows did not start, or that was ended from outside, does
+  not count: it has tried nothing, or nobody knows what.
 
 The model is looked after also while the window is not drawn. It asks for a
 picture four times a second while a setup works, and for one a second where the
@@ -477,9 +475,11 @@ front, or if a job ends while it is not there, its button in the taskbar flashes
 and nothing else happens: the user may be typing somewhere. The window's log
 tells whether Windows refused, or agreed and did not show the window in front yet.
 
-The window has no page yet for another microphone, an older version, or an
-effect that is switched off or does not run: `offer` gives those states no
-button, and their sentences name the command.
+The window has no page yet for another microphone: `offer` gives a microphone
+that is gone no button. An effect that is switched off gets the way to Windows'
+sound settings and no repair, although that would switch it on: it may be off on
+purpose, because an effect of the driver is broken. In a window that can send
+the setup no sentence names a command (`processor_here` in `explain.rs`).
 
 This was seen in trials on Windows 11, with `for_window` and with the window:
 

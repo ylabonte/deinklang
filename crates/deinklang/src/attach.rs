@@ -15,9 +15,8 @@
 //! what the audio side sees, which lags behind by a moment: until it can have
 //! seen the result, the page says that it is looking ([`LOOKS_AT_LEAST_S`]).
 //!
-//! What takes no job here yet: another microphone, an older version, processing
-//! that is switched off or does not run. [`offer`] has no button for these, and
-//! their sentences name the command.
+//! What takes no job here yet is another microphone: [`offer`] has no button for
+//! that.
 
 use deinklang_engine::InputDevice;
 use deinklang_engine::identity::NAME;
@@ -148,6 +147,7 @@ pub struct View {
 /// starting the sound costs nothing: there is none.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Question {
+    Update,
     Repair,
     Remove,
 }
@@ -155,6 +155,7 @@ enum Question {
 impl Question {
     const fn errand(self) -> Errand {
         match self {
+            Self::Update => Errand::Update,
             Self::Repair => Errand::Repair,
             Self::Remove => Errand::Remove,
         }
@@ -165,6 +166,7 @@ impl Question {
     fn stands_in(self, state: &AudioState) -> bool {
         let offer = offer(state);
         let offered = match self {
+            Self::Update => offer.remedy == Some(Remedy::Update),
             Self::Repair => offer.remedy == Some(Remedy::Repair),
             Self::Remove => offer.removes,
         };
@@ -336,7 +338,9 @@ pub struct SettingUp {
     last: Option<(Job, Outcome)>,
     /// How things stood before a repair that is over, and since when it is.
     repaired: Option<(AudioState, f64)>,
-    /// What a repair has not changed, until a repair has, or the effect works.
+    /// What a repair or an update has not changed, until another one has, or the
+    /// effect works. Only this window knows: one that is started anew offers the
+    /// job once more, which goes with the advice to restart the computer.
     in_vain: Option<AudioState>,
     /// Since when a setup that this window has not begun is at work.
     another_since: Option<f64>,
@@ -741,13 +745,17 @@ impl SettingUp {
                     self.turn_to(Some(Page::Ask(Question::Repair)));
                     None
                 }
+                Remedy::Update => {
+                    self.turn_to(Some(Page::Ask(Question::Update)));
+                    None
+                }
                 Remedy::StartSound => self.begin(first(Errand::StartSound), now, state),
                 Remedy::SoundSettings => Some(Act::SoundSettings),
                 Remedy::PrivacySettings => Some(Act::PrivacySettings),
                 Remedy::Folder => Some(Act::SetupFolder),
                 // The first is what the card is for. No state offers the other
-                // two yet ([`offer`]): they need pages of their own.
-                Remedy::SetUp | Remedy::Update | Remedy::Choose => {
+                // yet ([`offer`]): it needs a page of its own.
+                Remedy::SetUp | Remedy::Choose => {
                     self.turn_to(None);
                     None
                 }
@@ -811,6 +819,7 @@ impl SettingUp {
             },
             Press::Confirm => match &self.page {
                 Some(Page::Ask(Question::Remove)) => Message::Remove,
+                Some(Page::Ask(Question::Update)) => Message::Update,
                 _ => Message::Repair,
             },
             Press::Allow => Message::UnsignedAllow,
@@ -1049,8 +1058,8 @@ const fn step_of(press: &Press) -> Option<Step> {
 pub const fn label_of(remedy: Remedy) -> Message<'static> {
     match remedy {
         Remedy::SetUp => Message::SetUpStart,
-        // An older version is replaced by being set up anew.
-        Remedy::Update | Remedy::Repair => Message::Repair,
+        Remedy::Update => Message::Update,
+        Remedy::Repair => Message::Repair,
         Remedy::Choose => Message::ChooseMicrophone,
         Remedy::StartSound => Message::StartSound,
         Remedy::SoundSettings => Message::OpenSoundSettings,
@@ -1074,11 +1083,11 @@ fn in_a_call(around: &Around<'_>) -> Option<Line> {
     (*around.state == AudioState::Running).then(|| Line::Note(Tone::Careful, words()))
 }
 
-/// The same where it cannot be seen, because the effect is out of order. That is
-/// what a repair is for, so it stands there also while the state is another one
-/// for a moment.
+/// The same where it cannot be seen, because the effect is out of order or of
+/// another version. That is what a repair and an update are for, so it stands
+/// there also while the state is another one for a moment.
 fn maybe_in_a_call(question: Question, around: &Around<'_>) -> Option<Line> {
-    let unknown = question == Question::Repair || matches!(around.state, AudioState::Failed(_));
+    let unknown = question != Question::Remove || matches!(around.state, AudioState::Failed(_));
     let words = || around.texts.say(Message::AskIfInACall);
     unknown.then(|| Line::Note(Tone::Careful, words()))
 }
@@ -1088,6 +1097,10 @@ fn ask(question: Question, around: &Around<'_>) -> (String, Vec<Line>) {
     let microphone = &explain::processed(texts, around.processed);
     let name = NAME;
     let (title, about) = match question {
+        Question::Update => (
+            Message::AskUpdateTitle { name },
+            Message::AskUpdate { name, microphone },
+        ),
         Question::Repair => (
             Message::AskRepairTitle { name },
             Message::AskRepair { name },
@@ -1098,7 +1111,7 @@ fn ask(question: Question, around: &Around<'_>) -> (String, Vec<Line>) {
         ),
     };
     let price = match question {
-        Question::Repair => Message::AskPrice,
+        Question::Update | Question::Repair => Message::AskPrice,
         Question::Remove => Message::AskPriceRemoving,
     };
     let mut lines = vec![Line::Words(texts.say(about)), Line::Words(texts.say(price))];
@@ -1353,7 +1366,11 @@ pub mod testing {
             let begun = self.script().begun.len();
             self.script().state = State::Working(Stage::Asking);
             match errand {
-                Errand::SetUp | Errand::Move | Errand::Update => {
+                Errand::Update => {
+                    self.press(Press::Remedy(Remedy::Update));
+                    self.press(Press::Confirm);
+                }
+                Errand::SetUp | Errand::Move => {
                     self.press(Press::SetUp);
                 }
                 Errand::Repair => {
@@ -1407,8 +1424,9 @@ mod tests {
     const TEXTS: Texts = Texts::new(Language::En);
 
     /// Every errand the window can begin, with a state in which it does.
-    const ERRANDS: [Errand; 4] = [
+    const ERRANDS: [Errand; 5] = [
         Errand::SetUp,
+        Errand::Update,
         Errand::Repair,
         Errand::Remove,
         Errand::StartSound,
@@ -1416,7 +1434,8 @@ mod tests {
 
     fn at(errand: Errand) -> Bench {
         match errand {
-            Errand::SetUp | Errand::Move | Errand::Update => Bench::first(),
+            Errand::SetUp | Errand::Move => Bench::first(),
+            Errand::Update => Bench::new(ProcessorTrouble::Outdated.into_state()),
             Errand::Repair => Bench::new(ProcessorTrouble::Incomplete.into_state()),
             Errand::Remove => Bench::new(AudioState::Ready),
             Errand::StartSound => Bench::new(ProcessorTrouble::SoundOff.into_state()),
@@ -1598,6 +1617,20 @@ mod tests {
     }
 
     #[test]
+    fn what_is_updated_is_the_microphone_of_the_record() {
+        let mut bench = at(Errand::Update);
+        bench.press(Press::Remedy(Remedy::Update));
+        // The page names it, as far as the window knows.
+        let (name, microphone) = (NAME, "Mikrofon (in place)");
+        assert!(says(&bench, Message::AskUpdateTitle { name }));
+        assert!(says(&bench, Message::AskUpdate { name, microphone }));
+        assert!(matches!(bench.it.label(&Press::Confirm), Message::Update));
+        // The job does not: the setup knows better.
+        assert_eq!(bench.press(Press::Confirm), Some(Act::Begun));
+        assert_eq!(bench.script().begun, [attach_to(None, false)]);
+    }
+
+    #[test]
     fn nothing_can_be_pressed_while_the_setup_works() {
         for errand in ERRANDS {
             let mut bench = at(errand);
@@ -1709,6 +1742,7 @@ mod tests {
     fn the_price_comes_before_every_job_that_stops_the_sound() {
         for (errand, state) in [
             (Press::Remedy(Remedy::Repair), Errand::Repair),
+            (Press::Remedy(Remedy::Update), Errand::Update),
             (Press::Remove, Errand::Remove),
         ]
         .map(|(press, errand)| (press, at(errand).state))
@@ -1797,6 +1831,11 @@ mod tests {
                 true,
             ),
             (
+                ProcessorTrouble::Outdated.into_state(),
+                Press::Remedy(Remedy::Update),
+                true,
+            ),
+            (
                 ProcessorTrouble::Incomplete.into_state(),
                 Press::Remove,
                 true,
@@ -1825,6 +1864,7 @@ mod tests {
         let start = Press::Step(Step::Remedy(Remedy::StartSound));
         for (errand, title) in [
             (Errand::SetUp, Message::OverSetUpCutShort),
+            (Errand::Update, Message::OverSetUpCutShort),
             (Errand::Repair, Message::OverSetUpCutShort),
             (Errand::Remove, Message::OverRemovalCutShort),
             // There it is the sound that the user has asked for.
@@ -2120,6 +2160,11 @@ mod tests {
             (
                 Press::Remedy(Remedy::Repair),
                 broken.clone(),
+                vec![AudioState::NotAttached, AudioState::Ready],
+            ),
+            (
+                Press::Remedy(Remedy::Update),
+                ProcessorTrouble::Outdated.into_state(),
                 vec![AudioState::NotAttached, AudioState::Ready],
             ),
             (Press::Remove, broken, vec![AudioState::NotAttached]),

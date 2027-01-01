@@ -78,8 +78,8 @@ impl From<ProcessorTrouble> for Trouble {
 /// that it fits every system that works this way.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ProcessorTrouble {
-    /// What processes the microphone is of another version of this program,
-    /// which this one cannot talk to.
+    /// What processes the microphone is of another version of this program.
+    /// This one may not be able to talk to it.
     Outdated,
     /// It is of a newer version, which this one can neither talk to nor
     /// replace.

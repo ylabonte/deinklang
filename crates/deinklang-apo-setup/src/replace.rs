@@ -811,7 +811,7 @@ mod tests {
                 errands.push(errand);
             }
         }
-        assert_eq!(errands.len(), 4, "{errands:?}");
+        assert_eq!(errands.len(), 5, "{errands:?}");
         // Whatever the state said: the machine can be another by the time the
         // user has agreed. So every errand is run on every machine.
         let chosen = microphone().id;
@@ -822,7 +822,8 @@ mod tests {
             for &errand in &errands {
                 for consent in [false, true] {
                     for sound in [true, false] {
-                        let attaches = matches!(errand, Errand::SetUp | Errand::Repair);
+                        let attaches =
+                            matches!(errand, Errand::SetUp | Errand::Update | Errand::Repair);
                         if attaches && !sound && !unfinished {
                             // Not offered without sound. Where a setup was
                             // interrupted, the next one starts it first.
@@ -841,7 +842,9 @@ mod tests {
                         let outcome = done(&mut system, &there.file(), &job);
                         assert_ne!(outcome, Outcome::AlreadyThere, "{when}");
                         assert!(system.audio_running, "{when}");
-                        if errand == Errand::Repair && repairs || errand == Errand::Remove {
+                        if matches!(errand, Errand::Repair | Errand::Update) && repairs
+                            || errand == Errand::Remove
+                        {
                             let went_well = matches!(outcome, Outcome::Done { .. });
                             assert!(went_well, "{when}: {outcome:?}");
                         }
@@ -858,7 +861,14 @@ mod tests {
         match Journal::load(backup).unwrap() {
             _ if !system.audio_running => trouble(ProcessorTrouble::SoundOff),
             None => AudioState::NotAttached,
-            Some(journal) if journal.backup.slot.is_some() => AudioState::Ready,
+            Some(journal) if journal.backup.slot.is_some() => {
+                let build = journal.backup.build.as_deref();
+                if build == Some(&*build_name(system.carries)) {
+                    AudioState::Ready
+                } else {
+                    trouble(ProcessorTrouble::Outdated)
+                }
+            }
             Some(journal) if journal.backup.keeps_older() => {
                 trouble(ProcessorTrouble::HalfReplaced)
             }
@@ -871,7 +881,7 @@ mod tests {
         // The window goes on by what it is offered. A repair that has taken
         // everything back leaves no record, and what is then to be done once
         // more has to name the microphone.
-        let mut taken_back = 0;
+        let mut taken_back = Vec::new();
         for (name, _, system, scratch) in machines_of_all_kinds() {
             let Some(before) = Journal::load(&scratch.file()).unwrap() else {
                 continue;
@@ -880,7 +890,12 @@ mod tests {
             let there = system.endpoints.iter().any(|it| it.id == microphone);
             let files =
                 journal::files(&scratch.file()).map(|path| (std::fs::read(&path).ok(), path));
-            for in_time in [true, false] {
+            for (first, in_time) in [
+                (Errand::Repair, true),
+                (Errand::Repair, false),
+                (Errand::Update, true),
+                (Errand::Update, false),
+            ] {
                 for (text, path) in &files {
                     match text {
                         Some(text) => std::fs::write(path, text).unwrap(),
@@ -891,7 +906,7 @@ mod tests {
                 // Whatever is tried, nothing of ours runs.
                 system.working.clear();
                 system.slow_from_test = (!in_time).then_some(1);
-                let mut attempt = (Errand::Repair, false);
+                let mut attempt = (first, false);
                 let mut last = None;
                 for step in 0..6 {
                     let when = format!("{name}, in time: {in_time}, {step}: {attempt:?}");
@@ -917,11 +932,17 @@ mod tests {
                         break;
                     };
                     let nothing_left = state == AudioState::NotAttached;
-                    taken_back += usize::from(errand == Errand::Repair && nothing_left);
+                    if nothing_left {
+                        taken_back.push(errand);
+                    }
                 }
             }
         }
-        assert!(taken_back > 20, "{taken_back}");
+        // Without that way on, nothing would be offered at all.
+        for errand in [Errand::Repair, Errand::Update] {
+            let times = taken_back.iter().filter(|it| **it == errand).count();
+            assert!(times > 20, "{errand:?}: {times}");
+        }
     }
 
     #[test]
