@@ -695,8 +695,11 @@ fn prepare(
     let build = system
         .library()
         .map_err(|reason| (Outcome::PartMissing, reason))?;
+    // A backup that is only kept for the formats is no installation: nothing of
+    // a newer one is left that this one would take the place of.
     if let Some(journal) = &there
         && !request.downgrade
+        && !journal.backup.removed
     {
         not_older(&journal.backup)?;
     }

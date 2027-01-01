@@ -5481,6 +5481,30 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_backup_that_only_stays_for_the_formats_is_no_newer_installation() {
+        let (_, mut system, scratch) =
+            removed_after(|system| system.endpoints[0].presence = Presence::Unplugged);
+        let mut journal = Journal::load(&scratch.file()).unwrap().unwrap();
+        journal.backup.program = Some("99.0.0".to_owned());
+        journal.save().unwrap();
+        system.fresh();
+        system.broken.clear();
+        // The window offers to set up then, and has no way on if it is refused.
+        let to = other();
+        let outcome = install(&mut system, &scratch.file(), &request(&to));
+        assert!(
+            matches!(outcome, Outcome::Done { tested: true, .. }),
+            "{outcome:?}: {:#?}",
+            system.said
+        );
+        assert!(!system.attached(&to.id).is_empty());
+        // The copy for the other microphone is not given up for it.
+        let journal = Journal::load(&scratch.file()).unwrap().unwrap();
+        assert!(journal.is_in_doubt(&microphone().id));
+        assert!(!journal.backup.removed);
+    }
+
+    #[test]
     fn a_backup_that_only_stays_for_the_formats_is_no_unfinished_work() {
         let (_, mut system, scratch) =
             removed_after(|system| system.endpoints[0].presence = Presence::Unplugged);
