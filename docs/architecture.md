@@ -553,9 +553,11 @@ is refused the audio API.
   unfinished goes before it: the setup that repairs it starts the sound first.
   While a setup starts the sound, the state says that a setup is at work, also
   if it is the window's own.
-* **How it is doing** is one table (`state.rs`), read from the top. What stands
-  still is only known by watching it (`motion.rs`): that Windows does not run
-  the effect is said after two seconds in which it should have run. If Windows
+* **How it is doing** is one table (`state.rs`), read from the top. That the
+  microphone is unplugged goes before an older effect on it, because an update
+  cannot be tested then and would come to nothing. What stands still is only
+  known by watching it (`motion.rs`): that Windows does not run the effect is
+  said after two seconds in which it should have run. If Windows
   has the effects of the microphone switched off, only a stream that began
   after that proves that ours runs all the same: Windows may let one that ran
   before keep it until it ends. So an effect that does run in spite of the
