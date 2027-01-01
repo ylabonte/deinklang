@@ -16,6 +16,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use deinklang_dsp::Settings;
+use deinklang_windows::trust::Expected;
 use deinklang_windows::{Control, Mode, mapping};
 use windows::Win32::Foundation::{CloseHandle, HANDLE, HLOCAL, LocalFree};
 use windows::Win32::Security::Authorization::{
@@ -85,6 +86,9 @@ fn what_the_setup_made_is_taken_again() {
     // Looking takes no rights.
     as_an_ordinary_user(|| mapping::verify_directory(&directory)).unwrap();
     mapping::verify_directory(&directory.join("nothing")).unwrap();
+    // Whoever goes on to open it learns whether it was there.
+    let is_there = |path: &Path| mapping::verify(path, Expected::Directory).unwrap();
+    assert!(is_there(&directory) && !is_there(&directory.join("nothing")));
 
     let file = directory.join("backup.toml");
     mapping::verify_file(&file).unwrap();

@@ -131,6 +131,11 @@ messages! {
         en: "Connecting …",
         de: "Verbinde …",
     }
+    /// A setup is at work on the microphone, whoever began it.
+    StatusSettingUp => {
+        en: "Being set up …",
+        de: "Wird eingerichtet …",
+    }
     StatusFailed => {
         en: "Error",
         de: "Fehler",
@@ -358,69 +363,623 @@ messages! {
         de: "das Audioformat ließ sich nicht beschreiben",
     }
 
-    // What the window shows in place of its controls while no microphone has
-    // been set up for being processed in place. That is how everybody starts,
-    // and no fault. `name` is the program's name, and `setup` the program that
-    // sets a microphone up.
+    // The card that the window shows in place of its controls while no
+    // microphone has been set up for being processed in place. That is how
+    // everybody starts, and no fault. `name` is the program's name, and `setup`
+    // the file of the program that Windows asks about.
 
     SetUpTitle => {
         en: "Set up your microphone",
         de: "Richte dein Mikrofon ein",
     }
     SetUpAbout { name: &'a str } => {
-        en: "{name} is not on any microphone yet, so others hear you \
-             unprocessed. The setup puts it on the one you choose. You go on \
-             using that microphone as before; what records from it gets the \
-             processed voice.",
-        de: "{name} ist noch auf keinem Mikrofon; andere hören dich \
-             unbearbeitet. Das Setup bringt es auf das Mikrofon, das du \
-             auswählst. Du benutzt es dann weiter wie bisher; was davon \
-             aufnimmt, bekommt die bearbeitete Stimme.",
+        en: "{name} works directly on your microphone. You go on using it as \
+             before; programs that record from it get the processed voice.",
+        de: "{name} arbeitet direkt an deinem Mikrofon. Du benutzt es weiter \
+             wie bisher; Programme, die davon aufnehmen, bekommen die \
+             bearbeitete Stimme.",
     }
-    /// The first of two steps. Its command stands below it.
-    SetUpList { name: &'a str } => {
-        en: "Open a terminal in the folder of {name} and have the microphones \
-             numbered:",
-        de: "Öffne ein Terminal im Ordner von {name} und lass die Mikrofone \
-             nummerieren:",
+    /// Stands above the microphones to choose from.
+    SetUpWhich => {
+        en: "Which microphone?",
+        de: "Welches Mikrofon?",
     }
-    SetUpInstall => {
-        en: "Set one of them up by its number, here the first:",
-        de: "Richte eines davon mit seiner Nummer ein, hier das erste:",
+    /// On the microphone that programs get which name none.
+    SetUpDefault => {
+        en: "Windows' default",
+        de: "Standard in Windows",
     }
-    /// What the setup costs whoever has typed the second command. It is all
-    /// that is read before.
-    SetUpNote => {
-        en: "Windows asks for administrator rights. The setup can take a \
-             minute or two and stops all sound for a few seconds, sometimes \
-             more than once: better not during a call. Programs with sound \
-             may have to be started again. This window notices by itself \
-             when it is done.",
-        de: "Windows fragt nach Administratorrechten. Das Setup kann ein bis \
-             zwei Minuten dauern und hält allen Ton für ein paar Sekunden an, \
-             manchmal mehrmals: also besser nicht während eines Gesprächs. \
-             Programme mit Ton musst du danach vielleicht neu starten. Dieses \
-             Fenster merkt von selbst, wenn es so weit ist.",
+    /// The effect processes the first channel only.
+    SetUpPick { name: &'a str } => {
+        en: "Pick the one your voice chat uses. If the microphone is plugged \
+             into an audio interface with several inputs, use input\u{a0}1: \
+             {name} hears no other.",
+        de: "Nimm das, das dein Voice-Chat benutzt. Steckt das Mikrofon in \
+             einem Audio-Interface mit mehreren Eingängen, nimm \
+             Eingang\u{a0}1: Einen anderen hört {name} nicht.",
     }
-    /// What is typed at a prompt is the same in every language. The prompt of
-    /// PowerShell only finds a program of the folder it is in like this.
-    CommandList { setup: &'a str } => {
-        en: ".\\{setup} list",
-        de: ".\\{setup} list",
+    SetUpBefore => {
+        en: "Before you start",
+        de: "Bevor es losgeht",
     }
-    CommandInstall { setup: &'a str } => {
-        en: ".\\{setup} install --endpoint 1",
-        de: ".\\{setup} install --endpoint 1",
+    SetUpBeforeCalls => {
+        en: "Leave voice chats and calls. All sound stops for a few seconds, \
+             sometimes more than once.",
+        de: "Verlass Voice-Chats und Anrufe. Aller Ton setzt für ein paar \
+             Sekunden aus, manchmal mehrmals.",
     }
-    /// The button next to a command, and what it says once it has done it.
-    Copy => {
-        en: "Copy",
-        de: "Kopieren",
+    SetUpBeforeAsking { name: &'a str, setup: &'a str } => {
+        en: "Windows asks for permission for {setup} and names an unknown \
+             publisher. That is expected, because {name} is not signed yet. \
+             Choose Yes.",
+        de: "Windows fragt um Erlaubnis für {setup} und nennt einen \
+             unbekannten Herausgeber. Das ist richtig so, weil {name} noch \
+             nicht signiert ist. Wähle Ja.",
     }
-    Copied => {
-        en: "Copied",
-        de: "Kopiert",
+    SetUpBeforeTime => {
+        en: "It usually takes less than a minute, or a few minutes if Windows \
+             needs several tries. Programs with sound may have to be started \
+             again afterwards.",
+        de: "Es dauert meist keine Minute, oder ein paar Minuten, wenn Windows \
+             mehrere Versuche braucht. Programme mit Ton musst du danach \
+             vielleicht neu starten.",
     }
+    /// The button, and the same after an attempt.
+    SetUpStart => {
+        en: "Set up",
+        de: "Einrichten",
+    }
+    SetUpNoMicrophone => {
+        en: "Windows shows no microphone. Connect one; it appears here by \
+             itself.",
+        de: "Windows zeigt kein Mikrofon. Schließ eines an; es erscheint hier \
+             von selbst.",
+    }
+    /// In place of the choice where the program was started without the rest
+    /// of its package, from inside the zip file for instance.
+    SetUpUnpackTitle => {
+        en: "Unpack the whole package first",
+        de: "Entpacke zuerst das ganze Paket",
+    }
+    SetUpUnpack { name: &'a str, setup: &'a str } => {
+        en: "{setup} is missing next to this program. Close this window, \
+             unpack everything into one folder and start {name} from there.",
+        de: "Neben diesem Programm fehlt {setup}. Schließ dieses Fenster, \
+             entpacke alles in einen Ordner und starte {name} von dort.",
+    }
+    SetUpBlocksUnsigned { name: &'a str } => {
+        en: "Smart App Control is on in Windows. It blocks unsigned programs, \
+             and {name} is not signed, so this will probably not work.",
+        de: "In Windows ist Smart App Control eingeschaltet. Es blockiert \
+             Programme ohne Signatur, und {name} ist nicht signiert; das \
+             Einrichten klappt so wahrscheinlich nicht.",
+    }
+
+    // The dialog around a job of the setup: what it asks first.
+
+    /// What every job costs that stops the sound.
+    AskPrice => {
+        en: "Windows asks for permission first. Then all sound stops for a \
+             few seconds, sometimes more than once: better not during a call. \
+             It usually takes less than a minute, or a few minutes if Windows \
+             needs several tries.",
+        de: "Zuerst fragt Windows um Erlaubnis. Dann setzt aller Ton für ein \
+             paar Sekunden aus, manchmal mehrmals: also besser nicht während \
+             eines Gesprächs. Es dauert meist keine Minute, oder ein paar \
+             Minuten, wenn Windows mehrere Versuche braucht.",
+    }
+    /// The same for a removal, which has nothing to try and to test.
+    AskPriceRemoving => {
+        en: "Windows asks for permission first. Then all sound stops for a \
+             moment, sometimes more than once: better not during a call.",
+        de: "Zuerst fragt Windows um Erlaubnis. Dann setzt aller Ton kurz aus, \
+             manchmal mehrmals: also besser nicht während eines Gesprächs.",
+    }
+    AskInACall => {
+        en: "A program is recording from this microphone right now. If you \
+             are in a call, it will be interrupted.",
+        de: "Gerade nimmt ein Programm von diesem Mikrofon auf. Falls du in \
+             einem Gespräch bist, wird es unterbrochen.",
+    }
+    /// The same where nobody can tell whether a program is recording: not
+    /// while the effect on the microphone is out of order.
+    AskIfInACall => {
+        en: "If you are in a call right now, it will be interrupted.",
+        de: "Falls du gerade in einem Gespräch bist, wird es unterbrochen.",
+    }
+    AskRepairTitle { name: &'a str } => {
+        en: "Repair {name} on the microphone",
+        de: "{name} am Mikrofon reparieren",
+    }
+    AskRepair { name: &'a str } => {
+        en: "{name} is set up anew on the same microphone; your settings are \
+             kept.",
+        de: "{name} wird am selben Mikrofon neu eingerichtet; deine \
+             Einstellungen bleiben.",
+    }
+    Repair => {
+        en: "Repair",
+        de: "Reparieren",
+    }
+    /// The entry behind the gear.
+    RemoveFromMicrophone => {
+        en: "Remove from the microphone …",
+        de: "Vom Mikrofon entfernen …",
+    }
+    AskRemoveTitle { name: &'a str, microphone: &'a str } => {
+        en: "Remove {name} from “{microphone}”?",
+        de: "{name} von „{microphone}“ entfernen?",
+    }
+    AskRemove { name: &'a str } => {
+        en: "Others then hear you unprocessed. Your settings are kept, so you \
+             can set it up again. If {name} has allowed unsigned effects, \
+             that is taken back.",
+        de: "Andere hören dich dann unbearbeitet. Deine Einstellungen \
+             bleiben, du kannst es also wieder einrichten. Hat {name} \
+             unsignierte Effekte zugelassen, wird das zurückgenommen.",
+    }
+    Remove => {
+        en: "Remove",
+        de: "Entfernen",
+    }
+
+    // While the setup works. The titles also stand in the top bar.
+
+    WorkingAttach => {
+        en: "Setting up …",
+        de: "Richte ein …",
+    }
+    WorkingRemove => {
+        en: "Removing …",
+        de: "Entferne …",
+    }
+    WorkingSound => {
+        en: "Starting the sound …",
+        de: "Starte den Ton …",
+    }
+    /// One that this window has not begun, and does not know the job of.
+    WorkingForeign => {
+        en: "A setup is at work",
+        de: "Ein Setup arbeitet gerade",
+    }
+    /// On the page of a job of this window, whose microphone is known.
+    WorkingOnMicrophone { microphone: &'a str } => {
+        en: "“{microphone}” is being set up.",
+        de: "„{microphone}“ wird eingerichtet.",
+    }
+    StageAsking => {
+        en: "Waiting for your permission …",
+        de: "Warte auf deine Erlaubnis …",
+    }
+    /// The question can open behind other windows, and then it waits for good.
+    StageAskingWhere { setup: &'a str } => {
+        en: "Windows asks whether {setup} may make changes. Choose Yes, or No \
+             to cancel. If it wants a password, it needs that of an \
+             administrator.",
+        de: "Windows fragt, ob {setup} Änderungen vornehmen darf. Wähle Ja, \
+             oder Nein zum Abbrechen. Will es ein Passwort, dann das eines \
+             Administrators.",
+    }
+    StageAskingHidden => {
+        en: "You see no question? It may be behind other windows: look for a \
+             flashing symbol in the taskbar.",
+        de: "Du siehst keine Frage? Vielleicht liegt sie hinter anderen \
+             Fenstern: Such in der Taskleiste nach einem blinkenden Symbol.",
+    }
+    StageChecking => {
+        en: "Checking the microphone …",
+        de: "Prüfe das Mikrofon …",
+    }
+    /// The same where nothing is to be attached.
+    StagePreparing => {
+        en: "Preparing …",
+        de: "Bereite alles vor …",
+    }
+    StageTrying { n: u32, of: u32 } => {
+        en: "Trying way {n}\u{a0}of\u{a0}{of} …",
+        de: "Probiere Weg {n}\u{a0}von\u{a0}{of} …",
+    }
+    StageTesting => {
+        en: "Testing whether it works …",
+        de: "Teste, ob es funktioniert …",
+    }
+    StagePuttingBack => {
+        en: "Putting back what was changed …",
+        de: "Nehme Änderungen zurück …",
+    }
+    WorkingOn => {
+        en: "This cannot be stopped half-way. Leave the computer on and stay \
+             signed in. You can close this window; the work goes on.",
+        de: "Das lässt sich nicht mittendrin anhalten. Lass den Computer an \
+             und bleib angemeldet. Dieses Fenster darfst du schließen, die \
+             Arbeit läuft weiter.",
+    }
+    /// How long the setup has been at work, in seconds, and from a minute on
+    /// in minutes and seconds.
+    WorkingSeconds { seconds: u32 } => {
+        en: "{seconds}\u{a0}s so far",
+        de: "Seit {seconds}\u{a0}s",
+    }
+    WorkingMinutes { minutes: u32, seconds: u32 } => {
+        en: "{minutes}\u{a0}min {seconds}\u{a0}s so far",
+        de: "Seit {minutes}\u{a0}min {seconds}\u{a0}s",
+    }
+    WorkingLate => {
+        en: "This is taking longer than usual.",
+        de: "Es dauert länger als sonst.",
+    }
+    /// The same where a microphone is being set up, for which there are several
+    /// ways to try.
+    WorkingLateTrying => {
+        en: "This is taking longer than usual. Windows may need several \
+             tries; that can take a few minutes.",
+        de: "Es dauert länger als sonst. Vielleicht braucht Windows mehrere \
+             Versuche; das kann ein paar Minuten dauern.",
+    }
+    WorkingVeryLate { name: &'a str } => {
+        en: "This is taking unusually long. If the sound stays away, restart \
+             the computer; {name} then shows what is left to do.",
+        de: "Es dauert ungewöhnlich lange. Bleibt der Ton weg, starte den \
+             Computer neu; {name} zeigt dann, was noch zu tun ist.",
+    }
+
+    // The question whether to do without a signature, with its price.
+
+    UnsignedEffects => {
+        en: "Unsigned effects …",
+        de: "Unsignierte Effekte …",
+    }
+    UnsignedTitle => {
+        en: "Allow unsigned effects?",
+        de: "Unsignierte Effekte zulassen?",
+    }
+    UnsignedWhy { name: &'a str } => {
+        en: "Windows did not run {name}, probably because it is not signed. \
+             {name} can have Windows accept unsigned audio effects. It may \
+             not help.",
+        de: "Windows hat {name} nicht ausgeführt, wahrscheinlich weil es \
+             nicht signiert ist. {name} kann Windows dazu bringen, \
+             unsignierte Audioeffekte zuzulassen. Es kann sein, dass es \
+             nicht hilft.",
+    }
+    /// After a setup that began no further way because of the time.
+    UnsignedNotEveryWay => {
+        en: "Not every way was tried, because it took too long.",
+        de: "Nicht jeder Weg wurde probiert, weil es zu lange gedauert hat.",
+    }
+    UnsignedPrice => {
+        en: "This applies to the whole computer, for every user and also for \
+             effects of other programs. Some copy-protected films or music \
+             may then refuse to play.",
+        de: "Das gilt für den ganzen Computer, für alle Benutzer und auch für \
+             Effekte anderer Programme. Manche kopiergeschützten Filme oder \
+             Musikstücke spielen dann vielleicht nicht.",
+    }
+    UnsignedUndo { name: &'a str } => {
+        en: "Removing {name} takes it back.",
+        de: "Entfernst du {name}, wird es zurückgenommen.",
+    }
+    UnsignedNext => {
+        en: "If you allow it, Windows asks for permission once more. Then all \
+             sound stops again for a few seconds, sometimes more than once: \
+             better not during a call. It can take a few minutes.",
+        de: "Wenn du es zulässt, fragt Windows noch einmal um Erlaubnis. Dann \
+             setzt aller Ton wieder für ein paar Sekunden aus, manchmal \
+             mehrmals: also besser nicht während eines Gesprächs. Es kann ein \
+             paar Minuten dauern.",
+    }
+    UnsignedAllow => {
+        en: "Allow and try again",
+        de: "Zulassen und neu versuchen",
+    }
+
+    // What came of a job. None of these says that everything is as it was
+    // before: what is in place is said from what the window sees afterwards.
+    // That nothing was changed stands only where the setup refuses before its
+    // first change.
+
+    OverSetUp { microphone: &'a str } => {
+        en: "“{microphone}” is set up",
+        de: "„{microphone}“ ist eingerichtet",
+    }
+    OverSetUpBut => {
+        en: "Set up, but something is in the way",
+        de: "Eingerichtet, aber etwas steht noch im Weg",
+    }
+    OverNotSetUp => {
+        en: "Setting up did not work",
+        de: "Das Einrichten hat nicht geklappt",
+    }
+    OverNotRemoved => {
+        en: "Removing did not work",
+        de: "Das Entfernen hat nicht geklappt",
+    }
+    /// Where the sound is off as well, which the page says beside it.
+    OverSetUpCutShort => {
+        en: "Setting up was cut short",
+        de: "Das Einrichten wurde unterbrochen",
+    }
+    OverRemovalCutShort => {
+        en: "Removing was cut short",
+        de: "Das Entfernen wurde unterbrochen",
+    }
+    OverSaySomething { name: &'a str } => {
+        en: "Say something: the bar moves when {name} hears you. If it does \
+             not, is the microphone in input\u{a0}1?",
+        de: "Sag etwas: Der Balken bewegt sich, wenn {name} dich hört. Tut er \
+             das nicht: Steckt das Mikrofon in Eingang\u{a0}1?",
+    }
+    OverCalibrate { name: &'a str } => {
+        en: "Now calibrate {name} to your voice and your room.",
+        de: "Miss {name} jetzt auf deine Stimme und deinen Raum ein.",
+    }
+    OverBackToTheCall => {
+        en: "Then join your voice chat again. If nobody hears you there, \
+             restart that program.",
+        de: "Geh danach wieder in deinen Voice-Chat. Hört dich dort niemand, \
+             starte das Programm neu.",
+    }
+    /// The same where nothing is to be done before it.
+    OverBackToTheCallNow => {
+        en: "You can join your voice chat again. If nobody hears you there, restart that \
+             program.",
+        de: "Du kannst wieder in deinen Voice-Chat gehen. Hört dich dort niemand, starte \
+             das Programm neu.",
+    }
+    /// Closes the page that offers the calibration.
+    Later => {
+        en: "Later",
+        de: "Später",
+    }
+    OverNotTested { microphone: &'a str } => {
+        en: "“{microphone}” is set up, but it was not tested.",
+        de: "„{microphone}“ ist eingerichtet, wurde aber nicht getestet.",
+    }
+    OverRemoved { name: &'a str } => {
+        en: "{name} is off the microphone",
+        de: "{name} ist vom Mikrofon entfernt",
+    }
+    OverRemovedAbout => {
+        en: "Your settings are kept. If a program has no sound, restart it.",
+        de: "Deine Einstellungen bleiben erhalten. Hat ein Programm keinen \
+             Ton, starte es neu.",
+    }
+    OverSound => {
+        en: "The sound runs again",
+        de: "Der Ton läuft wieder",
+    }
+    OverNoSound => {
+        en: "The sound did not start",
+        de: "Der Ton ist nicht angelaufen",
+    }
+    OverAlreadyThere => {
+        en: "Everything is in place already.",
+        de: "Es ist schon alles eingerichtet.",
+    }
+    OverDeclined => {
+        en: "Windows did not get your permission. Nothing was changed.",
+        de: "Windows hat keine Erlaubnis bekommen. Es wurde nichts verändert.",
+    }
+    OverNothingLoaded { name: &'a str } => {
+        en: "Windows did not run {name} on this microphone. The likely reason \
+             is that {name} is not signed.",
+        de: "Windows hat {name} an diesem Mikrofon nicht ausgeführt. \
+             Wahrscheinlich liegt es daran, dass {name} nicht signiert ist.",
+    }
+    /// Follows the one above.
+    OverBlocksUnsigned => {
+        en: "Smart App Control is on in Windows, which blocks unsigned \
+             programs.",
+        de: "In Windows ist Smart App Control eingeschaltet, das Programme \
+             ohne Signatur blockiert.",
+    }
+    OverNothingLoadedUnsigned { name: &'a str } => {
+        en: "Windows does not run {name} on this microphone, even with \
+             unsigned effects allowed.",
+        de: "Windows führt {name} an diesem Mikrofon nicht aus, auch nicht \
+             mit zugelassenen unsignierten Effekten.",
+    }
+    /// After an attempt with that consent, when nothing is installed. Somebody
+    /// else can have set the switch, and then it stays.
+    OverConsentTakenBack { name: &'a str } => {
+        en: "If {name} had allowed unsigned effects, that is taken back.",
+        de: "Hatte {name} unsignierte Effekte zugelassen, ist das wieder \
+             zurückgenommen.",
+    }
+    OverShutsOut { name: &'a str } => {
+        en: "{name} ran, but some programs could then no longer have recorded \
+             from this microphone. So it was not kept.",
+        de: "{name} lief, aber manche Programme hätten dann nicht mehr von \
+             diesem Mikrofon aufnehmen können. Deshalb wurde es nicht \
+             behalten.",
+    }
+    OverOutOfTime => {
+        en: "It took too long, so not every way was tried.",
+        de: "Es hat zu lange gedauert, deshalb wurde nicht jeder Weg \
+             probiert.",
+    }
+    OverWentBack => {
+        en: "The new setup did not work out, so the one from before is back.",
+        de: "Die neue Einrichtung hat nicht geklappt, deshalb gilt wieder die \
+             vorherige.",
+    }
+    OverMicrophoneUnavailable => {
+        en: "The microphone could not be tested, so nothing new was kept on \
+             it. Is it connected, and does another program have it to itself?",
+        de: "Das Mikrofon ließ sich nicht testen, deshalb wurde nichts Neues \
+             behalten. Ist es angeschlossen, und benutzt es kein anderes \
+             Programm allein?",
+    }
+    OverMicrophoneDenied => {
+        en: "Windows does not let the setup use the microphone. Nothing was \
+             changed. Allow it for desktop apps in the privacy settings.",
+        de: "Windows lässt das Setup nicht an das Mikrofon. Es wurde nichts \
+             verändert. Erlaube es in den Datenschutzeinstellungen für \
+             Desktop-Apps.",
+    }
+    OverNoSuchMicrophone => {
+        en: "This microphone is not there any more. Nothing was changed.",
+        de: "Dieses Mikrofon ist nicht mehr da. Es wurde nichts verändert.",
+    }
+    /// Where a repair cannot do without the microphone it is about.
+    OverGoneForGood { name: &'a str } => {
+        en: "If that microphone does not come back, remove {name} in the \
+             settings menu. Then you can set up another.",
+        de: "Kommt dieses Mikrofon nicht wieder, entferne {name} im \
+             Einstellungsmenü. Dann kannst du ein anderes einrichten.",
+    }
+    /// Right whether the page has a button for the repair or that was in vain.
+    OverUndoIncomplete { name: &'a str } => {
+        en: "Not everything could be put back, so {name} stays on the \
+             microphone. If repairing does not help, restart the computer and \
+             repair it then.",
+        de: "Nicht alles ließ sich zurücknehmen, deshalb bleibt {name} am \
+             Mikrofon. Hilft Reparieren nicht, starte den Computer neu und \
+             repariere es dann.",
+    }
+    /// The same after a removal, which is what is then to be done once more.
+    OverUndoIncompleteRemoving { name: &'a str } => {
+        en: "Not everything could be put back, so {name} stays on the \
+             microphone. If trying again does not help, restart the computer \
+             and remove it then.",
+        de: "Nicht alles ließ sich zurücknehmen, deshalb bleibt {name} am \
+             Mikrofon. Hilft ein neuer Versuch nicht, starte den Computer neu \
+             und entferne es dann.",
+    }
+    OverSoundNotStarted => {
+        en: "Windows' sound is not running.",
+        de: "Der Ton von Windows läuft nicht.",
+    }
+    OverSoundNotStartedAgain => {
+        en: "It did not start again. Restart the computer.",
+        de: "Er ist wieder nicht angelaufen. Starte den Computer neu.",
+    }
+    /// Follows the sentence that the sound is not running, where the setup that
+    /// was to be started never ran.
+    OverRestartForSound => {
+        en: "Restarting the computer can bring the sound back.",
+        de: "Ein Neustart des Computers kann den Ton zurückbringen.",
+    }
+    /// If the other one is still seen at work, its own page takes the place of
+    /// this one.
+    OverAlreadyWorking { name: &'a str } => {
+        en: "Another setup of {name} was at work. Try again once it is done.",
+        de: "Ein anderes Setup von {name} war gerade am Werk. Versuch es noch \
+             einmal, sobald es fertig ist.",
+    }
+    OverNewerInstalled { name: &'a str } => {
+        en: "A newer {name} is on this computer. Use that one, or remove it \
+             first. Nothing was changed.",
+        de: "Auf diesem Computer ist ein neueres {name}. Nimm dieses, oder \
+             entferne es zuerst. Es wurde nichts verändert.",
+    }
+    OverPartMissing { name: &'a str } => {
+        en: "A part of {name} is missing. Unpack the whole package into one \
+             folder and start it from there. Nothing was changed.",
+        de: "Ein Teil von {name} fehlt. Entpacke das ganze Paket in einen \
+             Ordner und starte es von dort. Es wurde nichts verändert.",
+    }
+    OverBlocked => {
+        en: "Windows did not let the setup start. Smart App Control, a virus \
+             scanner or a rule of this computer can be the reason.",
+        de: "Windows hat das Setup nicht starten lassen. Grund kann Smart App \
+             Control, ein Virenscanner oder eine Regel dieses Computers sein.",
+    }
+    /// `log` is the name of the window's own log file.
+    OverNotStarted { log: &'a str } => {
+        en: "Windows did not start the setup. What it said is in {log}. \
+             Nothing was changed.",
+        de: "Windows hat das Setup nicht gestartet. Was es dazu gesagt hat, \
+             steht in {log}. Es wurde nichts verändert.",
+    }
+    /// `log` is the name of the window's own log file.
+    OverPlaceRefused { log: &'a str } => {
+        en: "The setup cannot use its folder on this computer. What is in the \
+             way is in {log}. Nothing was changed.",
+        de: "Das Setup kann seinen Ordner auf diesem Computer nicht benutzen. \
+             Was im Weg ist, steht in {log}. Es wurde nichts verändert.",
+    }
+    OverUnreadable => {
+        en: "The record of what was set up cannot be read. Nothing was \
+             changed.",
+        de: "Die Aufzeichnung der Einrichtung ist nicht lesbar. Es wurde \
+             nichts verändert.",
+    }
+    OverStopped => {
+        en: "The setup ended before it was done.",
+        de: "Das Setup wurde beendet, bevor es fertig war.",
+    }
+    OverFailed => {
+        en: "The setup ran into a problem.",
+        de: "Beim Setup ist ein Fehler aufgetreten.",
+    }
+    /// Only where the state shows that a removal has begun and got stuck.
+    OverFailedRemoving => {
+        en: "Not everything is put back yet. Is the microphone connected? \
+             Then try again.",
+        de: "Es ist noch nicht alles zurückgenommen. Ist das Mikrofon \
+             angeschlossen? Dann versuch es noch einmal.",
+    }
+    OverRepeated => {
+        en: "It came to the same twice. Restart the computer before you try \
+             again.",
+        de: "Es kam zweimal dasselbe heraus. Starte den Computer neu, bevor \
+             du es noch einmal versuchst.",
+    }
+    /// Beside a button that opens the setup's folder. `log` is the file.
+    OverWithTheFolder { log: &'a str } => {
+        en: "{log} in the setup folder says more; add it when you report the \
+             problem.",
+        de: "Mehr steht in {log} im Setup-Ordner; häng die Datei an, wenn du \
+             das Problem meldest.",
+    }
+    TryAgain => {
+        en: "Try again",
+        de: "Noch einmal",
+    }
+    ChooseMicrophone => {
+        en: "Choose microphone",
+        de: "Mikrofon wählen",
+    }
+    StartSound => {
+        en: "Start sound",
+        de: "Ton starten",
+    }
+    OpenSoundSettings => {
+        en: "Sound settings",
+        de: "Soundeinstellungen",
+    }
+    OpenPrivacySettings => {
+        en: "Privacy settings",
+        de: "Datenschutz",
+    }
+    OpenSetupFolder => {
+        en: "Open setup folder",
+        de: "Setup-Ordner öffnen",
+    }
+
+    // What is in place after a job, as the window sees it.
+
+    NowLooking => {
+        en: "Checking what is in place now …",
+        de: "Sehe nach, was jetzt eingerichtet ist …",
+    }
+    NowOn { name: &'a str, microphone: &'a str } => {
+        en: "{name} is on “{microphone}” now.",
+        de: "{name} ist jetzt auf „{microphone}“.",
+    }
+    NowOnNone { name: &'a str } => {
+        en: "{name} is on no microphone now; others hear you unprocessed.",
+        de: "{name} ist jetzt auf keinem Mikrofon; andere hören dich \
+             unbearbeitet.",
+    }
+    NowUnknown => {
+        en: "It is not known yet what is in place; the window shows it as \
+             soon as it is.",
+        de: "Was jetzt eingerichtet ist, steht noch nicht fest; das Fenster \
+             zeigt es, sobald es klar ist.",
+    }
+
     /// That no microphone is set up, as a reason on a terminal.
     NoMicrophoneSetUp { setup: &'a str } => {
         en: "no microphone is set up yet; \"{setup} install\" does that",
@@ -432,8 +991,9 @@ messages! {
     // only Windows does so far. Whole sentences that stand for themselves,
     // on the banner of the window and in what `status` prints. The banner
     // has one line, so they have to fit the smallest window. `name` is the
-    // program's name. `setup` is the program that sets the microphone up: until
-    // the window can do that itself, what helps is said by its commands.
+    // program's name. `setup` is the program that sets the microphone up. On a
+    // terminal what helps is said by its commands; where the window has a button
+    // for it, it says a sentence of its own, whose name ends in `Here`.
 
     /// If the one that is installed is newer, the setup says that it takes
     /// `--downgrade` as well.
@@ -443,6 +1003,14 @@ messages! {
         de: "Das Mikrofon wurde mit einer anderen Version von {name} \
              eingerichtet; Einstellungen wirken nicht. Führe {setup} install \
              aus, um sie zu ersetzen",
+    }
+    /// The setup of this program would not replace it either.
+    ProcessorNewer { name: &'a str, setup: &'a str } => {
+        en: "A newer {name} is on this microphone, which your settings do \
+             not reach. Use that one, or run {setup} uninstall to remove it",
+        de: "Auf diesem Mikrofon ist ein neueres {name}; Einstellungen \
+             wirken nicht. Nimm dieses, oder entferne es mit {setup} \
+             uninstall",
     }
     /// What the setup's `status` says of it as well. Not `uninstall`: if an
     /// earlier installation was being replaced, that would cost it.
@@ -465,12 +1033,43 @@ messages! {
              unbearbeitet. Die vorige Version ist noch da: Führe {setup} \
              install aus",
     }
+    /// Before the first installation every user of the machine can put
+    /// something in that place.
+    ProcessorForeign { name: &'a str, setup: &'a str } => {
+        en: "The setup folder, or a file in it, is not from {name}'s setup, so \
+             nothing in it is believed. Run {setup} uninstall: it says what is \
+             in the way",
+        de: "Der Setup-Ordner oder eine Datei darin stammt nicht vom Setup von \
+             {name}, deshalb wird nichts davon geglaubt. Führe {setup} \
+             uninstall aus: Es sagt, was im Weg ist",
+    }
     ProcessorUnreadable { name: &'a str, setup: &'a str } => {
         en: "{name} cannot read how this microphone was set up. Run {setup} \
              uninstall: it takes everything back or says what is in the way",
         de: "{name} kann nicht lesen, wie dieses Mikrofon eingerichtet wurde. \
              Führe {setup} uninstall aus: Das nimmt alles zurück oder nennt das \
              Hindernis",
+    }
+    /// The setup cannot do anything about these two either.
+    ProcessorUnreadableInUse => {
+        en: "Another program keeps the record of this microphone's setup \
+             open. Close that program, or restart the computer",
+        de: "Ein anderes Programm hält die Aufzeichnung zur Einrichtung \
+             dieses Mikrofons offen. Schließ es, oder starte den Computer \
+             neu",
+    }
+    ProcessorUnreadableNewer { name: &'a str } => {
+        en: "A newer {name} has set up this microphone. Use that one to \
+             change or remove it",
+        de: "Ein neueres {name} hat dieses Mikrofon eingerichtet. Ändern und \
+             entfernen kannst du es nur damit",
+    }
+    /// Not only for this microphone: no program has any sound.
+    ProcessorSoundOff { setup: &'a str } => {
+        en: "Windows' sound is not running. Run {setup} start-audio, or \
+             restart the computer",
+        de: "Der Ton von Windows läuft nicht. Führe {setup} start-audio aus, \
+             oder starte den Computer neu",
     }
     /// Undone by hand and not by the setup: that is one switch and leaves
     /// the sound running.
@@ -543,6 +1142,48 @@ messages! {
         de: "Es gibt ein Problem mit dem Mikrofon. Mehr sagt vielleicht \
              {setup} status",
     }
+    ProcessorIncompleteHere { name: &'a str } => {
+        en: "{name} is only partly set up on this microphone, so others may \
+             hear you unprocessed",
+        de: "{name} ist an diesem Mikrofon nur teilweise eingerichtet; \
+             andere hören dich womöglich unbearbeitet",
+    }
+    ProcessorHalfReplacedHere { name: &'a str } => {
+        en: "Replacing {name} did not finish, so others may hear you \
+             unprocessed. The version before is kept",
+        de: "{name} wurde nicht fertig ersetzt; andere hören dich womöglich \
+             unbearbeitet. Die vorige Version ist noch da",
+    }
+    ProcessorNewerHere { name: &'a str } => {
+        en: "A newer {name} is on this microphone. Use that one, or remove it \
+             in the settings menu",
+        de: "Auf diesem Mikrofon ist ein neueres {name}. Nimm dieses, oder \
+             entferne es im Einstellungsmenü",
+    }
+    ProcessorSoundOffHere => {
+        en: "Windows' sound is not running",
+        de: "Der Ton von Windows läuft nicht",
+    }
+    /// `sheet` is a file of the package, which lies next to the program.
+    ProcessorUnreadableHere { sheet: &'a str } => {
+        en: "The record of this microphone is damaged. {sheet}, next to this \
+             program, says what helps",
+        de: "Die Aufzeichnung zu diesem Mikrofon ist beschädigt. Hilfe \
+             (englisch): {sheet} neben diesem Programm",
+    }
+    ProcessorForeignHere { name: &'a str, sheet: &'a str } => {
+        en: "The setup folder, or a file in it, is not from {name}'s setup. \
+             {sheet}, next to this program, says what helps",
+        de: "Im Setup-Ordner liegt Fremdes, oder er stammt nicht von {name}. \
+             Hilfe (englisch): {sheet} neben diesem Programm",
+    }
+    /// In place of what is wrong after a repair that has changed nothing.
+    ProcessorRepairInVain => {
+        en: "Repairing did not help. Restart the computer; the setup's folder \
+             has the log for a report",
+        de: "Reparieren hat nicht geholfen. Starte den Computer neu; im \
+             Setup-Ordner liegt das Protokoll",
+    }
     /// The configuration could not be written. `reason` is one of the two
     /// below.
     NotSaved { reason: &'a str } => {
@@ -555,6 +1196,24 @@ messages! {
     LogFolderNotShown { folder: &'a str } => {
         en: "The log folder could not be opened: {folder}",
         de: "Der Protokollordner ließ sich nicht öffnen: {folder}",
+    }
+    /// The same for the folder of the setup, and for two pages of Windows'
+    /// settings.
+    SetupFolderNotShown { folder: &'a str } => {
+        en: "The setup folder could not be opened: {folder}",
+        de: "Der Setup-Ordner ließ sich nicht öffnen: {folder}",
+    }
+    SoundSettingsNotShown => {
+        en: "Windows' settings could not be opened. Look there under System > \
+             Sound",
+        de: "Die Einstellungen von Windows ließen sich nicht öffnen. Sieh dort \
+             unter System > Sound nach",
+    }
+    PrivacySettingsNotShown => {
+        en: "Windows' settings could not be opened. Look there under Privacy \
+             & security > Microphone",
+        de: "Die Einstellungen von Windows ließen sich nicht öffnen. Sieh dort \
+             unter Datenschutz und Sicherheit > Mikrofon nach",
     }
     /// Something went wrong with a file; `detail` is what the operating
     /// system or the library that reads the file said.
@@ -1210,17 +1869,20 @@ messages! {
     /// not chosen in the window. `microphone` is what the system calls it.
     NoSpeechInPlace { microphone: &'a str } => {
         en: "No voice was heard in the second part. Is “{microphone}” the \
-             microphone you speak into, and is it turned up?",
+             microphone you speak into, and is it turned up? On an audio \
+             interface it has to be in input\u{a0}1.",
         de: "Im zweiten Teil war keine Stimme zu erkennen. Ist \
              „{microphone}“ das Mikrofon, in das du sprichst, und ist es \
-             aufgedreht?",
+             aufgedreht? An einem Audio-Interface gehört es in Eingang\u{a0}1.",
     }
     NoSignalInPlace { microphone: &'a str } => {
         en: "Nothing at all arrived from “{microphone}”, not even silence. \
-             Is it plugged in, and does Windows let desktop apps use it?",
+             Is it plugged in, and does Windows let desktop apps use it? On \
+             an audio interface it has to be in input\u{a0}1.",
         de: "Von „{microphone}“ kam überhaupt nichts an, nicht einmal \
              Stille. Ist es eingesteckt, und erlaubt Windows Desktop-Apps \
-             den Zugriff darauf?",
+             den Zugriff darauf? An einem Audio-Interface gehört es in \
+             Eingang\u{a0}1.",
     }
     TooShort => {
         en: "The recording was too short. Please try again.",
@@ -1482,6 +2144,11 @@ Optionen:
     StatusSoundConnecting => {
         en: "Sound: connecting to the audio system",
         de: "Ton: verbindet sich mit dem Audiosystem",
+    }
+    /// Also while the microphone gets its own sound back.
+    StatusSoundSettingUp => {
+        en: "Sound: a setup is at work on the microphone",
+        de: "Ton: ein Setup arbeitet gerade am Mikrofon",
     }
     /// `reason` is why there is no audio.
     StatusSoundFailed { reason: &'a str } => {

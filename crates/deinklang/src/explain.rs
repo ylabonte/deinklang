@@ -9,15 +9,22 @@ use deinklang_engine::{Error as AudioError, InputDevice};
 use deinklang_service::config::{Error as ConfigError, Fault};
 use deinklang_service::host::{Fault as HostFault, NoPlace};
 use deinklang_service::link::Outage;
-use deinklang_service::proto::ProcessorTrouble;
 #[cfg(test)]
 use deinklang_service::proto::Trouble;
+use deinklang_service::proto::{ProcessorTrouble, Unread};
 use deinklang_service::wire::PROTOCOL;
 use deinklang_text::{Amount, Message, Texts};
 
 /// The program that sets up a microphone for being processed in place, as
 /// it is called on a command line.
 pub const SETUP: &str = "deinklang-apo-setup";
+
+/// Its file, which is what Windows calls it when it asks for permission.
+pub const SETUP_FILE: &str = "deinklang-apo-setup.exe";
+
+/// The file of the package that says what to do by hand (`docs/windows-trial.md`,
+/// which `ci/build-windows.sh` puts there). Not the README, which is not in it.
+pub const SHEET: &str = "windows-trial.txt";
 
 /// Why there is no audio.
 pub fn audio(texts: Texts, error: &AudioError) -> String {
@@ -45,7 +52,8 @@ pub fn processed(texts: Texts, microphone: Option<&InputDevice>) -> String {
 }
 
 /// What is wrong with a `microphone` that is processed in place: a
-/// sentence that stands for itself.
+/// sentence that stands for itself. What helps is said by the commands of the
+/// setup, for a terminal.
 pub fn processor(
     texts: Texts,
     trouble: &ProcessorTrouble,
@@ -54,9 +62,20 @@ pub fn processor(
     let (name, setup) = (NAME, SETUP);
     match trouble {
         ProcessorTrouble::Outdated => texts.say(Message::ProcessorOutdated { name, setup }),
+        ProcessorTrouble::Newer => texts.say(Message::ProcessorNewer { name, setup }),
         ProcessorTrouble::Incomplete => texts.say(Message::ProcessorIncomplete { name, setup }),
         ProcessorTrouble::HalfReplaced => texts.say(Message::ProcessorHalfReplaced { name, setup }),
-        ProcessorTrouble::Unreadable => texts.say(Message::ProcessorUnreadable { name, setup }),
+        ProcessorTrouble::Unreadable(Unread::InUse) => texts.say(Message::ProcessorUnreadableInUse),
+        ProcessorTrouble::Unreadable(Unread::Newer) => {
+            texts.say(Message::ProcessorUnreadableNewer { name })
+        }
+        ProcessorTrouble::Unreadable(Unread::Foreign) => {
+            texts.say(Message::ProcessorForeign { name, setup })
+        }
+        ProcessorTrouble::Unreadable(Unread::Damaged) => {
+            texts.say(Message::ProcessorUnreadable { name, setup })
+        }
+        ProcessorTrouble::SoundOff => texts.say(Message::ProcessorSoundOff { setup }),
         ProcessorTrouble::SwitchedOff => texts.say(Message::ProcessorSwitchedOff),
         ProcessorTrouble::NotRunning => texts.say(Message::ProcessorNotRunning { name, setup }),
         ProcessorTrouble::WrongRate(rate) => {
@@ -77,6 +96,28 @@ pub fn processor(
         }
         ProcessorTrouble::System(detail) => texts.say(Message::ProcessorProblem { detail }),
     }
+}
+
+/// The same in a window that has a button for what helps, or shows that there is
+/// none: it sends nobody to a terminal for that. Where the window cannot help
+/// yet, the command stays.
+pub fn processor_here(
+    texts: Texts,
+    trouble: &ProcessorTrouble,
+    microphone: Option<&InputDevice>,
+) -> String {
+    let (name, sheet) = (NAME, SHEET);
+    texts.say(match trouble {
+        ProcessorTrouble::Newer => Message::ProcessorNewerHere { name },
+        ProcessorTrouble::Incomplete => Message::ProcessorIncompleteHere { name },
+        ProcessorTrouble::HalfReplaced => Message::ProcessorHalfReplacedHere { name },
+        ProcessorTrouble::Unreadable(Unread::Foreign) => {
+            Message::ProcessorForeignHere { name, sheet }
+        }
+        ProcessorTrouble::Unreadable(Unread::Damaged) => Message::ProcessorUnreadableHere { sheet },
+        ProcessorTrouble::SoundOff => Message::ProcessorSoundOffHere,
+        other => return processor(texts, other, microphone),
+    })
 }
 
 /// Why a configuration could not be read or written.
@@ -168,7 +209,24 @@ pub fn processor_troubles() -> Vec<(&'static str, ProcessorTrouble)> {
         ("trouble-outdated", ProcessorTrouble::Outdated),
         ("trouble-incomplete", ProcessorTrouble::Incomplete),
         ("trouble-half-replaced", ProcessorTrouble::HalfReplaced),
-        ("trouble-unreadable", ProcessorTrouble::Unreadable),
+        ("trouble-newer", ProcessorTrouble::Newer),
+        (
+            "trouble-unreadable-in-use",
+            ProcessorTrouble::Unreadable(Unread::InUse),
+        ),
+        (
+            "trouble-unreadable-newer",
+            ProcessorTrouble::Unreadable(Unread::Newer),
+        ),
+        (
+            "trouble-foreign",
+            ProcessorTrouble::Unreadable(Unread::Foreign),
+        ),
+        (
+            "trouble-unreadable",
+            ProcessorTrouble::Unreadable(Unread::Damaged),
+        ),
+        ("trouble-sound-off", ProcessorTrouble::SoundOff),
         ("trouble-switched-off", ProcessorTrouble::SwitchedOff),
         ("trouble-not-running", ProcessorTrouble::NotRunning),
         ("trouble-wrong-rate", ProcessorTrouble::WrongRate(384_000)),
@@ -389,12 +447,21 @@ mod tests {
                 Message::Apply,
                 Message::HearOriginal,
                 Message::OriginalOn,
+                Message::SetUpStart,
+                Message::Later,
+                Message::Settings,
+                Message::RemoveFromMicrophone,
+                Message::Remove,
+                Message::OverRemoved { name: NAME },
             ]
-            .map(|message| texts.say(message)),
+            // Windows PowerShell reads the script as if it were in the code page
+            // of the machine, so that has to spell this one out.
+            .map(|message| texts.say(message).replace('…', "$([char]0x2026)")),
         );
         for words in wanted {
             assert!(script.contains(&format!("\"{words}\"")), "{words}");
         }
+        assert!(script.is_ascii());
         // A message box is found by its class, and closed: its button has no
         // way to be pressed. The main window that Windows names may be one
         // that nobody sees.
@@ -551,9 +618,18 @@ mod tests {
                  that",
                 "Replacing Deinklang did not finish, so others may hear you unprocessed. The \
                  version before is kept: run deinklang-apo-setup install to finish",
+                "A newer Deinklang is on this microphone, which your settings do not reach. Use that \
+                 one, or run deinklang-apo-setup uninstall to remove it",
+                "Another program keeps the record of this microphone's setup open. Close that program, \
+                 or restart the computer",
+                "A newer Deinklang has set up this microphone. Use that one to change or remove it",
+                "The setup folder, or a file in it, is not from Deinklang's setup, so nothing in \
+                 it is believed. Run deinklang-apo-setup uninstall: it says what is in the way",
                 "Deinklang cannot read how this microphone was set up. Run \
                  deinklang-apo-setup uninstall: it takes everything back or says what is in \
                  the way",
+                "Windows' sound is not running. Run deinklang-apo-setup start-audio, or restart the \
+                 computer",
                 "The audio enhancements of this microphone are off, so others hear you \
                  unprocessed. Switch them on in Windows' sound settings",
                 "Windows does not run Deinklang on this microphone, so others hear you \
@@ -582,7 +658,8 @@ mod tests {
             id: "{0.0.1}".into(),
             name: " ".into(),
         };
-        let nameless = |language| said(language, None).swap_remove(10);
+        let gone = ProcessorTrouble::MicrophoneGone;
+        let nameless = |language| processor(Texts::new(language), &gone, None);
         assert_eq!(said(Language::En, Some(&blank)), said(Language::En, None));
         assert_eq!(
             nameless(Language::En),
@@ -600,6 +677,43 @@ mod tests {
                 let mut names = vec![NAME.to_owned(), SETUP.to_owned(), microphone.name.clone()];
                 names.extend(theirs);
                 assert_eq!(proof::stray_besides(&words, &names), None, "{words}");
+            }
+        }
+    }
+
+    /// Whoever is sent there has nothing else: the window has no button that
+    /// helps then.
+    #[test]
+    fn the_package_has_the_sheet_the_window_sends_people_to_and_it_says_what_helps() {
+        let build = include_str!("../../../ci/build-windows.sh");
+        assert!(build.contains("cat docs/windows-trial.md"));
+        assert!(build.contains(&format!("> \"$out/{SHEET}\"")));
+        let sheet = include_str!("../../../docs/windows-trial.md");
+        let sheet = sheet.split_whitespace().collect::<Vec<_>>().join(" ");
+        let texts = Texts::new(Language::En);
+        for (why, helps) in [
+            (
+                Unread::Damaged,
+                [
+                    "The record of this microphone is damaged",
+                    "move `backup.toml` and `backup.toml.old` out",
+                    r".\deinklang-apo-setup uninstall",
+                ],
+            ),
+            (
+                Unread::Foreign,
+                [
+                    "is not from Deinklang's setup",
+                    "Look at what is there",
+                    "remove it",
+                ],
+            ),
+        ] {
+            let said = processor_here(texts, &ProcessorTrouble::Unreadable(why), None);
+            assert!(said.contains(helps[0]) && said.contains(SHEET), "{said}");
+            let at = sheet.find(helps[0]).expect(helps[0]);
+            for helps in helps {
+                assert!(sheet[at..].contains(helps), "{helps}");
             }
         }
     }

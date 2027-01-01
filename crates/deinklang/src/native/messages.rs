@@ -14,6 +14,7 @@ const MIDDLE_DOWN: u32 = 0x0207;
 const MIDDLE_UP: u32 = 0x0208;
 const EXTRA_DOWN: u32 = 0x020B;
 const EXTRA_UP: u32 = 0x020C;
+pub const MOUSE_LEAVE: u32 = 0x02A3;
 
 /// Who gets a message.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -54,6 +55,29 @@ pub fn way(message: u32, locked: bool) -> Way {
         | EXTRA_UP => Way::ToolkitAfterTheMove,
         _ => Way::Toolkit,
     }
+}
+
+/// Whether `message` brings the place of the pointer in the window along, and so
+/// says that it is there. The wheel counts from the corner of the screen.
+pub fn brings_the_pointer(message: u32) -> bool {
+    message == MOUSE_MOVE || way(message, false) == Way::ToolkitAfterTheMove
+}
+
+/// A place right next to `place`, for the toolkit to hear of first when the
+/// pointer is back in the window.
+///
+/// winit passes over a move to where the pointer was last, also if it has left
+/// the window in between, and egui then does not know that it is back: a click
+/// there does nothing (issue 67). That is no odd case after Windows has asked
+/// for permission: the pointer has pressed a button of this window, the question
+/// lies on top of it, and what is pressed next can be at the same place.
+///
+/// Both halves of the number are signed: the window can be left of the main
+/// screen, or the pointer be held and outside.
+pub fn beside(place: isize) -> isize {
+    let across = place as u16 as i16;
+    let next = across.checked_add(1).unwrap_or(across - 1);
+    (place & !0xFFFF) | next as u16 as isize
 }
 
 /// Whether `message` shows that somebody is in front of the window, although it
@@ -111,6 +135,22 @@ mod tests {
             .chain([PAINT, SETTING_CHANGE, MOUSE_MOVE])
         {
             assert!(!somebody_is_there(message, 2, 1), "{message:#x}");
+        }
+    }
+
+    #[test]
+    fn a_pointer_that_is_back_is_told_of_with_a_place_next_to_its_own() {
+        let place = |x: i16, y: i16| (x as u16 as isize) | ((y as u16 as isize) << 16);
+        for (x, y) in [(30, 40), (0, 0), (-1, -1), (-300, 20), (i16::MAX, 7)] {
+            let next = beside(place(x, y));
+            let (across, down) = (next as u16 as i16, (next >> 16) as u16 as i16);
+            assert_eq!(down, y);
+            assert_eq!((i32::from(across) - i32::from(x)).abs(), 1, "{x}");
+        }
+        assert!(brings_the_pointer(MOUSE_MOVE));
+        assert!(brings_the_pointer(LEFT_DOWN) && brings_the_pointer(LEFT_UP));
+        for message in OTHERS.into_iter().chain([PAINT, MOUSE_LEAVE]) {
+            assert!(!brings_the_pointer(message), "{message:#x}");
         }
     }
 

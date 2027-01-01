@@ -8,6 +8,7 @@
 
 mod elevation;
 pub mod endpoints;
+mod foreground;
 pub(crate) mod helper;
 pub mod registry;
 mod services;
@@ -52,14 +53,16 @@ use crate::args::{self, Command, Invocation};
 use crate::ending::UntilTheEnd;
 use crate::endpoint::Endpoint;
 use crate::install::{self, Request, System};
-use crate::journal::{self, Journal};
+use crate::journal::Journal;
 use crate::library::{self, Library};
 use crate::log::Log;
+use crate::paths::{Paths, Unseen};
+use crate::place::Place;
 use crate::progress::{self, Progress};
 use crate::registry::{Registry, Value};
 use crate::report::{self, BlockReport, Snapshot};
 use crate::selftest::{self, Judgement, ModeResult, StreamFault};
-use crate::services::AudioServices;
+use crate::services::{AudioServices, Sound};
 use crate::shared_block::{self, Installation, NotPrepared};
 use crate::{exit_code, lock, mode, names, retry, text};
 
@@ -129,75 +132,32 @@ pub fn directory() -> io::Result<PathBuf> {
     Ok(known_folder(&FOLDERID_ProgramData)?.join(DIRECTORY))
 }
 
-/// The files of the setup.
-struct Paths {
-    /// [`directory`].
-    directory: PathBuf,
-    backup: PathBuf,
-    log: PathBuf,
-    /// Held while a setup changes the machine ([`lock`]).
-    lock: PathBuf,
-    /// Says how far it is ([`crate::progress`]).
-    progress: PathBuf,
+/// The same for whoever only reads there, with the look at whose it is.
+pub fn place() -> io::Result<Place> {
+    Ok(Place::new(directory()?, mapping::verify))
 }
 
-impl Paths {
-    fn new() -> io::Result<Self> {
-        Ok(Self::within(directory()?))
-    }
+/// Whether the sound of Windows runs. Every user may ask that.
+pub fn sound() -> io::Result<Sound> {
+    ServiceManager::connect()?.sound()
+}
 
-    fn within(directory: PathBuf) -> Self {
-        Self {
-            backup: directory.join(journal::BACKUP_FILE),
-            log: directory.join("setup.log"),
-            lock: directory.join("setup.lock"),
-            progress: directory.join(journal::PROGRESS_FILE),
-            directory,
-        }
-    }
+/// The setup's directory on this machine, before anybody has looked at it.
+fn unseen() -> Result<Unseen, String> {
+    explained("Paths", directory()).map(Unseen::new)
+}
 
-    /// The shared block in the file of this name. The processing object in
-    /// the audio engine finds it by that process's environment
-    /// (`mapping::block_path`).
-    fn block(&self, file: &str) -> PathBuf {
-        self.directory.join(file)
-    }
+/// Makes sure that the directory and what the setup keeps in it are the setup's
+/// own (`deinklang_windows::trust`), before a program with administrator rights
+/// writes there or follows what it finds.
+fn secure(there: &Unseen) -> Result<Paths, String> {
+    there.examine(mapping::secure_directory, mapping::verify_file)
+}
 
-    /// Makes sure that the directory and what the setup keeps in it are
-    /// the setup's own (`deinklang_windows::trust`), before a program with
-    /// administrator rights writes there or follows what it finds.
-    fn secure(&self) -> Result<(), String> {
-        self.examine(mapping::secure_directory, mapping::verify_file)
-    }
-
-    /// The same look with the rights of the window, which changes nothing: to
-    /// say what is in the way when the setup has refused. What only
-    /// administrators may open, as the setup's lock, is passed over.
-    fn look(&self) -> Result<(), String> {
-        self.examine(mapping::verify_directory, verify_unless_closed)
-    }
-
-    fn examine(
-        &self,
-        directory: fn(&Path) -> io::Result<()>,
-        verify: fn(&Path) -> io::Result<()>,
-    ) -> Result<(), String> {
-        let secured = directory(&self.directory).and_then(|()| {
-            [&self.log, &self.lock, &self.progress]
-                .into_iter()
-                .chain(&journal::files(&self.backup))
-                .chain(&library::files(&self.directory, is_block_name)?)
-                .try_for_each(|file| verify(file))
-        });
-        secured.map_err(|error| {
-            format!(
-                "{} cannot be used: {error}. Nothing was changed. If something is there that \
-                 the setup did not put there, have a look at what it is, remove it, and run \
-                 this again.",
-                self.directory.display()
-            )
-        })
-    }
+/// The same look with the rights of the window, which changes nothing. What
+/// only administrators may open, as the setup's lock, is passed over.
+fn look(there: &Unseen) -> Result<Paths, String> {
+    there.examine(mapping::verify_directory, verify_unless_closed)
 }
 
 fn verify_unless_closed(file: &Path) -> io::Result<()> {
@@ -207,6 +167,19 @@ fn verify_unless_closed(file: &Path) -> io::Result<()> {
 fn unless_closed(error: io::Error) -> io::Result<()> {
     let closed = error.raw_os_error() == Some(ERROR_ACCESS_DENIED.0 as i32);
     if closed { Ok(()) } else { Err(error) }
+}
+
+/// The way in for every command that reads what the setup keeps and does not
+/// work on the machine: the files, once they were seen to be the setup's, and
+/// what the backup says. What is refused here is what `install` refuses.
+fn read(there: &Unseen) -> Result<(Paths, io::Result<Option<Journal>>), NotBegun> {
+    let paths = look(there).map_err(|reason| NotBegun {
+        outcome: Outcome::PlaceRefused,
+        reason,
+    })?;
+    // It looks once more, right before it reads.
+    let backup = Place::new(paths.directory().to_owned(), mapping::verify).load_backup();
+    Ok((paths, backup))
 }
 
 /// Where the library goes: `%ProgramFiles%\Deinklang`, which every account
@@ -451,7 +424,7 @@ impl System for Machine<'_> {
     }
 
     fn remove_blocks(&mut self, keep: Option<&str>) -> io::Result<()> {
-        let removed = library::remove_files(&self.paths.directory, is_block_name, keep);
+        let removed = library::remove_files(self.paths.directory(), is_block_name, keep);
         let what = match keep {
             Some(file) => format!("files: removed the shared blocks but {file}"),
             None => "files: removed the shared blocks".to_owned(),
@@ -543,9 +516,24 @@ fn print(out: &mut dyn Write, lines: impl IntoIterator<Item = String>) {
     }
 }
 
-/// What a command that only looks came to: whether it did what it was
-/// asked, or why it could not begin.
-type Looked = Result<bool, String>;
+/// Why a command that only looks could not begin.
+#[derive(Debug)]
+struct NotBegun {
+    outcome: Outcome,
+    reason: String,
+}
+
+impl From<String> for NotBegun {
+    fn from(reason: String) -> Self {
+        Self {
+            outcome: Outcome::Failed,
+            reason,
+        }
+    }
+}
+
+/// What a command that only looks came to: whether it did what it was asked.
+type Looked = Result<bool, NotBegun>;
 
 fn explained<T>(what: &str, result: io::Result<T>) -> Result<T, String> {
     result.map_err(|error| format!("{what}: {error}"))
@@ -559,9 +547,8 @@ fn list(out: &mut dyn Write) -> Looked {
     Ok(true)
 }
 
-fn status(out: &mut dyn Write) -> Looked {
-    let paths = explained("Paths", Paths::new())?;
-    let journal = Journal::load(&paths.backup);
+fn status(there: &Unseen, out: &mut dyn Write) -> Looked {
+    let (paths, journal) = read(there)?;
     let installation = Installation::of(&journal);
     let file = shared_block::installed_file(&journal);
     let block = mapping::open(&paths.block(file))
@@ -588,7 +575,7 @@ fn status(out: &mut dyn Write) -> Looked {
 }
 
 /// A shared block that is mapped, and where its file is.
-struct OpenBlock {
+pub struct OpenBlock {
     mapped: mapping::Mapped,
     path: PathBuf,
 }
@@ -623,22 +610,20 @@ impl mode::Open for OpenBlock {
     }
 }
 
-fn set_mode(out: &mut dyn Write, mode: Mode, config: Option<&Path>) -> Looked {
-    let paths = explained("Paths", Paths::new())?;
-    let backup = Journal::load(&paths.backup);
+fn set_mode(there: &Unseen, out: &mut dyn Write, mode: Mode, config: Option<&Path>) -> Looked {
+    let (paths, backup) = read(there)?;
     let (stayed, said) = mode::set(&paths, &backup, mode, config)?;
     print(out, said);
     Ok(stayed)
 }
 
-fn run_self_test(out: &mut dyn Write) -> Looked {
-    let paths = explained("Paths", Paths::new())?;
-    let backup = Journal::load(&paths.backup);
+fn run_self_test(there: &Unseen, out: &mut dyn Write) -> Looked {
+    let (paths, backup) = read(there)?;
     let installation = Installation::of(&backup);
     let file = shared_block::installed_file(&backup).to_owned();
     let journal = backup
         .map_err(|error| format!("The backup cannot be read: {}", text::reason(&error)))?
-        .ok_or("The effect is not installed (there is no backup).")?;
+        .ok_or_else(|| "The effect is not installed (there is no backup).".to_owned())?;
     explained("COM", endpoints::initialize_com())?;
     let results = explained(
         "The self-test",
@@ -681,8 +666,8 @@ fn refuse(out: &mut dyn Write, outcome: Outcome, reason: String) -> Outcome {
 /// Makes sure of the setup's directory and that no other setup is at work.
 /// Until the file that is returned is closed, none can begin. A failure is in
 /// the log, unless there is none yet that may be written, or the directory is
-/// not the setup's own: then the window looks for itself ([`Paths::look`]).
-fn enter(paths: &Paths, log: &mut Log) -> Result<File, (Outcome, String)> {
+/// not the setup's own: then the window looks for itself ([`look`]).
+fn enter(there: &Unseen, log: &mut Log) -> Result<(Paths, File), (Outcome, String)> {
     // Before anything is created, and before anything that is there
     // already is read or written.
     let owned = explained(
@@ -693,15 +678,15 @@ fn enter(paths: &Paths, log: &mut Log) -> Result<File, (Outcome, String)> {
         log.record(&reason);
         // Only a log that is there: a new one would not be the
         // administrators', and refused from then on.
-        if paths.log.is_file() && paths.secure().is_ok() {
+        if look(there).is_ok_and(|paths| paths.log.is_file())
+            && let Ok(paths) = secure(there)
+        {
             let _ = log.open(&paths.log);
         }
         return Err((Outcome::Failed, reason));
     }
-    paths
-        .secure()
-        .map_err(|reason| (Outcome::PlaceRefused, reason))?;
-    mapping::open_private(&paths.lock)
+    let paths = secure(there).map_err(|reason| (Outcome::PlaceRefused, reason))?;
+    let held = mapping::open_private(&paths.lock)
         .and_then(|file| lock::take(file, lock::TRIES, retry::pause(lock::PAUSE)))
         .map_err(|error| {
             let path = paths.lock.display();
@@ -710,32 +695,25 @@ fn enter(paths: &Paths, log: &mut Log) -> Result<File, (Outcome, String)> {
             let _ = log.open(&paths.log);
             (Outcome::Failed, reason)
         })?
-        .ok_or_else(|| (Outcome::AlreadyWorking, text::ALREADY_WORKING.to_owned()))
+        .ok_or_else(|| (Outcome::AlreadyWorking, text::ALREADY_WORKING.to_owned()))?;
+    Ok((paths, held))
 }
 
 /// Installs or removes the effect.
 fn change(invocation: &Invocation, out: &mut dyn Write, mut log: Log) -> Outcome {
     let begun = Instant::now();
-    let paths = match Paths::new() {
-        Ok(paths) => paths,
-        Err(error) => return refuse(out, Outcome::Failed, format!("Paths: {error}")),
+    let there = match unseen() {
+        Ok(there) => there,
+        Err(reason) => return refuse(out, Outcome::Failed, reason),
     };
     // Held until the work is done.
-    let _lock = match enter(&paths, &mut log) {
-        Ok(lock) => lock,
+    let (paths, _lock) = match enter(&there, &mut log) {
+        Ok(entered) => entered,
         Err((outcome, reason)) => return refuse(out, outcome, reason),
     };
     let backup = paths.backup.clone();
-    let Command::Install {
-        endpoint,
-        allow_unsigned,
-        mode,
-        slot,
-        verify,
-        replace,
-        downgrade,
-        library,
-    } = &invocation.command
+    let (Some(request), Command::Install { library, .. }) =
+        (Request::of(&invocation.command), &invocation.command)
     else {
         let mut machine = Machine::new(out, log, paths, Err(String::new()));
         machine.watched = !invocation.for_window;
@@ -746,7 +724,7 @@ fn change(invocation: &Invocation, out: &mut dyn Write, mut log: Log) -> Outcome
     let mut machine = Machine::new(out, log, paths, library_at_hand(library.as_deref()));
     machine.deadline = invocation.deadline(begun);
     machine.watched = !invocation.for_window;
-    machine.record(&match endpoint {
+    machine.record(&match request.microphone {
         Some(endpoint) => format!("install on {endpoint}"),
         None => "install where it is".to_owned(),
     });
@@ -755,15 +733,6 @@ fn change(invocation: &Invocation, out: &mut dyn Write, mut log: Log) -> Outcome
         return Outcome::Failed;
     }
     enable_privileges(&mut machine);
-    let request = Request {
-        microphone: endpoint.as_deref(),
-        allow_unsigned: *allow_unsigned,
-        mode: *mode,
-        slot: *slot,
-        verify: *verify,
-        replace: *replace,
-        downgrade: *downgrade,
-    };
     install::install(&mut until_the_end(&mut machine), &backup, &request)
 }
 
@@ -777,24 +746,41 @@ fn until_the_end<'a>(machine: &'a mut Machine<'_>) -> UntilTheEnd<'a> {
 /// stopped them for a reason; but a directory that is not in order is no
 /// reason to leave the machine without sound.
 fn start_sound(out: &mut dyn Write, mut log: Log) -> Outcome {
-    let paths = match Paths::new() {
-        Ok(paths) => paths,
-        Err(error) => return refuse(out, Outcome::Failed, format!("Paths: {error}")),
+    let there = match unseen() {
+        Ok(there) => there,
+        Err(reason) => return refuse(out, Outcome::Failed, reason),
     };
     let nothing = Err(String::new());
-    match enter(&paths, &mut log) {
-        Ok(_lock) => {
+    match enter(&there, &mut log) {
+        Ok((paths, _lock)) => {
             let mut machine = Machine::new(out, log, paths, nothing);
             machine.record("start-audio");
             install::start_sound(&mut machine)
         }
         Err((Outcome::AlreadyWorking, reason)) => refuse(out, Outcome::AlreadyWorking, reason),
-        Err(_) => install::start_sound(&mut Machine::as_it_is(out, log, paths, nothing)),
+        Err(_) => {
+            // Starting the sound reads and writes none of the files.
+            let paths = there.without_a_look();
+            install::start_sound(&mut Machine::as_it_is(out, log, paths, nothing))
+        }
     }
 }
 
+/// The microphones, for a thread that goes on to have Windows ask for
+/// administrator rights. That is a matter of the shell, which wants COM set up
+/// on its thread in another way than the audio API does (Learn,
+/// "ShellExecuteExW"), so these are asked for on a thread of their own.
+fn microphones() -> io::Result<Vec<Endpoint>> {
+    let asked = std::thread::spawn(|| {
+        endpoints::initialize_com()?;
+        endpoints::capture()
+    });
+    let failed = |_| Err(io::Error::other("the microphones could not be listed"));
+    asked.join().unwrap_or_else(failed)
+}
+
 /// Starts the program anew with administrator rights and passes on what
-/// it came to.
+/// it came to, unless it is plain already that it would be refused.
 fn elevate(command: &Command, out: &mut dyn Write) -> Outcome {
     let program = match std::env::current_exe() {
         Ok(program) => program,
@@ -806,6 +792,17 @@ fn elevate(command: &Command, out: &mut dyn Write) -> Outcome {
             );
         }
     };
+    let backup = || {
+        let there = unseen().map_err(NotBegun::from);
+        let read = there.and_then(|there| read(&there));
+        read.map_or_else(|it| Err(io::Error::other(it.reason)), |(_, backup)| backup)
+    };
+    let before = backup();
+    if let Some(request) = Request::of(command)
+        && let Some((outcome, reason)) = install::in_vain(&request, &before, microphones)
+    {
+        return refuse(out, outcome, reason);
+    }
     let arguments = args::for_elevated_self(std::env::args().skip(1));
     print(
         out,
@@ -815,8 +812,6 @@ fn elevate(command: &Command, out: &mut dyn Write) -> Outcome {
                 .to_owned(),
         ],
     );
-    let backup = || Paths::new().and_then(|paths| Journal::load(&paths.backup));
-    let before = backup();
     let arguments = args::command_line(&arguments);
     let ended = elevation::start_elevated(&program, &arguments, &Shown::InItsWindow)
         .and_then(|process| process.wait(INFINITE));
@@ -866,12 +861,15 @@ fn with_rights(invocation: &Invocation, out: &mut dyn Write, log: Log) -> Outcom
 
 /// Carries out a command and returns the exit code.
 pub(crate) fn run(invocation: &Invocation, out: &mut dyn Write) -> u8 {
+    let there = || unseen().map_err(NotBegun::from);
     let looked = match &invocation.command {
         Command::Help => Ok(true),
         Command::List => list(out),
-        Command::Status => status(out),
-        Command::SelfTest => run_self_test(out),
-        Command::Mode { mode, config } => set_mode(out, *mode, config.as_deref()),
+        Command::Status => there().and_then(|there| status(&there, out)),
+        Command::SelfTest => there().and_then(|there| run_self_test(&there, out)),
+        Command::Mode { mode, config } => {
+            there().and_then(|there| set_mode(&there, out, *mode, config.as_deref()))
+        }
         Command::Install { .. } | Command::Uninstall | Command::StartAudio => {
             let mut log = Log::new(local_time);
             if invocation.for_window {
@@ -912,10 +910,7 @@ pub(crate) fn run(invocation: &Invocation, out: &mut dyn Write) -> u8 {
     match looked {
         Ok(true) => exit_code::DONE,
         Ok(false) => exit_code::FAILED,
-        Err(reason) => {
-            print(out, [reason]);
-            exit_code::FAILED
-        }
+        Err(NotBegun { outcome, reason }) => exit_code::exit_code(refuse(out, outcome, reason)),
     }
 }
 
@@ -925,31 +920,35 @@ mod tests {
     use crate::journal::tests::Scratch;
 
     #[test]
-    fn the_window_sees_what_is_in_the_way_of_the_setup() {
+    fn whoever_reads_the_setup_s_files_refuses_what_the_setup_refuses() {
         let scratch = Scratch::new();
         let place = scratch.0.join("Deinklang");
-        let paths = Paths::within(place.clone());
+        let there = Unseen::new(place.clone());
         // Nothing there is in nobody's way, and looking changes nothing.
-        paths.look().unwrap();
+        look(&there).unwrap();
         assert!(!place.exists());
+        // This is refused whoever runs the tests, and whoever owns it.
         std::fs::write(&place, "").unwrap();
-        let reason = paths.look().unwrap_err();
+        let reason = secure(&there).err().unwrap();
         assert!(reason.contains(&place.display().to_string()), "{reason}");
         assert!(reason.contains("is a file where a directory"), "{reason}");
+        assert_eq!(look(&there).err(), Some(reason.clone()));
+
+        let mut out = Vec::new();
+        for looked in [
+            status(&there, &mut out),
+            run_self_test(&there, &mut out),
+            set_mode(&there, &mut out, Mode::Chain, None),
+        ] {
+            let refused = looked.unwrap_err();
+            assert_eq!(refused.outcome, Outcome::PlaceRefused);
+            assert_eq!(refused.reason, reason);
+        }
+        assert!(out.is_empty(), "{}", String::from_utf8_lossy(&out));
     }
 
     #[test]
-    fn a_file_in_the_way_is_named_and_only_one_that_is_closed_is_passed_over() {
-        let scratch = Scratch::new();
-        let paths = Paths::within(scratch.0.clone());
-        // Whoever runs the tests need not be who may own the setup's directory.
-        let look = || paths.examine(|_| Ok(()), verify_unless_closed);
-        look().unwrap();
-        std::fs::create_dir(&paths.progress).unwrap();
-        let reason = look().unwrap_err();
-        let named = format!("{} is a directory where", paths.progress.display());
-        assert!(reason.contains(&named), "{reason}");
-
+    fn only_a_file_that_is_closed_is_passed_over() {
         // The setup's lock, for the window; and one that is in use.
         unless_closed(io::Error::from_raw_os_error(5)).unwrap();
         unless_closed(io::Error::from_raw_os_error(32)).unwrap_err();

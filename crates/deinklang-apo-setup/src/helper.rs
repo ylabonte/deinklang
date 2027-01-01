@@ -14,24 +14,47 @@
 //! behind [`Starter`]; the real one is `crate::win::helper`.
 
 use std::io;
+use std::path::Path;
 
-use deinklang_service::attach::{Job, Outcome, Reach, Stage};
-use windows_codes::{ERROR_CANCELLED, ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND};
+use deinklang_service::attach::{Call, Job, Occasion, Outcome, Reach, Sight, Stage, Warning, call};
+use windows_codes::{BLOCKED, ERROR_CANCELLED, ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND};
 
 use crate::args::FOR_WINDOW;
 use crate::endpoint::is_guid;
 use crate::exit_code;
 use crate::journal::guid_of;
+use crate::names;
 use crate::progress::Seen;
+use crate::registry::Registry;
 use crate::services::Sound;
 use crate::text;
 
 /// Numbers of Windows, by its names. Here, so that what they mean is tested
-/// everywhere.
-mod windows_codes {
+/// everywhere; `crate::win::helper` holds them against Windows' own.
+pub(crate) mod windows_codes {
     pub const ERROR_FILE_NOT_FOUND: i32 = 2;
     pub const ERROR_PATH_NOT_FOUND: i32 = 3;
     pub const ERROR_CANCELLED: i32 = 1223;
+
+    /// What Windows says if it is a rule that keeps a program from starting.
+    pub const BLOCKED: [i32; 11] = [
+        // A virus scanner.
+        225, // ERROR_VIRUS_INFECTED
+        226, // ERROR_VIRUS_DELETED
+        // The administrator.
+        1260, // ERROR_ACCESS_DISABLED_BY_POLICY
+        // Smart App Control and whatever else goes by the integrity of code.
+        4551, // ERROR_SYSTEM_INTEGRITY_POLICY_VIOLATION
+        // The same, by what is known of a file. The names go on after
+        // ERROR_SYSTEM_INTEGRITY_REPUTATION_.
+        4556, // MALICIOUS
+        4557, // PUA
+        4558, // DANGEROUS_EXT
+        4559, // OFFLINE
+        4580, // UNFRIENDLY_FILE
+        4581, // UNATTAINABLE
+        4582, // EXPLICIT_DENY_FILE
+    ];
 }
 
 /// How often to look again while the audio services are on their way up or
@@ -42,11 +65,30 @@ const LOOKS: u32 = 40;
 /// goes up at least once ([`crate::progress::BEAT`]).
 const LOOKS_FOR_A_BEAT: u32 = 8;
 
+/// What came of bringing the window to the front.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Brought {
+    InFront,
+    /// The system has agreed, but does not show the window there yet: its thread
+    /// may be in the middle of a picture.
+    NotSeenYet,
+    Refused,
+}
+
 /// What it takes to have the setup work.
 pub trait Starter {
     /// Asks the user for administrator rights and starts the setup with
     /// them. Returns the number of its process, once the user has answered.
     fn start(&mut self, arguments: &[String]) -> io::Result<u32>;
+
+    /// Where the window is, if there is one.
+    fn sight(&mut self) -> Option<Sight>;
+
+    /// Brings the window to the front, with the keyboard. The system can refuse.
+    fn come_to_front(&mut self) -> Brought;
+
+    /// Has the taskbar say that there is something to see in the window.
+    fn ask_for_attention(&mut self);
 
     /// Waits a moment for the setup to end; its exit code if it has.
     fn wait(&mut self) -> io::Result<Option<u32>>;
@@ -78,7 +120,6 @@ pub fn arguments(job: &Job) -> Result<Vec<String>, Outcome> {
     match job {
         Job::Attach {
             microphone,
-            replace,
             consent,
         } => {
             arguments.push("install");
@@ -91,7 +132,9 @@ pub fn arguments(job: &Job) -> Result<Vec<String>, Outcome> {
             }
             // Without it the first installation would be the probe.
             arguments.extend(["--mode", "chain"]);
-            arguments.extend(replace.then_some("--replace"));
+            // The setup would leave alone what looks as if it were in place.
+            // It answers this one before it compares anything.
+            arguments.push("--replace");
             arguments.extend(consent.then_some("--allow-unsigned"));
         }
         Job::Remove => arguments.push("uninstall"),
@@ -101,22 +144,41 @@ pub fn arguments(job: &Job) -> Result<Vec<String>, Outcome> {
     Ok(arguments.into_iter().map(str::to_owned).collect())
 }
 
+/// What speaks against having `program` do a job. Only that Smart App Control
+/// is on is a warning: a value that is missing, or that this program does not
+/// know, says nothing.
+pub fn warning(program: &Path, registry: &dyn Registry) -> Option<Warning> {
+    if !program.is_file() {
+        return Some(Warning::PartMissing);
+    }
+    let set = registry.get(names::CODE_INTEGRITY, names::SMART_APP_CONTROL);
+    let on = set.ok().flatten().and_then(|value| value.as_dword()) == Some(1);
+    on.then_some(Warning::BlocksUnsigned)
+}
+
 /// What it means that the setup could not be started.
 fn not_started(error: &io::Error) -> Outcome {
     match error.raw_os_error() {
         Some(ERROR_CANCELLED) => Outcome::Declined,
         Some(ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND) => Outcome::PartMissing,
-        _ => Outcome::Failed,
+        Some(code) if BLOCKED.contains(&code) => Outcome::Blocked,
+        _ => Outcome::NotStarted,
     }
 }
 
 /// Has the setup do `job` and returns when it is over. That Windows' sound
-/// does not run goes before whatever else came of it, also where the setup
-/// was never started: it is what the user notices, and what helps is the
-/// same. Only another setup at work has stopped it for a reason.
+/// does not run goes before whatever else came of a setup that was at work: it
+/// is what the user notices, and the setup may have stopped it. That a setup was
+/// cut short is said beside it. Only another setup at work has stopped the sound
+/// for a reason.
+///
+/// One that never ran has stopped nothing. Its outcome stands also without
+/// sound, or whoever says no to a job that is to start the sound would read
+/// that the sound did not start, and nothing of the permission.
 pub fn run(starter: &mut dyn Starter, job: &Job, tell: &dyn Fn(Stage)) -> Outcome {
     let outcome = work(starter, job, tell);
-    if matches!(outcome, Outcome::AlreadyWorking | Outcome::SoundNotStarted)
+    if outcome.never_ran()
+        || matches!(outcome, Outcome::AlreadyWorking | Outcome::SoundNotStarted)
         || sound_runs(starter)
         || another_works(starter)
         // One that was at work may have ended while its beat was looked for.
@@ -127,7 +189,10 @@ pub fn run(starter: &mut dyn Starter, job: &Job, tell: &dyn Fn(Stage)) -> Outcom
     starter.note(&format!(
         "Windows' sound does not run. The setup came to: {outcome:?}"
     ));
-    Outcome::SoundNotStarted
+    match outcome {
+        Outcome::Stopped => Outcome::CutShort,
+        _ => Outcome::SoundNotStarted,
+    }
 }
 
 /// Whether a setup is at work now that the one of this job has ended: its beat
@@ -157,10 +222,12 @@ fn work(starter: &mut dyn Starter, job: &Job, tell: &dyn Fn(Stage)) -> Outcome {
         Ok(process) => process,
         Err(error) => {
             starter.note(&format!("The setup was not started: {error}"));
+            show_the_window(starter);
             return not_started(&error);
         }
     };
     tell(Stage::Preparing);
+    show_the_window(starter);
     let code = loop {
         match starter.wait() {
             Ok(Some(code)) => break code,
@@ -196,6 +263,43 @@ fn work(starter: &mut dyn Starter, job: &Job, tell: &dyn Fn(Stage)) -> Outcome {
     outcome
 }
 
+/// Has the user see what goes on once Windows' question is gone. Windows gives
+/// the front to whatever had it before the window, such as the folder it was
+/// started from, and that would cover the progress and the result.
+///
+/// Also if the setup did not start: whether Windows had asked before it said why
+/// is not told, and the user has pressed a button here either way.
+///
+/// It is looked twice, because Windows may only just be about to hand the front
+/// on when it returns from the question. Nobody has gone to another window of
+/// their own accord in the quarter of a second between.
+///
+/// A window that is not seen in front after that gets the sign in the taskbar,
+/// whatever the reason: it ends by itself once the window is there. The log
+/// tells a refusal from a window that only takes its time.
+fn show_the_window(starter: &mut dyn Starter) {
+    let mut brought = Brought::InFront;
+    for again in [false, true] {
+        if again {
+            starter.pause();
+        }
+        let Some(sight) = starter.sight() else {
+            return;
+        };
+        brought = match call(Occasion::Answered, sight) {
+            Call::Nothing => Brought::InFront,
+            Call::ComeToFront => starter.come_to_front(),
+            Call::AskForAttention => return starter.ask_for_attention(),
+        };
+    }
+    starter.note(match brought {
+        Brought::InFront => return,
+        Brought::NotSeenYet => text::NOT_SEEN_IN_FRONT_YET,
+        Brought::Refused => text::FRONT_REFUSED,
+    });
+    starter.ask_for_attention();
+}
+
 /// Whether Windows' sound runs. If Windows does not say, the setup's word
 /// stands.
 fn sound_runs(starter: &mut dyn Starter) -> bool {
@@ -219,6 +323,9 @@ mod tests {
 
     use super::*;
     use crate::args::{self, Command};
+    use crate::journal::tests::Scratch;
+    use crate::registry::Value;
+    use crate::registry::memory::MemoryRegistry;
     use deinklang_windows::Mode;
 
     const GUID: &str = "{6b4e9d1c-0001-4a5b-8c7d-112233445566}";
@@ -232,6 +339,8 @@ mod tests {
         refused: Option<i32>,
         /// What the file says at each look; the setup ends after the last.
         progress: VecDeque<Option<Seen>>,
+        /// The same once the setup has ended.
+        left: VecDeque<Option<Seen>>,
         /// None if it cannot be waited for.
         code: Option<u32>,
         in_the_way: Option<String>,
@@ -240,6 +349,16 @@ mod tests {
         sound: VecDeque<Option<Sound>>,
         pauses: u32,
         notes: Vec<String>,
+        /// Where the window is at each look, and none after that.
+        sight: VecDeque<Sight>,
+        /// How often there was a pause before each look at it.
+        looked_after: Vec<u32>,
+        /// What Windows does when it is to come to the front.
+        brought: Brought,
+        /// How often it was asked to, and how often there was a sign in the
+        /// taskbar.
+        came: u32,
+        signs: u32,
     }
 
     impl Script {
@@ -248,12 +367,18 @@ mod tests {
                 started: None,
                 refused: None,
                 progress: VecDeque::new(),
+                left: VecDeque::new(),
                 code: Some(code),
                 in_the_way: None,
                 reach: Reach::NotEvery,
                 sound: [Some(Sound::Runs)].into(),
                 pauses: 0,
                 notes: Vec::new(),
+                sight: VecDeque::new(),
+                looked_after: Vec::new(),
+                brought: Brought::InFront,
+                came: 0,
+                signs: 0,
             }
         }
 
@@ -274,6 +399,20 @@ mod tests {
             Ok(PROCESS)
         }
 
+        fn sight(&mut self) -> Option<Sight> {
+            self.looked_after.push(self.pauses);
+            self.sight.pop_front()
+        }
+
+        fn come_to_front(&mut self) -> Brought {
+            self.came += 1;
+            self.brought
+        }
+
+        fn ask_for_attention(&mut self) {
+            self.signs += 1;
+        }
+
         fn wait(&mut self) -> io::Result<Option<u32>> {
             match self.code {
                 None => Err(io::Error::other("no such process")),
@@ -283,7 +422,8 @@ mod tests {
         }
 
         fn progress(&mut self) -> Option<Seen> {
-            self.progress.pop_front().flatten()
+            let next = self.progress.pop_front();
+            next.or_else(|| self.left.pop_front()).flatten()
         }
 
         fn in_the_way(&mut self) -> Option<String> {
@@ -315,7 +455,6 @@ mod tests {
     fn attach(microphone: Option<&str>) -> Job {
         Job::Attach {
             microphone: microphone.map(str::to_owned),
-            replace: false,
             consent: false,
         }
     }
@@ -323,11 +462,10 @@ mod tests {
     #[test]
     fn the_setup_reads_from_its_command_line_what_the_window_wants() {
         let id = format!("{{0.0.1.00000000}}.{GUID}");
-        for (replace, consent) in [(false, false), (true, false), (false, true)] {
+        for consent in [false, true] {
             for microphone in [Some(id.clone()), None] {
                 let job = Job::Attach {
                     microphone: microphone.clone(),
-                    replace,
                     consent,
                 };
                 let read = args::parse(arguments(&job).unwrap()).unwrap();
@@ -340,7 +478,8 @@ mod tests {
                         mode: Some(Mode::Chain),
                         slot: None,
                         verify: true,
-                        replace,
+                        // Or it could end in `AlreadyThere`.
+                        replace: true,
                         downgrade: false,
                         library: None,
                     }
@@ -414,13 +553,38 @@ mod tests {
     }
 
     #[test]
+    fn only_smart_app_control_that_is_on_and_a_missing_setup_are_warned_of() {
+        let scratch = Scratch::new();
+        let program = scratch.0.join("deinklang-apo-setup.exe");
+        let set_to = |value| {
+            let values = [(names::SMART_APP_CONTROL, value)];
+            MemoryRegistry::default().with(names::CODE_INTEGRITY, &values)
+        };
+        let on = set_to(Value::dword(1));
+        assert_eq!(warning(&program, &on), Some(Warning::PartMissing));
+        std::fs::write(&program, "").unwrap();
+        assert_eq!(warning(&program, &on), Some(Warning::BlocksUnsigned));
+        for nothing in [Value::dword(0), Value::dword(2), Value::string("1")] {
+            assert_eq!(warning(&program, &set_to(nothing)), None);
+        }
+        assert_eq!(warning(&program, &MemoryRegistry::default()), None);
+        // A folder of that name starts nothing.
+        assert_eq!(warning(&scratch.0, &on), Some(Warning::PartMissing));
+    }
+
+    #[test]
     fn a_setup_that_is_not_started_changes_nothing_and_the_log_says_why() {
         for (code, outcome) in [
             (1223, Outcome::Declined),
             (2, Outcome::PartMissing),
             (3, Outcome::PartMissing),
-            // Blocked by a rule of the system.
-            (1260, Outcome::Failed),
+            // A virus scanner, a rule of the administrator, Smart App Control.
+            (225, Outcome::Blocked),
+            (1260, Outcome::Blocked),
+            (4551, Outcome::Blocked),
+            (4556, Outcome::Blocked),
+            // Access denied, which is no word on who denies it.
+            (5, Outcome::NotStarted),
         ] {
             let mut script = Script::ending_with(0);
             script.refused = Some(code);
@@ -428,6 +592,93 @@ mod tests {
             assert_eq!((came_to, stages), (outcome, vec![Stage::Asking]));
             assert!(script.notes[0].starts_with("The setup was not started: "));
         }
+    }
+
+    /// Yes; No, or nobody answered; and what Windows says in place of a question,
+    /// or after it.
+    const ANSWERS: [Option<i32>; 3] = [None, Some(1223), Some(4551)];
+
+    #[test]
+    fn once_windows_has_asked_the_window_is_in_front_again() {
+        use Brought::{NotSeenYet, Refused};
+        use Sight::*;
+        for refused in ANSWERS {
+            for (sight, brought, came, signs) in [
+                (vec![InFront, InFront], Brought::InFront, 0, 0),
+                (vec![Behind, InFront], Brought::InFront, 1, 0),
+                // The folder comes up a moment later, or once more.
+                (vec![InFront, Behind], Brought::InFront, 1, 0),
+                (vec![Behind, Behind], Brought::InFront, 2, 0),
+                // It is not there: then the taskbar has to say it, once.
+                (vec![Behind, Behind], Refused, 2, 1),
+                (vec![Behind, Behind], NotSeenYet, 2, 1),
+                // It was only slow, or somebody has clicked on it.
+                (vec![Behind, InFront], Refused, 1, 0),
+                (vec![Behind, InFront], NotSeenYet, 1, 0),
+                // The user has put it away, and it stays there.
+                (vec![Minimised, Minimised], Brought::InFront, 0, 1),
+                // It was closed.
+                (vec![], Brought::InFront, 0, 0),
+            ] {
+                let mut script = Script::ending_with(0);
+                script.refused = refused;
+                script.sight = sight.clone().into();
+                script.brought = brought;
+                script.does(&Job::Remove);
+                let there = (script.came, script.signs);
+                assert_eq!(there, (came, signs), "{refused:?} {sight:?} {brought:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_window_is_looked_for_again_only_after_a_moment() {
+        use Sight::*;
+        for refused in ANSWERS {
+            for (sight, looked_after) in [
+                // Whatever covers it may come up only then.
+                (vec![InFront, InFront], vec![0, 1]),
+                (vec![Behind, InFront], vec![0, 1]),
+                // Nothing to wait for.
+                (vec![Minimised], vec![0]),
+                (vec![], vec![0]),
+            ] {
+                let mut script = Script::ending_with(0);
+                script.refused = refused;
+                script.sight = sight.clone().into();
+                script.does(&Job::Remove);
+                assert_eq!(script.looked_after, looked_after, "{refused:?} {sight:?}");
+                assert_eq!(script.pauses, looked_after[looked_after.len() - 1]);
+            }
+        }
+    }
+
+    #[test]
+    fn the_log_says_that_windows_refused_only_if_it_did() {
+        for (brought, noted) in [
+            (Brought::InFront, None),
+            (Brought::NotSeenYet, Some(text::NOT_SEEN_IN_FRONT_YET)),
+            (Brought::Refused, Some(text::FRONT_REFUSED)),
+        ] {
+            let mut script = Script::ending_with(0);
+            script.sight = [Sight::Behind, Sight::Behind].into();
+            script.brought = brought;
+            script.does(&Job::Remove);
+            let ended = "The setup ended with code 0x0";
+            let expected: Vec<_> = noted.into_iter().chain([ended]).collect();
+            assert_eq!(script.notes, expected);
+        }
+    }
+
+    #[test]
+    fn a_window_comes_to_the_front_once_and_not_while_the_setup_works() {
+        let mut script = Script::ending_with(0);
+        // Further looks would find it behind another window again.
+        script.sight = [Sight::Behind, Sight::InFront, Sight::Behind].into();
+        script.progress = vec![None; 20].into();
+        script.does(&Job::Remove);
+        assert_eq!((script.came, script.signs), (1, 0));
+        assert_eq!(script.sight.len(), 1);
     }
 
     #[test]
@@ -439,19 +690,20 @@ mod tests {
 
     #[test]
     fn however_the_setup_ended_a_machine_without_sound_is_said_first() {
-        // Done, killed, and says so itself.
-        for code in [0, 1, 7] {
+        for (code, outcome) in [
+            (0, Outcome::SoundNotStarted),
+            // Killed, which is said as well.
+            (1, Outcome::CutShort),
+            // It says so itself.
+            (7, Outcome::SoundNotStarted),
+        ] {
             let mut script = Script::ending_with(code);
             script.sound = [Some(Sound::Stopped)].into();
-            assert_eq!(script.does(&Job::Remove).0, Outcome::SoundNotStarted);
+            assert_eq!(script.does(&Job::Remove).0, outcome);
             // What it came to is not lost, unless that says the same.
             let kept = script.notes.iter().any(|note| note.contains("came to"));
             assert_eq!(kept, code != 7, "{:?}", script.notes);
         }
-        let mut declined = Script::ending_with(0);
-        declined.refused = Some(1223);
-        declined.sound = [Some(Sound::Stopped)].into();
-        assert_eq!(declined.does(&Job::StartSound).0, Outcome::SoundNotStarted);
         // Another one is at work and has stopped it.
         let mut busy = Script::ending_with(12);
         busy.sound = [Some(Sound::Stopped)].into();
@@ -459,10 +711,35 @@ mod tests {
     }
 
     #[test]
+    fn why_the_setup_never_ran_is_said_also_on_a_machine_without_sound() {
+        for (refused, outcome) in [
+            (1223, Outcome::Declined),
+            (2, Outcome::PartMissing),
+            (4551, Outcome::Blocked),
+            (5, Outcome::NotStarted),
+        ] {
+            for job in [Job::StartSound, Job::Remove, attach(None)] {
+                let mut script = Script::ending_with(0);
+                script.refused = Some(refused);
+                script.sound = [Some(Sound::Stopped)].into();
+                assert_eq!(script.does(&job).0, outcome, "{job:?}");
+                // Nobody waits for a sound that nobody has stopped.
+                assert_eq!(script.pauses, 0);
+            }
+        }
+        // The setup itself finds that it lacks the rights, or a part.
+        for (code, outcome) in [(18, Outcome::Declined), (11, Outcome::PartMissing)] {
+            let mut script = Script::ending_with(code);
+            script.sound = [Some(Sound::Stopped)].into();
+            assert_eq!(script.does(&Job::StartSound).0, outcome);
+        }
+    }
+
+    #[test]
     fn services_on_their_way_are_waited_for_but_not_for_ever() {
         for (then, outcome, more) in [
             (Sound::Runs, Outcome::Stopped, 0),
-            (Sound::Stopped, Outcome::SoundNotStarted, LOOKS_FOR_A_BEAT),
+            (Sound::Stopped, Outcome::CutShort, LOOKS_FOR_A_BEAT),
         ] {
             let mut script = Script::ending_with(1);
             let changing = Some(Sound::Changing);
@@ -472,7 +749,7 @@ mod tests {
         }
         let mut stuck = Script::ending_with(1);
         stuck.sound = [Some(Sound::Changing)].into();
-        assert_eq!(stuck.does(&Job::Remove).0, Outcome::SoundNotStarted);
+        assert_eq!(stuck.does(&Job::Remove).0, Outcome::CutShort);
         assert_eq!(stuck.pauses, 2 * LOOKS + LOOKS_FOR_A_BEAT);
     }
 
@@ -485,25 +762,25 @@ mod tests {
                 stage: Stage::Testing,
             })
         };
-        let after_declining = |progress: &[Option<Seen>], sound: &[Sound]| {
-            let mut script = Script::ending_with(0);
-            script.refused = Some(1223);
+        // One that has refused, which leaves the sound alone.
+        let after_refusing = |left: &[Option<Seen>], sound: &[Sound]| {
+            let mut script = Script::ending_with(10);
             script.sound = sound.iter().copied().map(Some).collect();
-            script.progress = progress.to_vec().into();
+            script.left = left.to_vec().into();
             script.does(&Job::Remove).0
         };
         let working = [seen(7), None, seen(7), seen(8)];
         assert_eq!(
-            after_declining(&working, &[Sound::Stopped]),
-            Outcome::Declined
+            after_refusing(&working, &[Sound::Stopped]),
+            Outcome::NewerInstalled
         );
         // It was done before a second beat was seen.
         let done = [Sound::Stopped, Sound::Runs];
-        assert_eq!(after_declining(&[seen(7)], &done), Outcome::Declined);
+        assert_eq!(after_refusing(&[seen(7)], &done), Outcome::NewerInstalled);
         // Left by one that was ended.
         let left = [None, seen(7), None, seen(7)];
         assert_eq!(
-            after_declining(&left, &[Sound::Stopped]),
+            after_refusing(&left, &[Sound::Stopped]),
             Outcome::SoundNotStarted
         );
     }

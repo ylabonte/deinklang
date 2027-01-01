@@ -10,7 +10,7 @@ use deinklang_service::config::{Config, OnClose};
 use deinklang_service::core::{Core, Report};
 use deinklang_service::hub::Hub;
 use deinklang_service::link::{Link, Local};
-use deinklang_service::proto::{self, Lifetime, ProcessorTrouble, Request};
+use deinklang_service::proto::{self, Lifetime, ProcessorTrouble, Request, Unread};
 use deinklang_service::wizard::Phase;
 use deinklang_windows::block::{State, zeroed};
 use deinklang_windows::instance::{Instance, Stream};
@@ -286,6 +286,11 @@ fn the_service_beats_as_often_as_it_is_asked() {
     }
 }
 
+const LEFT_BEHIND: Installation = Installation::Unfinished {
+    older_kept: false,
+    newer: false,
+};
+
 #[test]
 fn whoever_is_not_in_charge_writes_nothing_and_holds_nothing() {
     let not_claimed = AudioState::Failed(deinklang_engine::Error::AlreadyRunning.into());
@@ -304,12 +309,12 @@ fn whoever_is_not_in_charge_writes_nothing_and_holds_nothing() {
             AudioState::Connecting,
         ),
         (
-            |seen| seen.installation = Installation::Unfinished { older_kept: false },
+            |seen| seen.installation = LEFT_BEHIND,
             failed(ProcessorTrouble::Incomplete),
         ),
         (
-            |seen| seen.installation = Installation::Unreadable,
-            failed(ProcessorTrouble::Unreadable),
+            |seen| seen.installation = Installation::Unreadable(Unread::Damaged),
+            failed(ProcessorTrouble::Unreadable(Unread::Damaged)),
         ),
         (
             |seen| {
@@ -1168,22 +1173,22 @@ fn nothing_is_waited_for_at_the_end_that_is_not_ours_to_tell() {
         (|seen| seen.session_active = false, false),
         (|seen| seen.installation = Installation::Nothing, false),
         (|seen| seen.installation = Installation::Changing, true),
+        (|seen| seen.installation = LEFT_BEHIND, true),
         (
-            |seen| seen.installation = Installation::Unfinished { older_kept: false },
+            |seen| seen.installation = Installation::Unreadable(Unread::Damaged),
             true,
         ),
-        (|seen| seen.installation = Installation::Unreadable, true),
         (|seen| seen.installation = of_another_block(), true),
         (
             |seen| {
-                seen.installation = Installation::Unreadable;
+                seen.installation = Installation::Unreadable(Unread::Damaged);
                 seen.claimed = false;
             },
             false,
         ),
         (
             |seen| {
-                seen.installation = Installation::Unreadable;
+                seen.installation = Installation::Unreadable(Unread::Damaged);
                 seen.session_active = false;
             },
             false,
@@ -1246,6 +1251,7 @@ fn the_microphones_are_those_that_can_be_used_and_the_processed_one_is_named() {
             device(&second.id, "Microphone 2")
         ])
     );
+    assert_eq!(bench.effect.default_input().as_deref(), Some(ENDPOINT));
     assert_eq!(bench.effect.delivery(), Delivery::Direct);
     assert_eq!(
         bench.effect.processed(),
@@ -1265,8 +1271,39 @@ fn the_microphones_are_those_that_can_be_used_and_the_processed_one_is_named() {
     bench.when(|seen| seen.endpoints = Err("no service".to_owned()));
     assert_eq!(bench.effect.inputs(), None);
     assert_eq!(bench.effect.processed(), Some(device(ENDPOINT, "Scarlett")));
-    bench.when(|seen| seen.installation = Installation::Nothing);
-    assert_eq!(bench.effect.processed(), None);
+    // Who repairs it wants to know which one that is.
+    bench.when(|seen| seen.installation = LEFT_BEHIND);
+    assert_eq!(bench.effect.processed(), Some(device(ENDPOINT, "Scarlett")));
+    for nothing in [
+        Installation::Nothing,
+        Installation::Changing,
+        Installation::Unreadable(Unread::Foreign),
+    ] {
+        bench.when(|seen| seen.installation = nothing);
+        assert_eq!(bench.effect.processed(), None);
+    }
+}
+
+#[test]
+fn the_name_of_a_microphone_does_not_disturb_the_sentence_it_stands_in() {
+    let mut bench = Bench::started();
+    let long = format!("Mic\r\n\u{202e}(\u{7}Größe)\u{61c}{}", "x".repeat(10_000));
+    bench.when(|seen| seen.endpoints.as_mut().unwrap()[0].name = long);
+    let listed = bench.effect.inputs().unwrap().remove(0).name;
+    let processed = bench.effect.processed().unwrap().name;
+    for name in [listed, processed] {
+        assert!(name.starts_with("Mic   ( Größe) xxx"), "{name}");
+        assert_eq!(name.chars().count(), 200);
+    }
+    // Every character that breaks a line or turns the text around.
+    for disturbs in [
+        '\u{61c}', '\u{200e}', '\u{200f}', '\u{202a}', '\u{202e}', '\u{2028}', '\u{2029}',
+        '\u{2066}', '\u{2069}',
+    ] {
+        bench.when(|seen| seen.endpoints.as_mut().unwrap()[0].name = format!("a{disturbs}b"));
+        let name = bench.effect.inputs().unwrap().remove(0).name;
+        assert_eq!(name, "a b", "{disturbs:?}");
+    }
 }
 
 #[test]

@@ -22,7 +22,8 @@ Attaches Deinklang's voice processing to a microphone as an effect of Windows.
       another build that is installed is replaced; if the new one does not
       run, the one before comes back.
       --endpoint WHICH  the number, the GUID or a part of the name from
-                        `list`. If the effect is installed, it stays on its
+                        `list`. PowerShell needs quotes around a GUID:
+                        \"{...}\". If the effect is installed, it stays on its
                         microphone without this, and moves with it.
       --allow-unsigned  set the switch that lets Windows load effects that
                         are not signed by Microsoft (see below)
@@ -346,6 +347,12 @@ pub fn testing(enhancements_off: bool) -> &'static str {
     }
 }
 
+/// The last line of `list`. The GUIDs above it invite to be copied, and without
+/// quotes PowerShell takes the braces for code and hands over something else.
+pub fn by_number(number: usize, name: &str) -> String {
+    format!("To name a microphone, use its number: `install --endpoint {number}` is for {name}.")
+}
+
 pub const NO_MICROPHONE_NAMED: &str = "\
 Deinklang is not installed yet, so `install` needs --endpoint: the number, \
 GUID or name of a microphone from `list`.";
@@ -589,14 +596,28 @@ pub fn came_to(outcome: Outcome) -> &'static str {
         }
         Outcome::Declined => "Administrator rights were not granted. Nothing was changed.",
         Outcome::NothingLoaded { consent: false } => {
-            "The audio engine did not run the effect, or some recordings did not open with it, \
-             so it was taken back. Unless Windows named another reason (it is in setup.log \
-             then), the likely one is that it refuses unsigned effects (--allow-unsigned)."
+            "The audio engine did not run the effect, so it was taken back. Unless Windows named \
+             another reason (it is in setup.log then), the likely one is that it refuses unsigned \
+             effects (--allow-unsigned)."
         }
         Outcome::NothingLoaded { consent: true } => {
-            "The audio engine did not run the effect although unsigned effects can load, or some \
-             recordings did not open with it. It was taken back. The end of \
-             %ProgramData%\\Deinklang\\setup.log says more."
+            "The audio engine did not run the effect although unsigned effects can load. It was \
+             taken back. The end of %ProgramData%\\Deinklang\\setup.log says more."
+        }
+        Outcome::ShutsOut => {
+            "The audio engine ran an effect of Deinklang, but some recordings did not open with \
+             it, so it was taken back. The end of %ProgramData%\\Deinklang\\setup.log says which."
+        }
+        Outcome::OutOfTime { consent: false } => {
+            "This took too long, so not every slot was tried. The audio engine did not run the \
+             effect in those that were, and it was taken back. The end of \
+             %ProgramData%\\Deinklang\\setup.log says more. One reason can be that Windows \
+             refuses unsigned effects (--allow-unsigned)."
+        }
+        Outcome::OutOfTime { consent: true } => {
+            "This took too long, so not every slot was tried. The audio engine did not run the \
+             effect in those that were, although unsigned effects can load. It was taken back. \
+             The end of %ProgramData%\\Deinklang\\setup.log says more."
         }
         Outcome::WentBack => {
             "The new effect is not installed. The one before it is back in place. The end of \
@@ -608,6 +629,10 @@ pub fn came_to(outcome: Outcome) -> &'static str {
             "Not everything could be put back. The effect stays registered."
         }
         Outcome::SoundNotStarted => AUDIO_NOT_STARTED,
+        Outcome::CutShort => {
+            "The setup was ended before it was done, and Windows' sound does not run. \
+             `deinklang-apo-setup start-audio` starts it."
+        }
         Outcome::NoSuchMicrophone => {
             "There is no such microphone; `list` names them. Nothing was changed."
         }
@@ -626,6 +651,11 @@ pub fn came_to(outcome: Outcome) -> &'static str {
              this one in its place). Nothing was changed."
         }
         Outcome::PartMissing => NO_LIBRARY,
+        Outcome::Blocked => {
+            "Windows did not let the setup start. Smart App Control, a virus scanner or a rule of \
+             this computer can be the reason. Nothing was changed."
+        }
+        Outcome::NotStarted => "Windows did not start the setup. Nothing was changed.",
         Outcome::AlreadyWorking => ALREADY_WORKING,
         Outcome::Unreadable => {
             "The backup of the installation cannot be read. Nothing was changed."
@@ -679,7 +709,14 @@ The setup's directory, %ProgramData%\\Deinklang, is not in order. What is in the
 way cannot be seen without administrator rights; `deinklang-apo-setup install` \
 in a terminal names it.";
 
-/// The same, for a setup that may have ended before it could write its own log.
+/// For the same log, once Windows has asked for permission.
+pub const FRONT_REFUSED: &str = "Windows refused to bring the window to the front";
+
+/// Not a refusal: the window may be there a moment later.
+pub const NOT_SEEN_IN_FRONT_YET: &str = "\
+Windows agreed to bring the window to the front, but does not show it there yet";
+
+/// For the same log, for a setup that may have ended before it could write its own log.
 pub const MAY_NOT_BE_LOGGED: &str = "\
 If the end of %ProgramData%\\Deinklang\\setup.log does not say why, the setup \
 ended before it could write there. Started in a terminal, `deinklang-apo-setup` \
@@ -889,6 +926,9 @@ mod tests {
             Outcome::MicrophoneUnavailable,
             Outcome::NothingLoaded { consent: false },
             Outcome::NothingLoaded { consent: true },
+            Outcome::ShutsOut,
+            Outcome::OutOfTime { consent: false },
+            Outcome::OutOfTime { consent: true },
             Outcome::WentBack,
             Outcome::Failed,
         ] {
@@ -938,7 +978,7 @@ mod tests {
     fn the_first_terminal_hears_what_came_of_the_setup() {
         // Every exit code the setup with administrator rights can leave.
         let says = |code: u32| came_to(exit_code::outcome(code, Reach::NotEvery));
-        let known: Vec<_> = (0..=20).filter(|code| ![1, 2].contains(code)).collect();
+        let known: Vec<_> = (0..=26).filter(|code| ![1, 2].contains(code)).collect();
         for code in &known {
             let same = known.iter().filter(|other| says(**other) == says(*code));
             assert_eq!(same.count(), 1, "{code}: {}", says(*code));
@@ -1041,5 +1081,11 @@ mod tests {
                 "{command}"
             );
         }
+    }
+
+    #[test]
+    fn the_usage_says_that_powershell_needs_quotes_around_a_guid() {
+        let usage = USAGE.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(usage.contains("PowerShell needs quotes around a GUID: \"{...}\"."));
     }
 }

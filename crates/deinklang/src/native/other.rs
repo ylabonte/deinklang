@@ -6,12 +6,13 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use deinklang_engine::{Error, InputDevice, Names};
+use deinklang_service::attach::Attacher;
 use deinklang_service::audio::System;
 use deinklang_service::host::Fault;
 use deinklang_text::Texts;
 use eframe::egui::IconData;
 
-use super::{Dialog, ShowFolder};
+use super::{Dialog, ShowFolder, ShowPlace};
 
 /// What is printed appears where the program was started.
 pub fn console() {}
@@ -41,6 +42,17 @@ pub fn plain(path: PathBuf) -> PathBuf {
 /// What the program says is read where it was started, and it keeps no log
 /// in a folder of its own.
 pub fn folders() -> Option<ShowFolder> {
+    None
+}
+
+/// Nothing about a microphone is put right outside of the program.
+pub fn guide() -> Option<ShowPlace> {
+    None
+}
+
+/// The virtual microphone is there with the program, and nothing has to be put
+/// on any other.
+pub fn attacher(_context: &eframe::CreationContext<'_>) -> Option<Box<dyn Attacher>> {
     None
 }
 

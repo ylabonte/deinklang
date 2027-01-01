@@ -107,15 +107,105 @@ pub fn choice(ui: &mut Ui, width: f32, choice: &Choice<'_>) -> Response {
     ui.ctx().accesskit_node_builder(response.id, |node| {
         node.set_description(description);
     });
-    let mark = pos2(rect.left() + ENTRY_PADDING + 7.0, first_line);
+    mark(
+        ui,
+        pos2(rect.left() + ENTRY_PADDING + 7.0, first_line),
+        chosen,
+    );
+    response
+}
+
+/// The ring in front of something to choose, with a dot in it if it is chosen.
+fn mark(ui: &Ui, center: Pos2, chosen: bool) {
     let painter = ui.painter();
     if chosen {
-        painter.circle_stroke(mark, 6.5, Stroke::new(1.5, theme::ACCENT));
-        painter.circle_filled(mark, 3.25, theme::ACCENT);
+        painter.circle_stroke(center, 6.5, Stroke::new(1.5, theme::ACCENT));
+        painter.circle_filled(center, 3.25, theme::ACCENT);
     } else {
-        painter.circle_stroke(mark, 6.5, Stroke::new(1.5, theme::TEXT_MUTED));
+        painter.circle_stroke(center, 6.5, Stroke::new(1.5, theme::TEXT_MUTED));
     }
-    response
+}
+
+/// The height of a [`tile`], and the room between two.
+pub const TILE_HEIGHT: f32 = 48.0;
+pub const TILE_GAP: f32 = 6.0;
+
+/// One of several devices of which one is chosen, as a surface of its own.
+/// `badge` stands at its right, for what sets it apart from the others. All are
+/// of one height, and a name that is too long for its line ends in an ellipsis;
+/// the pointer resting on it shows all of it.
+pub fn tile(ui: &mut Ui, width: f32, choice: &Choice<'_>, badge: Option<&str>) -> Response {
+    let Choice {
+        about,
+        name,
+        detail,
+        chosen,
+    } = *choice;
+    let (rect, response) = ui.allocate_exact_size(vec2(width, TILE_HEIGHT), Sense::click());
+    let response = response.on_hover_cursor(CursorIcon::PointingHand);
+    let whole = detail.map_or_else(|| name.to_owned(), |detail| format!("{name}\n{detail}"));
+    response.widget_info(|| WidgetInfo::selected(Role::RadioButton, true, chosen, name));
+    let more = [Some(about), detail, badge].into_iter().flatten();
+    let description = more.collect::<Vec<_>>().join("\n");
+    ui.ctx().accesskit_node_builder(response.id, |node| {
+        node.set_description(description);
+    });
+    let (fill, edge) = match (chosen, response.hovered()) {
+        (true, _) => (
+            theme::fade(theme::ACCENT, 0.10),
+            theme::fade(theme::ACCENT, 0.7),
+        ),
+        (false, true) => (theme::RAISED, theme::BORDER),
+        (false, false) => (theme::WELL, theme::BORDER),
+    };
+    let edge = Stroke::new(1.0, edge);
+    ui.painter()
+        .rect(rect, 10.0, fill, edge, StrokeKind::Inside);
+    if response.has_focus() {
+        // Inside: the list cuts off what is beyond it.
+        focus_ring(ui, rect.shrink(4.0), 6.0);
+    }
+    mark(ui, pos2(rect.left() + 19.0, rect.center().y), chosen);
+
+    let mut right = rect.right() - 12.0;
+    if let Some(badge) = badge {
+        let badge =
+            ui.painter()
+                .layout_no_wrap(badge.to_owned(), theme::medium(10.5), theme::ACCENT);
+        let size = badge.size() + vec2(14.0, 6.0);
+        let center = pos2(right - size.x / 2.0, rect.center().y);
+        let ground = Rect::from_center_size(center, size);
+        ui.painter()
+            .rect_filled(ground, size.y / 2.0, theme::fade(theme::ACCENT, 0.16));
+        let place = ground.center() - badge.size() / 2.0;
+        ui.painter().galley(place, badge, theme::ACCENT);
+        right = ground.left() - 10.0;
+    }
+    let left = rect.left() + 36.0;
+    let mut shortened = false;
+    let mut line = |text: &str, font: egui::FontId, color: Color32, y: f32| {
+        let mut job = egui::text::LayoutJob::simple_singleline(text.to_owned(), font, color);
+        job.wrap = egui::text::TextWrapping::truncate_at_width(right - left);
+        let galley = ui.painter().layout_job(job);
+        shortened |= galley.elided;
+        let place = pos2(left, y - galley.size().y / 2.0);
+        ui.painter().galley(place, galley, color);
+    };
+    let center = rect.center().y;
+    let name_at = if detail.is_some() {
+        center - 8.5
+    } else {
+        center
+    };
+    line(name, theme::medium(13.5), theme::TEXT, name_at);
+    if let Some(detail) = detail {
+        line(detail, theme::regular(11.5), theme::TEXT_DIM, center + 9.0);
+    }
+    if shortened {
+        response.on_hover_text(whole)
+    } else {
+        response
+    }
 }
 
 /// An entry of a menu that opens a folder.
@@ -134,6 +224,30 @@ pub fn folder_entry(ui: &mut Ui, width: f32, name: &str) -> Response {
     ];
     let stroke = Stroke::new(1.3, theme::TEXT_DIM);
     ui.painter().add(Shape::closed_line(outline, stroke));
+    response
+}
+
+/// An entry of a menu that takes something off a device: a microphone with a line
+/// through it.
+pub fn removal_entry(ui: &mut Ui, width: f32, name: &str) -> Response {
+    let (rect, line, response) = entry(ui, width, name, None);
+    response.widget_info(|| WidgetInfo::labeled(Role::Button, true, name));
+    let at = |x: f32, y: f32| pos2(rect.left() + ENTRY_PADDING + x, line + y);
+    let ground = if response.hovered() || response.has_focus() {
+        theme::RAISED
+    } else {
+        ui.visuals().window_fill
+    };
+    let painter = ui.painter();
+    let stroke = Stroke::new(1.3, theme::TEXT_DIM);
+    let head = Rect::from_min_max(at(4.8, -6.5), at(9.2, 1.0));
+    painter.rect_stroke(head, 2.2, stroke, StrokeKind::Middle);
+    painter.add(Shape::line(arc(at(7.0, -0.8), 4.4, 0.0, PI), stroke));
+    painter.line_segment([at(7.0, 3.6), at(7.0, 6.2)], stroke);
+    // Set off from what it runs through.
+    let (from, to) = (at(1.4, -5.6), at(12.6, 5.6));
+    painter.line_segment([from, to], Stroke::new(4.0, ground));
+    painter.line_segment([from, to], stroke);
     response
 }
 
@@ -558,6 +672,22 @@ pub fn activity_bar(ui: &Ui, rect: Rect, amount: f32, color: Color32) {
     }
 }
 
+/// A thin horizontal bar with a mark that wanders from one end to the other, for
+/// something that goes on for nobody knows how long. `way` is how far the mark
+/// has come, 0..1: whoever draws moves it, so that a window that is seldom
+/// drawn is not drawn more often for this.
+pub fn wandering_bar(ui: &Ui, rect: Rect, way: f32, color: Color32) {
+    const SHARE: f32 = 0.28;
+    let round = rect.height() / 2.0;
+    let painter = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
+    painter.rect_filled(rect, round, theme::WELL);
+    let length = rect.width() * SHARE;
+    // At either end half of it is still to be seen.
+    let left = rect.left() - length / 2.0 + rect.width() * way.clamp(0.0, 1.0);
+    let shown = Rect::from_min_size(pos2(left, rect.top()), vec2(length, rect.height()));
+    painter.rect_filled(shown.intersect(rect), round, color);
+}
+
 /// Buttons side by side of which exactly one is selected. Returns whether
 /// the selection changed.
 pub fn segmented(ui: &mut Ui, rect: Rect, selected: &mut usize, labels: &[&str]) -> bool {
@@ -645,6 +775,9 @@ pub fn button(ui: &mut Ui, rect: Rect, text: &str, kind: ButtonKind) -> Response
     };
     ui.painter()
         .rect(rect, 9.0, fill, stroke, StrokeKind::Inside);
+    if response.has_focus() {
+        focus_ring(ui, rect, 9.0);
+    }
     ui.painter().text(
         rect.center(),
         Align2::CENTER_CENTER,
@@ -655,6 +788,14 @@ pub fn button(ui: &mut Ui, rect: Rect, text: &str, kind: ButtonKind) -> Response
     response
 }
 
+/// Shows where the keyboard is, around a control with corners of that radius.
+fn focus_ring(ui: &Ui, rect: Rect, radius: f32) {
+    const GAP: f32 = 2.5;
+    let ring = Stroke::new(1.5, theme::mix(theme::ACCENT, Color32::WHITE, 0.35));
+    ui.painter()
+        .rect_stroke(rect.expand(GAP), radius + GAP, ring, StrokeKind::Middle);
+}
+
 /// Width a [`button`] needs for its text.
 pub fn button_width(ui: &Ui, text: &str) -> f32 {
     ui.painter()
@@ -662,42 +803,6 @@ pub fn button_width(ui: &Ui, text: &str) -> f32 {
         .size()
         .x
         + 30.0
-}
-
-/// A command to be typed somewhere else, with a button named `copy` at its
-/// end that puts it into the clipboard. Says whether it was pressed.
-pub fn command(ui: &mut Ui, rect: Rect, command: &str, copy: &str) -> bool {
-    ui.painter().rect(
-        rect,
-        10.0,
-        theme::WELL,
-        Stroke::new(1.0, theme::BORDER),
-        StrokeKind::Inside,
-    );
-    let inside = rect.shrink(5.0);
-    let width = button_width(ui, copy).max(96.0);
-    let button_rect = Rect::from_min_max(pos2(inside.right() - width, inside.top()), inside.max);
-    let line = egui::Label::new(
-        egui::RichText::new(command)
-            .font(theme::medium(13.5))
-            .color(theme::TEXT),
-    );
-    let place = Rect::from_min_max(
-        pos2(rect.left() + 14.0, rect.top()),
-        pos2(button_rect.left() - 10.0, rect.bottom()),
-    );
-    let layout = egui::Layout::left_to_right(egui::Align::Center);
-    ui.scope_builder(
-        egui::UiBuilder::new().max_rect(place).layout(layout),
-        |ui| {
-            ui.add(line.truncate());
-        },
-    );
-    let pressed = button(ui, button_rect, copy, ButtonKind::Secondary).clicked();
-    if pressed {
-        ui.ctx().copy_text(command.to_owned());
-    }
-    pressed
 }
 
 pub const SWITCH_SIZE: egui::Vec2 = egui::Vec2::new(32.0, 18.0);

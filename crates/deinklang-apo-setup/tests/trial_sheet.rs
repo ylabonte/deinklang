@@ -70,13 +70,14 @@ fn the_sheet_sets_the_switch_only_after_it_has_said_what_it_costs() {
 }
 
 #[test]
-fn the_sheet_quotes_the_self_test_as_it_is_printed() {
+fn the_sheet_quotes_the_list_and_the_self_test_as_they_are_printed() {
     let ran = StreamMode::ALL.map(|mode| ModeResult {
         mode,
         verdict: Verdict::Ran,
     });
     let printed = SHEET.replace("\r\n", "\n");
     assert!(printed.contains(&table(&ran).join("\n")));
+    assert!(printed.contains(&text::by_number(1, "Microphone (Scarlett 2i2 USB)")));
 
     let sheet = flat(SHEET);
     for verdict in [

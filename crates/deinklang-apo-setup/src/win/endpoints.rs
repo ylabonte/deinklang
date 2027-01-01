@@ -5,7 +5,7 @@ use std::io;
 use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
 use windows::Win32::Media::Audio::{
     DEVICE_STATE, DEVICE_STATEMASK_ALL, IMMDevice, IMMDeviceEnumerator, MMDeviceEnumerator,
-    eCapture,
+    eCapture, eCommunications, eConsole,
 };
 use windows::Win32::System::Com::StructuredStorage::PropVariantClear;
 use windows::Win32::System::Com::{
@@ -48,6 +48,25 @@ fn friendly_name(device: &IMMDevice) -> Option<String> {
         let _ = PropVariantClear(&mut value);
         name
     }
+}
+
+/// The microphone a voice chat gets that names none, or else the one that any
+/// program gets; none if Windows has no such.
+pub fn default_capture() -> Option<String> {
+    let of = |role| {
+        // SAFETY: plain COM calls on live interfaces; the identifier is freed
+        // as the API asks.
+        unsafe {
+            let device = enumerator()?.GetDefaultAudioEndpoint(eCapture, role)?;
+            let raw = device.GetId()?;
+            let id = raw.to_string();
+            CoTaskMemFree(Some(raw.as_ptr().cast()));
+            windows::core::Result::Ok(id.ok())
+        }
+    };
+    [eCommunications, eConsole]
+        .into_iter()
+        .find_map(|role| of(role).ok()?)
 }
 
 /// All capture endpoints, also the ones that are disabled or unplugged, so

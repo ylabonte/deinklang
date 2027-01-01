@@ -8,11 +8,14 @@
 //! (`RPC_E_CHANGED_MODE`).
 
 use std::io;
-use std::path::PathBuf;
 
+/// What sets a microphone up for a window.
+pub use deinklang_apo_setup::Setup;
 use deinklang_apo_setup::endpoint::{Endpoint, FxState};
 use deinklang_apo_setup::journal::guid_of;
 use deinklang_apo_setup::library::BUILD;
+use deinklang_apo_setup::place::Place;
+use deinklang_apo_setup::services::Sound;
 use deinklang_apo_setup::win;
 use deinklang_apo_setup::win::endpoints::{self, enumerator, initialize_com};
 use deinklang_apo_setup::win::registry::WindowsRegistry;
@@ -45,16 +48,11 @@ pub type OnWindows<C> = Effect<Threads<Windows, C>>;
 /// The audio side, looking at this machine. It fails if Windows has no thread
 /// left for it.
 pub fn effect<C>(claim: Option<C>) -> io::Result<OnWindows<C>> {
-    let directory = win::directory().ok();
+    let place = win::place().ok();
     let windows = Windows {
-        block: directory
-            .as_ref()
-            .map(|directory| directory.join(BLOCK_FILE)),
+        place: place.clone(),
     };
-    Ok(Effect::new(
-        Threads::start(windows, directory, claim)?,
-        BUILD,
-    ))
+    Ok(Effect::new(Threads::start(windows, place, claim)?, BUILD))
 }
 
 /// The microphones that can be used, for whoever asks once. Takes as long as
@@ -67,8 +65,8 @@ pub fn inputs() -> Result<Vec<InputDevice>, String> {
 
 /// Where everything is on this machine.
 pub struct Windows {
-    /// The file of the shared block, if Windows says where that is.
-    block: Option<PathBuf>,
+    /// Where the setup keeps its files, if Windows says where that is.
+    place: Option<Place>,
 }
 
 impl Platform for Windows {
@@ -87,9 +85,15 @@ impl Platform for Windows {
     }
 
     fn map(&self, control: &Control) -> io::Result<mapping::Mapped> {
-        let path = self.block.as_ref().ok_or(io::ErrorKind::NotFound)?;
+        let place = self.place.as_ref().ok_or(io::ErrorKind::NotFound)?;
+        let path = place.directory().join(BLOCK_FILE);
+        // It is written to: not into a file that somebody else has put there, or
+        // can put there from now on.
+        if !place.holds(&path)? {
+            return Err(io::ErrorKind::NotFound.into());
+        }
         // One that is in order stays as it is.
-        mapping::mend(path, control)
+        mapping::mend(&path, control)
     }
 }
 
@@ -140,6 +144,18 @@ impl Machine for Asked {
 
     fn endpoints(&mut self) -> Result<Vec<Endpoint>, String> {
         endpoints::capture().map_err(|error| error.to_string())
+    }
+
+    fn default_input(&mut self) -> Option<String> {
+        endpoints::default_capture()
+    }
+
+    fn sound(&mut self) -> Option<bool> {
+        match win::sound().ok()? {
+            Sound::Runs => Some(true),
+            Sound::Stopped => Some(false),
+            Sound::Changing => None,
+        }
     }
 
     fn effects(&mut self, endpoint: &str) -> Option<FxState> {
@@ -245,10 +261,12 @@ impl Stream for Running {
 
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
     use std::time::{Duration, Instant};
 
     use deinklang_apo_setup::selftest::StreamMode;
     use deinklang_windows::Mode;
+    use deinklang_windows::trust::Expected;
     use windows::Win32::Foundation::RPC_E_CHANGED_MODE;
     use windows::Win32::System::Ole::OleInitialize;
 
@@ -283,10 +301,12 @@ mod tests {
         /// The senses on it. No test looks at the real one, which can hold the
         /// installation of whoever runs it.
         fn senses(&self) -> Threads<Windows, ()> {
+            // Its files belong to whoever runs the tests.
+            let place = Some(Place::new(self.0.clone(), |path, _| Ok(path.exists())));
             let windows = Windows {
-                block: Some(self.0.join(BLOCK_FILE)),
+                place: place.clone(),
             };
-            Threads::start(windows, Some(self.0.clone()), Some(())).unwrap()
+            Threads::start(windows, place, Some(())).unwrap()
         }
     }
 
@@ -320,6 +340,9 @@ mod tests {
             // Whatever microphones there are, and there may be none: the same
             // as for a thread that has asked for itself.
             assert_eq!(seen.endpoints, Asked::on_its_own_thread());
+            if let (Some(default), Ok(endpoints)) = (&seen.default_input, &seen.endpoints) {
+                assert!(endpoints.iter().any(|endpoint| endpoint.id == *default));
+            }
             if let Ok(endpoints) = &seen.endpoints {
                 assert_eq!(inputs(), Ok(usable(endpoints)));
             }
@@ -382,6 +405,32 @@ mod tests {
         // Nobody holds it any more: Windows lets it be removed and made anew.
         std::fs::remove_file(&file).unwrap();
         std::fs::write(&file, "").unwrap();
+    }
+
+    #[test]
+    fn a_block_in_a_directory_that_is_not_the_setup_s_is_not_opened() {
+        let directory = Directory::new("foreign");
+        std::fs::write(directory.0.join(BLOCK_FILE), vec![0; 64]).unwrap();
+        // Whoever it belongs to, a file is no directory.
+        let file = directory.0.join(BLOCK_FILE);
+        let windows = Windows {
+            place: Some(Place::new(file, mapping::verify)),
+        };
+        let control = Control {
+            mode: Mode::Chain,
+            original: false,
+            settings: deinklang_dsp::Settings::default(),
+        };
+        let refused = windows.map(&control).err().unwrap();
+        assert_eq!(refused.kind(), io::ErrorKind::PermissionDenied);
+        // Nor one that was not there when it was looked at.
+        let windows = Windows {
+            place: Some(Place::new(directory.0.clone(), |_, expected| {
+                Ok(expected == Expected::Directory)
+            })),
+        };
+        let missing = windows.map(&control).err().unwrap();
+        assert_eq!(missing.kind(), io::ErrorKind::NotFound);
     }
 
     #[test]

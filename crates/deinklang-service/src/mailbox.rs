@@ -38,7 +38,7 @@ impl Slotted for Event {
             Self::Config { .. } => 1,
             Self::Status(_) => 2,
             Self::Notice(_) => 3,
-            Self::Inputs(_) => 4,
+            Self::Inputs { .. } => 4,
             Self::Live(_) => 5,
             Self::Calibration { .. } => 6,
         }
@@ -263,7 +263,10 @@ mod tests {
             mailbox.put(calibration(round));
             mailbox.put(live(-20.0, false));
             mailbox.put(Event::Notice(None));
-            mailbox.put(Event::Inputs(Vec::new()));
+            mailbox.put(Event::Inputs {
+                devices: Vec::new(),
+                default: None,
+            });
             mailbox.put(Event::Config {
                 config: Box::default(),
                 answered: round,
