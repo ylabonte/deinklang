@@ -316,8 +316,8 @@ pub fn next(ended: &Ended, state: &AudioState, warning: Option<Warning>) -> Vec<
         }
         Outcome::CutShort => [None, Some(Step::Remedy(Remedy::StartSound))],
         // It is up to the user to connect the microphone, which may be at any
-        // time.
-        Outcome::RecordKept => [repeated.then_some(FOLDER), Some(Step::Again)],
+        // time. Which one it is stands in the log only.
+        Outcome::RecordKept => [Some(FOLDER), Some(Step::Again)],
         // Nothing is left that could be taken off, or be looked into.
         _ if errand == Errand::Remove && matches!(state, AudioState::NotAttached) => [None, None],
         // The state then calls for a repair, which would put back on what was
@@ -826,7 +826,7 @@ mod tests {
                 Remove,
                 Outcome::RecordKept,
                 &none,
-                &[Again],
+                &[FOLDER, Again],
                 &[FOLDER, Again],
             ),
         ];

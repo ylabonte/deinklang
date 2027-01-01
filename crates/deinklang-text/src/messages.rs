@@ -854,16 +854,18 @@ messages! {
     }
     /// After a removal: the setup keeps its record, which may have the only copy
     /// of Windows' notes on the formats of a microphone. Which one that is about
-    /// is in the log; it may be one {name} was on before.
+    /// and why is in the log, and the page has a button for that; it may be one
+    /// {name} was on before.
     OverRecordKept { name: &'a str } => {
         en: "The setup could not see that every microphone works without \
              {name}, so it keeps a copy of what Windows had noted about them. \
-             Connect the microphone, close programs that use it, and try \
-             again.",
+             Connect the microphone, allow it for desktop apps, close programs \
+             that use it, and try again.",
         de: "Das Setup konnte nicht sehen, dass jedes Mikrofon ohne {name} \
              funktioniert. Deshalb behält es eine Kopie dessen, was Windows \
-             dazu notiert hatte. Schließ das Mikrofon an, beende Programme, \
-             die es benutzen, und versuch es noch einmal.",
+             dazu notiert hatte. Schließ das Mikrofon an, erlaube es für \
+             Desktop-Apps, beende Programme, die es benutzen, und versuch es \
+             noch einmal.",
     }
     OverSoundNotStarted => {
         en: "Windows' sound is not running.",

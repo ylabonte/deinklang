@@ -2112,7 +2112,8 @@ mod tests {
             assert!(!says(&bench, Message::OverRepeated));
             assert!(bench.presses().contains(&again), "{time}");
             let folder = Press::Step(Step::Remedy(Remedy::Folder));
-            assert_eq!(bench.presses().contains(&folder), time > 1);
+            // Which microphone it is about is in the log.
+            assert!(bench.presses().contains(&folder), "{time}");
             bench.script().state = State::Working(Stage::Asking);
             assert_eq!(bench.press(again.clone()), Some(Act::Begun));
             assert_eq!(bench.script().begun.last(), Some(&Job::Remove));
