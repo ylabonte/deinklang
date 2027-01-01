@@ -971,11 +971,16 @@ was; `uninstall` puts that back.
   Windows since it was made to. If Windows refuses, its button in the taskbar
   flashes. Updating from the window, repairing an effect that Windows does not
   run, and the way to the "Audio enhancements" are covered by tests only so far.
-* If an update or a repair came to nothing, the window does not offer it again,
-  but only for as long as it is open: started anew, it does. If Windows does not
-  run the effect and repairing did not help, the reason can be that it is not
-  signed. Remove Deinklang in the window and set it up again: if that is the
-  reason, the window asks about
+* If the setup had to put the previous effect back after an update or a repair,
+  or the same problem is still there right after it, the window does not offer
+  it again for that problem, but only for as long as it is open: started anew,
+  it does. It also does if the microphone could not be tested, or if the setup
+  was refused or ended before it was done. And it offers **Repair** again if the
+  setup did not put the previous effect back, and only a later recording shows
+  that Windows does not run the one that is there.
+* If Windows does not run the effect and repairing did not help, the reason can
+  be that it is not signed. Remove Deinklang in the window and set it up again:
+  if that is the reason, the window asks about
   [unsigned effects](#the-switch-for-unsigned-effects).
 * **Update** and **Repair** switch "Audio enhancements" on for the microphone,
   as [every installation does](#installing-and-removing), and with them the

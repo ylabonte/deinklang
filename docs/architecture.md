@@ -456,10 +456,12 @@ that, and the card of the first start. The rules of the model:
   is gone. One that Windows did not start, or that was ended from outside, does
   not count: it has tried nothing, or nobody knows what.
 * If the setup says that it has put back what was there (`Outcome::WentBack`),
-  that counts at once, whatever the state says then (`brought_back` in the
-  window's `attach.rs`). That Windows does not run the effect is only seen while
-  something records, and until then the state is `Ready`: that does not end it
-  here, but a recording that gets the processed voice does.
+  that counts at once, whatever the state says then. What counts is the trouble
+  the job was for, also if it is the second try and the state was another one
+  when that began (`wrong_in` in the window's `attach.rs`). That Windows does
+  not run the effect is only seen while something records, and until then the
+  state is `Ready`: that does not end it here, but a recording that gets the
+  processed voice does.
 
 The model is looked after also while the window is not drawn. It asks for a
 picture four times a second while a setup works, and for one a second where the
