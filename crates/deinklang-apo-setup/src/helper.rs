@@ -234,6 +234,7 @@ fn work(starter: &mut dyn Starter, job: &Job, tell: &dyn Fn(Stage)) -> Outcome {
     };
     tell(Stage::Preparing);
     show_the_window(starter);
+    let mut began = false;
     let code = loop {
         match starter.wait() {
             Ok(Some(code)) => break code,
@@ -247,6 +248,7 @@ fn work(starter: &mut dyn Starter, job: &Job, tell: &dyn Fn(Stage)) -> Outcome {
         if let Some(seen) = starter.progress()
             && seen.process == process
         {
+            began |= seen.stage == Stage::PuttingBack;
             tell(seen.stage);
         }
     };
@@ -258,8 +260,13 @@ fn work(starter: &mut dyn Starter, job: &Job, tell: &dyn Fn(Stage)) -> Outcome {
     };
     let outcome = match exit_code::outcome(code, reach) {
         // The effect is off, whatever else failed. In a terminal that is told
-        // in the same way ([`text::in_the_first_terminal`]).
-        Outcome::Failed if *job == Job::Remove && starter.record_is_kept() => Outcome::RecordKept,
+        // in the same way ([`text::in_the_first_terminal`]). One that never got to
+        // work has looked at no microphone, and the backup is from before: its
+        // failure is another one. From there on a removal takes seconds, because
+        // it stops the sound, so the stage is not missed between two looks.
+        Outcome::Failed if *job == Job::Remove && began && starter.record_is_kept() => {
+            Outcome::RecordKept
+        }
         outcome => outcome,
     };
     match outcome {
@@ -572,16 +579,35 @@ mod tests {
     #[test]
     fn a_removal_that_keeps_the_backup_is_told_from_one_that_failed() {
         let any = Some("{0.0.1.00000000}.{6b4e9d1c-0001-4a5b-8c7d-112233445566}");
-        for (code, kept, job, outcome) in [
-            (20, true, Job::Remove, Outcome::RecordKept),
-            (20, false, Job::Remove, Outcome::Failed),
+        let seen = |process, stage| {
+            Some(Seen {
+                process,
+                beat: 1,
+                stage,
+            })
+        };
+        let at_work = [
+            seen(PROCESS, Stage::Preparing),
+            seen(PROCESS, Stage::PuttingBack),
+        ];
+        // It ended before it looked at a microphone, as if its lock could not
+        // be had: the backup is there from the time before.
+        let too_early = [
+            seen(PROCESS + 1, Stage::PuttingBack),
+            seen(PROCESS, Stage::Preparing),
+        ];
+        for (progress, code, kept, job, outcome) in [
+            (at_work, 20, true, Job::Remove, Outcome::RecordKept),
+            (at_work, 20, false, Job::Remove, Outcome::Failed),
+            (too_early, 20, true, Job::Remove, Outcome::Failed),
             // Nobody knows how far that one came.
-            (1, true, Job::Remove, Outcome::Stopped),
-            (0, false, Job::Remove, Outcome::FINISHED),
+            (at_work, 1, true, Job::Remove, Outcome::Stopped),
+            (at_work, 0, false, Job::Remove, Outcome::FINISHED),
             // What was to be attached is not, whatever is kept.
-            (20, true, attach(any), Outcome::Failed),
+            (at_work, 20, true, attach(any), Outcome::Failed),
         ] {
             let mut script = Script::ending_with(code);
+            script.progress = progress.into();
             script.record_is_kept = kept;
             assert_eq!(script.does(&job).0, outcome, "{code}, {kept}, {job:?}");
             let unlogged = script.notes.iter().any(|it| it == text::MAY_NOT_BE_LOGGED);

@@ -433,10 +433,10 @@ that, and the card of the first start. The rules of the model:
   installation has not worked, whatever the setup said.
 * A removal can take the effect off and keep the backup all the same, because of
   the microphone's formats. The setup leaves the code of a failure then, and the
-  state says that nothing is attached. So the helper looks into the backup and
-  makes an outcome of its own of it (`Outcome::RecordKept`), and the page says
-  what is kept and what to do. If Windows' sound is off as well, only that is
-  said. After a set-up that failed and left such a backup, the page does not
+  state says that nothing is attached. So the helper looks into the backup, if
+  that setup got as far as removing, and makes an outcome of its own of it
+  (`Outcome::RecordKept`), and the page says what is kept and what to do. If
+  Windows' sound is off as well, only that is said. After a set-up that failed and left such a backup, the page does not
   speak of it; the next one goes on from it.
 * That Windows' sound does not run goes before whatever else came of a setup,
   with two exceptions. One that was cut short (`Outcome::CutShort`) is said to
