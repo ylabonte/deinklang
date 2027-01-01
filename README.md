@@ -832,7 +832,13 @@ If something goes wrong on the way:
   the effect stays registered and its library stays in place, because a
   microphone that names an effect Windows cannot find loses all its
   effects. The backup is kept. After `install`, also as an update, run
-  `install` again; after `uninstall`, run `uninstall` again.
+  `install` again; after `uninstall`, run `uninstall` again. It goes the same
+  way if the setup finds an entry of the effect on another microphone that is
+  in no backup and cannot be removed, or cannot look for such entries: what is
+  in the backup is put back, and the registration and the library stay. In an
+  update the older effect is put back then, with its own registration. Only if
+  that fails as well, such an entry can name an effect that Windows does not
+  find, until `install` or `uninstall` gets through.
 * **The Windows audio services do not stop.** They only let go of the effect
   when they stop, and in one trial no program could record from the microphone
   in the ordinary way any more after the setup had removed an effect that

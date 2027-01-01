@@ -120,6 +120,10 @@ pub struct Seen {
     /// Whether that is so although the effect is off every microphone: then
     /// Windows may still hold it, and its registration and its files stay.
     pub held: bool,
+    /// Whether a microphone may still name the effect in a value that no backup
+    /// lists, because that could not be removed or looked for. Then the
+    /// registration and the files stay as well.
+    pub named: bool,
     /// Whether this run started the audio services and has written none of the
     /// values since. Until then Windows still goes by what it read before, and
     /// that a microphone opens proves nothing ([`crate::formats::trust`]).

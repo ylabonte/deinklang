@@ -78,10 +78,13 @@
 //! Taking back has one rule above the others: the effect is removed whole
 //! or not at all. If a value cannot be put back, the microphone may still
 //! name the effect, so its registration and its library stay until a later
-//! `uninstall` gets everything back. The same goes for an effect that is off
-//! every microphone while the audio services may still hold it: registration,
-//! library and shared block go only after those were seen down since
-//! (`let_go`). And nothing is called "as it was before" without a look at
+//! `uninstall` gets everything back. The same goes for a leftover on any
+//! microphone that cannot be removed or looked for. Only where an older
+//! installation can come back, the registration makes way all the same: that
+//! one brings its own, and the leftover finds it, unless putting it back fails
+//! too. The same goes for an effect that is off every microphone while the audio
+//! services may still hold it: registration, library and shared block go only
+//! after those were seen down since (`let_go`). And nothing is called "as it was before" without a look at
 //! what the microphone's values hold. What was seen of each microphone is said
 //! at the end of every run: [`crate::seen`].
 //!
@@ -338,12 +341,22 @@ fn sweep_effects(system: &mut dyn System, seen: &mut Seen, recorded: &[Change]) 
     Ok(())
 }
 
+/// Says that [`sweep_effects`] did not get through, and keeps the registration
+/// in [`take_back`]: a microphone may still name the effect.
+fn leftover_stays(system: &mut dyn System, seen: &mut Seen, error: &io::Error) {
+    system.say(&format!("Looking for leftovers failed: {error}."));
+    seen.named = true;
+}
+
 /// The one gate before the registration, the library and the shared block, to be
 /// asked once the effect is off every microphone: they may go only if the audio
 /// services are down at some moment after that. Services that went on, or that
 /// another program started before the last value was off, hold the effect as they
 /// read it, and in the trials no ordinary recording opened any more once its
 /// files were gone. Whoever starts them later finds it on no microphone.
+///
+/// Services that never stop keep it shut for good: a start of the computer since
+/// then is not recognised.
 ///
 /// It asks also if the stop before the values failed: what was in the way may be
 /// gone. An error means that they have to stay ([`Seen::held`],
@@ -949,8 +962,14 @@ fn install_and_look(
                 journal.backup.endpoint_name
             ));
         }
-        // Before the registration goes. If it fails, `attach` finds that out again.
-        let _ = sweep_effects(system, seen, &journal.backup.changes);
+        // Before the registration goes. It may go in spite of a leftover that stays
+        // if the older installation can be registered again: `attach` finds the
+        // leftover once more, and that one is put back.
+        if let Err(error) = sweep_effects(system, seen, &journal.backup.changes)
+            && !matches!(way_back(system, &journal, before), Ok(Some(_)))
+        {
+            leftover_stays(system, seen, &error);
+        }
         if !take_back(system, &mut journal, seen, Undo::Untouched) {
             return left_incomplete(system, way_on(&journal), &mut journal, seen);
         }
@@ -1633,8 +1652,9 @@ fn unwatched(
 }
 
 /// Puts the registry back to what the backup recorded. Returns whether
-/// nothing is left to put back; if something is, or if the audio services may
-/// still hold the effect ([`let_go`]), the keys that register it are still there.
+/// nothing is left to put back; if something is, if a leftover may still name the
+/// effect ([`leftover_stays`]), or if the audio services may still hold it
+/// ([`let_go`]), the keys that register it are still there.
 fn take_back(system: &mut dyn System, journal: &mut Journal, seen: &mut Seen, how: Undo) -> bool {
     formats::doubt_what_will_not_fit(system, journal, seen);
     let guid = journal.backup.endpoint_guid().to_owned();
@@ -1650,11 +1670,11 @@ fn take_back(system: &mut dyn System, journal: &mut Journal, seen: &mut Seen, ho
         return false;
     }
     let undone = journal.undo_values(system, how);
-    if undone.failures.is_empty() {
+    if undone.failures.is_empty() && !seen.named {
         // What it says goes by `held`.
         let _ = let_go(system, seen);
     }
-    let undone = journal.undo_keys(system, undone, !seen.held);
+    let undone = journal.undo_keys(system, undone, !seen.held && !seen.named);
     let complete = tell(system, &undone);
     if complete {
         formats::put_back(system, journal, seen);
@@ -1665,7 +1685,7 @@ fn take_back(system: &mut dyn System, journal: &mut Journal, seen: &mut Seen, ho
     {
         journal.backup.enhancements = now.get(names::DISABLE_EFFECTS).map(Stored::from);
     }
-    complete && !seen.held
+    complete && !seen.held && !seen.named
 }
 
 /// The registry's part of step 6, with the audio services stopped if they
@@ -1680,7 +1700,6 @@ fn detach(system: &mut dyn System, journal: &mut Journal, seen: &mut Seen) -> bo
     // its library, so this is found out before either goes.
     if let Err(error) = sweep_effects(system, seen, &journal.backup.changes) {
         system.say(&format!("Looking for leftovers failed: {error}."));
-        journal.reopen();
         return false;
     }
     if !take_back(system, journal, seen, Undo::Everything) {
@@ -1781,9 +1800,10 @@ fn way_on(journal: &Journal) -> &'static str {
     text::finish(journal.backup.keeps_older())
 }
 
-/// What is left if a value could not be put back: the effect stays whole,
-/// and the sound comes back. `way_on` is what to do about it. The same if the
-/// audio services may still hold the effect, but then no value names it.
+/// What is left if a value could not be put back, or a leftover stays: the effect
+/// stays registered, and the sound comes back. `way_on` is what to do about it.
+/// The same if the audio services may still hold the effect, but then no value
+/// names it.
 fn left_incomplete(
     system: &mut dyn System,
     way_on: &str,
@@ -1791,14 +1811,21 @@ fn left_incomplete(
     seen: &mut Seen,
 ) -> Outcome {
     let (started, _) = start_audio_and_look(system, journal, seen);
+    // It is unfinished work, also if it was only kept for the formats.
+    journal.reopen();
     if seen.held {
-        // It is unfinished work, also if it was only kept for the formats.
-        journal.reopen();
         system.say(&text::still_held(journal.backup.keeps_older()));
         return if_it_sounds(started, Outcome::Failed);
     }
     system.say(&text::undo_incomplete(way_on));
-    if_it_sounds(started, Outcome::UndoIncomplete)
+    // With only a leftover in the way, the effect is off the microphone it was
+    // installed on, and the window may not say that it stays there.
+    let outcome = if seen.named && journal.backup.changes.is_empty() {
+        Outcome::Failed
+    } else {
+        Outcome::UndoIncomplete
+    };
+    if_it_sounds(started, outcome)
 }
 
 /// Removes the backup, as the last thing that is done.
@@ -2019,11 +2046,12 @@ fn uninstall_and_look(system: &mut dyn System, backup: &Path, seen: &mut Seen) -
                 .changes
                 .iter()
                 .any(|change| change.name == names::SWITCH);
-            // Before the registration goes. If it fails, `sweep` finds that out
-            // again.
-            let _ = sweep_effects(system, seen, &journal.backup.changes);
+            // Before the registration goes. What is on record comes off in any case.
+            if let Err(error) = sweep_effects(system, seen, &journal.backup.changes) {
+                leftover_stays(system, seen, &error);
+            }
             if !take_back(system, journal, seen, Undo::Untouched) {
-                // The effect stays whole: no sweeping, no removing.
+                // The effect stays registered: no sweeping, no removing.
                 return left_incomplete(system, text::PUT_BACK, journal, seen);
             }
             if switch_restored {
@@ -4265,6 +4293,79 @@ pub(crate) mod tests {
         assert!(!system.libraries.is_empty());
         assert!(system.audio_running);
         assert!(!system.said("is removed"));
+    }
+
+    #[test]
+    fn the_registration_stays_while_a_leftover_on_another_microphone_does() {
+        type Spoil = fn(&mut FakeSystem, &str);
+        type Act = fn(&mut FakeSystem, &Path) -> Outcome;
+        let refused: Spoil = |system, key| system.registry.refuse.push(key.to_owned());
+        let unlisted: Spoil = |system, _| system.failing.push("list keys");
+        let removes: Act = |system, backup| uninstall(system, backup);
+        // Over unfinished work that leaves nothing to go back to.
+        let installs: Act = |system, backup| {
+            let mut journal = Journal::load(backup).unwrap().unwrap();
+            journal.abandon().unwrap();
+            install(system, backup, &request(&microphone()))
+        };
+        for (act, way_on) in [(removes, text::PUT_BACK), (installs, text::FINISH)] {
+            for spoil in [refused, unlisted] {
+                let scratch = Scratch::new();
+                let backup = &scratch.file();
+                let mut system = FakeSystem::new(bare_machine(), &[(Slot::Endpoint, EVERY_STREAM)]);
+                let second = Endpoint {
+                    id: "{0.0.1.00000000}.{22222222-0000-0000-0000-000000000002}".to_owned(),
+                    ..microphone()
+                };
+                let stray = names::fx_key(second.guid());
+                system.endpoints.push(second.clone());
+                assert!(installed(&mut system, backup, &request(&microphone())));
+                let ours = Value::string(OURS);
+                let name = names::fx(pid::ENDPOINT);
+                system.registry.create_key(&stray).unwrap();
+                system.registry.set(&stray, &name, &ours).unwrap();
+                system.fresh();
+                spoil(&mut system, &stray);
+
+                let outcome = act(&mut system, backup);
+                let said = system.said.clone();
+                assert_eq!(outcome, Outcome::Failed, "{said:#?}");
+                assert!(system.said("Looking for leftovers failed"), "{said:#?}");
+                assert!(system.said(&text::undo_incomplete(way_on)), "{said:#?}");
+                // It is off the one on record, and the other finds what it names.
+                assert!(system.attached(&microphone().id).is_empty());
+                assert_eq!(system.attached(&second.id), [Slot::Endpoint]);
+                system.assert_no_dangling_effect("a leftover stays");
+                assert!(system.audio_running);
+                let state = Installation::of(&Journal::load(backup));
+                assert_eq!(state, Installation::Unfinished);
+
+                // Once it can be removed, the next run finishes.
+                system.registry.refuse.clear();
+                system.failing.clear();
+                system.fresh();
+                assert!(removed(&mut system, backup), "{:#?}", system.said);
+                assert!(system.attached(&second.id).is_empty());
+                assert_eq!(system.registered(), None);
+                assert!(system.libraries.is_empty() && !backup.exists());
+            }
+        }
+    }
+
+    #[test]
+    fn a_leftover_does_not_hide_that_the_effect_stays_on_its_own_microphone() {
+        let scratch = Scratch::new();
+        let mut system = FakeSystem::new(bare_machine(), &[(Slot::Endpoint, EVERY_STREAM)]);
+        let microphone = microphone();
+        let asked = request(&microphone);
+        assert!(installed(&mut system, &scratch.file(), &asked));
+        system.fresh();
+        system.failing.push("list keys");
+        system.registry.refuse.push(names::fx_key(GUID));
+        let outcome = uninstall(&mut system, &scratch.file());
+        assert_eq!(outcome, Outcome::UndoIncomplete, "{:#?}", system.said);
+        assert_eq!(system.attached(&microphone.id), [Slot::Endpoint]);
+        system.assert_no_dangling_effect("both stay");
     }
 
     /// Asserts that an installation is refused with `outcome` before it

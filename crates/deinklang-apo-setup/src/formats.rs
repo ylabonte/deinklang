@@ -1418,7 +1418,7 @@ pub(crate) mod tests {
             if removing {
                 system.failing = vec!["list keys"];
                 uninstall(&mut system, &scratch.file());
-                assert!(system.said("The library stays in place"));
+                assert!(system.said(&text::undo_incomplete(text::PUT_BACK)));
             } else {
                 system.failing = vec!["install library", "look for the library"];
                 install(&mut system, &scratch.file(), &plain());
@@ -2475,7 +2475,7 @@ pub(crate) mod tests {
                     system.failing = vec!["list keys"];
                     spoil(&mut system);
                     uninstall(&mut system, &scratch.file());
-                    assert!(system.said("The library stays in place"));
+                    assert!(system.said(&text::undo_incomplete(text::PUT_BACK)));
                 } else {
                     system.failing = vec!["install library", "look for the library"];
                     spoil(&mut system);
@@ -5169,7 +5169,7 @@ pub(crate) mod tests {
         system.failing_after_test.clear();
         system.failing = vec!["list keys"];
         let outcome = install(&mut system, &scratch.file(), &request(&other()));
-        assert_eq!(outcome, Outcome::UndoIncomplete, "{:#?}", system.said);
+        assert_eq!(outcome, Outcome::Failed, "{:#?}", system.said);
         let state = Installation::of(&Journal::load(&scratch.file()));
         assert_eq!(state, Installation::Unfinished);
     }

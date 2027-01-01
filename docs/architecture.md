@@ -330,7 +330,8 @@ anew while an effect fails (`formats.rs`, which tells what was seen on
 Windows). If nobody can see that this is all back, the backup stays without an
 installation, and says so. What Windows loads the effect with only goes after the
 audio services were seen down with the effect off every microphone: until then
-they may still hold it (`let_go` in `install.rs`). What a run sees of each microphone, in whichever of
+they may still hold it (`let_go` in `install.rs`, whose head has the one
+exception, in an update). What a run sees of each microphone, in whichever of
 its recordings, goes into one list, from which every run says at its end what
 is not plainly good (`seen.rs`). In an update the installation that was there
 then comes back, also if the self-test does not see it run. It is given up only
