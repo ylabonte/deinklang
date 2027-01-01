@@ -403,7 +403,11 @@ SOFTWARE\Classes\AudioEngine\AudioProcessingObjects\{00FC2DDE-A6EB-4EA6-AD32-988
 ```
 
 When you have copied `setup.log`, you can delete `%ProgramData%\Deinklang`
-and the folder of the package. If you switched Smart App Control off for the
+and the folder of the package, but **neither of them while the backup is kept**:
+`status` then begins with `Not installed. The backup is only kept`. The backup
+may have the only copy of Windows' notes on the microphone's formats, without
+which no program can record from it, and `uninstall` from the package is what
+uses it. If you switched Smart App Control off for the
 trial, switch it on again.
 
 ## If something goes wrong
@@ -423,7 +427,10 @@ trial, switch it on again.
   and installs anew. If an earlier package was being replaced, it brings that
   back should the new one not stay; `uninstall` would remove both. If it says
   `The backup cannot be read`, it cannot be told whether anything has to be
-  put back; it names the reason. If it says neither, nothing has to be put back.
+  put back; it names the reason. If it says
+  `Not installed. The backup is only kept`, everything is taken back, but a
+  microphone may still need the notes in the backup: plug it in and run
+  `uninstall` once more. If it says none of these, nothing has to be put back.
 * **The window says "The record of this microphone is damaged".** The setup
   needs `%ProgramData%\Deinklang\backup.toml` to take back what it did, and
   changes nothing without it. As an administrator, move `backup.toml` and
