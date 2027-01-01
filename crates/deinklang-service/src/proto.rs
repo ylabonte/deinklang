@@ -126,8 +126,9 @@ pub enum Unread {
     /// A newer version of this program has written it.
     Newer,
     /// It, or the folder it is in, belongs to somebody else, who can have
-    /// written anything there; or it is closed to this user, which the helper's
-    /// own is not. It says nothing about the microphone, which need never have
+    /// written anything there; or it is something the helper never puts there,
+    /// such as a folder in place of the file; or it is closed to this user,
+    /// which the helper's own is not. It says nothing about the microphone, which need never have
     /// been set up. An administrator has to take it away.
     Foreign,
     /// Anything else: it is damaged. It takes a hand to put that right.

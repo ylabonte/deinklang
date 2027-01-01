@@ -12,7 +12,7 @@
 use std::io;
 use std::time::{Duration, SystemTime};
 
-use deinklang_apo_setup::journal::{Backup, Journal};
+use deinklang_apo_setup::journal::{self, Backup, Journal};
 use deinklang_apo_setup::place::Place;
 use deinklang_apo_setup::plan::Slot;
 use deinklang_apo_setup::progress::Seen;
@@ -104,9 +104,9 @@ fn stamp(place: &Place) -> io::Result<Option<Stamp>> {
 
 /// Whether Windows itself has refused to open something, which it also does for
 /// a moment while a file is being removed or replaced. When [`Place`] refuses
-/// something, it has seen whose that is.
+/// something, it has seen that this is not the setup's.
 fn refused_by_the_system(error: &io::Error) -> bool {
-    error.kind() == io::ErrorKind::PermissionDenied && error.raw_os_error().is_some()
+    error.kind() == io::ErrorKind::PermissionDenied && journal::is_the_system_s(error)
 }
 
 /// What the backup said.
@@ -316,6 +316,7 @@ pub(crate) mod tests {
     use deinklang_apo_setup::selftest::Reached;
     use deinklang_windows::block::VERSION;
     use deinklang_windows::identity::BLOCK_FILE;
+    use deinklang_windows::trust::{self, Found, Owner};
 
     use super::*;
     use crate::scripted::ENDPOINT;
@@ -797,6 +798,24 @@ pub(crate) mod tests {
         ));
     }
 
+    /// Puts something at `path` that the system lets nobody open, which a look
+    /// at it does not see.
+    fn put_closed(path: &Path) {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            let mut closed = File::options();
+            closed.write(true).create_new(true).mode(0o0);
+            closed.open(path).unwrap();
+        }
+        // Windows refuses to open a directory as a file with the same error as
+        // a file whose access list shuts somebody out.
+        #[cfg(windows)]
+        std::fs::create_dir(path).unwrap();
+        let refused = File::open(path).unwrap_err();
+        assert_eq!(refused.kind(), io::ErrorKind::PermissionDenied);
+    }
+
     #[test]
     fn a_copy_that_cannot_be_read_at_first_is_tried_again() {
         let directory = Directory::new();
@@ -804,19 +823,57 @@ pub(crate) mod tests {
         std::fs::write(directory.backup(), "").unwrap();
         let copy = directory.0.join("backup.toml.old");
         let aside = directory.0.join("aside");
-        // A directory cannot be read as a file, whoever tries.
         std::fs::rename(&copy, &aside).unwrap();
-        std::fs::create_dir(&copy).unwrap();
+        put_closed(&copy);
         let mut records = Records::new(directory.place());
-        for now in [0.0, 0.5, 1.0] {
-            assert_eq!(
-                records.look(at(now)),
-                Installation::Unreadable(Unread::Damaged)
-            );
+        // As with the backup itself, it may be over in a moment.
+        for now in [0.0, 0.5, 4.5] {
+            assert_eq!(records.look(at(now)), Installation::Changing);
         }
-        std::fs::remove_dir(&copy).unwrap();
+        for now in [5.0, 9.0] {
+            let what = records.look(at(now));
+            assert_eq!(what, Installation::Unreadable(Unread::Foreign));
+        }
+        std::fs::rename(&copy, directory.0.join("closed")).unwrap();
         std::fs::rename(&aside, &copy).unwrap();
-        assert!(matches!(records.look(at(1.5)), Installation::Whole(_)));
+        assert!(matches!(records.look(at(9.5)), Installation::Whole(_)));
+    }
+
+    #[test]
+    fn a_directory_in_place_of_a_file_is_not_the_setup_s_whoever_made_it() {
+        // The judgement of the real look, on things that all belong to the
+        // administrators.
+        let place = |directory: &Directory| {
+            Place::new(directory.0.clone(), |path, expected| {
+                let found = Found {
+                    directory: path.is_dir(),
+                    reparse_point: false,
+                    owner: Owner::Administrators,
+                };
+                if !path.exists() {
+                    return Ok(false);
+                }
+                trust::judge(expected, &found)
+                    .map(|()| true)
+                    .map_err(|refusal| io::Error::new(io::ErrorKind::PermissionDenied, refusal))
+            })
+        };
+        for file in [BACKUP_FILE, "backup.toml.old"] {
+            let directory = Directory::new();
+            directory.install(Some("sfx"));
+            let path = directory.0.join(file);
+            let aside = directory.0.join("aside");
+            std::fs::rename(&path, &aside).unwrap();
+            std::fs::create_dir(&path).unwrap();
+            let mut records = Records::new(place(&directory));
+            for now in [0.0, 0.5, 9.0] {
+                let what = records.look(at(now));
+                assert_eq!(what, Installation::Unreadable(Unread::Foreign), "{file}");
+            }
+            std::fs::remove_dir(&path).unwrap();
+            std::fs::rename(&aside, &path).unwrap();
+            assert!(matches!(records.look(at(9.5)), Installation::Whole(_)));
+        }
     }
 
     #[test]
