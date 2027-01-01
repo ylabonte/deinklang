@@ -916,9 +916,11 @@ messages! {
     /// Only where the state shows that a removal has begun and got stuck.
     OverFailedRemoving => {
         en: "Not everything is put back yet. Is the microphone connected? \
-             Then try again.",
+             Then try again. If that does not help, restart the computer and \
+             remove it then.",
         de: "Es ist noch nicht alles zurückgenommen. Ist das Mikrofon \
-             angeschlossen? Dann versuch es noch einmal.",
+             angeschlossen? Dann versuch es noch einmal. Hilft das nicht, \
+             starte den Computer neu und entferne es dann.",
     }
     OverRepeated => {
         en: "It came to the same twice. Restart the computer before you try \
