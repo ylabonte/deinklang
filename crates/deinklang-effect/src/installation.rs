@@ -272,6 +272,19 @@ pub(crate) mod tests {
             journal
         }
 
+        /// Saves the backup as a setup does that comes later: with a later
+        /// date. A test is quick enough to write twice within one step of the
+        /// clock that files are dated by, and at the same length nothing would
+        /// tell the two apart. The product reads once more half a second after
+        /// a change for that, which is over by the time such a setup comes.
+        pub(crate) fn save_later(&self, journal: &mut Journal) {
+            let before = std::fs::metadata(self.backup()).unwrap();
+            let later = before.modified().unwrap() + Duration::from_secs(1);
+            journal.save().unwrap();
+            let file = File::options().write(true).open(self.backup()).unwrap();
+            file.set_modified(later).unwrap();
+        }
+
         fn progress(&self) -> PathBuf {
             self.0.join(PROGRESS_FILE)
         }
@@ -648,8 +661,7 @@ pub(crate) mod tests {
         assert_eq!((records.changes(), opened.get()), (1, 2));
 
         // The very same again: installed anew, though it does not show.
-        std::thread::sleep(Duration::from_millis(20));
-        journal.save().unwrap();
+        directory.save_later(&mut journal);
         assert_eq!(records.look_with(at(10.0), load), first);
         assert_eq!((records.changes(), opened.get()), (2, 3));
 
