@@ -722,7 +722,7 @@ impl SettingUp {
                         ..over.attempt.again(state)
                     },
                     Some(Page::Over(over)) => Attempt {
-                        kept: over.ended.keeps_record(state),
+                        kept: over.ended.has_kept(state),
                         ..over.attempt.again(state)
                     },
                     Some(Page::Working(_)) | None => return None,
@@ -907,6 +907,7 @@ impl SettingUp {
         let in_order = in_order(state);
         let silent = *state == AudioState::Failed(ProcessorTrouble::SoundOff.into());
         let kept = over.looked && over.ended.keeps_record(state);
+        let off = over.looked && over.ended.has_kept(state);
         // A setup that was ended may have been done with the removal by then.
         let ended_early = matches!(outcome, Outcome::Stopped | Outcome::Failed);
         let title = match (errand, outcome) {
@@ -927,7 +928,7 @@ impl SettingUp {
             }
             (Errand::Remove, Outcome::RecordKept) if !over.looked => title_of(errand),
             // It was off before a later try that has come to nothing.
-            (Errand::Remove, _) if done || kept || outcome == Outcome::RecordKept => {
+            (Errand::Remove, _) if done || off || outcome == Outcome::RecordKept => {
                 Message::OverRemoved { name: NAME }
             }
             (Errand::StartSound, _) if done && !silent => Message::OverSound,
@@ -2146,13 +2147,25 @@ mod tests {
         let kept = Message::OverRecordKept { name: NAME };
         let off = TEXTS.say(Message::OverRemoved { name: NAME });
         let again = Press::Step(Step::Again);
-        for (label, outcome) in OUTCOMES {
+        // The sound can be off just when the button is pressed.
+        let pressed_in = [
+            AudioState::NotAttached,
+            AudioState::Connecting,
+            ProcessorTrouble::SoundOff.into_state(),
+        ];
+        let all = OUTCOMES
+            .iter()
+            .flat_map(|it| pressed_in.iter().map(move |state| (it, state)));
+        for (&(label, outcome), pressed_in) in all {
             let done = matches!(outcome, Outcome::Done { .. } | Outcome::AlreadyThere);
             let mut bench = at(Errand::Remove);
             bench.begin(Errand::Remove);
             bench.end(Outcome::RecordKept, AudioState::NotAttached);
             bench.pass(LOOKS_AT_MOST_S);
             for time in 1..=3 {
+                if time == 1 {
+                    bench.state = pressed_in.clone();
+                }
                 bench.script().state = State::Working(Stage::Asking);
                 assert_eq!(bench.press(again.clone()), Some(Act::Begun), "{label}");
                 assert_eq!(bench.script().begun.last(), Some(&Job::Remove));
@@ -2179,6 +2192,14 @@ mod tests {
                     other => cause(Errand::Remove, other, false, false),
                 };
                 assert!(says(&bench, why), "{label} {time}");
+                // Nor is it said to have failed while the sound is off.
+                if !matches!(outcome, Outcome::SoundNotStarted | Outcome::CutShort) {
+                    bench.state = pressed_in.clone();
+                    bench.pass(0.0);
+                    assert_eq!(bench.view(TEXTS).unwrap().title, off, "{label} {time}");
+                    bench.state = AudioState::NotAttached;
+                    bench.pass(0.0);
+                }
             }
         }
         // Whoever removes it anew begins anew.

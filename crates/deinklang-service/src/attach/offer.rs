@@ -228,18 +228,27 @@ impl Ended {
         }
     }
 
-    /// Whether the processing is off and the record is kept all the same, by
-    /// this removal or by one before it, so that another one looks once more.
-    /// One that came to nothing changes neither; only one that is done has given
-    /// the record up. While there is no sound no microphone can be looked at,
-    /// and that comes first.
-    pub const fn keeps_record(&self, state: &AudioState) -> bool {
+    /// Whether the record was kept, by this removal or by one before it, and
+    /// nothing speaks against that it still is: what the next try has to know
+    /// ([`Self::kept`]), also if it is begun while the state does not tell what is
+    /// in place, as without sound. One that came to nothing changes nothing, and
+    /// one that is done has given the record up. In very rare cases such a one
+    /// does not say that it is done, because the sound went off or the helper was
+    /// ended right after it: then this is wrong, and another try finds nothing
+    /// left to look at.
+    pub const fn has_kept(&self, state: &AudioState) -> bool {
         let done = matches!(self.outcome, Outcome::Done { .. } | Outcome::AlreadyThere);
         (self.kept || matches!(self.outcome, Outcome::RecordKept))
             && matches!(self.errand, Errand::Remove)
-            && matches!(state, AudioState::NotAttached)
+            && !offer(state).removes
             && !done
-            && !self.lacks_sound()
+    }
+
+    /// Whether the processing is seen to be off and the record is kept all the
+    /// same, so that another removal looks once more. While there is no sound no
+    /// microphone can be looked at, and that comes first.
+    pub const fn keeps_record(&self, state: &AudioState) -> bool {
+        self.has_kept(state) && matches!(state, AudioState::NotAttached) && !self.lacks_sound()
     }
 
     /// What it comes to once there is sound after all ([`tells_of_sound`]),
@@ -1007,8 +1016,12 @@ mod tests {
                 && !(done || ended.lacks_sound());
             assert_eq!(ended.keeps_record(state), kept, "{ended:?}, {state:?}");
             if kept {
-                assert_eq!(steps.last(), Some(&Step::Again), "{ended:?}");
-                assert_eq!(steps.len(), 2, "one of them for a log: {ended:?}");
+                // The helper's own log says nothing of a try it never began.
+                let log = match ended.outcome {
+                    Outcome::NotStarted | Outcome::PlaceRefused => Step::OwnLog,
+                    _ => FOLDER,
+                };
+                assert_eq!(steps, [log, Step::Again], "{ended:?}");
             }
         });
     }
