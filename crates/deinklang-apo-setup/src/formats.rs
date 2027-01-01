@@ -3608,6 +3608,12 @@ pub(crate) mod tests {
                 "it was not seen to open: {when}"
             );
             let stays = last(&stays_on_record(&microphone));
+            // The one way out after which nobody looks, as README says: one of
+            // the two services stopped, and the installation did not begin.
+            let begun = |stage: &Stage| matches!(stage, Stage::Trying { .. } | Stage::PuttingBack);
+            let unread = system.stops_halfway
+                && system.said("Stopping the audio services failed")
+                && !system.stages.iter().any(begun);
             if one.written.is_some() {
                 let count = |it: &FakeSystem| read(&it.registry, &microphone.id).unwrap().len();
                 let without = system.said(&format!("While this setup tried {name}, Windows lost"));
@@ -3651,16 +3657,11 @@ pub(crate) mod tests {
                 // recording since it is said that nobody looked.
                 let there = count(system) + 1 >= count(before);
                 let said = stays.is_some() || without || one.changed || there || unlooked.is_some();
+                let said = said || unread && shut.is_some();
                 assert!(said, "more is lost than what failed: {when}");
             }
             let there = on_record.contains(&microphone.id);
             assert!(stays.is_none() || there, "not in the backup: {when}");
-            // The one way out after which nobody looks, as README says: one of
-            // the two services stopped, and the installation did not begin.
-            let begun = |stage: &Stage| matches!(stage, Stage::Trying { .. } | Stage::PuttingBack);
-            let unread = system.stops_halfway
-                && system.said("Stopping the audio services failed")
-                && !system.stages.iter().any(begun);
             if (one.changed || one.opened.is_some()) && !unread {
                 let named = shut.or(unlooked).or(stays).is_some() || refused;
                 let dead = system.clone().is_dead(&microphone.id);
