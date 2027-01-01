@@ -256,7 +256,7 @@ mod tests {
         assert_eq!(world.asked(), everything);
         // Installed anew: nothing of before is taken for it.
         journal.backup.slot = Some("sfx".to_owned());
-        journal.save().unwrap();
+        directory.save_later(&mut journal);
         world.0.borrow_mut().effects = None;
         let seen = looker.look(at(1_500));
         assert_eq!((seen.changes, seen.effects.is_none()), (2, true));
