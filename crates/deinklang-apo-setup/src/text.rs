@@ -600,9 +600,15 @@ pub fn taken_back_without_a_record(names: &str, opens: bool) -> String {
     } else {
         ""
     };
+    let notes = notes_not_known(names);
+    format!("What the installation changed is taken back.{opens} {notes}")
+}
+
+/// The same of microphones without a record alone.
+pub fn notes_not_known(names: &str) -> String {
     format!(
-        "What the installation changed is taken back.{opens} Whether Windows' notes on the \
-         microphone's audio formats are as they were is not known ({names}). {NO_RECORD}"
+        "Whether Windows' notes on the microphone's audio formats are as they were is not known \
+         ({names}). {NO_RECORD}"
     )
 }
 

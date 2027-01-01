@@ -1638,6 +1638,7 @@ fn roll_back(
             &unrecorded.join(", "),
             open,
         ));
+        seen.unknown_told = true;
     } else if seen.any_switched_off(system, replaced) {
         // Windows did it in this run, or they may have been on before the
         // installation that was replaced.

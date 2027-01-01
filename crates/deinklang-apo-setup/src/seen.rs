@@ -127,6 +127,9 @@ pub struct Seen {
     pub gave_back: bool,
     /// Whether the run got past its checks, and changes what is on a microphone.
     pub changing: bool,
+    /// Whether the user heard already that of those without a record nobody
+    /// knows whether their formats are as they were.
+    pub unknown_told: bool,
 }
 
 impl Seen {
@@ -263,6 +266,12 @@ impl Seen {
             }
             if known.fragile && known.opens() {
                 system.say(&text::fragile(&name));
+            }
+            // Written from memory, and no start has shown since whether they
+            // last. Of one that does not open more is said than that.
+            let unseen = self.not_stopped && !known.unsaid.is_empty() && known.opens();
+            if unseen && !known.on_record && !self.unknown_told {
+                system.say(&text::notes_not_known(&name));
             }
             if let Some(why) = &known.kept {
                 system.say(&text::stays_in_the_backup(&name, why));

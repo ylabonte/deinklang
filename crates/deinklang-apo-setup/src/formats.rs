@@ -3646,11 +3646,9 @@ pub(crate) mod tests {
                 // was no good before the setup came either, and it opens.
                 let stale = !one.changed && one.last == Some(true);
                 let stale = stale && !on_record.contains(&microphone.id);
-                // Written while services ran that somebody else had started and
-                // that did not stop: without a copy there is nothing to keep, and
-                // it is said that nobody knows.
-                let unknown = before.comes_at.is_some()
-                    && !on_record.contains(&microphone.id)
+                // Written while services ran that did not stop: without a copy
+                // there is nothing to keep, and it is said that nobody knows.
+                let unknown = !on_record.contains(&microphone.id)
                     && system.said("Stopping the audio services failed")
                     && system.said(&format!("as they were is not known ({name})"));
                 let said = stays.is_some() || without || failed || quiet || good;
@@ -4481,6 +4479,65 @@ pub(crate) mod tests {
             assert!(!system.unread && system.audio_running, "{when}");
             assert!(!system.said("Stopping the audio services"), "{when}");
         });
+    }
+
+    #[test]
+    fn notes_without_a_copy_that_no_start_has_shown_to_last_are_said_to_be_unknown() {
+        // Windows dropped them for the slot that was tried. They are written
+        // from memory on the way back, while the services do not stop any more.
+        type Setting = fn(&mut FakeSystem, &Path);
+        let cases: [(&str, Setting, usize); 5] = [
+            ("without a record", |_, backup| without_a_record(backup), 1),
+            ("with one", |_, _| {}, 0),
+            (
+                "said already, as the older one cannot come back",
+                |system, backup| {
+                    without_a_record(backup);
+                    system.libraries.clear();
+                },
+                1,
+            ),
+            (
+                "they stop",
+                |system, backup| {
+                    without_a_record(backup);
+                    system.failing_after_test.clear();
+                },
+                0,
+            ),
+            (
+                "said to have been lost and given back",
+                |system, backup| {
+                    without_a_record(backup);
+                    driver_fails(system, true);
+                },
+                0,
+            ),
+        ];
+        for (what, set, times) in cases {
+            let scratch = Scratch::new();
+            let windows = Windows::MindsEveryEffectBeforeTheMix;
+            let mut system = system(&faults()[0], windows);
+            with_an_older_one(&mut system, &scratch.file());
+            driver_fails(&mut system, false);
+            system.failing_after_test = vec!["stop audio"];
+            set(&mut system, &scratch.file());
+            let asked = Request {
+                slot: Some(Slot::PreMix),
+                ..plain()
+            };
+            install(&mut system, &scratch.file(), &asked);
+            let unknown = text::notes_not_known(&microphone().name);
+            let said = system.said.iter().filter(|line| line.contains(&unknown));
+            assert_eq!(said.count(), times, "{what}: {:#?}", system.said);
+            let given = system.said("Windows lost");
+            assert_eq!(
+                given,
+                what.ends_with("given back"),
+                "{what}: {:#?}",
+                system.said
+            );
+        }
     }
 
     #[test]
