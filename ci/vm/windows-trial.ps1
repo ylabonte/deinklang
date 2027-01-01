@@ -2,7 +2,7 @@
 # puts the effect on a microphone when the window tells it to, that the window
 # looks after it, and that it comes off again. Everything is told from exit
 # codes, from what the setup's `status` prints, and from the window as a screen
-# reader sees it.
+# reader sees it, or from the setup's own test of the microphone.
 #
 # NEVER on a PC somebody uses: all sound stops several times, and it takes
 # the settings of whoever is logged on for a trial of its own. Take a
@@ -16,9 +16,22 @@
 #   (log off and on again)
 #   powershell -ExecutionPolicy Bypass -File windows-trial.ps1 -Part Remove
 #
-# Stay with it: Windows asks for permission once in each part, when the window
-# has the setup begin, and no script can answer that. Choose Yes. The effect
-# goes on the microphone that is Windows' default.
+# A third part needs nobody: it installs, replaces and removes in each of the four
+# slots, and has the microphone tested in between. Nothing may be installed.
+#
+#   powershell -ExecutionPolicy Bypass -File windows-trial.ps1 -Part Slots `
+#       -Other C:\other [-Microphone 1] [-Refused C:\refused.dll] [-Rounds 10]
+#
+# -Other is the folder of a package with another build of the effect. -Microphone
+# is the one to install on, by its number or its name as the setup's `list` shows
+# them; without it, the first. -Refused is a library that Windows does not load,
+# to see an update refused. Where a slot does not run with the driver of this
+# machine, its checks fail. What a microphone does without the effect, and after a
+# restart of Windows, is to be tried by hand.
+#
+# For the other two, stay with it: Windows asks for permission once in each,
+# when the window has the setup begin, and no script can answer that. Choose
+# Yes. The effect goes on the microphone that is Windows' default.
 #
 # -Voice is a file with somebody speaking for half a minute, which has to
 # reach the microphone when it is played: through a cable, or in the host's
@@ -64,7 +77,11 @@
 param(
     [string]$Package = (Get-Location).Path,
     [string]$Voice = "",
-    [ValidateSet("Trial", "Remove")][string]$Part = "Trial"
+    [ValidateSet("Trial", "Remove", "Slots")][string]$Part = "Trial",
+    [string]$Other = "",
+    [string]$Microphone = "1",
+    [string]$Refused = "",
+    [int]$Rounds = 1
 )
 Set-StrictMode -Version 2
 $ErrorActionPreference = "Stop"
@@ -311,6 +328,49 @@ function Invoke-Removal {
     Remove-Item $Config -ErrorAction SilentlyContinue
 }
 
-if ($Part -eq "Trial") { Invoke-Trial } else { Invoke-Removal }
+# Whether every kind of recording opens and the effect runs, which is what the
+# setup's own test goes by.
+function Test-Slot([string]$When) {
+    Check "$When, the microphone works" ((Invoke-Setup "selftest") -eq 0)
+}
+
+function Invoke-Slots {
+    $second = Join-Path $Other "deinklang-apo-setup.exe"
+    if (-not $Other -or -not (Test-Path $second)) { throw "-Other names no package." }
+    if ($Refused -and -not (Test-Path $Refused)) { throw "-Refused names no file." }
+    if (-not (Test-Status "Not installed (there is no backup).")) { throw "Remove Deinklang first." }
+    $log = Join-Path $env:ProgramData "Deinklang\setup.log"
+    foreach ($round in 1..$Rounds) {
+        foreach ($slot in "lfx", "sfx", "mfx", "efx") {
+            $name = "$slot, round $round"
+            # Only the first installation has to name the microphone.
+            $ended = Invoke-Setup "install", "--endpoint", $Microphone, "--slot", $slot
+            Check "${name}: it installs" ($ended -eq 0)
+            Test-Slot "${name}: installed"
+            & $second install --slot $slot | Out-Host
+            Check "${name}: another build replaces it" ($LASTEXITCODE -eq 0)
+            Test-Slot "${name}: replaced"
+            if ($Refused) {
+                $ended = Invoke-Setup "install", "--slot", $slot, "--library", $Refused
+                Check "${name}: one that does not load is refused" ($ended -eq 15)
+                Test-Slot "${name}: refused"
+            }
+            Restart-Service AudioEndpointBuilder -Force
+            Start-Service Audiosrv
+            Test-Slot "${name}: after a restart of the sound"
+            Check "${name}: it goes" ((Invoke-Setup "uninstall") -eq 0)
+            Check "${name}: status says so" (Test-Status "Not installed (there is no backup).")
+        }
+    }
+    # What Windows itself keeps of a microphone is none of the setup's business.
+    $touched = Select-String -Path $log -Pattern "\Properties" -SimpleMatch
+    Check "the log names no key of Windows' own" ($null -eq $touched)
+}
+
+switch ($Part) {
+    "Trial" { Invoke-Trial }
+    "Remove" { Invoke-Removal }
+    "Slots" { Invoke-Slots }
+}
 Write-Host "$script:Failed failed"
 exit $script:Failed

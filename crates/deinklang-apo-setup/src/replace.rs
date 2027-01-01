@@ -124,7 +124,7 @@ mod tests {
     use crate::endpoint::{FxState, Presence};
     use crate::helper;
     use crate::install::tests::{
-        BUILD, EVERY_STREAM, FakeSystem, OURS, bare_machine, ended, library_of, microphone,
+        BUILD, Comes, EVERY_STREAM, FakeSystem, OURS, bare_machine, ended, library_of, microphone,
         removed, request, vendor_machine,
     };
     use crate::install::{install, start_sound, uninstall};
@@ -2020,23 +2020,64 @@ mod tests {
         assert!(second_try > 10, "{second_try}");
     }
 
+    /// An entry of the effect on the second microphone that cannot be removed.
+    fn stray_that_stays(system: &mut FakeSystem) {
+        let stray = names::fx_key(second_microphone().guid());
+        let slot = names::fx(names::pid::ENDPOINT);
+        system.registry.create_key(&stray).unwrap();
+        let ours = Value::string(OURS);
+        system.registry.set(&stray, &slot, &ours).unwrap();
+        system.registry.refuse.push(stray);
+    }
+
     #[test]
     fn an_effect_value_that_stays_on_another_microphone_does_not_cost_the_installation() {
         let second = second_microphone();
-        let stray = names::fx_key(second.guid());
+        let (mut system, scratch) = Older::new(BlockOf::This).another();
+        stray_that_stays(&mut system);
+        let before = system.registry.contents();
+        let outcome = install(&mut system, &scratch.file(), &plain());
+        assert_eq!(outcome, Outcome::Failed);
+        // Which one it is, and what became of the installation.
+        let named = format!(
+            "leftovers failed: cannot remove {}",
+            names::fx_key(second.guid())
+        );
+        assert!(system.said(&named), "{:#?}", system.said);
+        assert!(system.said(text::INSTALLATION_KEPT));
+        assert_eq!(system.registry.contents(), before);
+        assert_installed(&system, &scratch.file(), OLDER, "not touched");
+        assert!(system.audio_running);
+        system.assert_no_dangling_effect("not touched");
+        assert_eq!(system.attached(&second.id), [Slot::Endpoint]);
+    }
+
+    /// The older one is kept, but not registered, and an entry on another
+    /// microphone stays.
+    fn kept_beside_a_stray() -> (FakeSystem, Scratch) {
+        let (mut system, scratch) = Older::new(BlockOf::This).another();
+        system.failing.push("start audio");
+        install(&mut system, &scratch.file(), &plain());
+        assert!(system.said(text::NOT_PUT_BACK));
+        assert_eq!(system.registered(), None);
+        system.failing.clear();
+        system.start_audio().unwrap();
+        stray_that_stays(&mut system);
+        system.fresh();
+        (system, scratch)
+    }
+
+    #[test]
+    fn an_older_effect_that_was_kept_comes_back_beside_a_value_that_stays() {
+        let second = second_microphone();
         for older_runs in [true, false] {
-            let (mut system, scratch) = Older::new(BlockOf::This).another();
-            let ours = Value::string(OURS);
-            let slot = names::fx(names::pid::ENDPOINT);
-            system.registry.create_key(&stray).unwrap();
-            system.registry.set(&stray, &slot, &ours).unwrap();
-            system.registry.refuse.push(stray.clone());
+            let (mut system, scratch) = kept_beside_a_stray();
             if !older_runs {
                 refuse_both(&mut system);
             }
             let outcome = install(&mut system, &scratch.file(), &plain());
             assert!(system.said("Looking for leftovers failed"));
-            // The other microphone still finds what it names.
+            // The other microphone finds what it names now.
             system.assert_no_dangling_effect("refused");
             assert_eq!(system.attached(&second.id), [Slot::Endpoint]);
             assert!(system.audio_running);
@@ -2053,6 +2094,41 @@ mod tests {
                 assert!(system.libraries.is_empty());
             }
         }
+    }
+
+    #[test]
+    fn a_second_try_leaves_a_registration_that_the_sound_may_hold() {
+        // The first try has registered the older one when something fails, and
+        // another program starts the audio services. The machine looks itself
+        // whether something goes that they hold.
+        let (mut again, mut stayed) = (0, 0);
+        let (ready, kept) = kept_beside_a_stray();
+        for fails in 1.. {
+            let run = |comes| {
+                let scratch = Scratch::new();
+                std::fs::copy(kept.file(), scratch.file()).unwrap();
+                let mut system = ready.clone();
+                let begun = system.changes;
+                system.fail_at = Some(begun + fails);
+                system.comes_at = Some((begun + comes, Comes::Both, true));
+                system.no_stop_from = Some(3);
+                install(&mut system, &scratch.file(), &plain());
+                (system.changes - begun, system)
+            };
+            let (changes, _) = run(1);
+            for comes in 1..=changes.max(fails) {
+                let (_, system) = run(comes);
+                again += usize::from(system.said("This is tried once more."));
+                if system.held.is_some() {
+                    stayed += 1;
+                    assert!(system.registered().is_some(), "{:#?}", system.said);
+                }
+            }
+            if changes < fails {
+                break;
+            }
+        }
+        assert!(again > 10 && stayed > 10, "{again}, {stayed}");
     }
 
     #[test]

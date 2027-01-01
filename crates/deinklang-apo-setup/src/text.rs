@@ -94,6 +94,26 @@ pub fn undo_incomplete(way_on: &str) -> String {
     )
 }
 
+/// Said where the effect is off every microphone, but the audio services were
+/// not seen to stop after that. A restart of the computer helps if what kept them
+/// running is gone then. It does not if a service that depends on them never takes a
+/// stop: then nothing finishes before that one is out of the way.
+pub fn still_held(older_kept: bool) -> String {
+    let way_on = if older_kept {
+        OLDER_KEPT
+    } else {
+        "Then run `uninstall`: it removes them."
+    };
+    format!(
+        "The effect is off the microphone, but the Windows audio services did not stop after \
+         that, so they may still be using it. Its registration and its library stay for now: \
+         without them no program might be able to record from the microphone. Restart the \
+         computer. {way_on} If it ends like this again, `setup.log` names the service that does \
+         not stop. If it is not one of Windows' own, disable it in the list of services, \
+         restart, and try once more."
+    )
+}
+
 /// What to do about a removal that did not get through.
 pub const PUT_BACK: &str = "Run `uninstall`: it puts back what was changed.";
 
@@ -307,8 +327,8 @@ pub fn unfinished(older_kept: bool) -> String {
 fn unfinished_with(way_on: &str) -> String {
     format!(
         "An installation or a removal of Deinklang did not finish: it was interrupted, or \
-         something could not be put back, or another setup is still at work. \
-         {way_on} {WITHOUT_SOUND}"
+         something could not be put back, or the audio services did not stop (then restart the \
+         computer first), or another setup is still at work. {way_on} {WITHOUT_SOUND}"
     )
 }
 

@@ -341,7 +341,8 @@ removing did not work, try again from that page. In the terminal it is:
 
 There the work goes on in a second window, in which the line `Deinklang's effect
 is removed.` should appear. If it says `Not everything could be put back`, run
-`uninstall` again; the record of what is left is kept.
+`uninstall` again; the record of what is left is kept. If it says that the
+Windows audio services did not stop, restart the computer before that.
 
 Close the window, run `list` and `status` again and compare them with section 3.
 
@@ -459,6 +460,12 @@ trial, switch it on again.
   setup is at work, run `install`; it puts back what was changed and
   then installs anew. `uninstall` only puts it back. If there is no sound, run
   `start-audio`.
+* **`The effect is off the microphone, but the Windows audio services did not
+  stop`.** Restart the computer, then run `uninstall`. If it also says that the
+  installation that was there before is kept, run `install` instead (next
+  point). Until then the rest of the effect stays, because Windows may still be
+  using it. Send `setup.log` (section 10): if it ends like this again, the log
+  names the service that does not stop.
 * **`The installation that was there before is kept`.** An earlier package
   was being replaced. Run `install`: it brings the earlier one back if the
   new one does not stay. `uninstall` removes both. Once you have run that, the

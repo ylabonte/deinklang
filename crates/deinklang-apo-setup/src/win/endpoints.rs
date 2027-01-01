@@ -13,7 +13,7 @@ use windows::Win32::System::Com::{
 };
 use windows::Win32::System::Variant::VT_LPWSTR;
 
-use crate::endpoint::{Endpoint, Presence};
+use crate::endpoint::{Endpoint, NO_NAME, Presence};
 
 /// Makes COM usable on this thread; needed before anything else in here.
 ///
@@ -85,7 +85,7 @@ pub fn capture() -> io::Result<Vec<Endpoint>> {
             CoTaskMemFree(Some(raw.as_ptr().cast()));
             let id = id.map_err(io::Error::other)?;
             endpoints.push(Endpoint {
-                name: friendly_name(&device).unwrap_or_else(|| "(no name)".to_owned()),
+                name: friendly_name(&device).unwrap_or_else(|| NO_NAME.to_owned()),
                 presence: Presence::from_state(device.GetState()?.0),
                 id,
             });

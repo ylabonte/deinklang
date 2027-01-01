@@ -181,7 +181,9 @@ opened there.
 (somebody has to answer Windows' question), the window with its
 controls and a calibration, replacing the effect under it, a second start, what
 closing, quitting and logging off leave behind, and removing, again from the
-window. No job runs it.
+window. A part of its own, `-Part Slots`, needs nobody: it installs, replaces and
+removes in each of the four slots, with the setup's self-test in between. No job
+runs it.
 Run it with the files of the package before a change to any of that is merged.
 Its head says how, why never on a computer somebody uses, and what it leaves to
 be tried by hand, among others what the window costs in silence and behind a
