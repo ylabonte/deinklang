@@ -826,31 +826,31 @@ If something goes wrong on the way:
   `install` again; after `uninstall`, run `uninstall` again. It goes the same
   way if the setup finds an entry of the effect on another microphone that is
   in no backup and cannot be removed, or cannot look for such entries: what is
-  in the backup is put back, and the registration and the library stay. In an
-  update the older effect is put back then, with its own registration. Only if
-  that fails as well, such an entry can name an effect that Windows does not
-  find, until `install` or `uninstall` gets through.
+  in the backup is put back, and the registration and the library stay. An
+  update leaves the installation as it is then, and `setup.log` in
+  `%ProgramData%\Deinklang` says what is in the way.
 * **The Windows audio services do not stop.** They only let go of the effect
-  when they stop, and in one trial no program could record from the microphone
-  in the ordinary way any more after the setup had removed an effect that
-  they, as far as could be told, still had. So its registration, its library and
-  its settings only go after both services were seen down with the effect off
-  every microphone. If another program starts them meanwhile, the setup stops
-  them once more. It gives a service up that is not down after 30 seconds, or a
-  little later if Windows takes long to answer, and each service that depends on
-  it has as long for itself. If they do not stop, or another program keeps
-  starting them, the effect is off but the rest stays, with a backup, also where
-  there was none. The setup says so, `status` calls it unfinished, and the window
-  says that Deinklang is only partly set up. If they do not stop at the beginning
-  of an update or a repair, nothing of the installation is changed. **What to
-  do:** restart the computer and run `uninstall`, or remove it in the window. If
-  an older effect was to be replaced, `install` can still bring that one back.
-  If it ends like this every time, `setup.log` in `%ProgramData%\Deinklang` names
-  the service that does not stop. If that is one that depends on the audio
-  services, for instance of the sound card's maker, set it to "Disabled" in
-  Windows' list of services (`services.msc`), restart, and try once more. Set it
-  back afterwards. If it is `Audiosrv` or `AudioEndpointBuilder`, which Windows
-  needs for the sound, look for a program that keeps starting them.
+  when they stop. When its registration and its library were taken away in a
+  virtual machine while they ran, no program could record from the microphone in
+  the ordinary way any more until the sound was restarted. So its registration,
+  its library and its settings only go after both services were seen down with
+  the effect off every microphone. If another program starts them meanwhile, the
+  setup stops them once more. It gives a service up that is not down after 30
+  seconds, or a little later if Windows takes long to answer, and each service
+  that depends on it has as long for itself. If they do not stop, or another
+  program keeps starting them, the effect is off but the rest stays, and where
+  there was no backup the setup begins one, if it can. The setup says so,
+  `status` calls it unfinished, and the window says that Deinklang is only
+  partly set up. If they do not stop at the beginning of an update or a repair,
+  nothing of the installation is changed. **What to do:** restart the computer
+  and run `uninstall`, or remove it in the window. If an older effect was to be
+  replaced, `install` can still bring that one back. If it ends like this every
+  time, `setup.log` in `%ProgramData%\Deinklang` names the service that does not
+  stop. If that is one that depends on the audio services, for instance of the
+  sound card's maker, set it to "Disabled" in Windows' list of services
+  (`services.msc`), restart, and try once more. Set it back afterwards. If it is
+  `Audiosrv` or `AudioEndpointBuilder`, which Windows needs for the sound, look
+  for a program that keeps starting them.
 * **The older effect cannot be put back.** If that fails twice, because a
   file is in use or the sound does not start, the microphone is left
   without Deinklang, but the older library and the note of what was
@@ -975,8 +975,10 @@ was; `uninstall` puts that back.
   started anew since. What to do is under "The Windows audio services do not
   stop". That disabling such a service helps has not been tried.
 * That the effect's registration and files stay while Windows may still be using
-  them is covered by tests, on a machine in memory. Nobody has tried on Windows
-  whether the microphone works until the restart then.
+  them is covered by tests, on a machine in memory, and has not been tried on
+  Windows with the setup itself. With the effect's entries on the microphone
+  removed by hand, in a virtual machine, the microphone went on working until the
+  restart and after it.
 * A driver update or a larger Windows update can rewrite the microphone's
   effects; then run `install` again.
 * If several programs record at once, the levels in the window and in

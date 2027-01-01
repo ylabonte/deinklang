@@ -107,10 +107,10 @@ pub fn still_held(older_kept: bool) -> String {
     format!(
         "The effect is off the microphone, but the Windows audio services did not stop after \
          that, so they may still be using it. Its registration and its library stay for now: \
-         without them no program might be able to record from the microphone. The backup was \
-         kept. Restart the computer. {way_on} If it ends like this again, `setup.log` names the \
-         service that does not stop. If it is not one of Windows' own, disable it in the list \
-         of services, restart, and try once more."
+         without them no program might be able to record from the microphone. Restart the \
+         computer. {way_on} If it ends like this again, `setup.log` names the service that does \
+         not stop. If it is not one of Windows' own, disable it in the list of services, \
+         restart, and try once more."
     )
 }
 

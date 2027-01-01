@@ -64,10 +64,9 @@
 //! or not at all. If a value cannot be put back, the microphone may still
 //! name the effect, so its registration and its library stay until a later
 //! `uninstall` gets everything back. The same goes for a leftover on any
-//! microphone that cannot be removed or looked for. Only where an older
-//! installation can come back, the registration makes way all the same: that
-//! one brings its own, and the leftover finds it, unless putting it back fails
-//! too. The same goes as well for an effect that is off every microphone while
+//! microphone that cannot be removed or looked for: an installation that is
+//! whole is not touched then, and of one that is not only the values come off.
+//! The same goes as well for an effect that is off every microphone while
 //! the audio services may still hold it: registration, library and shared block
 //! go only after those were seen down since (`let_go`). And nothing is called
 //! "as it was before" without a look at what the microphone's values hold.
@@ -309,7 +308,9 @@ fn sweep_effects(
                 .any(|change| same_name(&change.key, &key) && same_name(&change.name, &name));
             if !known && value.as_string().is_some_and(|class| is_ours(&class)) {
                 stays.leftover.get_or_insert_with(|| endpoint.clone());
-                system.delete_value(&key, &name)?;
+                system.delete_value(&key, &name).map_err(|error| {
+                    io::Error::other(format!(r"cannot remove {key}\{name}: {error}"))
+                })?;
                 system.say(&format!(r"Removed a leftover of Deinklang: {key}\{name}"));
             }
         }
@@ -901,22 +902,22 @@ pub fn install(system: &mut dyn System, backup: &Path, request: &Request) -> Out
     let stopped = system.stop_audio();
     if found {
         if let Err(error) = stopped {
-            return leave_as_it_is(system, journal, whole, &error);
+            system.say(&format!("Stopping the audio services failed: {error}"));
+            return leave_as_it_is(system, journal, whole, "Nothing was changed.");
+        }
+        // Before anything is taken back. A leftover that stays needs the
+        // registration, and the new one could not be attached beside it either.
+        if let Err(error) = sweep_effects(system, &mut stays, &journal.backup.changes) {
+            leftover_stays(system, &error);
+            if whole.is_some() {
+                return leave_as_it_is(system, journal, whole, text::INSTALLATION_KEPT);
+            }
+            stays.named = registers_ours(system);
         }
         system.say(&format!(
             "Taking back what the installation on {} changed.",
             journal.backup.endpoint_name
         ));
-        // Before the registration goes. It may go in spite of a leftover that
-        // stays if the older installation can be registered again: `attach` finds
-        // the leftover once more, and that one is put back.
-        if let Err(error) = sweep_effects(system, &mut stays, &journal.backup.changes) {
-            if matches!(way_back(system, &journal, before), Ok(Some(_))) {
-                stays.named = false;
-            } else {
-                leftover_stays(system, &error);
-            }
-        }
         if !take_back(system, &mut journal, &mut stays, Undo::Untouched) {
             return left_incomplete(system, way_on(&journal), &journal, &stays);
         }
@@ -994,8 +995,9 @@ pub fn install(system: &mut dyn System, backup: &Path, request: &Request) -> Out
     back.unwrap_or(ended)
 }
 
-/// The audio services did not stop, so nothing of the installation that is
-/// there was touched: it is whole, if it was before.
+/// The audio services did not stop, or a leftover stays, so nothing of the
+/// installation that is there was touched: it is whole, if it was before, and
+/// `kept` says so.
 ///
 /// It is not noted as whole if they did not stop because the program is being
 /// ended ([`crate::ending`]). `status` then says that something did not finish,
@@ -1007,13 +1009,12 @@ fn leave_as_it_is(
     system: &mut dyn System,
     mut journal: Journal,
     whole: Option<String>,
-    error: &io::Error,
+    kept: &str,
 ) -> Outcome {
     let older_kept = journal.backup.keeps_older();
-    system.say(&format!("Stopping the audio services failed: {error}"));
     let started = start_audio(system);
     match whole.map(|slot| journal.finish(system, &slot)) {
-        Some(Ok(())) => system.say("Nothing was changed."),
+        Some(Ok(())) => system.say(kept),
         Some(Err(error)) => system.say(&text::not_updated(&error)),
         None => system.say(&text::unfinished(older_kept)),
     }
@@ -1113,8 +1114,9 @@ fn put_back(
         job.endpoint_name
     ));
     system.stop_audio()?;
-    // A leftover finds the registration of the one that is put back.
-    stays.named = false;
+    // A leftover that stays needs the registration, also that of an earlier try.
+    // Where there is none yet, it finds that of the one that is put back.
+    stays.named &= registers_ours(system);
     if !take_back(system, journal, stays, Undo::Everything) {
         return Ok(Back::Incomplete);
     }
@@ -1692,15 +1694,17 @@ fn begin_for_the_next(
     leftover: Option<&str>,
 ) -> io::Result<()> {
     let listed = system.endpoints().unwrap_or_default();
-    let known = match leftover {
-        Some(guid) => listed.iter().find(|it| same_name(it.guid(), guid)),
-        None => listed.first(),
+    let guid = match (leftover, listed.first()) {
+        (Some(guid), _) => guid.to_owned(),
+        (None, Some(first)) => first.guid().to_owned(),
+        // Windows gives no list while its sound is in trouble.
+        (None, None) => (system.subkeys(names::CAPTURE)?.into_iter().next())
+            .ok_or_else(|| io::Error::other("Windows knows no microphone"))?,
     };
-    let (endpoint, name) = match (known, leftover) {
-        (Some(known), _) => (&*known.id, &*known.name),
+    let (endpoint, name) = match listed.iter().find(|it| same_name(it.guid(), &guid)) {
+        Some(known) => (&*known.id, &*known.name),
         // Windows does not list it, but its key is there.
-        (None, Some(guid)) => (guid, endpoint::NO_NAME),
-        (None, None) => return Ok(()),
+        None => (&*guid, endpoint::NO_NAME),
     };
     // As it is now: the next run is not to switch on what the user has off.
     let state = FxState::read(system, journal::guid_of(endpoint))?;
@@ -3718,7 +3722,7 @@ pub(crate) mod tests {
     }
 
     /// What the setup is asked for on which machine.
-    const ERRANDS: [(&str, Prepare, Act); 12] = [
+    const ERRANDS: [(&str, Prepare, Act); 13] = [
         ("first", |_, _| {}, SETS_UP),
         ("replace", older, REPLACES),
         ("move", older, MOVES),
@@ -3760,6 +3764,15 @@ pub(crate) mod tests {
             |system, backup| {
                 older(system, backup);
                 stray(system);
+            },
+            REPLACES,
+        ),
+        (
+            "replace, with a leftover that stays",
+            |system, backup| {
+                older(system, backup);
+                stray(system);
+                system.registry.refuse.push(names::fx_key(other().guid()));
             },
             REPLACES,
         ),
@@ -3866,8 +3879,11 @@ pub(crate) mod tests {
                     if system.held.is_some() && !system.names_ours() {
                         kept.set(kept.get() + 1);
                         assert_eq!(outcome, Outcome::Failed, "{when}");
-                        let said = [true, false].map(text::still_held);
-                        assert!(said.iter().any(|it| system.said(it)), "{when}");
+                        // What helps is what the backup is good for now.
+                        let kept = Journal::load(backup).unwrap().unwrap();
+                        let older = kept.backup.keeps_older();
+                        assert!(system.said(&text::still_held(older)), "{when}");
+                        assert!(!system.said(&text::still_held(!older)), "{when}");
                         assert!(!system.said("effect is removed"), "{when}");
                         assert!(!system.said("is as it was before"), "{when}");
                         assert!(!system.blocks.is_empty(), "{when}");
@@ -3993,22 +4009,30 @@ pub(crate) mod tests {
 
     #[test]
     fn a_registration_alone_that_stays_is_on_record_with_any_microphone_there_is() {
-        for listed in [true, false] {
+        for (listed, there) in [(true, true), (false, true), (false, false)] {
             let scratch = Scratch::new();
             let mut system = two_microphones();
             let key = names::class_key();
             system.registry.create_key(&key).unwrap();
             if !listed {
-                system.endpoints.clear();
+                system.failing.push("list microphones");
+            }
+            if !there {
+                for guid in system.registry.subkeys(names::CAPTURE).unwrap() {
+                    let gone = format!(r"{}\{guid}", names::CAPTURE);
+                    system.registry.delete_key(&gone).unwrap();
+                }
             }
             system.no_stop_from = Some(1);
             let outcome = uninstall(&mut system, &scratch.file());
             assert_eq!(outcome, Outcome::Failed, "{:#?}", system.said);
             assert!(system.registry.key_exists(&key).unwrap());
             let journal = Journal::load(&scratch.file()).unwrap();
-            let named = journal.map(|it| it.backup.endpoint);
+            let named = journal.map(|it| (it.backup.endpoint_guid().to_owned(), it.backup.slot));
             // A backup has to name one.
-            assert_eq!(named, listed.then(|| microphone().id));
+            assert_eq!(named, there.then(|| (GUID.to_owned(), None)));
+            assert_eq!(system.said("Windows knows no microphone"), !there);
+            assert!(!system.said("backup was kept"), "{:#?}", system.said);
             system.no_stop_from = None;
             assert!(removed(&mut system, &scratch.file()));
             assert!(!system.registry.key_exists(&key).unwrap());
