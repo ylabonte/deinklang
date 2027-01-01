@@ -684,19 +684,19 @@ deinklang-apo-setup start-audio             start Windows' sound again
 ```
 
 `install`, `uninstall` and `start-audio` ask for administrator rights, and
-only one of them works at a time. If no microphone is named the first time, or
-none that is there and connected, `install` says so without asking for them.
-It first checks what it can
-without a change: that the microphone is connected, that it can be recorded
-from, and what is installed already. If something is in the way, it says so
-and the sound does not stop. There is one exception: if the microphone does
-not open while Deinklang's effect is on it, and Windows' error says that an
-effect could not be loaded or does not tell the cause, `install` goes on,
-because installing anew is the repair. If an update did not finish and what it
-installed is still on the microphone, `install` goes on whatever the recording
-fails with, because that may be the cause and the older installation can come
-back; only a microphone that Windows does not offer at all still ends it.
-Then it
+only one of them works at a time. If no microphone is named the first time,
+or none that is there and connected, `install` says so without asking for
+them, unless it takes the rights to be sure, as after an installation that
+was broken off. It first checks what it can without a change: that the
+microphone is connected, that it can be recorded from, and what is installed
+already. If something is in the way, it says so and the sound does not stop.
+There is one exception: if the microphone does not open while Deinklang's
+effect is on it, and Windows' error says that an effect could not be loaded
+or does not tell the cause, `install` goes on, because installing anew is
+the repair. If an update did not finish and what it installed is still on
+the microphone, `install` goes on whatever the recording fails with, because
+that may be the cause and the older installation can come back; only a
+microphone that Windows does not offer at all still ends it. Then it
 
 1. stops the Windows audio services (all sound pauses for a few seconds),
 2. takes back what an older installation changed, if there is one,
