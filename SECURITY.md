@@ -61,7 +61,10 @@ on Windows part of it runs inside the audio engine. So these matter most:
     than that: crashing or taking over the audio engine, settings beyond their
     limits, or audio that reaches somebody it was not meant for. The registry
     values the setup writes and the directory it keeps its backup in are
-    different: only administrators should be able to change those.
+    different: only administrators should be able to change those. The setup
+    writes what the backup says into the registry, but only into the values an
+    installation changes and those Windows keeps of a microphone's formats, and
+    of the latter only the ones that are missing.
   * On Windows later, a named pipe at which the service will listen,
     `\\.\pipe\deinklang-` and the user's identifier (SID). No program opens it
     yet, but the code is there and tested

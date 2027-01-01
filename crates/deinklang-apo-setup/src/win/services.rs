@@ -7,7 +7,9 @@ use std::time::{Duration, Instant};
 
 use deinklang_service::attach::Outcome;
 use windows::Win32::Foundation::{
-    ERROR_MORE_DATA, ERROR_SERVICE_ALREADY_RUNNING, ERROR_SERVICE_NOT_ACTIVE,
+    ERROR_DEPENDENT_SERVICES_RUNNING, ERROR_INVALID_SERVICE_CONTROL, ERROR_MORE_DATA,
+    ERROR_SERVICE_ALREADY_RUNNING, ERROR_SERVICE_CANNOT_ACCEPT_CTRL, ERROR_SERVICE_NOT_ACTIVE,
+    WIN32_ERROR,
 };
 use windows::Win32::System::Console::SetConsoleCtrlHandler;
 use windows::Win32::System::Services::{
@@ -22,7 +24,7 @@ use windows::core::{BOOL, HSTRING, PCWSTR};
 
 use crate::exit_code;
 use crate::services::{
-    AUDIO, Answer, BUILDER, ConsoleEvent, Manager, NEXT_LOOK, PATIENCE, Sound, State, Work,
+    AUDIO, Answer, Asked, BUILDER, ConsoleEvent, Manager, NEXT_LOOK, PATIENCE, Sound, State, Work,
     console_event,
 };
 use crate::text;
@@ -97,19 +99,24 @@ fn request_start(service: &Handle, name: &str) -> io::Result<bool> {
     }
 }
 
-/// A connection to the service manager of this machine.
-pub struct ServiceManager(Handle);
+/// A connection to the service manager of this machine, and since when.
+pub struct ServiceManager(Handle, Instant);
 
 impl ServiceManager {
     pub fn connect() -> io::Result<Self> {
         // SAFETY: no pointers but the two that may be null.
         let manager =
             unsafe { OpenSCManagerW(PCWSTR::null(), PCWSTR::null(), SC_MANAGER_CONNECT) }?;
-        Ok(Self(Handle(manager)))
+        Ok(Self(Handle(manager), Instant::now()))
     }
 
     /// Whether the machine has sound. Every user may ask that.
     pub fn sound(&self) -> io::Result<Sound> {
+        self.services().map(Sound::of)
+    }
+
+    /// The builder and the audio service, each as [`Sound::of`] takes it.
+    pub fn services(&self) -> io::Result<[Option<bool>; 2]> {
         let look = |name| -> io::Result<Option<bool>> {
             let service = open_for(&self.0, name, SERVICE_QUERY_STATUS)?;
             Ok(match state(&service)? {
@@ -118,7 +125,7 @@ impl ServiceManager {
                 _ => None,
             })
         };
-        Ok(Sound::of([look(BUILDER)?, look(AUDIO)?]))
+        Ok([look(BUILDER)?, look(AUDIO)?])
     }
 }
 
@@ -169,12 +176,12 @@ impl Manager for ServiceManager {
         }
     }
 
-    fn request_stop(&mut self, name: &str) -> io::Result<()> {
+    fn request_stop(&mut self, name: &str) -> io::Result<Asked> {
         let service = open(&self.0, name)?;
         // One that is stopping already (stopping what it depends on can
         // do that) takes no second request.
         if state(&service)? == SERVICE_STOP_PENDING {
-            return Ok(());
+            return Ok(Asked::Taken);
         }
         let mut status = SERVICE_STATUS::default();
         // Returns only once the service has taken the request up. With one that
@@ -183,9 +190,23 @@ impl Manager for ServiceManager {
         // starts it is another.
         // SAFETY: a place for the status.
         match unsafe { ControlService(service.0, SERVICE_CONTROL_STOP, &mut status) } {
-            Ok(()) => Ok(()),
-            Err(error) if error.code() == ERROR_SERVICE_NOT_ACTIVE.to_hresult() => Ok(()),
-            Err(error) => Err(io::Error::other(format!("stopping {name}: {error}"))),
+            Ok(()) => Ok(Asked::Taken),
+            Err(error) => {
+                let is = |code: WIN32_ERROR| error.code() == code.to_hresult();
+                let reason = io::Error::other(format!("stopping {name}: {error}"));
+                // What was seen of these, and what is only documented, is at
+                // `crate::services::stop`.
+                if is(ERROR_SERVICE_NOT_ACTIVE)
+                    || is(ERROR_SERVICE_CANNOT_ACCEPT_CTRL)
+                    || is(ERROR_DEPENDENT_SERVICES_RUNNING)
+                {
+                    Ok(Asked::NotYet(reason))
+                } else if is(ERROR_INVALID_SERVICE_CONTROL) {
+                    Ok(Asked::Refused(reason))
+                } else {
+                    Err(reason)
+                }
+            }
         }
     }
 
@@ -201,6 +222,10 @@ impl Manager for ServiceManager {
 
     fn pause(&mut self, time: Duration) {
         std::thread::sleep(time);
+    }
+
+    fn now(&self) -> Duration {
+        self.1.elapsed()
     }
 }
 

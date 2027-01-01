@@ -95,6 +95,10 @@ pub enum Outcome {
     WentBack,
     /// Not everything could be put back, so the rest stays as well.
     UndoIncomplete,
+    /// The processing is off the microphone, but the helper keeps its record:
+    /// that may hold the only copy of what a microphone needs to work, and none
+    /// was seen to work without it. To remove once more looks again.
+    RecordKept,
     /// The system's sound is not running. Said before anything else that
     /// went wrong, and also if the job itself succeeded, but not if the helper
     /// never ran ([`Self::never_ran`]).
@@ -141,8 +145,8 @@ impl Outcome {
     };
 
     /// Whether the helper did not get to work: it was not started, or it gave
-    /// up at once for want of the rights or of what it is to attach. The
-    /// machine is as it was, and the reason is all there is to say.
+    /// up at once for want of the rights or of what it is to attach. What is
+    /// attached is as it was, and the reason is all there is to say.
     pub const fn never_ran(self) -> bool {
         matches!(
             self,

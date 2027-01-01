@@ -320,21 +320,29 @@ words that all sides map into memory. The number in its name,
 | `older.rs` | What the blocks of earlier versions hold, so that the setup can carry mode and settings over and see an older effect run |
 | `mapping.rs` | The file: who may do what with it, opening and mending it. On Windows only |
 
-**The setup** (`crates/deinklang-apo-setup`) writes the registry entries
-that attach the effect. The rules, in the heads of `lib.rs` and
-`install.rs`: every change is in the backup file before it is made; the
-audio engine is shown to run the effect by a self-test, and the registry is
-never taken as proof; whatever fails is taken back. In an update the
-installation that was there then comes back, also if the self-test does not
-see it run. It is given up only if its library, its microphone or its slot
-is not to be had, or if Windows cannot load or start an effect for an
-ordinary recording with it. If putting it back fails twice, it stays on
-record for the next `install`. All decisions are made
-against the interfaces `Registry`, `System`, `Manager` and `Files`, and only
-`src/win` calls Windows. What to do in what order is therefore tested
+**The setup** (`crates/deinklang-apo-setup`) writes the registry entries that
+attach the effect. The rules, in the heads of `lib.rs` and `install.rs`: every
+change is in the backup file before it is made; the audio engine is shown to
+run the effect by a self-test, and the registry is never taken as proof;
+whatever fails is taken back, together with what Windows itself keeps of the
+microphone's formats, drops when it starts with other effects, and cannot make
+anew while an effect fails (`formats.rs`, which tells what was seen on
+Windows). If nobody can see that this is all back, the backup stays without an
+installation, and says so. What Windows loads the effect with only goes after the
+audio services were seen down with the effect off every microphone: until then
+they may still hold it (`let_go` in `install.rs`, whose head has the one
+exception, in an update). What a run sees of each microphone, in whichever of
+its recordings, goes into one list, from which every run says at its end what
+is not plainly good (`seen.rs`). In an update the installation that was there
+then comes back, also if the self-test does not see it run. It is given up only
+if its library, its microphone or its slot is not to be had, or if Windows
+cannot load or start an effect for an ordinary recording with it. If putting it
+back fails twice, it stays on record for the next `install`. All decisions are
+made against the interfaces `Registry`, `System`, `Manager` and `Files`, and
+only `src/win` calls Windows. What to do in what order is therefore tested
 everywhere, against a machine in memory. The backup and the effect's library
-are written by plain code outside `src/win`, which the tests run on
-directories of their own.
+are written by plain code outside `src/win`, which the tests run on directories
+of their own.
 
 **The setup as a helper of the window.** The window has no administrator
 rights and gets none: it starts the setup with them, out of sight, and watches
@@ -426,6 +434,16 @@ that, and the card of the first start. The rules of the model:
   after two seconds at the earliest, and after eight at the latest. There is one
   exception: a removal after which the state still speaks of an unfinished
   installation has not worked, whatever the setup said.
+* A removal can take the effect off and keep the backup all the same, because of
+  the microphone's formats. The setup leaves the code of a failure then, and the
+  state says that nothing is attached. So the helper looks into the backup, if
+  that setup got as far as removing, and makes an outcome of its own of it
+  (`Outcome::RecordKept`), and the page says what is kept and what to do. A
+  second removal from that page can come to nothing, for instance for want of
+  the permission. The page then says why, but also still that the effect is off
+  and what is kept (`Ended::kept`). If Windows' sound is off after the first one,
+  only that is said. After a set-up that failed and left such a backup, the page
+  does not speak of it; the next one goes on from it.
 * That Windows' sound does not run goes before whatever else came of a setup,
   with two exceptions. One that was cut short (`Outcome::CutShort`) is said to
   have been, with the sound beside it, because the job is still to be done. And
@@ -447,14 +465,14 @@ that, and the card of the first start. The rules of the model:
 * A repair goes by the setup's own record. If one has taken everything back,
   there is none any more, and to try it again is to set up the same microphone,
   by its name (`once_more` in `offer.rs`).
-* What has come to the same twice is not offered a third time, but for two
+* What has come to the same twice is not offered a third time, but for three
   things that are up to the user: the permission (`Declined`) and the access to
-  the microphone (`MicrophoneDenied`) can be given at any time, so *Try again*
-  stays. A repair that
-  leaves the state it began from is not offered again until another repair has
-  changed something, or the effect works or is gone. One that Windows did not
-  start, or that was ended from outside, does not count: it has tried nothing,
-  or nobody knows what.
+  the microphone (`MicrophoneDenied`) can be given at any time, and a microphone
+  whose formats are kept (`Ended::keeps_record`) can be connected at any time, so
+  *Try again* stays. A repair that leaves the state it began from is not offered
+  again until another repair has changed something, or the effect works or is
+  gone. One that Windows did not start, or that was ended from outside, does not
+  count: it has tried nothing, or nobody knows what.
 
 The model is looked after also while the window is not drawn. It asks for a
 picture four times a second while a setup works, and for one a second where the
@@ -541,6 +559,7 @@ is refused the audio API.
   the beat in `progress.toml` next to it has gone up, within five seconds, and
   was left behind otherwise. One that a newer version has made or left is told
   by the rule by which the setup refuses to touch it (`replace::newer_than`).
+  One that is only kept for a microphone's formats is no installation.
 * **Its own recording** runs only while somebody looks or calibrates, because
   the effect works only while a program records. It is of a kind the self-test
   saw go through the effect (`recording.rs`), and the spectrum is made of it.

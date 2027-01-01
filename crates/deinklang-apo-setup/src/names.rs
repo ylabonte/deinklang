@@ -18,6 +18,63 @@ pub fn fx_key(endpoint: &str) -> String {
     format!(r"{CAPTURE}\{endpoint}\FxProperties")
 }
 
+/// Where Windows keeps an endpoint's other properties, among them its name
+/// and what [`is_format`] knows.
+pub fn properties_key(endpoint: &str) -> String {
+    format!(r"{CAPTURE}\{endpoint}\Properties")
+}
+
+/// The property sets in which Windows keeps formats of an endpoint. Each
+/// value is a format (`WAVEFORMATEX`, for some of them the extensible kind)
+/// in the envelope Learn describes in "PKEY_AudioEngine_OEMFormat".
+///
+/// Source: registry dumps of a virtual machine with Windows 11, in which
+/// values of these four came and went together: 2, 3, 4, 5, 9 and 10 of the
+/// first, 2, 4, 5, 9 and 10 of the second, 0 and 1 of the third and 3 of the
+/// last. Which of them there are depends on the effects. Nothing Microsoft
+/// publishes was found on these values. So the sets are taken whole, all but
+/// the third ([`DERIVED`]), and the values never looked into.
+///
+/// Not here: `PKEY_AudioEngine_DeviceFormat`
+/// (`{f19f064d-082c-4e27-bc73-6882a1bb8e4c},0`), the format the user chose.
+/// Windows was not seen to drop it.
+///
+/// Learn ("Device Properties") asks programs not to set the properties of an
+/// endpoint. The setup only gives back what it found there, where it is
+/// missing.
+const FORMATS: [&str; 3] = [
+    "{3d6e1656-2e50-4c4c-8d85-d0acae3c6c68}",
+    "{33b83365-ab41-4b3b-8f32-ab8d96168070}",
+    "{624f56de-fd24-473e-814a-de40aacaed16}",
+];
+
+/// The one value of the third set that is a format Windows worked out. Of
+/// the others, Microsoft documents 3 (`PKEY_AudioEngine_OEMFormat`) and 6
+/// (`PKEY_AudioEngine_OEMPeriod`): a driver brings them in its installation
+/// file, and a newer one that does without must not get them back. And 1 is
+/// `PERIOD`.
+const DERIVED: &str = "{e4870e26-3cc5-4cd2-ba46-ca0a9a70ed04},0";
+
+/// Not one of the formats: a number of eight bytes, 101587 on the machine of
+/// the dumps, which fits the length of a block of audio in units of 100 ns.
+/// It was there also when all others were gone. It is not what tells Windows
+/// which effects the others were made for: it was the same with all of them.
+#[cfg(test)]
+pub const PERIOD: &str = "{e4870e26-3cc5-4cd2-ba46-ca0a9a70ed04},1";
+
+/// Whether a value of [`properties_key`] is one of those Windows keeps the
+/// formats in.
+pub fn is_format(name: &str) -> bool {
+    let Some((set, id)) = name.split_once(',') else {
+        return false;
+    };
+    if name.eq_ignore_ascii_case(DERIVED) {
+        return true;
+    }
+    let number = (1..=10).contains(&id.len()) && id.bytes().all(|byte| byte.is_ascii_digit());
+    number && FORMATS.iter().any(|known| known.eq_ignore_ascii_case(set))
+}
+
 /// The COM class of the processing object. Source: COM's registration
 /// rules; the machine-wide classes are `HKLM\SOFTWARE\Classes\CLSID`.
 pub fn class_key() -> String {
@@ -173,6 +230,41 @@ mod tests {
         assert_eq!(
             modes(pid::STREAM),
             "{d3993a3f-99c2-4402-b5ec-a92a0367664b},5"
+        );
+    }
+
+    #[test]
+    fn only_the_values_windows_keeps_formats_in_are_taken_for_one() {
+        for format in [
+            "{3d6e1656-2e50-4c4c-8d85-d0acae3c6c68},10",
+            "{33B83365-AB41-4B3B-8F32-AB8D96168070},2",
+            "{624f56de-fd24-473e-814a-de40aacaed16},3",
+            "{E4870E26-3cc5-4cd2-ba46-ca0a9a70ed04},0",
+        ] {
+            assert!(is_format(format), "{format}");
+        }
+        for other in [
+            // The name of the microphone.
+            "{a45c254e-df1c-4efd-8020-67d146a850e0},2",
+            // The format the user chose.
+            "{f19f064d-082c-4e27-bc73-6882a1bb8e4c},0",
+            PERIOD,
+            // What a driver's installation file asks for.
+            "{e4870e26-3cc5-4cd2-ba46-ca0a9a70ed04},3",
+            "{e4870e26-3cc5-4cd2-ba46-ca0a9a70ed04},6",
+            DISABLE_EFFECTS,
+            "{3d6e1656-2e50-4c4c-8d85-d0acae3c6c68}",
+            "{3d6e1656-2e50-4c4c-8d85-d0acae3c6c68},",
+            "{3d6e1656-2e50-4c4c-8d85-d0acae3c6c68},+2",
+            "{3d6e1656-2e50-4c4c-8d85-d0acae3c6c68},2,3",
+            "{3d6e1656-2e50-4c4c-8d85-d0acae3c6c68},12345678901",
+            "",
+        ] {
+            assert!(!is_format(other), "{other}");
+        }
+        assert_eq!(
+            properties_key("{0f0f}"),
+            r"SOFTWARE\Microsoft\Windows\CurrentVersion\MMDevices\Audio\Capture\{0f0f}\Properties"
         );
     }
 

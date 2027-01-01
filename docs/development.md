@@ -333,7 +333,7 @@ its own, apart from the version of the program:
 | --- | --- | --- |
 | The line between window and service | `PROTOCOL` in `crates/deinklang-service/src/wire.rs` | Said there under "Growing"; among others with every new key of the configuration |
 | The shared block of the Windows effect | `VERSION` in `crates/deinklang-windows/src/block.rs` | With every change of the layout: the order or number of the settings' words, a new meter or counter, a word that comes to mean something else |
-| The backup of the Windows setup | `VERSION` in `crates/deinklang-apo-setup/src/journal.rs` | When the format of the file changes; an older setup refuses a higher number, and so does the service's audio side, which reads the file too (`crates/deinklang-effect/src/installation.rs`) |
+| The backup of the Windows setup | `VERSION` in `crates/deinklang-apo-setup/src/journal.rs` | When an older setup would follow the file wrongly; it refuses a higher number, and then cannot remove the effect either, and so does the service's audio side, which reads the file too (`crates/deinklang-effect/src/installation.rs`). So not for a key both can ignore and still do what they always did, as with `formats`, `unseen` and `removed` |
 
 The service's pipe on Windows has no number, but who may open it has to be
 exactly the same for both ends (`Pipe::new` in
@@ -378,7 +378,9 @@ version; a reader that did would take the new ones for a setup that was ended,
 and look at the machine. 24 is for a setup that a rule of Windows kept from
 starting, 25 for one that did not start for any other reason. The setup itself
 never ends with either: they are there so that every outcome has a number and
-nobody gives these another meaning. A code says what came of the new
+nobody gives these another meaning. The same goes for 27, a removal that keeps
+the backup for a microphone's formats: the setup ends with 20 then, and
+`helper.rs` tells the two apart by the backup. A code says what came of the new
 installation only. Whether an older one is gone or kept is in the backup: see
 `in_the_first_terminal` in `report.rs`.
 

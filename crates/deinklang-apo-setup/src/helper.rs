@@ -27,6 +27,8 @@ use crate::names;
 use crate::progress::Seen;
 use crate::registry::Registry;
 use crate::services::Sound;
+#[cfg(doc)]
+use crate::shared_block::Installation;
 use crate::text;
 
 /// Numbers of Windows, by its names. Here, so that what they mean is tested
@@ -102,6 +104,10 @@ pub trait Starter {
 
     /// Which programs the installation that is there now reaches.
     fn reach(&mut self) -> Reach;
+
+    /// Whether the backup is there although nothing is installed
+    /// ([`Installation::FormatsKept`]).
+    fn record_is_kept(&mut self) -> bool;
 
     /// Whether Windows' sound runs. Needs no special rights.
     fn sound(&mut self) -> io::Result<Sound>;
@@ -228,6 +234,7 @@ fn work(starter: &mut dyn Starter, job: &Job, tell: &dyn Fn(Stage)) -> Outcome {
     };
     tell(Stage::Preparing);
     show_the_window(starter);
+    let mut began = false;
     let code = loop {
         match starter.wait() {
             Ok(Some(code)) => break code,
@@ -241,6 +248,7 @@ fn work(starter: &mut dyn Starter, job: &Job, tell: &dyn Fn(Stage)) -> Outcome {
         if let Some(seen) = starter.progress()
             && seen.process == process
         {
+            began |= seen.stage == Stage::PuttingBack;
             tell(seen.stage);
         }
     };
@@ -250,7 +258,17 @@ fn work(starter: &mut dyn Starter, job: &Job, tell: &dyn Fn(Stage)) -> Outcome {
         // Nothing to reach, as `Outcome::FINISHED` has it.
         Job::Remove | Job::StartSound => Reach::Every,
     };
-    let outcome = exit_code::outcome(code, reach);
+    let outcome = match exit_code::outcome(code, reach) {
+        // The effect is off, whatever else failed. In a terminal that is told
+        // in the same way ([`text::in_the_first_terminal`]). One that never got to
+        // work has looked at no microphone, and the backup is from before: its
+        // failure is another one. From there on a removal takes seconds, because
+        // it stops the sound, so the stage is not missed between two looks.
+        Outcome::Failed if *job == Job::Remove && began && starter.record_is_kept() => {
+            Outcome::RecordKept
+        }
+        outcome => outcome,
+    };
     match outcome {
         Outcome::PlaceRefused => {
             let reason = starter.in_the_way();
@@ -345,6 +363,7 @@ mod tests {
         code: Option<u32>,
         in_the_way: Option<String>,
         reach: Reach,
+        record_is_kept: bool,
         /// At each look; the last one stays.
         sound: VecDeque<Option<Sound>>,
         pauses: u32,
@@ -371,6 +390,7 @@ mod tests {
                 code: Some(code),
                 in_the_way: None,
                 reach: Reach::NotEvery,
+                record_is_kept: false,
                 sound: [Some(Sound::Runs)].into(),
                 pauses: 0,
                 notes: Vec::new(),
@@ -432,6 +452,10 @@ mod tests {
 
         fn reach(&mut self) -> Reach {
             self.reach
+        }
+
+        fn record_is_kept(&mut self) -> bool {
+            self.record_is_kept
         }
 
         fn sound(&mut self) -> io::Result<Sound> {
@@ -549,6 +573,45 @@ mod tests {
         for job in [Job::Remove, Job::StartSound] {
             let mut script = Script::ending_with(0);
             assert_eq!(script.does(&job).0, Outcome::FINISHED);
+        }
+    }
+
+    #[test]
+    fn a_removal_that_keeps_the_backup_is_told_from_one_that_failed() {
+        let any = Some("{0.0.1.00000000}.{6b4e9d1c-0001-4a5b-8c7d-112233445566}");
+        let seen = |process, stage| {
+            Some(Seen {
+                process,
+                beat: 1,
+                stage,
+            })
+        };
+        let at_work = [
+            seen(PROCESS, Stage::Preparing),
+            seen(PROCESS, Stage::PuttingBack),
+        ];
+        // It ended before it looked at a microphone, as if its lock could not
+        // be had: the backup is there from the time before.
+        let too_early = [
+            seen(PROCESS + 1, Stage::PuttingBack),
+            seen(PROCESS, Stage::Preparing),
+        ];
+        for (progress, code, kept, job, outcome) in [
+            (at_work, 20, true, Job::Remove, Outcome::RecordKept),
+            (at_work, 20, false, Job::Remove, Outcome::Failed),
+            (too_early, 20, true, Job::Remove, Outcome::Failed),
+            // Nobody knows how far that one came.
+            (at_work, 1, true, Job::Remove, Outcome::Stopped),
+            (at_work, 0, false, Job::Remove, Outcome::FINISHED),
+            // What was to be attached is not, whatever is kept.
+            (at_work, 20, true, attach(any), Outcome::Failed),
+        ] {
+            let mut script = Script::ending_with(code);
+            script.progress = progress.into();
+            script.record_is_kept = kept;
+            assert_eq!(script.does(&job).0, outcome, "{code}, {kept}, {job:?}");
+            let unlogged = script.notes.iter().any(|it| it == text::MAY_NOT_BE_LOGGED);
+            assert_eq!(unlogged, outcome == Outcome::Failed, "{:?}", script.notes);
         }
     }
 

@@ -28,6 +28,7 @@ use crate::paths::Unseen;
 use crate::place::Place;
 use crate::progress::Seen;
 use crate::services::Sound;
+use crate::shared_block::Installation;
 
 /// The file of the setup, which lies next to the window's.
 const PROGRAM: &str = "deinklang-apo-setup.exe";
@@ -180,6 +181,11 @@ impl Starter for Windows {
         let read = |place: &Place| place.load_backup().ok()??.backup.reaches;
         let reaches = self.place.as_ref().and_then(read);
         reaches.map_or(Reach::NotEvery, |reaches| reaches.reach())
+    }
+
+    fn record_is_kept(&mut self) -> bool {
+        let of = |place: &Place| Installation::of(&place.load_backup());
+        self.place.as_ref().map(of) == Some(Installation::FormatsKept)
     }
 
     fn sound(&mut self) -> io::Result<Sound> {

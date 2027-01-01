@@ -14,11 +14,13 @@ use windows::Win32::Media::Audio::{
 use windows::Win32::System::Com::{CLSCTX_ALL, CoTaskMemFree};
 use windows::core::HSTRING;
 
-use super::endpoints::enumerator;
+use super::endpoints::{Com, enumerator};
+use crate::retry::within;
 use crate::selftest::{
-    ModeResult, StreamFault, StreamMode, Verdict, delivers, not_opened, ran_enough, stream_fault,
-    verdict, waited_enough,
+    ModeResult, NO_ANSWER, StreamFault, StreamMode, Verdict, delivers, in_words, not_opened,
+    ran_enough, stream_fault, verdict, waited_enough,
 };
+use crate::text;
 
 /// How long the object is watched before a stream is opened, to see
 /// whether some other program keeps it busy.
@@ -36,12 +38,12 @@ const BUFFER: i64 = 1_000_000;
 
 /// Waits until the audio service offers the endpoint as active; otherwise
 /// returns the reason for the user.
-pub fn wait_until_active(endpoint: &HSTRING) -> Result<(), String> {
+pub fn wait_until_active(com: Com, endpoint: &HSTRING) -> Result<(), String> {
     let start = Instant::now();
     loop {
         // SAFETY: plain COM calls; the identifier is valid for the call.
         let active = unsafe {
-            enumerator()
+            enumerator(com)
                 .and_then(|enumerator| enumerator.GetDevice(endpoint))
                 .and_then(|device| device.GetState())
         };
@@ -106,13 +108,12 @@ pub struct Opened {
     pub format: MixFormat,
 }
 
-/// Opens the endpoint for a stream of this kind. COM has to be usable on the
-/// thread ([`super::endpoints::initialize_com`]).
-pub fn open(endpoint: &HSTRING, mode: StreamMode) -> windows::core::Result<Opened> {
+/// Opens the endpoint for a stream of this kind.
+pub fn open(com: Com, endpoint: &HSTRING, mode: StreamMode) -> windows::core::Result<Opened> {
     // SAFETY: plain COM calls on live interfaces, in the order the audio
     // API asks for; the mix format is freed as it asks.
     unsafe {
-        let device = enumerator()?.GetDevice(endpoint)?;
+        let device = enumerator(com)?.GetDevice(endpoint)?;
         let client: IAudioClient2 = device.Activate(CLSCTX_ALL, None)?;
         // Category and options are what decides which effects Windows
         // puts on the stream, and have to be set before `Initialize`.
@@ -150,6 +151,7 @@ pub fn open(endpoint: &HSTRING, mode: StreamMode) -> windows::core::Result<Opene
 /// and returns that number. `started` is called right before the stream
 /// starts.
 fn record(
+    com: Com,
     endpoint: &HSTRING,
     mode: StreamMode,
     started: impl FnOnce(),
@@ -157,7 +159,7 @@ fn record(
 ) -> windows::core::Result<u32> {
     let Opened {
         client, capture, ..
-    } = open(endpoint, mode)?;
+    } = open(com, endpoint, mode)?;
     // SAFETY: plain COM calls on live interfaces, in the order the audio
     // API asks for.
     unsafe {
@@ -183,26 +185,37 @@ fn record(
     }
 }
 
-/// Whether the endpoint can be recorded from: opens it the way an ordinary
+/// Whether the endpoint can be recorded from in this way: opens it as a
 /// program does and waits until it delivers. Silence counts, as long as
 /// it arrives. Right after the audio services started, [`wait_until_active`]
-/// has to come first.
-pub fn deliver(endpoint: &str) -> Result<(), StreamFault> {
+/// has to come first. One that does not come back is given up after
+/// [`NO_ANSWER`]. That counts as unavailable, with which no installation
+/// begins: its self-test would wait for the same effect.
+pub fn deliver(com: Com, endpoint: &str, mode: StreamMode) -> Result<(), StreamFault> {
     let endpoint = HSTRING::from(endpoint);
-    match record(&endpoint, StreamMode::Default, || {}, waited_enough) {
-        Ok(packets) if delivers(packets) => Ok(()),
-        Ok(_) => Err(StreamFault::Unavailable(
+    let recorded = within(NO_ANSWER, move || {
+        record(com, &endpoint, mode, || {}, waited_enough)
+    });
+    match recorded {
+        None => Err(StreamFault::Unavailable(text::no_answer())),
+        Some(Ok(packets)) if delivers(packets) => Ok(()),
+        Some(Ok(_)) => Err(StreamFault::Unavailable(
             "it opens, but hardly any audio arrives from it, or none".to_owned(),
         )),
-        Err(error) => Err(stream_fault(error.code().0 as u32, reason(&error))),
+        Some(Err(error)) => Err(stream_fault(error.code().0 as u32, reason(&error))),
     }
 }
 
 /// Records for a moment and returns how many blocks the object processed in
 /// that time, and how many packets arrived.
-fn watch(endpoint: &HSTRING, mode: StreamMode, pulse: &Pulse) -> windows::core::Result<(u32, u32)> {
+fn watch(
+    com: Com,
+    endpoint: &HSTRING,
+    mode: StreamMode,
+    pulse: &Pulse,
+) -> windows::core::Result<(u32, u32)> {
     let mut before = pulse.calls();
-    let packets = record(endpoint, mode, || before = pulse.calls(), ran_enough)?;
+    let packets = record(com, endpoint, mode, || before = pulse.calls(), ran_enough)?;
     Ok((pulse.calls().wrapping_sub(before), packets))
 }
 
@@ -215,14 +228,18 @@ pub fn reason(error: &windows::core::Error) -> String {
             error.message()
         )
     } else {
-        format!("{} ({:#010X})", error.message(), error.code().0)
+        let words = match error.message() {
+            words if words.is_empty() => in_words(error.code().0 as u32).to_owned(),
+            words => words,
+        };
+        format!("{words} ({:#010X})", error.code().0)
     }
 }
 
 /// Opens the endpoint in each of the four ways and judges each.
-pub fn test(endpoint: &str, pulse: &Pulse) -> Vec<ModeResult> {
+pub fn test(com: Com, endpoint: &str, pulse: &Pulse) -> Vec<ModeResult> {
     let endpoint = HSTRING::from(endpoint);
-    let ready = wait_until_active(&endpoint).map_err(Verdict::Unavailable);
+    let ready = wait_until_active(com, &endpoint).map_err(Verdict::Unavailable);
     StreamMode::ALL
         .into_iter()
         .map(|mode| {
@@ -239,7 +256,7 @@ pub fn test(endpoint: &str, pulse: &Pulse) -> Vec<ModeResult> {
                         break;
                     }
                 }
-                watch(&endpoint, mode, pulse)
+                watch(com, &endpoint, mode, pulse)
                     .map(|(during, packets)| verdict(idle, during, packets))
                     .map_err(|error| {
                         if error.code() == AUDCLNT_E_RAW_MODE_UNSUPPORTED {

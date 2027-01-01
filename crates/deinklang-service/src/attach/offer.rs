@@ -210,6 +210,10 @@ pub struct Ended {
     pub outcome: Outcome,
     /// Whether the job before it was the same errand and ended the same way.
     pub repeated: bool,
+    /// Whether the helper had kept its record already when this one began
+    /// ([`Outcome::RecordKept`]). Whoever begins the jobs has to remember that:
+    /// neither the state nor the outcome of a second try tells.
+    pub kept: bool,
 }
 
 impl Ended {
@@ -224,10 +228,34 @@ impl Ended {
         }
     }
 
+    /// Whether the record was kept, by this removal or by one before it, and
+    /// nothing speaks against that it still is: what the next try has to know
+    /// ([`Self::kept`]), also if it is begun while the state does not tell what is
+    /// in place, as without sound. One that came to nothing changes nothing, and
+    /// one that is done has given the record up. In very rare cases such a one
+    /// does not say that it is done, because the sound went off or the helper was
+    /// ended right after it: then this is wrong, and another try finds nothing
+    /// left to look at.
+    pub const fn has_kept(&self, state: &AudioState) -> bool {
+        let done = matches!(self.outcome, Outcome::Done { .. } | Outcome::AlreadyThere);
+        (self.kept || matches!(self.outcome, Outcome::RecordKept))
+            && matches!(self.errand, Errand::Remove)
+            && !offer(state).removes
+            && !done
+    }
+
+    /// Whether the processing is seen to be off and the record is kept all the
+    /// same, so that another removal looks once more. While there is no sound no
+    /// microphone can be looked at, and that comes first.
+    pub const fn keeps_record(&self, state: &AudioState) -> bool {
+        self.has_kept(state) && matches!(state, AudioState::NotAttached) && !self.lacks_sound()
+    }
+
     /// What it comes to once there is sound after all ([`tells_of_sound`]),
     /// whoever has started it: the same as if the helper had. Why it did not
     /// matters to nobody any more, and there is nothing left to try again. Only
-    /// a job that was cut short and was for something else still is.
+    /// a job that was cut short and was for something else still is, and so is a
+    /// record that was kept before the job.
     #[must_use]
     pub const fn with_sound(self) -> Self {
         if matches!(self.outcome, Outcome::CutShort) && !matches!(self.errand, Errand::StartSound) {
@@ -236,10 +264,17 @@ impl Ended {
                 ..self
             };
         }
+        if self.kept && matches!(self.errand, Errand::Remove) {
+            return Self {
+                outcome: Outcome::RecordKept,
+                ..self
+            };
+        }
         Self {
             errand: Errand::StartSound,
             outcome: Outcome::FINISHED,
             repeated: false,
+            kept: false,
         }
     }
 }
@@ -271,6 +306,7 @@ pub fn next(ended: &Ended, state: &AudioState, warning: Option<Warning>) -> Vec<
         errand,
         outcome,
         repeated,
+        kept: _,
     } = ended;
     let remedy = offer(state).remedy.map(Step::Remedy);
     let same = once_more(errand, state);
@@ -283,6 +319,14 @@ pub fn next(ended: &Ended, state: &AudioState, warning: Option<Warning>) -> Vec<
         Some(Warning::PartMissing) | None => Step::Unsigned,
     };
     let steps = match outcome {
+        // It is up to the user to connect the microphone, which may be at any
+        // time, so that stays also if a later try has come to nothing. Which
+        // microphone it is stands in the helper's log only.
+        _ if ended.keeps_record(state) => {
+            let own = matches!(outcome, Outcome::NotStarted | Outcome::PlaceRefused);
+            let log = if own { Step::OwnLog } else { FOLDER };
+            [Some(log), Some(Step::Again)]
+        }
         Outcome::Done { tested, .. } => match errand {
             Errand::Remove => [None, None],
             // It runs, says the helper, and the state still says it does not.
@@ -315,6 +359,8 @@ pub fn next(ended: &Ended, state: &AudioState, warning: Option<Warning>) -> Vec<
             [None, once(Some(Step::Remedy(Remedy::StartSound)))]
         }
         Outcome::CutShort => [None, Some(Step::Remedy(Remedy::StartSound))],
+        // The state does not say yet that nothing is attached.
+        Outcome::RecordKept => [Some(FOLDER), Some(Step::Again)],
         // Nothing is left that could be taken off, or be looked into.
         _ if errand == Errand::Remove && matches!(state, AudioState::NotAttached) => [None, None],
         // The state then calls for a repair, which would put back on what was
@@ -342,6 +388,8 @@ pub fn next(ended: &Ended, state: &AudioState, warning: Option<Warning>) -> Vec<
         | Outcome::Blocked => [None, None],
     };
     let possible = steps.into_iter().flatten().filter(|step| match step {
+        // Nothing is attached then, but there is a record to look at once more.
+        Step::Again if ended.keeps_record(state) => true,
         Step::Again | Step::Unsigned => can_begin(same, state),
         Step::Choose => can_choose(state),
         Step::Remedy(remedy) => remedy
@@ -373,7 +421,8 @@ const fn can_begin(errand: Errand, state: &AudioState) -> bool {
     match (state, errand) {
         (AudioState::SettingUp(_), _) => false,
         (_, Errand::StartSound) => true,
-        // There is no record to go by, and nothing to take off.
+        // There is no installation on record, and nothing to take off. A record
+        // that is kept without one (`Ended::keeps_record`) is up to [`next`].
         (AudioState::NotAttached, Errand::Update | Errand::Repair | Errand::Remove) => false,
         (AudioState::Failed(Trouble::Processor(Unreadable(_))), _) => false,
         (AudioState::Failed(Trouble::Processor(Newer)), errand) => {
@@ -459,7 +508,7 @@ mod tests {
         ]
     }
 
-    const OUTCOMES: [Outcome; 26] = [
+    const OUTCOMES: [Outcome; 27] = [
         Outcome::FINISHED,
         UNTESTED,
         Outcome::AlreadyThere,
@@ -471,6 +520,7 @@ mod tests {
         Outcome::OutOfTime { consent: true },
         Outcome::WentBack,
         Outcome::UndoIncomplete,
+        Outcome::RecordKept,
         Outcome::SoundNotStarted,
         Outcome::CutShort,
         Outcome::NoSuchMicrophone,
@@ -501,11 +551,14 @@ mod tests {
         for (state, ..) in table() {
             for errand in ERRANDS {
                 for outcome in OUTCOMES {
-                    for repeated in [false, true] {
+                    for (repeated, kept) in
+                        [(false, false), (true, false), (false, true), (true, true)]
+                    {
                         let ended = Ended {
                             errand,
                             outcome,
                             repeated,
+                            kept,
                         };
                         for warning in warnings {
                             check(ended, &state, warning, &next(&ended, &state, warning));
@@ -811,6 +864,14 @@ mod tests {
             // It was ended after it had taken everything off.
             (Remove, Outcome::Stopped, &none, &[], &[]),
             (Remove, Outcome::Failed, &none, &[], &[]),
+            // There is nothing to take off, but a microphone to look at.
+            (
+                Remove,
+                Outcome::RecordKept,
+                &none,
+                &[FOLDER, Again],
+                &[FOLDER, Again],
+            ),
         ];
         for &(errand, outcome, state, first, again) in rows {
             for (repeated, wanted) in [(false, first), (true, again)] {
@@ -818,6 +879,7 @@ mod tests {
                     errand,
                     outcome,
                     repeated,
+                    kept: false,
                 };
                 assert_eq!(next(&ended, state, None), wanted, "{ended:?}, {state:?}");
             }
@@ -849,6 +911,11 @@ mod tests {
                 if open {
                     let cut_short = (ended.errand, Outcome::Stopped, ended.repeated);
                     assert_eq!((after.errand, after.outcome, after.repeated), cut_short);
+                    assert_eq!(after.kept, ended.kept);
+                } else if ended.kept && ended.errand == Errand::Remove {
+                    // So is the look at what was kept before.
+                    let looks = (after.errand, after.outcome, after.kept);
+                    assert_eq!(looks, (Errand::Remove, Outcome::RecordKept, true));
                 } else {
                     let remedy = offer(state).remedy.map(Step::Remedy);
                     assert_eq!(steps, Vec::from_iter(remedy), "{ended:?}, {state:?}");
@@ -886,6 +953,7 @@ mod tests {
                 errand: Errand::SetUp,
                 outcome,
                 repeated,
+                kept: false,
             };
             let after = |warning| next(&ended, &AudioState::NotAttached, warning);
             assert_eq!(after(None), [Step::Unsigned]);
@@ -898,7 +966,10 @@ mod tests {
     fn the_same_twice_is_not_offered_a_third_time() {
         whatever_ends(|ended, state, _, steps| {
             // There the user has changed something in between, or can.
-            let theirs = matches!(ended.outcome, Outcome::Declined | Outcome::MicrophoneDenied);
+            let theirs = matches!(
+                ended.outcome,
+                Outcome::Declined | Outcome::MicrophoneDenied | Outcome::RecordKept
+            ) || ended.keeps_record(state);
             if ended.repeated && !theirs {
                 assert!(!steps.contains(&Step::Again), "{ended:?}, {state:?}");
                 let itself = steps
@@ -929,8 +1000,29 @@ mod tests {
     fn what_is_on_no_microphone_is_not_offered_to_be_removed() {
         whatever_ends(|ended, state, _, steps| {
             let removes = |step: &Step| step.begins(ended.errand) == Some(Errand::Remove);
-            let nothing_there = *state == AudioState::NotAttached;
+            let nothing_there = *state == AudioState::NotAttached && !ended.keeps_record(state);
             assert!(!nothing_there || !steps.iter().any(removes), "{ended:?}");
+        });
+    }
+
+    #[test]
+    fn a_record_that_was_kept_can_be_looked_at_again_whatever_a_later_try_came_to() {
+        whatever_ends(|ended, state, _, steps| {
+            let done = matches!(ended.outcome, Outcome::Done { .. } | Outcome::AlreadyThere);
+            let kept = ended.errand == Errand::Remove
+                && (ended.kept || ended.outcome == Outcome::RecordKept)
+                && *state == AudioState::NotAttached
+                // The sound comes first, and the record after it (`with_sound`).
+                && !(done || ended.lacks_sound());
+            assert_eq!(ended.keeps_record(state), kept, "{ended:?}, {state:?}");
+            if kept {
+                // The helper's own log says nothing of a try it never began.
+                let log = match ended.outcome {
+                    Outcome::NotStarted | Outcome::PlaceRefused => Step::OwnLog,
+                    _ => FOLDER,
+                };
+                assert_eq!(steps, [log, Step::Again], "{ended:?}");
+            }
         });
     }
 

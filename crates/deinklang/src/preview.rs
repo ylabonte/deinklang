@@ -471,6 +471,17 @@ fn views_of_setting_up(language: Language) -> Vec<(&'static str, App)> {
             }
         })
     };
+    // A removal that kept the record, and then another one.
+    let kept = |second| {
+        page(Ready, &|bench| {
+            bench.begin(Errand::Remove);
+            bench.end(Outcome::RecordKept, NotAttached);
+            bench.pass(10.0);
+            bench.press(Press::Step(Step::Again));
+            bench.end(second, NotAttached);
+            bench.pass(10.0);
+        })
+    };
     let trying = SetupStage::Trying { n: 2, of: 4 };
     let mut views = vec![
         ("set-up", first(some, None)),
@@ -566,6 +577,16 @@ fn views_of_setting_up(language: Language) -> Vec<(&'static str, App)> {
         (
             "over-removal-failed",
             over(Errand::Remove, &Ready, Outcome::Failed, &incomplete()),
+        ),
+        (
+            "over-removal-record-kept",
+            over(Errand::Remove, &Ready, Outcome::RecordKept, &NotAttached),
+        ),
+        ("over-removal-record-kept-again", kept(Outcome::RecordKept)),
+        ("over-removal-record-kept-declined", kept(Outcome::Declined)),
+        (
+            "over-removal-record-kept-part-missing",
+            kept(Outcome::PartMissing),
         ),
         (
             "over-removal-cut-short",

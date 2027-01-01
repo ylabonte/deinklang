@@ -13,21 +13,32 @@ use windows::Win32::System::Com::{
 };
 use windows::Win32::System::Variant::VT_LPWSTR;
 
-use crate::endpoint::{Endpoint, Presence};
+use crate::endpoint::{Endpoint, NO_NAME, Presence};
 
-/// Makes COM usable on this thread; needed before anything else in here.
+/// That COM can be used, which the audio API needs. There is no other way to
+/// come by one than [`initialize_com`], and whatever asks for microphones or
+/// records from them wants to see it. So the compiler refuses what would fail
+/// at run time: `uninstall` once left it out, and Windows then said of every
+/// microphone that it was not there.
+///
+/// It may be handed on to threads that ask for no kind of COM themselves: they
+/// share that of the process.
+#[derive(Clone, Copy, Debug)]
+pub struct Com(());
+
+/// Makes COM usable on this thread.
 ///
 /// Nothing takes it back, and a thread that ends leaves it behind in the
 /// process. So it is for the few threads a program has for this, and not for
 /// one that is made anew with every question.
-pub fn initialize_com() -> io::Result<()> {
+pub fn initialize_com() -> windows::core::Result<Com> {
     // SAFETY: nothing is passed, and nothing that was made with it can
     // outlive it, because it is never taken back.
     unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.ok()?;
-    Ok(())
+    Ok(Com(()))
 }
 
-pub fn enumerator() -> windows::core::Result<IMMDeviceEnumerator> {
+pub fn enumerator(_: Com) -> windows::core::Result<IMMDeviceEnumerator> {
     // SAFETY: a class and an interface that belong together.
     unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) }
 }
@@ -52,12 +63,12 @@ fn friendly_name(device: &IMMDevice) -> Option<String> {
 
 /// The microphone a voice chat gets that names none, or else the one that any
 /// program gets; none if Windows has no such.
-pub fn default_capture() -> Option<String> {
+pub fn default_capture(com: Com) -> Option<String> {
     let of = |role| {
         // SAFETY: plain COM calls on live interfaces; the identifier is freed
         // as the API asks.
         unsafe {
-            let device = enumerator()?.GetDefaultAudioEndpoint(eCapture, role)?;
+            let device = enumerator(com)?.GetDefaultAudioEndpoint(eCapture, role)?;
             let raw = device.GetId()?;
             let id = raw.to_string();
             CoTaskMemFree(Some(raw.as_ptr().cast()));
@@ -71,12 +82,12 @@ pub fn default_capture() -> Option<String> {
 
 /// All capture endpoints, also the ones that are disabled or unplugged, so
 /// that the user sees why one cannot be chosen.
-pub fn capture() -> io::Result<Vec<Endpoint>> {
+pub fn capture(com: Com) -> io::Result<Vec<Endpoint>> {
     // SAFETY: plain COM calls on live interfaces; the identifier is freed
     // as the API asks.
     unsafe {
         let devices =
-            enumerator()?.EnumAudioEndpoints(eCapture, DEVICE_STATE(DEVICE_STATEMASK_ALL))?;
+            enumerator(com)?.EnumAudioEndpoints(eCapture, DEVICE_STATE(DEVICE_STATEMASK_ALL))?;
         let mut endpoints = Vec::new();
         for index in 0..devices.GetCount()? {
             let device = devices.Item(index)?;
@@ -85,7 +96,7 @@ pub fn capture() -> io::Result<Vec<Endpoint>> {
             CoTaskMemFree(Some(raw.as_ptr().cast()));
             let id = id.map_err(io::Error::other)?;
             endpoints.push(Endpoint {
-                name: friendly_name(&device).unwrap_or_else(|| "(no name)".to_owned()),
+                name: friendly_name(&device).unwrap_or_else(|| NO_NAME.to_owned()),
                 presence: Presence::from_state(device.GetState()?.0),
                 id,
             });

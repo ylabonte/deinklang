@@ -68,6 +68,14 @@ pub enum StreamFault {
     Unclear(String),
 }
 
+impl StreamFault {
+    /// Whether an effect may be to blame. Not where the microphone is gone,
+    /// somebody else's or not to be used, which says nothing about it.
+    pub fn may_be_an_effect(&self) -> bool {
+        matches!(self, Self::Refused(_) | Self::Unclear(_))
+    }
+}
+
 /// What the test found for one kind of stream.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Verdict {
@@ -118,6 +126,11 @@ pub const ENOUGH_PACKETS: u32 = 20;
 /// to switch to their microphone.
 const OPEN: Duration = Duration::from_millis(700);
 const LONGEST: Duration = Duration::from_secs(5);
+
+/// How long a recording that only shows whether the microphone opens may
+/// take with everything: as long again for opening it, which an effect of the
+/// driver takes part in and could keep from ever coming to an end.
+pub const NO_ANSWER: Duration = LONGEST.saturating_mul(2);
 
 /// Whether so many packets show that the microphone delivers. One or two do
 /// not: a stream can stall right after them.
@@ -271,6 +284,50 @@ pub fn judge(results: &[ModeResult]) -> Judgement {
     } else {
         Judgement::Untestable
     }
+}
+
+/// What came of the ordinary recording.
+pub fn ordinary(results: &[ModeResult]) -> Result<(), StreamFault> {
+    let ordinary = |result: &&ModeResult| result.mode == StreamMode::Default;
+    match results.iter().find(ordinary).map(|result| &result.verdict) {
+        Some(Verdict::Refused(reason)) => Err(StreamFault::Refused(reason.clone())),
+        Some(Verdict::Unclear(reason)) => Err(StreamFault::Unclear(reason.clone())),
+        Some(Verdict::Unavailable(reason)) => Err(StreamFault::Unavailable(reason.clone())),
+        Some(Verdict::NoAudio) => Err(StreamFault::Unavailable(
+            "hardly any audio arrived".to_owned(),
+        )),
+        _ => Ok(()),
+    }
+}
+
+/// Whether every kind of recording there is on the microphone opened. One that
+/// does not can make Windows drop what it keeps of the formats.
+pub fn all_open(results: &[ModeResult]) -> bool {
+    !results.iter().any(|result| {
+        matches!(
+            result.verdict,
+            Verdict::Refused(_) | Verdict::Unavailable(_) | Verdict::Unclear(_)
+        )
+    })
+}
+
+/// What an error of the audio API means, for those Windows has no words for.
+pub fn in_words(code: u32) -> &'static str {
+    match code {
+        0x8889_0004 | 0x8889_0026 => "it was unplugged or its settings were changed meanwhile",
+        0x8889_000A => "another program uses it alone",
+        0x8889_000F => "Windows could not set it up for a recording",
+        0x8889_0010 => "the audio services do not run",
+        _ => "Windows gives no reason, only a number",
+    }
+}
+
+/// Whether an effect may have kept some kind of recording from opening. Not
+/// what came of raw ones alone: many microphones offer no raw mode.
+pub fn an_effect_failed(results: &[ModeResult]) -> bool {
+    results.iter().any(|result| {
+        !result.mode.raw() && matches!(result.verdict, Verdict::Refused(_) | Verdict::Unclear(_))
+    })
 }
 
 /// Whether an ordinary recording did not open and the error does not tell why.
@@ -539,6 +596,15 @@ pub(crate) mod tests {
         }
     }
 
+    #[test]
+    fn an_error_windows_has_no_words_for_gets_some() {
+        assert_eq!(in_words(0x8889_000A), "another program uses it alone");
+        let known = [0x8889_0004, 0x8889_000A, 0x8889_000F, 0x8889_0010];
+        for code in known {
+            assert_ne!(in_words(code), in_words(1), "{code:#X}");
+        }
+    }
+
     /// What Windows says of a file that is no library.
     pub fn no_library() -> Verdict {
         let words = "%1 is not a valid Win32 application. (0x800700C1)";
@@ -660,6 +726,39 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn an_ordinary_recording_that_hardly_delivers_is_not_said_to_open() {
+        let mut all = results(&[]);
+        assert_eq!(ordinary(&all), Ok(()));
+        all[0].verdict = Verdict::NoAudio;
+        let hardly = "hardly any audio arrived".to_owned();
+        assert_eq!(ordinary(&all), Err(StreamFault::Unavailable(hardly)));
+        // Whatever became of the others.
+        all[0].verdict = Verdict::Ran;
+        all[1].verdict = no_library();
+        assert_eq!(ordinary(&all), Ok(()));
+    }
+
+    #[test]
+    fn a_kind_of_recording_that_does_not_open_is_noticed_among_those_that_do() {
+        use Verdict::{Busy, DidNotRun, NoAudio, NotOffered, Ran};
+        for open in [Busy, DidNotRun, NoAudio, NotOffered, Ran] {
+            let mut results = results(&StreamMode::ALL);
+            results[1].verdict = open;
+            assert!(all_open(&results), "{results:?}");
+        }
+        let words = || "words".to_owned();
+        for shut in [
+            no_library(),
+            Verdict::Unavailable(words()),
+            Verdict::Unclear(words()),
+        ] {
+            let mut results = results(&StreamMode::ALL);
+            results[1].verdict = shut;
+            assert!(!all_open(&results), "{results:?}");
+        }
+    }
+
+    #[test]
     fn every_program_is_reached_only_if_every_kind_of_stream_was_seen_to_be() {
         let all = Reaches::of(&results(&StreamMode::ALL));
         assert_eq!(all.reach(), Reach::Every);
@@ -721,6 +820,27 @@ pub(crate) mod tests {
             asks,
             [(false, false), (true, false), (false, true), (true, true)]
         );
+    }
+
+    #[test]
+    fn a_raw_recording_that_fails_alone_is_no_sign_of_an_effect_that_fails() {
+        let refused = Verdict::Refused("no raw mode".to_owned());
+        for (failing, wanted) in [
+            (StreamMode::Default, true),
+            (StreamMode::Communications, true),
+            (StreamMode::Raw, false),
+            (StreamMode::CommunicationsRaw, false),
+        ] {
+            let results = StreamMode::ALL.map(|mode| ModeResult {
+                mode,
+                verdict: if mode == failing {
+                    refused.clone()
+                } else {
+                    Verdict::Ran
+                },
+            });
+            assert_eq!(an_effect_failed(&results), wanted, "{failing:?}");
+        }
     }
 
     #[test]

@@ -8,6 +8,9 @@ use deinklang_windows::identity::{CLSID, guid_string};
 use crate::names::{self, pid};
 use crate::registry::{Registry, Value, same_name};
 
+/// Stands in the list for the name of a microphone that Windows does not tell.
+pub const NO_NAME: &str = "(no name)";
+
 /// Whether an endpoint can be used right now. The numbers are the
 /// `DEVICE_STATE_*` flags of `mmdeviceapi.h`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -142,6 +145,18 @@ pub fn find<'a>(endpoints: &'a [Endpoint], wanted: &str) -> Result<&'a Endpoint,
     }
 }
 
+/// The values that each name an effect, or a list of them.
+const EFFECTS: [u32; 8] = [
+    pid::PRE_MIX,
+    pid::POST_MIX,
+    pid::STREAM,
+    pid::MODE,
+    pid::ENDPOINT,
+    pid::COMPOSITE_STREAM,
+    pid::COMPOSITE_MODE,
+    pid::COMPOSITE_ENDPOINT,
+];
+
 /// What an endpoint's `FxProperties` key holds.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct FxState {
@@ -149,6 +164,39 @@ pub struct FxState {
     /// (the generic USB audio driver, for one) leave it out.
     pub exists: bool,
     pub values: Vec<(String, Value)>,
+}
+
+/// See [`FxState::before_the_mix`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BeforeTheMix {
+    any: bool,
+    /// The effects of the single streams.
+    streams: [Option<Value>; 2],
+    /// The others: the legacy one, and those of a mode.
+    others: [Option<Value>; 3],
+    off: bool,
+}
+
+impl BeforeTheMix {
+    /// With "audio enhancements" switched off.
+    pub fn switched_off() -> Self {
+        Self {
+            off: true,
+            ..Self::default()
+        }
+    }
+
+    /// Whether what Windows worked out with the one was seen to be good for the
+    /// other as well: where Deinklang's was the mode effect or the legacy one,
+    /// in the place of the driver's, all of it outlived the swap both ways.
+    pub fn serves(&self, other: &Self) -> bool {
+        let ours = |state: &Self| {
+            let classes = state.others.iter().flatten().filter_map(Value::as_string);
+            classes.into_iter().any(|class| is_ours(&class))
+        };
+        (self.any, &self.streams, self.off) == (other.any, &other.streams, other.off)
+            && (self.others == other.others || ours(self) || ours(other))
+    }
 }
 
 impl FxState {
@@ -196,6 +244,49 @@ impl FxState {
         ]
         .into_iter()
         .any(|pid| self.get(&names::fx(pid)).is_some())
+    }
+
+    /// What decides whether the formats Windows has worked out for the
+    /// microphone still fit when the audio services start, as far as the
+    /// trials on Windows showed ([`crate::formats`]): the effects that run
+    /// before the endpoint's own, and whether there is any effect at all. While
+    /// "audio enhancements" are switched off, none counts, whatever is
+    /// registered. States of which this is the same are the same to it; it may
+    /// differ where Windows would not mind.
+    pub fn before_the_mix(&self) -> BeforeTheMix {
+        if self.effects_disabled() {
+            return BeforeTheMix::switched_off();
+        }
+        let one = |pid| self.get(&names::fx(pid)).cloned();
+        BeforeTheMix {
+            any: EFFECTS.into_iter().any(|pid| one(pid).is_some()),
+            streams: [pid::STREAM, pid::COMPOSITE_STREAM].map(one),
+            others: [
+                one(pid::PRE_MIX).filter(|_| !self.has_modern_effects()),
+                one(pid::MODE),
+                one(pid::COMPOSITE_MODE),
+            ],
+            off: false,
+        }
+    }
+
+    /// Whether an effect that is not Deinklang's runs on the endpoint, unless
+    /// "audio enhancements" are switched off. Only that can keep Windows from
+    /// working out the formats anew.
+    pub fn has_others(&self) -> bool {
+        let theirs = |value: &Value| value.as_string().is_none_or(|class| !is_ours(&class));
+        let ignored: &[u32] = if self.has_modern_effects() {
+            &[pid::PRE_MIX, pid::POST_MIX]
+        } else {
+            &[]
+        };
+        let mut heeded = EFFECTS.into_iter().filter(|pid| !ignored.contains(pid));
+        heeded.any(|pid| self.get(&names::fx(pid)).is_some_and(theirs))
+    }
+
+    /// The same, with the switch.
+    pub fn others_run(&self) -> bool {
+        !self.effects_disabled() && self.has_others()
     }
 
     /// How `later` differs from this state, one line each; nothing if the
@@ -323,6 +414,33 @@ pub(crate) mod tests {
             endpoint(2, "Headset Microphone (A50)", Presence::Active),
             endpoint(3, "Line (Scarlett 2i2 USB)", Presence::Unplugged),
         ]
+    }
+
+    #[test]
+    fn what_was_worked_out_for_the_drivers_effect_serves_ours_in_its_place_and_back() {
+        let state = |values: &[(&str, Value)]| {
+            let registry = MemoryRegistry::default().with(&names::fx_key(GUID), values);
+            FxState::read(&registry, GUID).unwrap().before_the_mix()
+        };
+        let one = |pid, class: &str| state(&[(&*names::fx(pid), Value::string(class))]);
+        let ours = "{00FC2DDE-A6EB-4EA6-AD32-98820846177C}";
+        let driver = one(pid::MODE, "{driver mfx}");
+        for pid in [pid::MODE, pid::PRE_MIX] {
+            assert!(driver.serves(&one(pid, ours)));
+            assert!(one(pid, ours).serves(&driver));
+        }
+        assert!(!driver.serves(&one(pid::MODE, "{another mfx}")));
+        assert!(!driver.serves(&one(pid::STREAM, ours)));
+        // While they are switched off it does not matter which they are.
+        let off = |class| {
+            state(&[
+                (&*names::fx(pid::STREAM), Value::string(class)),
+                (names::DISABLE_EFFECTS, Value::dword(1)),
+            ])
+        };
+        assert_eq!(off(ours), off("{driver sfx}"));
+        assert_eq!(off(ours), BeforeTheMix::switched_off());
+        assert!(!off(ours).serves(&driver) && !driver.serves(&off(ours)));
     }
 
     #[test]

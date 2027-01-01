@@ -5,7 +5,8 @@
 
 use deinklang_apo_setup::args::{self, Command};
 use deinklang_apo_setup::plan::Slot;
-use deinklang_apo_setup::selftest::{ModeResult, StreamMode, Verdict, table};
+use deinklang_apo_setup::seen::Kept;
+use deinklang_apo_setup::selftest::{ModeResult, StreamFault, StreamMode, Verdict, table};
 use deinklang_apo_setup::{names, text};
 use deinklang_service::attach::Outcome;
 use deinklang_windows::Mode;
@@ -158,8 +159,24 @@ fn the_sheet_names_what_the_setup_names() {
             text::NONE_LEFT,
         ),
         (
+            "Deinklang's effect is off the microphone, but the backup was kept",
+            text::FORMATS_KEPT,
+        ),
+        (
+            "Not installed. The backup is only kept",
+            &text::kept_for_the_formats(&[("", Some("Microphone"))]),
+        ),
+        (
+            "Not looked at in the end",
+            &text::not_looked_at("Microphone", text::NOT_OFFERED, true),
+        ),
+        (
+            "What the installation changed is taken back.",
+            &text::taken_back_without_a_record("Microphone", true),
+        ),
+        (
             "It is in place again, but the test did not see it run",
-            &text::back_not_run(true),
+            &text::back_not_run(false, true),
         ),
         (
             "It is in place again, but an ordinary recording does not open now",
@@ -211,6 +228,27 @@ fn the_sheet_names_what_the_setup_names() {
         let quoted = format!("`{quoted}`");
         assert!(sheet.contains(&quoted), "{quoted}");
         assert!(said.starts_with(quoted.trim_matches('`')), "{said}");
+    }
+    // These have something before the part that is quoted.
+    let denied = StreamFault::Denied(String::new());
+    for (quoted, said) in [
+        (
+            "did not open for an ordinary recording when this setup last tried it",
+            text::shut("", &denied, true, true),
+        ),
+        (
+            "stays in the backup",
+            text::stays_in_the_backup("", &Kept::NotSeen),
+        ),
+        ("Windows had lost", text::formats_put_back("", 1)),
+        ("may stop at the next voice chat", text::fragile("")),
+        (
+            "\"Audio enhancements\" are switched off for",
+            text::enhancements_off(""),
+        ),
+    ] {
+        assert!(sheet.contains(&format!("`{quoted}`")), "{quoted}");
+        assert!(said.contains(quoted), "{said}");
     }
     let way_out = "net start audiosrv";
     assert!(sheet.contains(way_out) && text::AUDIO_NOT_STARTED.contains(way_out));

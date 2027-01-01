@@ -19,7 +19,7 @@ use deinklang_windows::{Control, Mode};
 use crate::endpoint::Endpoint;
 use crate::install::System;
 use crate::registry::{Registry, Value};
-use crate::selftest::{ModeResult, StreamFault};
+use crate::selftest::{ModeResult, StreamFault, StreamMode};
 use crate::services::Work;
 use crate::shared_block::NotPrepared;
 use crate::text;
@@ -106,6 +106,14 @@ impl System for UntilTheEnd<'_> {
         self.machine.start_audio()
     }
 
+    fn audio_runs(&mut self) -> bool {
+        self.machine.audio_runs()
+    }
+
+    fn audio_is_down(&mut self) -> bool {
+        self.machine.audio_is_down()
+    }
+
     fn endpoints(&mut self) -> io::Result<Vec<Endpoint>> {
         self.machine.endpoints()
     }
@@ -114,8 +122,12 @@ impl System for UntilTheEnd<'_> {
         self.unless_ending().wait_for_microphone(endpoint)
     }
 
-    fn try_microphone(&mut self, endpoint: &str) -> Result<(), StreamFault> {
-        self.unless_ending().try_microphone(endpoint)
+    fn try_microphone(&mut self, endpoint: &str, mode: StreamMode) -> Result<(), StreamFault> {
+        self.unless_ending().try_microphone(endpoint, mode)
+    }
+
+    fn wait_a_moment(&mut self) {
+        self.unless_ending().wait_a_moment();
     }
 
     fn library(&self) -> Result<u64, String> {
@@ -299,9 +311,20 @@ mod tests {
     }
 
     #[test]
+    fn whether_the_sound_runs_is_asked_of_the_machine() {
+        let mut system = FakeSystem::new(vendor_machine(), &[]);
+        for runs in [true, false] {
+            system.audio_running = runs;
+            let work = system.work.clone();
+            let mut until = UntilTheEnd::new(&mut system, &work, end);
+            assert_eq!((until.audio_runs(), until.audio_is_down()), (runs, !runs));
+        }
+    }
+
+    #[test]
     fn once_the_end_has_begun_no_change_and_no_recording_reaches_the_machine() {
         type Act = fn(&mut dyn System);
-        let acts: [(&str, Act); 13] = [
+        let acts: [(&str, Act); 14] = [
             ("set", |system| {
                 let _ = system.set("key", "name", &Value::dword(1));
             }),
@@ -320,6 +343,7 @@ mod tests {
             ("stop audio", |system| {
                 let _ = system.stop_audio();
             }),
+            ("wait a moment", |system| system.wait_a_moment()),
             ("install library", |system| {
                 let _ = system.install_library();
             }),
@@ -341,7 +365,7 @@ mod tests {
                 let _ = system.wait_for_microphone(&microphone().id);
             }),
             ("record", |system| {
-                let _ = system.try_microphone(&microphone().id);
+                let _ = system.try_microphone(&microphone().id, StreamMode::Default);
             }),
             ("self-test", |system| {
                 let _ = system.self_test(&microphone().id, "block");

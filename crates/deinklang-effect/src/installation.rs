@@ -217,7 +217,8 @@ impl Records {
         };
         match (known.kind, &known.whole) {
             (Kind::Whole, Some(whole)) => Installation::Whole(whole.clone()),
-            (Kind::Nothing, _) => Installation::Nothing,
+            // What the setup keeps the file for then is no installation.
+            (Kind::Nothing | Kind::FormatsKept, _) => Installation::Nothing,
             (Kind::Unfinished, _) if !quiet => Installation::Changing,
             (Kind::Unfinished, _) => Installation::Unfinished {
                 older_kept: known.older_kept,
@@ -553,6 +554,21 @@ pub(crate) mod tests {
             newer: false,
         };
         assert_eq!(records.look(at(11.0)), gone);
+    }
+
+    #[test]
+    fn a_backup_that_is_only_kept_for_the_formats_is_no_installation() {
+        let directory = Directory::new();
+        let mut journal = directory.install(None);
+        journal.keep_for_formats(&[]);
+        let mut records = Records::new(directory.place());
+        for seconds in [0.0, 1.0, 100.0] {
+            assert_eq!(records.look(at(seconds)), Installation::Nothing);
+        }
+        // A setup that begins with it is one at work.
+        let endpoint = journal.backup.endpoint.clone();
+        journal.renew(&endpoint, "Microphone", None).unwrap();
+        assert_eq!(records.look(at(101.0)), Installation::Changing);
     }
 
     #[test]

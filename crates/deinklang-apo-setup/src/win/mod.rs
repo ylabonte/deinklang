@@ -47,6 +47,7 @@ use windows::Win32::UI::Shell::{
 use windows::core::{GUID, HSTRING};
 
 use self::elevation::Shown;
+use self::endpoints::{Com, initialize_com};
 use self::registry::WindowsRegistry;
 use self::services::ServiceManager;
 use crate::args::{self, Command, Invocation};
@@ -61,7 +62,7 @@ use crate::place::Place;
 use crate::progress::{self, Progress};
 use crate::registry::{Registry, Value};
 use crate::report::{self, BlockReport, Snapshot};
-use crate::selftest::{self, Judgement, ModeResult, StreamFault};
+use crate::selftest::{self, Judgement, ModeResult, StreamFault, StreamMode};
 use crate::services::{AudioServices, Sound};
 use crate::shared_block::{self, Installation, NotPrepared};
 use crate::{exit_code, lock, mode, names, retry, text};
@@ -204,6 +205,9 @@ struct Machine<'a> {
     log: Log,
     registry: WindowsRegistry,
     services: AudioServices,
+    /// Made ready together with the machine, so that no command can go without
+    /// it; or why it is not, which every question about a microphone comes to.
+    com: windows::core::Result<Com>,
     paths: Paths,
     /// What there is to install, or why there is nothing.
     library: Result<Library, String>,
@@ -251,6 +255,7 @@ impl<'a> Machine<'a> {
             log,
             registry: WindowsRegistry::machine(),
             services: AudioServices::default(),
+            com: initialize_com(),
             paths,
             library,
             progress: None,
@@ -347,17 +352,57 @@ impl System for Machine<'_> {
         Ok(())
     }
 
+    fn audio_runs(&mut self) -> bool {
+        // Asks for no right but to look: it is also asked where the right to
+        // start them is what is missing.
+        ServiceManager::connect()
+            .and_then(|manager| manager.sound())
+            .is_ok_and(|sound| sound == Sound::Runs)
+    }
+
+    fn audio_is_down(&mut self) -> bool {
+        ServiceManager::connect()
+            .and_then(|manager| manager.services())
+            .is_ok_and(|services| services == [Some(false); 2])
+    }
+
     fn endpoints(&mut self) -> io::Result<Vec<Endpoint>> {
-        endpoints::capture()
+        endpoints::capture(self.com.clone()?)
     }
 
     fn wait_for_microphone(&mut self, endpoint: &str) -> Result<(), String> {
-        streams::wait_until_active(&HSTRING::from(endpoint))
+        let there = match &self.com {
+            Ok(com) => streams::wait_until_active(*com, &HSTRING::from(endpoint)),
+            Err(error) => Err(streams::reason(error)),
+        };
+        // What the user is told does not always say why.
+        if let Err(reason) = &there {
+            self.record(&format!("waited for the microphone in vain: {reason}"));
+        }
+        there
     }
 
-    fn try_microphone(&mut self, endpoint: &str) -> Result<(), StreamFault> {
-        self.record("trying the microphone");
-        streams::deliver(endpoint)
+    fn try_microphone(&mut self, endpoint: &str, mode: StreamMode) -> Result<(), StreamFault> {
+        // Before, too: a broken effect can keep the recording from returning
+        // until it is given up.
+        self.record(&format!("trying the microphone ({})", mode.label()));
+        let tried = match &self.com {
+            Ok(com) => streams::deliver(*com, endpoint, mode),
+            Err(error) => Err(StreamFault::Unavailable(streams::reason(error))),
+        };
+        let came_to = match &tried {
+            Ok(()) => "it opens and delivers".to_owned(),
+            Err(fault) => format!("{fault:?}"),
+        };
+        self.record(&format!(
+            "tried the microphone ({}): {came_to}",
+            mode.label()
+        ));
+        tried
+    }
+
+    fn wait_a_moment(&mut self) {
+        std::thread::sleep(install::A_MOMENT);
     }
 
     fn library(&self) -> Result<u64, String> {
@@ -436,7 +481,13 @@ impl System for Machine<'_> {
         self.record("self-test");
         // What is wrong with the block now is wrong with this attempt, and
         // goes with it.
-        self_test(endpoint, &self.paths.block(block), io::Error::to_string)
+        let com = self.com.clone()?;
+        self_test(
+            com,
+            endpoint,
+            &self.paths.block(block),
+            io::Error::to_string,
+        )
     }
 
     fn stage(&mut self, stage: Stage) {
@@ -474,13 +525,14 @@ fn clone_error(error: &io::Error) -> io::Error {
 
 /// `why` says what it means that the block cannot be used.
 fn self_test(
+    com: Com,
     endpoint: &str,
     block: &Path,
     why: impl Fn(&io::Error) -> String,
 ) -> io::Result<Vec<ModeResult>> {
     let pulse = mapping::watch(block)
         .map_err(|error| io::Error::other(format!("the shared block: {}", why(&error))))?;
-    Ok(streams::test(endpoint, &pulse))
+    Ok(streams::test(com, endpoint, &pulse))
 }
 
 impl Drop for Machine<'_> {
@@ -535,13 +587,13 @@ impl From<String> for NotBegun {
 /// What a command that only looks came to: whether it did what it was asked.
 type Looked = Result<bool, NotBegun>;
 
-fn explained<T>(what: &str, result: io::Result<T>) -> Result<T, String> {
+fn explained<T>(what: &str, result: Result<T, impl Display>) -> Result<T, String> {
     result.map_err(|error| format!("{what}: {error}"))
 }
 
 fn list(out: &mut dyn Write) -> Looked {
-    explained("COM", endpoints::initialize_com())?;
-    let endpoints = explained("Listing the microphones", endpoints::capture())?;
+    let com = explained("COM", initialize_com())?;
+    let endpoints = explained("Listing the microphones", endpoints::capture(com))?;
     let lines = report::list(&WindowsRegistry::machine(), &endpoints);
     print(out, explained("Reading the registry", lines)?);
     Ok(true)
@@ -624,12 +676,15 @@ fn run_self_test(there: &Unseen, out: &mut dyn Write) -> Looked {
     let journal = backup
         .map_err(|error| format!("The backup cannot be read: {}", text::reason(&error)))?
         .ok_or_else(|| "The effect is not installed (there is no backup).".to_owned())?;
-    explained("COM", endpoints::initialize_com())?;
+    let com = explained("COM", initialize_com())?;
     let results = explained(
         "The self-test",
-        self_test(&journal.backup.endpoint, &paths.block(&file), |error| {
-            shared_block::explained(error, installation, &file)
-        }),
+        self_test(
+            com,
+            &journal.backup.endpoint,
+            &paths.block(&file),
+            |error| shared_block::explained(error, installation, &file),
+        ),
     )?;
     print(out, selftest::table(&results));
     let guid = journal.backup.endpoint_guid();
@@ -712,27 +767,31 @@ fn change(invocation: &Invocation, out: &mut dyn Write, mut log: Log) -> Outcome
         Err((outcome, reason)) => return refuse(out, outcome, reason),
     };
     let backup = paths.backup.clone();
-    let (Some(request), Command::Install { library, .. }) =
-        (Request::of(&invocation.command), &invocation.command)
-    else {
-        let mut machine = Machine::new(out, log, paths, Err(String::new()));
-        machine.watched = !invocation.for_window;
-        machine.record("uninstall");
-        enable_privileges(&mut machine);
-        return install::uninstall(&mut until_the_end(&mut machine), &backup);
+    let request = Request::of(&invocation.command);
+    let library = match &invocation.command {
+        Command::Install { library, .. } => library_at_hand(library.as_deref()),
+        _ => Err(String::new()),
     };
-    let mut machine = Machine::new(out, log, paths, library_at_hand(library.as_deref()));
-    machine.deadline = invocation.deadline(begun);
+    let mut machine = Machine::new(out, log, paths, library);
     machine.watched = !invocation.for_window;
-    machine.record(&match request.microphone {
-        Some(endpoint) => format!("install on {endpoint}"),
-        None => "install where it is".to_owned(),
+    machine.record(&match &request {
+        Some(request) => match request.microphone {
+            Some(endpoint) => format!("install on {endpoint}"),
+            None => "install where it is".to_owned(),
+        },
+        None => "uninstall".to_owned(),
     });
-    if let Err(error) = endpoints::initialize_com() {
-        machine.say(&format!("COM: {error}"));
+    // Neither gets anywhere without it: nothing can be tested, and nothing be
+    // looked at after the removal.
+    if let Err(error) = machine.com.clone() {
+        machine.say(&format!("COM: {error}. Nothing was changed."));
         return Outcome::Failed;
     }
     enable_privileges(&mut machine);
+    let Some(request) = request else {
+        return install::uninstall(&mut until_the_end(&mut machine), &backup);
+    };
+    machine.deadline = invocation.deadline(begun);
     install::install(&mut until_the_end(&mut machine), &backup, &request)
 }
 
@@ -771,10 +830,7 @@ fn start_sound(out: &mut dyn Write, mut log: Log) -> Outcome {
 /// on its thread in another way than the audio API does (Learn,
 /// "ShellExecuteExW"), so these are asked for on a thread of their own.
 fn microphones() -> io::Result<Vec<Endpoint>> {
-    let asked = std::thread::spawn(|| {
-        endpoints::initialize_com()?;
-        endpoints::capture()
-    });
+    let asked = std::thread::spawn(|| endpoints::capture(initialize_com()?));
     let failed = |_| Err(io::Error::other("the microphones could not be listed"));
     asked.join().unwrap_or_else(failed)
 }
@@ -916,6 +972,8 @@ pub(crate) fn run(invocation: &Invocation, out: &mut dyn Write) -> u8 {
 
 #[cfg(test)]
 mod tests {
+    use windows::Win32::Foundation::CO_E_NOTINITIALIZED;
+
     use super::*;
     use crate::journal::tests::Scratch;
 
@@ -945,6 +1003,40 @@ mod tests {
             assert_eq!(refused.reason, reason);
         }
         assert!(out.is_empty(), "{}", String::from_utf8_lossy(&out));
+    }
+
+    /// Nothing else in this test program makes COM ready for good, or a machine
+    /// without it would go unnoticed here: a thread shares what another one
+    /// left behind.
+    #[test]
+    fn the_machine_every_command_works_on_can_ask_for_microphones() {
+        let scratch = Scratch::new();
+        let paths = Unseen::new(scratch.0.clone()).without_a_look();
+        let log = paths.log.clone();
+        let mut out = Vec::new();
+        let mut machine = Machine::new(
+            &mut out,
+            Log::new(local_time),
+            paths,
+            Err("none".to_owned()),
+        );
+        // What Windows says of an audio API that is used without COM. There
+        // may be no microphone, and no sound at all: that is another error.
+        let without_com = CO_E_NOTINITIALIZED.0;
+        if let Err(error) = machine.endpoints() {
+            assert_ne!(error.raw_os_error(), Some(without_com), "{error}");
+        }
+        let code = format!("{without_com:#010X}");
+        let nowhere = "{0.0.1.00000000}.{6b4e9d1c-0001-4a5b-8c7d-112233445566}";
+        let fault = machine.try_microphone(nowhere, StreamMode::Default);
+        let said = format!("{:?}", fault.unwrap_err());
+        assert!(!said.contains(&code), "{said}");
+        // Why it is not there, which the user hears in fewer words.
+        let reason = machine.wait_for_microphone(nowhere).unwrap_err();
+        assert!(!reason.contains(&code), "{reason}");
+        drop(machine);
+        let log = std::fs::read_to_string(log).unwrap();
+        assert!(log.contains(&format!("in vain: {reason}")), "{log}");
     }
 
     #[test]

@@ -561,7 +561,15 @@ Linux. Its settings are kept in `%APPDATA%\deinklang\config\config.toml`.
   a page of Windows' settings, or the folder with the setup's log. For the
   rest the banner says what to do.
 * **Removing** is in the settings behind the gear. It asks first, stops the
-  sound once more, and leaves your settings.
+  sound once more, and leaves your settings. If the setup keeps its backup
+  because of the microphone's audio formats (under "Windows lost its notes" in
+  [Installing and removing](#installing-and-removing)), the page at the end
+  says so, and has a button to try again. It does not say so if Windows' sound
+  did not start again, and neither does the page after a set-up or a repair that
+  failed. Once the page is closed, the window does not show it any more either.
+  In all these cases `status` in a terminal tells whether a backup is kept, and
+  `uninstall` looks once more. Setting the microphone up again goes on from that
+  backup.
 * What the window cannot do yet, and the setup can from a terminal: put the
   effect on another microphone, replace an older version, and repair an effect
   that Windows does not run or that is switched off. See
@@ -703,7 +711,8 @@ microphone that Windows does not offer at all still ends it. Then it
 3. stores the library in `%ProgramFiles%\Deinklang`, under a name that
    tells its build, and registers it,
 4. writes the effect into one slot of the chosen microphone, after
-   recording every registry value it is about to change in
+   recording every registry value it is about to change, and Windows' notes
+   on the microphone's audio formats, in
    `%ProgramData%\Deinklang\backup.toml`,
 5. starts the services and opens the microphone in four ways (plain, as a
    voice chat does, "raw", and both) to see whether the audio engine
@@ -823,27 +832,190 @@ If something goes wrong on the way:
   the effect stays registered and its library stays in place, because a
   microphone that names an effect Windows cannot find loses all its
   effects. The backup is kept. After `install`, also as an update, run
-  `install` again; after `uninstall`, run `uninstall` again.
+  `install` again; after `uninstall`, run `uninstall` again. It goes the same
+  way if the setup finds an entry of the effect on another microphone that is
+  in no backup and cannot be removed, or cannot look for such entries: what is
+  in the backup is put back, and the registration and the library stay. In an
+  update the older effect is put back then, with its own registration. Only if
+  that fails as well, such an entry can name an effect that Windows does not
+  find, until `install` or `uninstall` gets through.
+* **The Windows audio services do not stop.** They only let go of the effect
+  when they stop, and in one trial no program could record from the microphone
+  in the ordinary way any more after the setup had removed an effect that
+  they, as far as could be told, still had. So its registration, its library and
+  its settings only go after both services were seen down with the effect off
+  every microphone. If they do not stop, or another program keeps starting
+  them, the effect is off but the rest stays, with a backup, also where there
+  was none. The setup says so, `status` calls it unfinished, and the window says
+  that Deinklang is only partly set up. If they do not stop at the beginning of
+  an update or a repair, nothing of the installation is changed. **What to
+  do:** restart the computer and run `uninstall`, or remove it in the window. If
+  an older effect was to be replaced, `install` can still bring that one back.
+  If it ends like this every time, `setup.log` in `%ProgramData%\Deinklang` names
+  the service that does not stop. If that is one that depends on the audio
+  services, for instance of the sound card's maker, set it to "Disabled" in
+  Windows' list of services (`services.msc`), restart, and try once more. Set it
+  back afterwards. If it is `Audiosrv` or `AudioEndpointBuilder`, which Windows
+  needs for the sound, look for a program that keeps starting them.
 * **The older effect cannot be put back.** If that fails twice, because a
   file is in use or the sound does not start, the microphone is left
   without Deinklang, but the older library and the note of what was
   installed are kept. The setup says so, `status` calls the installation
   unfinished, and the next `install` tries the new build and then the older
   one again. `uninstall` takes everything away instead.
-* **Windows switched the microphone's effects off.** It does that by
-  itself when an effect failed to start ten times (the registry value
-  `Disable_SysFx`, the switch "Audio enhancements" in the sound settings).
-  The setup notes what the value was before it began and puts that back
-  when it takes an attempt or the installation back. Not every slot obeys
-  the switch: on Windows 11 26H2 the endpoint slot ran the effect all the
-  same, and the other three did not. So `status` and `selftest` say that
-  the switch is off and whether the effect was seen to run. If the same
-  build is installed and nothing else is to be done, `install` leaves the
-  switch alone if its test sees the effect run. Whenever it installs (the
-  first time, an update, a repair, `--replace`, another slot, an older
-  effect that is put back, or with `--no-verify`, which tests nothing), it
-  switches the effects on, and with them the driver's own; `uninstall`
-  puts back what the switch was before the first installation.
+* **The microphone's effects are switched off.** That is the switch "Audio
+  enhancements" in the sound settings (the registry value `Disable_SysFx`). A
+  user can do it, and Windows does it by itself when an effect failed to start
+  ten times. Not every slot obeys the switch: on Windows 11 26H2 the endpoint
+  slot ran the effect all the same, and the other three did not. So `status`
+  and `selftest` say that the switch is off and whether the effect was seen to
+  run.
+
+  The setup switches the effects on only to install on that microphone: the
+  first time, for an update, a repair, `--replace`, another slot, or with
+  `--no-verify`, which tests nothing. The driver's own effects come on with
+  that. If the same build is installed and nothing else is to be done,
+  `install` leaves the switch alone if its test sees the effect run. If the
+  installation is taken back in the same run, the switch goes back to what
+  that run found right before its first change. If Windows switches the
+  effects off after that, because recordings go on failing, they stay off, and
+  the setup says so.
+
+  In every other case effects that are switched off stay off: when `uninstall`
+  begins, when an older effect is put back, and on a microphone the effect
+  moves away from. Somebody may have switched them off because programs do not
+  get the microphone with an effect of the driver that fails, as the setup
+  itself advises, and nobody can tell that from what Windows did. The setup
+  says of each such microphone at the end that `"Audio enhancements" are
+  switched off for` it now. An older effect that is put back does not run then
+  in three of the four slots. To have the effects, switch them on in the
+  microphone's Windows sound settings. If programs do not get the microphone
+  then, switch them off again.
+
+  The backup has what the switch was when the installation that is there
+  began. If the installation switched the effects on, `uninstall` switches
+  them off again. The backup does not keep what the switch was before the
+  *first* installation: if an update found the effects switched off, they are
+  off after a later `uninstall`, also if they were on before Deinklang came.
+  If a run is ended while it tries the slots, and Windows has switched the
+  effects off by then, they stay off too. If a run is ended that was to replace
+  an older effect, the next one cannot tell whether the effects were on with
+  that one. If it puts the older one back, it does not switch them on.
+* **Windows lost its notes on the microphone's audio formats.** Windows notes
+  down which formats a microphone works with, and programs need these notes to
+  record. It drops them when it starts with other effects, and makes them anew
+  at the next recording. That is in order, and the setup says nothing of it.
+  With an effect of the driver that fails, Windows cannot make them anew, and
+  then no program gets the microphone any more, whatever is put back otherwise.
+  So the setup copies these notes into its backup before the first installation
+  on a microphone, as Windows held them without Deinklang's effect. It never
+  replaces them by notes from the time the effect is there. Only a copy from
+  while "Audio enhancements" were switched off gives way to a later one with
+  them switched on, if that lacks none of it: without effects Windows makes
+  fewer notes, and can make them anew. But it only minds the switch when its
+  audio services start. If you switch the effects off and install before that,
+  the copy has good notes and says that they are from without effects. Such a
+  copy is used if there is no other. When it takes a slot or the installation
+  back, puts an older effect back, or goes on after an interruption, the setup
+  leaves each note that is there as it is and writes the missing ones from that
+  copy. So a format chosen since stays where Windows kept its notes, and where
+  Windows dropped them, those from before the first installation come. While
+  the effects are switched off, it writes none that were made with them on:
+  Windows does without. Then it opens the microphone in the four ways of step
+  5, writes back what a recording that failed has cost, and opens it a last
+  time as a plain recording does. What it says of the microphone goes by that
+  last recording. After one that failed it waits until Windows has dropped what
+  it drops, which takes a moment. If it has to write again, `uninstall` starts
+  the audio services a second time to see whether the notes last. So
+  `uninstall`, too, records for a moment; nothing of it is kept. The setup looks
+  at the microphone in the same way if an effect stays although one of the four
+  recordings of its test did not open. That includes an effect that only stays
+  because the services did not stop, or the backup could not be updated, when it
+  was to be replaced. The command `selftest` makes the same four recordings, but
+  has no rights to write anything back. If no program gets the microphone after
+  it, run `install` or `uninstall`: both bring back the notes the backup has.
+
+  Without such a copy, as after an installation by an earlier version of the
+  setup, or with one that was made while "Audio enhancements" were switched off
+  although they are on now, it goes by the notes Windows holds when it begins.
+  After an update that is refused, they are put back with the older effect, and
+  with the driver's own if Deinklang's was in its place (as MFX or LFX) and
+  does not come back. This copy is only in memory: it is lost if the setup is
+  ended before that.
+
+  Windows only reads the effects when its audio services start. So if another
+  program starts them while the setup changes the effects, the setup stops them
+  once more before it starts them itself. A service that is just starting cannot
+  be stopped; the setup waits for it. It gives a service up that is not down
+  after 30 seconds, or a little later if Windows takes long to answer, and each
+  service that depends on it has as long for itself. If they do not stop, it goes
+  as under "The Windows audio services do not stop".
+
+  If a microphone opens, but a recording as voice chats make them was just seen
+  to cost it these notes, the setup says that it
+  `may stop at the next voice chat`, and what helps.
+
+  The backup may hold the only copy of the notes. In these cases it only goes
+  after an ordinary recording from the microphone opened, with the audio
+  services started since the notes were written:
+
+  * A recording from it had failed for which an effect may be to blame, while
+    Deinklang's was on it or with a note missing after it, or Windows had none
+    of the notes left.
+  * An effect of the driver is on it once Deinklang's is off, and Deinklang's
+    was in another slot than EFX, the driver's is one that Windows ignored
+    meanwhile (LFX or GFX), a note is missing or is not the one in the backup,
+    or the effects are or were switched off meanwhile. Then Windows may have
+    made its notes for other effects than those that are back. Should the
+    driver's effect fail by now, they are gone at the next start, and nobody
+    can tell from the notes.
+
+  If the effects are switched off by then, that recording does not show
+  whether Windows still has the notes for them. They go with the backup all
+  the same: without the effects Windows does without them. If the microphone
+  stops after you switch the effects on, switch them off again.
+
+  If that recording does not open, the microphone is not there, a note cannot be
+  written, or the services do not start, or do not stop once more after the
+  effect's files are gone, the setup says that the backup was kept and for which
+  microphone. If they did not stop before that, the files are still there, and it
+  goes as under "The Windows audio services do not stop". **What to do:**
+  connect the microphone, close programs that use it, and run `uninstall` again,
+  or press **Try again** in the window if you removed it there. `status` says
+  the same, and that nothing is installed. The backup itself notes that microphone, so the
+  next run does not give it up either because nothing is missing any more.
+
+  If the microphone is gone for good, delete
+  `%ProgramData%\Deinklang\backup.toml`, but only if `status` begins with
+  `Not installed. The backup is only kept`: nothing else in it is needed then. In
+  any other case files of the effect may still be there, and the backup is what
+  tells `status` and the window about them. If `uninstall` names several
+  microphones there, delete it only if all of them are gone for good. In every other case nobody has to see the microphone work, and
+  the backup goes also while it is unplugged, or if a recording fails only when
+  `uninstall` looks and all notes are there: then the setup names the
+  microphone, and the copy could not help it.
+
+  At its end, a run names every microphone it recorded from or changed that
+  did not open the last time, that nobody looked at after the last change, or
+  whose formats have to stay in the backup, each with the reason. A run that
+  changes nothing does not look at every microphone the effect is or was on.
+  That is so when it refuses, finds everything in place, or cannot stop the
+  audio services: then it only speaks of those it recorded from, and says
+  nothing of the others. Should only one of the two services have stopped,
+  Windows reads the effects anew when it starts again, and nobody looks after
+  that either, unless one of the four recordings of the self-test had not opened
+  before, which `install` makes if the same build is installed already.
+
+  After an installation that is taken back, the setup says that everything is as
+  it was before only if all the microphones it knows the effect was on opened
+  and there is such a record of each. If one did not open or could not be tried,
+  it speaks of the registry alone; without a record it says that it is not known
+  whether Windows' notes are as they were. When it does not know of a microphone at
+  all is under "Known limits".
+
+  Remove Deinklang with this version of the setup or a later one. An earlier
+  one does not know of these notes, and its `uninstall` deletes the backup
+  with them, also one that was kept because it may hold the only copy.
 * **`%ProgramData%\Deinklang` is refused.** `install` and `uninstall` work
   with administrator rights and follow the backup they find there, and
   `status`, `mode` and `selftest` tell or do what it says. So the
@@ -935,7 +1107,65 @@ was; `uninstall` puts that back.
   virtual machine only, with an emulated microphone and no graphics card. That
   the window comes to the front after Windows' question has not been tried on
   Windows since it was made to. If Windows refuses, its button in the taskbar
-  flashes.
+  flashes. Nor has the window been tried on Windows together with the repair of
+  Windows' notes on the audio formats, nor with its page for a backup that is
+  kept.
+* A microphone that an earlier version of this setup left without Windows'
+  notes on its audio formats (no program can open it, not even after `uninstall`
+  and a restart) cannot be repaired by this one, because that version did not
+  copy them. Nor can one that opens but has lost the one note voice chats need:
+  the next voice chat may cost it the others, and all this setup can do is to say
+  so. With "Audio enhancements" switched off in the microphone's Windows
+  sound settings it was seen to open, and for good once the driver's effect
+  worked again, for instance with another driver.
+* An installation made by such an earlier version has no copy of these notes
+  either, and an update does not add one, because Windows may hold others while
+  the effect is there. Nor is there one if nobody had recorded from the
+  microphone since Windows started and `install --no-verify` was the first to
+  touch it. The setup still looks whether the microphone opens once the effect
+  is off, also if the effect moved to another one, and says so if it does not, or
+  if it could not look. What its own work costs such a microphone it writes back
+  from memory, where effects are back that fit. That is not kept
+  in the backup, and the setup does not try whether it lasts over another start
+  of Windows; in the trials such notes did. `uninstall` and then `install` makes
+  a copy, if the microphone works in between.
+* If Windows' notes did not fit the driver's effects any more already before
+  Deinklang came, for instance after an update of the driver, and no recording
+  has shown it since, the setup cannot tell. If the microphone is unplugged at
+  `uninstall` then, the copy can go with the backup although it would have
+  helped.
+* A run knows only the microphones the backup names: the one the effect was on
+  last, the one an unfinished update took it from, and those on record. So a
+  microphone without a record can be forgotten in two ways: the setup is ended
+  while it takes everything back, after the effect was moved away from that
+  microphone; or an installation on it did not finish, and the next one, on
+  another microphone, is ended too, after it has begun its own backup. The next
+  run then says nothing of the forgotten one, and "everything" and "the
+  registry" do not include it.
+* If the audio services can never be stopped, because a service that depends on
+  them takes no stop, a removal takes the effect off the microphone but does not
+  finish, not even after a restart: the setup does not recognise that they have
+  started anew since. What to do is under "The Windows audio services do not
+  stop". That disabling such a service helps has not been tried.
+* Where there is no backup at all, `uninstall` removes the effect, names the
+  microphone and does not look whether it opens.
+* An effect of the driver could keep a recording from ever coming back; this
+  was not seen in the trials. When the setup only looks whether the microphone
+  opens, as during `uninstall`, it gives each recording up after 10 seconds.
+  The self-test has no such limit for the opening itself.
+* The repair of these notes was tried on Windows 11 in a virtual machine, with a
+  stand-in for a driver's effect that fails and not with a real one. Where the
+  version before leaves the microphone dead, an earlier state of this setup kept
+  it alive there, or brought it back from its own copy, also after a restart of
+  the computer. One that the version before had left dead stayed dead. What was
+  changed since then is tested only against a machine in memory that behaves as
+  Windows was seen to: that an unplugged microphone does not lose its only copy,
+  that a refused update leaves a microphone without a copy as sound as before,
+  that effects which are switched off stay off when an effect goes or comes back,
+  that one in order or in use hears of no harm, the warning before the next
+  voice chat, and that the effect's registration and files stay while Windows
+  may still be using them. Nobody has tried on Windows whether the microphone
+  works until the restart then.
 * A driver update or a larger Windows update can rewrite the microphone's
   effects; then run `install` again.
 * If several programs record at once, the levels in the window and in

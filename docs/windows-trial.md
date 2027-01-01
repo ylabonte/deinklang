@@ -122,7 +122,8 @@ What happens, either way:
 
 * First your microphone is opened once for a moment, before anything is
   changed. If it cannot be recorded from, the setup says why and ends with
-  `Nothing was changed.`
+  `Nothing was changed.`, or `Nothing else was changed.` if it had to put
+  something back that Windows had lost.
 * **All sound stops** for a few seconds, at least once and again for every
   place in which the effect is tried (four at most). Programs that were
   playing or recording may have to be started again.
@@ -189,6 +190,25 @@ Installed? Go on with section 6.
 Then the window says that Windows did not run Deinklang on this microphone, and
 the terminal says `The audio engine did not run the effect in any slot.` and
 `Everything is as it was before.` You can stop here; that is a result.
+`The registry is as it was before.` in place of the second line means that a
+microphone did not open or could not be tried, and
+`What the installation changed is taken back.` that the setup cannot tell
+whether Windows still has all its notes on the microphone. Lines near the end
+then name each microphone and what was seen of it: that it
+`did not open for an ordinary recording when this setup last tried it`, with
+the reason, or `Not looked at in the end`. After
+`Deinklang's effect is off the microphone, but the backup was kept` it is not
+certain that every microphone will open; the last lines name each this is about
+(`stays in the backup`). Send `setup.log` (section 10); if the
+backup was kept, run `uninstall` too.
+
+Windows keeps notes on the audio formats of every microphone, and without them no
+program can record from it. If an effect of the driver is broken, Windows can lose
+them. The setup has a copy, puts them back and says so: `Windows had lost`, with
+their number. If a line at the end says that the microphone
+`may stop at the next voice chat`, they are back, but that effect can make Windows
+lose them again. That line says what to do then. Send `setup.log` (section 10)
+in both cases.
 
 If it says `The audio engine ran the effect, but in no slot that leaves every
 kind of recording working` instead, everything was taken back as well, but the
@@ -333,15 +353,30 @@ In the window, open the settings behind the gear and choose **Remove from the
 microphone …**, then **Remove**. Windows asks for permission again. The window
 says at the end that Deinklang is off the microphone, and shows the list of
 microphones again. Write down the words of this page too. If it says that
-removing did not work, try again from that page. In the terminal it is:
+removing did not work, or that the setup `keeps a copy of what Windows had
+noted`, try again from that page, with the microphone plugged in and no other
+program using it. In the terminal it is:
 
 ```
 .\deinklang-apo-setup uninstall
 ```
 
 There the work goes on in a second window, in which the line `Deinklang's effect
-is removed.` should appear. If it says `Not everything could be put back`, run
-`uninstall` again; the record of what is left is kept.
+is removed.` should appear. If it says `Not everything could be put back` or
+`Deinklang's effect is off the microphone, but the backup was kept`, run
+`uninstall` again, with the microphone plugged in and no other program using
+it; the record of what is left is kept, and `status` begins with
+`Not installed. The backup is only kept` if it is only that. If it says that
+the Windows audio services did not stop, restart the computer before that. The
+second line can also come if the microphone is in order but unplugged. The last
+lines name every microphone this is about, which may be one the effect was on
+before. If it says so a second time, send `setup.log` (section 10). While it
+works, it records from the microphone for a moment, to see whether it opens, and the sound may stop a
+second time. If a line at the end says that a microphone
+`did not open for an ordinary recording when this setup last tried it`, it has
+the reason too. Send `setup.log` (section 10). `Not looked at in the end` names a
+microphone that nobody tried, mostly because Windows did not offer it: plug it
+in and try it in another program.
 
 Close the window, run `list` and `status` again and compare them with section 3.
 
@@ -351,11 +386,12 @@ What the installation changes, and what `uninstall` does with it:
 | --- | --- |
 | `%ProgramFiles%\Deinklang\deinklang_apo-….dll` (the effect; the name says which build) | removed |
 | `%ProgramData%\Deinklang\shared-3.bin` (mode, settings, levels) | removed |
-| `%ProgramData%\Deinklang\backup.toml`, `backup.toml.old` (the values before, and a copy of them) | removed |
+| `%ProgramData%\Deinklang\backup.toml`, `backup.toml.old` (the values before, and a copy of them) | removed, unless the setup says that the backup was kept |
 | `%ProgramData%\Deinklang\progress.toml` (how far the setup is) | removed after its work; if the setup was ended by force, it stays until the next run |
 | `%ProgramData%\Deinklang\setup.log` | **stays**, see below |
 | `%ProgramData%\Deinklang\setup.lock` (empty) | **stays** |
-| Registry: the effects of this one microphone (`FxProperties`) | as before |
+| Registry: the effects of this one microphone (`FxProperties`) | as before, but see section "If something goes wrong" on "Audio enhancements" |
+| Registry: Windows' notes on the audio formats (`Properties`) | Windows' own; missing ones are put back |
 | Registry: two keys that make the effect known to Windows | removed |
 | Registry: `DisableProtectedAudioDG`, only if you agreed to unsigned effects in the window or used `--allow-unsigned` | as before |
 
@@ -368,7 +404,11 @@ SOFTWARE\Classes\AudioEngine\AudioProcessingObjects\{00FC2DDE-A6EB-4EA6-AD32-988
 ```
 
 When you have copied `setup.log`, you can delete `%ProgramData%\Deinklang`
-and the folder of the package. If you switched Smart App Control off for the
+and the folder of the package, but **neither of them while the backup is kept**:
+`status` then begins with `Not installed. The backup is only kept`. The backup
+may have the only copy of Windows' notes on the microphone's formats, without
+which no program can record from it, and `uninstall` from the package is what
+uses it. If you switched Smart App Control off for the
 trial, switch it on again.
 
 ## If something goes wrong
@@ -388,7 +428,10 @@ trial, switch it on again.
   and installs anew. If an earlier package was being replaced, it brings that
   back should the new one not stay; `uninstall` would remove both. If it says
   `The backup cannot be read`, it cannot be told whether anything has to be
-  put back; it names the reason. If it says neither, nothing has to be put back.
+  put back; it names the reason. If it says
+  `Not installed. The backup is only kept`, everything is taken back, but a
+  microphone may still need the notes in the backup: plug it in and run
+  `uninstall` once more. If it says none of these, nothing has to be put back.
 * **The window says "The record of this microphone is damaged".** The setup
   needs `%ProgramData%\Deinklang\backup.toml` to take back what it did, and
   changes nothing without it. As an administrator, move `backup.toml` and
@@ -420,7 +463,9 @@ trial, switch it on again.
   same, on one version of Windows 11; the rest of the message says whether
   yours was seen to run. If it does not run, `install` switches the
   enhancements on again. Installing another build or with `--replace` does
-  that in any case.
+  that in any case. If the effects are off when `uninstall` begins, or when an
+  earlier package is put back, they stay off, and the setup says at the end that
+  `"Audio enhancements" are switched off for` the microphone, with what to do.
 * **The microphone does not open any more in any program.** If Windows cannot
   load the installed effect, for instance after an update of Windows,
   `install` notices that and installs it anew. `uninstall` removes it.
@@ -459,6 +504,12 @@ trial, switch it on again.
   setup is at work, run `install`; it puts back what was changed and
   then installs anew. `uninstall` only puts it back. If there is no sound, run
   `start-audio`.
+* **`The effect is off the microphone, but the Windows audio services did not
+  stop`.** Restart the computer, then run `uninstall`. If it also says that
+  the installation that was there before is kept, run `install` instead (next
+  point). Until then the rest of the effect stays, because Windows may still be
+  using it. Send `setup.log` (section 10): if it ends like this again, the log
+  names the service that does not stop.
 * **`The installation that was there before is kept`.** An earlier package
   was being replaced. Run `install`: it brings the earlier one back if the
   new one does not stay. `uninstall` removes both. Once you have run that, the

@@ -810,16 +810,22 @@ messages! {
              behalten. Ist es angeschlossen, und benutzt es kein anderes \
              Programm allein?",
     }
+    /// Not that nothing was changed, here and in the next one, where a newer one
+    /// is installed and where a part is missing: by then the setup can have given
+    /// a microphone back what Windows had lost of its formats.
     OverMicrophoneDenied => {
-        en: "Windows does not let the setup use the microphone. Nothing was \
-             changed. Allow it for desktop apps in the privacy settings.",
+        en: "Windows does not let the setup use the microphone. Nothing new \
+             was installed. Allow it for desktop apps in the privacy \
+             settings.",
         de: "Windows lässt das Setup nicht an das Mikrofon. Es wurde nichts \
-             verändert. Erlaube es in den Datenschutzeinstellungen für \
-             Desktop-Apps.",
+             Neues eingerichtet. Erlaube es in den Datenschutzeinstellungen \
+             für Desktop-Apps.",
     }
     OverNoSuchMicrophone => {
-        en: "This microphone is not there any more. Nothing was changed.",
-        de: "Dieses Mikrofon ist nicht mehr da. Es wurde nichts verändert.",
+        en: "This microphone is not there any more. Nothing new was \
+             installed.",
+        de: "Dieses Mikrofon ist nicht mehr da. Es wurde nichts Neues \
+             eingerichtet.",
     }
     /// Where a repair cannot do without the microphone it is about.
     OverGoneForGood { name: &'a str } => {
@@ -846,6 +852,21 @@ messages! {
              Mikrofon. Hilft ein neuer Versuch nicht, starte den Computer neu \
              und entferne es dann.",
     }
+    /// After a removal: the setup keeps its record, which may have the only copy
+    /// of Windows' notes on the formats of a microphone. Which one that is about
+    /// and why is in the log, and the page has a button for that; it may be one
+    /// {name} was on before.
+    OverRecordKept { name: &'a str } => {
+        en: "The setup could not see that every microphone works without \
+             {name}, so it keeps a copy of what Windows had noted about them. \
+             Connect the microphone, allow it for desktop apps, close programs \
+             that use it, and try again.",
+        de: "Das Setup konnte nicht sehen, dass jedes Mikrofon ohne {name} \
+             funktioniert. Deshalb behält es eine Kopie dessen, was Windows \
+             dazu notiert hatte. Schließ das Mikrofon an, erlaube es für \
+             Desktop-Apps, beende Programme, die es benutzen, und versuch es \
+             noch einmal.",
+    }
     OverSoundNotStarted => {
         en: "Windows' sound is not running.",
         de: "Der Ton von Windows läuft nicht.",
@@ -869,15 +890,16 @@ messages! {
     }
     OverNewerInstalled { name: &'a str } => {
         en: "A newer {name} is on this computer. Use that one, or remove it \
-             first. Nothing was changed.",
+             first. Nothing new was installed.",
         de: "Auf diesem Computer ist ein neueres {name}. Nimm dieses, oder \
-             entferne es zuerst. Es wurde nichts verändert.",
+             entferne es zuerst. Es wurde nichts Neues eingerichtet.",
     }
     OverPartMissing { name: &'a str } => {
         en: "A part of {name} is missing. Unpack the whole package into one \
-             folder and start it from there. Nothing was changed.",
+             folder and start it from there. Nothing new was installed.",
         de: "Ein Teil von {name} fehlt. Entpacke das ganze Paket in einen \
-             Ordner und starte es von dort. Es wurde nichts verändert.",
+             Ordner und starte es von dort. Es wurde nichts Neues \
+             eingerichtet.",
     }
     OverBlocked => {
         en: "Windows did not let the setup start. Smart App Control, a virus \
@@ -916,9 +938,11 @@ messages! {
     /// Only where the state shows that a removal has begun and got stuck.
     OverFailedRemoving => {
         en: "Not everything is put back yet. Is the microphone connected? \
-             Then try again.",
+             Then try again. If that does not help, restart the computer and \
+             remove it then.",
         de: "Es ist noch nicht alles zurückgenommen. Ist das Mikrofon \
-             angeschlossen? Dann versuch es noch einmal.",
+             angeschlossen? Dann versuch es noch einmal. Hilft das nicht, \
+             starte den Computer neu und entferne es dann.",
     }
     OverRepeated => {
         en: "It came to the same twice. Restart the computer before you try \

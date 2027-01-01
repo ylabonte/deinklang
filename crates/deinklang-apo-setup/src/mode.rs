@@ -232,7 +232,7 @@ mod tests {
         let scratch = Scratch::new();
         let mut journal =
             Journal::create(&scratch.file(), &microphone().id, "Microphone", None).unwrap();
-        journal.finish(&mut bare_machine(), "efx").unwrap();
+        journal.finish(&mut bare_machine(), "efx", &[]).unwrap();
         // The first ones did not note the name down.
         journal.backup.block = (file != UNNUMBERED_BLOCK_FILE).then(|| file.to_owned());
         Ok(Some(journal))

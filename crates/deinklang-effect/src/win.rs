@@ -17,7 +17,7 @@ use deinklang_apo_setup::library::BUILD;
 use deinklang_apo_setup::place::Place;
 use deinklang_apo_setup::services::Sound;
 use deinklang_apo_setup::win;
-use deinklang_apo_setup::win::endpoints::{self, enumerator, initialize_com};
+use deinklang_apo_setup::win::endpoints::{self, Com, enumerator, initialize_com};
 use deinklang_apo_setup::win::registry::WindowsRegistry;
 use deinklang_apo_setup::win::streams::{self, Opened, reason};
 use deinklang_engine::InputDevice;
@@ -80,8 +80,7 @@ impl Platform for Windows {
 
     fn microphones(&self) -> Recordings {
         // If this fails, so does every try to open one, and says why.
-        let _ = initialize_com();
-        Recordings
+        Recordings(initialize_com())
     }
 
     fn map(&self, control: &Control) -> io::Result<mapping::Mapped> {
@@ -105,14 +104,15 @@ impl Mapped for mapping::Mapped {
 
 /// What answers the questions about the machine, on the thread it was made on.
 pub struct Asked {
+    com: windows::core::Result<Com>,
     registry: WindowsRegistry,
 }
 
 impl Asked {
     fn new() -> Self {
-        // As for the recordings.
-        let _ = initialize_com();
         Self {
+            // As for the recordings.
+            com: initialize_com(),
             registry: WindowsRegistry::machine(),
         }
     }
@@ -143,11 +143,12 @@ impl Machine for Asked {
     }
 
     fn endpoints(&mut self) -> Result<Vec<Endpoint>, String> {
-        endpoints::capture().map_err(|error| error.to_string())
+        let com = self.com.clone().map_err(|error| error.to_string())?;
+        endpoints::capture(com).map_err(|error| error.to_string())
     }
 
     fn default_input(&mut self) -> Option<String> {
-        endpoints::default_capture()
+        endpoints::default_capture(self.com.clone().ok()?)
     }
 
     fn sound(&mut self) -> Option<bool> {
@@ -165,7 +166,7 @@ impl Machine for Asked {
     fn sessions(&mut self, endpoint: &str) -> Option<Vec<Option<Session>>> {
         // SAFETY: plain COM calls on live interfaces.
         let list = || unsafe {
-            let device = enumerator()?.GetDevice(&HSTRING::from(endpoint))?;
+            let device = enumerator(self.com.clone()?)?.GetDevice(&HSTRING::from(endpoint))?;
             let manager: IAudioSessionManager2 = device.Activate(CLSCTX_ALL, None)?;
             let sessions = manager.GetSessionEnumerator()?;
             let one = |number| {
@@ -187,14 +188,16 @@ fn refusal(error: &windows::core::Error) -> Refusal {
 }
 
 /// What opens recordings, on the thread it was made on.
-pub struct Recordings;
+pub struct Recordings(windows::core::Result<Com>);
 
 impl Microphones for Recordings {
     type Stream = Running;
 
     fn open(&mut self, wanted: &Recording) -> Result<Running, Refusal> {
         let endpoint = HSTRING::from(&wanted.endpoint);
-        let opened = streams::open(&endpoint, wanted.mode).map_err(|error| refusal(&error))?;
+        let com = self.0.as_ref().map_err(refusal)?;
+        let opened =
+            streams::open(*com, &endpoint, wanted.mode).map_err(|error| refusal(&error))?;
         // SAFETY: a live interface that was initialised.
         unsafe { opened.client.Start() }.map_err(|error| refusal(&error))?;
         Ok(Running(opened))
@@ -323,7 +326,7 @@ mod tests {
             // SAFETY: nothing is passed, and the thread ends with the test.
             unsafe { OleInitialize(None) }.unwrap();
             let refused = initialize_com().unwrap_err();
-            assert_eq!(refused.raw_os_error(), Some(RPC_E_CHANGED_MODE.0));
+            assert_eq!(refused.code(), RPC_E_CHANGED_MODE);
             test();
         });
         window.join().unwrap();
@@ -352,8 +355,7 @@ mod tests {
     impl Asked {
         fn on_its_own_thread() -> Result<Vec<Endpoint>, String> {
             let asked = std::thread::spawn(|| {
-                initialize_com().unwrap();
-                endpoints::capture().map_err(|error| error.to_string())
+                endpoints::capture(initialize_com().unwrap()).map_err(|error| error.to_string())
             });
             asked.join().unwrap()
         }
