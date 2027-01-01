@@ -289,6 +289,25 @@ const fn has_tried(outcome: Outcome) -> bool {
     looks(Errand::Repair, outcome) && !cut_short
 }
 
+/// What is wrong again once the setup has put back what a repair or an update
+/// began with, by its own word. The state says so only later, or not at all for
+/// now: that Windows does not run the effect is known once something has recorded
+/// for a while. Until then it looks well, and a button that comes back with the
+/// next recording would stop all sound each time for nothing.
+///
+/// [`Outcome::WentBack`] also stands for a search that was given up because it
+/// took too long. The slot that worked before was tried first then, so what was
+/// most likely to help was not left out.
+fn brought_back(outcome: Outcome, before: &AudioState) -> Option<ProcessorTrouble> {
+    use ProcessorTrouble::{HalfReplaced, NotRunning, Outdated};
+    match before {
+        _ if outcome != Outcome::WentBack => None,
+        AudioState::Failed(Trouble::Processor(NotRunning)) => Some(NotRunning),
+        AudioState::Failed(Trouble::Processor(Outdated | HalfReplaced)) => Some(Outdated),
+        _ => None,
+    }
+}
+
 /// Whether something of an installation is there that has to be finished or
 /// taken off.
 fn half_done(state: &AudioState) -> bool {
@@ -538,7 +557,11 @@ impl SettingUp {
         {
             self.in_vain = (before == *state).then_some(before);
         }
-        if in_order(state) || *state == AudioState::NotAttached {
+        // Nothing records, so nobody can tell whether Windows runs the effect. It
+        // is enough to minimise the window to get there.
+        let proves_nothing = *state == AudioState::Ready
+            && self.in_vain == Some(AudioState::Failed(ProcessorTrouble::NotRunning.into()));
+        if (in_order(state) && !proves_nothing) || *state == AudioState::NotAttached {
             self.in_vain = None;
         }
 
@@ -606,7 +629,10 @@ impl SettingUp {
             self.last = Some(this);
         }
         if matches!(errand, Errand::Repair | Errand::Update) && has_tried(outcome) {
-            self.repaired = Some((before, now));
+            match brought_back(outcome, &before) {
+                Some(there) => self.in_vain = Some(AudioState::Failed(there.into())),
+                None => self.repaired = Some((before, now)),
+            }
         }
         // The one that was in the way is still at work, and this window goes on
         // with it. One that never ran leaves nothing behind to be taken for
@@ -2009,6 +2035,56 @@ mod tests {
         bench.end(Outcome::FINISHED, AudioState::Ready);
         bench.pass(LOOKS_AT_MOST_S);
         assert!(!bench.it.is_in_vain(&broken));
+    }
+
+    #[test]
+    fn a_repair_that_brought_back_what_does_not_run_is_in_vain_also_while_it_looks_well() {
+        let still = ProcessorTrouble::NotRunning.into_state();
+        let mut bench = Bench::new(still.clone());
+        bench.begin(Errand::Repair);
+        // Nobody records yet, so nothing is missed.
+        bench.end(Outcome::WentBack, AudioState::Ready);
+        bench.pass(LOOKS_AT_MOST_S + 2.0);
+        assert!(bench.it.offer(&AudioState::Ready).remedy.is_none());
+        bench.state = still.clone();
+        bench.pass(0.1);
+        assert!(bench.it.is_in_vain(&still));
+        assert_eq!(bench.it.offer(&still).remedy, Some(Remedy::Folder));
+        // A program is heard to get the processed voice: what comes after that
+        // is another trouble.
+        bench.state = AudioState::Running;
+        bench.pass(0.1);
+        assert!(!bench.it.is_in_vain(&still));
+        assert_eq!(bench.it.offer(&still).remedy, Some(Remedy::Repair));
+    }
+
+    #[test]
+    fn an_update_that_went_back_is_in_vain_whatever_the_state_says_at_first() {
+        let outdated = ProcessorTrouble::Outdated.into_state();
+        for (errand, before) in [
+            (Errand::Update, ProcessorTrouble::Outdated),
+            // The version before is back, and with it what an update is for.
+            (Errand::Repair, ProcessorTrouble::HalfReplaced),
+        ] {
+            let mut bench = Bench::new(before.clone().into_state());
+            bench.begin(errand);
+            // It is unplugged at the very moment the result is looked for.
+            bench.end(
+                Outcome::WentBack,
+                ProcessorTrouble::MicrophoneGone.into_state(),
+            );
+            bench.pass(LOOKS_AT_LEAST_S);
+            bench.press(Press::Close);
+            bench.state = outdated.clone();
+            bench.pass(0.1);
+            assert!(bench.it.is_in_vain(&outdated), "{before:?}");
+            let remedy = bench.it.offer(&outdated).remedy;
+            assert_eq!(remedy, Some(Remedy::Folder), "{before:?}");
+            // Once the microphone is free of it, that is history.
+            bench.state = AudioState::NotAttached;
+            bench.pass(0.1);
+            assert!(!bench.it.is_in_vain(&outdated), "{before:?}");
+        }
     }
 
     #[test]
