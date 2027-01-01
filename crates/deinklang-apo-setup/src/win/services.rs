@@ -99,15 +99,15 @@ fn request_start(service: &Handle, name: &str) -> io::Result<bool> {
     }
 }
 
-/// A connection to the service manager of this machine.
-pub struct ServiceManager(Handle);
+/// A connection to the service manager of this machine, and since when.
+pub struct ServiceManager(Handle, Instant);
 
 impl ServiceManager {
     pub fn connect() -> io::Result<Self> {
         // SAFETY: no pointers but the two that may be null.
         let manager =
             unsafe { OpenSCManagerW(PCWSTR::null(), PCWSTR::null(), SC_MANAGER_CONNECT) }?;
-        Ok(Self(Handle(manager)))
+        Ok(Self(Handle(manager), Instant::now()))
     }
 
     /// Whether the machine has sound. Every user may ask that.
@@ -200,7 +200,7 @@ impl Manager for ServiceManager {
                     || is(ERROR_SERVICE_CANNOT_ACCEPT_CTRL)
                     || is(ERROR_DEPENDENT_SERVICES_RUNNING)
                 {
-                    Ok(Asked::NotYet)
+                    Ok(Asked::NotYet(reason))
                 } else if is(ERROR_INVALID_SERVICE_CONTROL) {
                     Ok(Asked::Refused(reason))
                 } else {
@@ -222,6 +222,10 @@ impl Manager for ServiceManager {
 
     fn pause(&mut self, time: Duration) {
         std::thread::sleep(time);
+    }
+
+    fn now(&self) -> Duration {
+        self.1.elapsed()
     }
 }
 

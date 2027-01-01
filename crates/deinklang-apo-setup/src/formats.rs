@@ -4541,6 +4541,23 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn of_a_microphone_that_does_not_open_more_is_said_than_that_its_notes_are_unknown() {
+        for opens in [true, false] {
+            let mut system = system(&faults()[0], Windows::MindsEveryEffectBeforeTheMix);
+            let mut seen = Seen::default();
+            seen.not_stopped = true;
+            let known = seen.of(&microphone().id);
+            known.unsaid.insert("a value".to_owned());
+            let fault = StreamFault::Unclear("it is dead".to_owned());
+            known.tried(if opens { Ok(()) } else { Err(fault) }, false);
+            seen.tell(&mut system);
+            let unknown = text::notes_not_known(&microphone().name);
+            assert_eq!(system.said(&unknown), opens, "{:?}", system.said);
+            assert_eq!(system.said("it is dead"), !opens, "{:?}", system.said);
+        }
+    }
+
+    #[test]
     fn a_microphone_in_order_hears_nothing_of_somebody_who_starts_the_sound() {
         started_by_another(false, |system, backup, when| {
             let outcome = uninstall(system, backup);

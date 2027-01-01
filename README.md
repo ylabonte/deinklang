@@ -866,7 +866,9 @@ If something goes wrong on the way:
   Windows only reads the effects when its audio services start. So if another
   program starts them while the setup changes the effects, the setup stops them
   once more before it starts them itself. A service that is just starting cannot
-  be stopped; the setup waits for it, for up to 30 seconds. If they do not stop,
+  be stopped; the setup waits for it. It gives a service up that is not down
+  after 30 seconds, or a little later if Windows takes long to answer, and each
+  service that depends on it has as long for itself. If they do not stop,
   `uninstall` takes the effect off all the same and keeps the backup if it has
   such notes, and an installation has failed: it is taken back, and an older
   effect is put back. If that fails for the same reason, it goes as under "The
