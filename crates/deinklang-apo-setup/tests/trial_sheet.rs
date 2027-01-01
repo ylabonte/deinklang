@@ -179,6 +179,10 @@ fn the_sheet_names_what_the_setup_names() {
             &text::undo_incomplete(text::PUT_BACK),
         ),
         (
+            "The effect is off the microphone, but the Windows audio services did not stop",
+            &text::still_held(false),
+        ),
+        (
             "Another setup of Deinklang is at work",
             text::ALREADY_WORKING,
         ),

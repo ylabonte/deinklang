@@ -823,7 +823,34 @@ If something goes wrong on the way:
   the effect stays registered and its library stays in place, because a
   microphone that names an effect Windows cannot find loses all its
   effects. The backup is kept. After `install`, also as an update, run
-  `install` again; after `uninstall`, run `uninstall` again.
+  `install` again; after `uninstall`, run `uninstall` again. It goes the same
+  way if the setup finds an entry of the effect on another microphone that is
+  in no backup and cannot be removed, or cannot look for such entries: what is
+  in the backup is put back, and the registration and the library stay. In an
+  update the older effect is put back then, with its own registration. Only if
+  that fails as well, such an entry can name an effect that Windows does not
+  find, until `install` or `uninstall` gets through.
+* **The Windows audio services do not stop.** They only let go of the effect
+  when they stop, and in one trial no program could record from the microphone
+  in the ordinary way any more after the setup had removed an effect that
+  they, as far as could be told, still had. So its registration, its library and
+  its settings only go after both services were seen down with the effect off
+  every microphone. If another program starts them meanwhile, the setup stops
+  them once more. It gives a service up that is not down after 30 seconds, or a
+  little later if Windows takes long to answer, and each service that depends on
+  it has as long for itself. If they do not stop, or another program keeps
+  starting them, the effect is off but the rest stays, with a backup, also where
+  there was none. The setup says so, `status` calls it unfinished, and the window
+  says that Deinklang is only partly set up. If they do not stop at the beginning
+  of an update or a repair, nothing of the installation is changed. **What to
+  do:** restart the computer and run `uninstall`, or remove it in the window. If
+  an older effect was to be replaced, `install` can still bring that one back.
+  If it ends like this every time, `setup.log` in `%ProgramData%\Deinklang` names
+  the service that does not stop. If that is one that depends on the audio
+  services, for instance of the sound card's maker, set it to "Disabled" in
+  Windows' list of services (`services.msc`), restart, and try once more. Set it
+  back afterwards. If it is `Audiosrv` or `AudioEndpointBuilder`, which Windows
+  needs for the sound, look for a program that keeps starting them.
 * **The older effect cannot be put back.** If that fails twice, because a
   file is in use or the sound does not start, the microphone is left
   without Deinklang, but the older library and the note of what was
@@ -936,6 +963,20 @@ was; `uninstall` puts that back.
   the window comes to the front after Windows' question has not been tried on
   Windows since it was made to. If Windows refuses, its button in the taskbar
   flashes.
+* If an effect of the sound card's driver is broken, an attempt to install or
+  update can leave the microphone silent for every program, also after
+  `uninstall`. Windows then lacks its notes on the audio formats and cannot make
+  them while that effect fails. In a virtual machine with a stand-in for such an
+  effect, switching off "Audio enhancements" for the microphone in Windows' sound
+  settings made it work again. This was not tried with a real driver.
+* If the audio services can never be stopped, because a service that depends on
+  them takes no stop, a removal takes the effect off the microphone but does not
+  finish, not even after a restart: the setup does not recognise that they have
+  started anew since. What to do is under "The Windows audio services do not
+  stop". That disabling such a service helps has not been tried.
+* That the effect's registration and files stay while Windows may still be using
+  them is covered by tests, on a machine in memory. Nobody has tried on Windows
+  whether the microphone works until the restart then.
 * A driver update or a larger Windows update can rewrite the microphone's
   effects; then run `install` again.
 * If several programs record at once, the levels in the window and in
