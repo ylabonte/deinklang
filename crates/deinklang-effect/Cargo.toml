@@ -9,11 +9,11 @@ publish.workspace = true
 [dependencies]
 # What could not be done at the end goes into the log of the program.
 log = "0.4.35"
-deinklang-apo-setup = { version = "0.1.0", path = "../deinklang-apo-setup" }
-deinklang-dsp = { version = "0.1.0", path = "../deinklang-dsp" }
-deinklang-engine = { version = "0.1.0", path = "../deinklang-engine" }
-deinklang-service = { version = "0.1.0", path = "../deinklang-service" }
-deinklang-windows = { version = "0.1.0", path = "../deinklang-windows" }
+deinklang-apo-setup = { version = "0.2.0", path = "../deinklang-apo-setup" }
+deinklang-dsp = { version = "0.2.0", path = "../deinklang-dsp" }
+deinklang-engine = { version = "0.2.0", path = "../deinklang-engine" }
+deinklang-service = { version = "0.2.0", path = "../deinklang-service" }
+deinklang-windows = { version = "0.2.0", path = "../deinklang-windows" }
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.101.0", features = [

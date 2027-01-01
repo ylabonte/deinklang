@@ -337,6 +337,13 @@ its own, apart from the version of the program:
 | The shared block of the Windows effect | `VERSION` in `crates/deinklang-windows/src/block.rs` | With every change of the layout: the order or number of the settings' words, a new meter or counter, a word that comes to mean something else |
 | The backup of the Windows setup | `VERSION` in `crates/deinklang-apo-setup/src/journal.rs` | When the format of the file changes; an older setup refuses a higher number, and so does the service's audio side, which reads the file too (`crates/deinklang-effect/src/installation.rs`) |
 
+The version of the program, in the root `Cargo.toml` and in every
+`Cargo.toml` under `crates` that names another crate of the workspace, goes up
+before a package is handed out. The setup tells by it alone that what is
+installed is newer (`is_newer` in `crates/deinklang-apo-setup/src/replace.rs`):
+with the same number, an older package started by mistake would offer an update
+and put the older effect in.
+
 The service's pipe on Windows has no number, but who may open it has to be
 exactly the same for both ends (`Pipe::new` in
 `crates/deinklang-service/src/host/windows.rs`). After a change there, programs

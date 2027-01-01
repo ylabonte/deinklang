@@ -815,7 +815,7 @@ checksum = "f27ae1dd37df86211c42e150270f82743308803d90a6f6e6651cd730d5e1732f"
 
 [[package]]
 name = "deinklang"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "deinklang-dsp",
  "deinklang-effect",
@@ -837,7 +837,7 @@ dependencies = [
 
 [[package]]
 name = "deinklang-apo"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "deinklang-dsp",
  "deinklang-windows",
@@ -847,7 +847,7 @@ dependencies = [
 
 [[package]]
 name = "deinklang-apo-setup"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "deinklang-dsp",
  "deinklang-service",
@@ -861,7 +861,7 @@ dependencies = [
 
 [[package]]
 name = "deinklang-dsp"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "hound",
  "nnnoiseless",
@@ -870,7 +870,7 @@ dependencies = [
 
 [[package]]
 name = "deinklang-effect"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "deinklang-apo-setup",
  "deinklang-dsp",
@@ -883,7 +883,7 @@ dependencies = [
 
 [[package]]
 name = "deinklang-engine"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "deinklang-dsp",
  "pipewire",
@@ -892,7 +892,7 @@ dependencies = [
 
 [[package]]
 name = "deinklang-service"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "deinklang-dsp",
  "deinklang-engine",
@@ -909,7 +909,7 @@ dependencies = [
 
 [[package]]
 name = "deinklang-text"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "serde",
  "windows 0.101.0",
@@ -917,7 +917,7 @@ dependencies = [
 
 [[package]]
 name = "deinklang-windows"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "deinklang-dsp",
  "windows 0.101.0",
