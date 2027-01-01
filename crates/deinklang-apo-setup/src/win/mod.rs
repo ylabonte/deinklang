@@ -766,8 +766,21 @@ fn start_sound(out: &mut dyn Write, mut log: Log) -> Outcome {
     }
 }
 
+/// The microphones, for a thread that goes on to have Windows ask for
+/// administrator rights. That is a matter of the shell, which wants COM set up
+/// on its thread in another way than the audio API does (Learn,
+/// "ShellExecuteExW"), so these are asked for on a thread of their own.
+fn microphones() -> io::Result<Vec<Endpoint>> {
+    let asked = std::thread::spawn(|| {
+        endpoints::initialize_com()?;
+        endpoints::capture()
+    });
+    let failed = |_| Err(io::Error::other("the microphones could not be listed"));
+    asked.join().unwrap_or_else(failed)
+}
+
 /// Starts the program anew with administrator rights and passes on what
-/// it came to.
+/// it came to, unless it is plain already that it would be refused.
 fn elevate(command: &Command, out: &mut dyn Write) -> Outcome {
     let program = match std::env::current_exe() {
         Ok(program) => program,
@@ -779,6 +792,17 @@ fn elevate(command: &Command, out: &mut dyn Write) -> Outcome {
             );
         }
     };
+    let backup = || {
+        let there = unseen().map_err(NotBegun::from);
+        let read = there.and_then(|there| read(&there));
+        read.map_or_else(|it| Err(io::Error::other(it.reason)), |(_, backup)| backup)
+    };
+    let before = backup();
+    if let Some(request) = Request::of(command)
+        && let Some((outcome, reason)) = install::in_vain(&request, &before, microphones)
+    {
+        return refuse(out, outcome, reason);
+    }
     let arguments = args::for_elevated_self(std::env::args().skip(1));
     print(
         out,
@@ -788,12 +812,6 @@ fn elevate(command: &Command, out: &mut dyn Write) -> Outcome {
                 .to_owned(),
         ],
     );
-    let backup = || {
-        let there = unseen().map_err(NotBegun::from);
-        let read = there.and_then(|there| read(&there));
-        read.map_or_else(|it| Err(io::Error::other(it.reason)), |(_, backup)| backup)
-    };
-    let before = backup();
     let arguments = args::command_line(&arguments);
     let ended = elevation::start_elevated(&program, &arguments, &Shown::InItsWindow)
         .and_then(|process| process.wait(INFINITE));

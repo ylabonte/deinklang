@@ -684,7 +684,9 @@ deinklang-apo-setup start-audio             start Windows' sound again
 ```
 
 `install`, `uninstall` and `start-audio` ask for administrator rights, and
-only one of them works at a time. `install` first checks what it can
+only one of them works at a time. If no microphone is named the first time, or
+none that is there and connected, `install` says so without asking for them.
+It first checks what it can
 without a change: that the microphone is connected, that it can be recorded
 from, and what is installed already. If something is in the way, it says so
 and the sound does not stop. There is one exception: if the microphone does

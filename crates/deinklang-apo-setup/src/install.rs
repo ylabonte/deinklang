@@ -369,6 +369,46 @@ fn not_older(there: &Backup) -> Result<(), Refusal> {
     }
 }
 
+fn none_named() -> Refusal {
+    (
+        Outcome::NoSuchMicrophone,
+        text::NO_MICROPHONE_NAMED.to_owned(),
+    )
+}
+
+fn not_selected(refused: Unselected) -> Refusal {
+    match refused {
+        Unselected::NotActive(reason) => (Outcome::MicrophoneUnavailable, reason),
+        Unselected::Unknown(reason) => (Outcome::NoSuchMicrophone, reason),
+    }
+}
+
+/// What `install` would be refused for because of the microphone, as far as that
+/// shows without administrator rights: nobody is to grant those only to learn
+/// that a name was missing. `backup` is what loading it came to. The setup that
+/// has the rights checks all of it once more ([`install`]).
+///
+/// None where it is not certain: if the backup cannot be read, the effect may be
+/// on a microphone already; after an interruption the sound may have to be
+/// started before any microphone shows; and a list that Windows does not give
+/// is for the setup to explain.
+pub fn in_vain(
+    request: &Request,
+    backup: &io::Result<Option<Journal>>,
+    endpoints: impl FnOnce() -> io::Result<Vec<Endpoint>>,
+) -> Option<(Outcome, String)> {
+    let there = backup.as_ref().ok()?.as_ref();
+    if there.is_some_and(|journal| journal.backup.slot.is_none()) {
+        return None;
+    }
+    let (outcome, reason) = match (request.microphone, there) {
+        (Some(wanted), _) => not_selected(endpoint::select(&endpoints().ok()?, wanted).err()?),
+        (None, None) => none_named(),
+        (None, Some(_)) => return None,
+    };
+    Some((outcome, format!("{reason} Nothing was changed.")))
+}
+
 /// The microphone to install on: the one the user names, or else the one
 /// the effect is on already.
 fn choose(
@@ -388,12 +428,7 @@ fn choose(
     let wanted = match (request.microphone, there) {
         (Some(wanted), _) => wanted,
         (None, Some(there)) => there.endpoint_guid(),
-        (None, None) => {
-            return Err((
-                Outcome::NoSuchMicrophone,
-                text::NO_MICROPHONE_NAMED.to_owned(),
-            ));
-        }
+        (None, None) => return Err(none_named()),
     };
     // After an interruption the sound was started just now.
     if there.is_some_and(|there| there.slot.is_none())
@@ -406,12 +441,11 @@ fn choose(
     }
     let endpoint =
         endpoint::select(&endpoints, wanted).map_err(|refused| match (refused, there) {
-            (Unselected::NotActive(reason), _) => (Outcome::MicrophoneUnavailable, reason),
             (Unselected::Unknown(_), Some(there)) if request.microphone.is_none() => (
                 Outcome::NoSuchMicrophone,
                 text::microphone_gone(&there.endpoint_name),
             ),
-            (Unselected::Unknown(reason), _) => (Outcome::NoSuchMicrophone, reason),
+            (refused, _) => not_selected(refused),
         })?;
     if !is_registered(system, endpoint.guid()).map_err(unreadable)? {
         return Err(failed(format!(
@@ -3233,6 +3267,75 @@ pub(crate) mod tests {
         system.failing.push("list microphones");
         let said = assert_refused(system, GUID, Outcome::Failed);
         assert!(said.contains("`start-audio`"));
+    }
+
+    #[test]
+    fn a_microphone_that_cannot_be_meant_is_told_before_rights_are_asked_for() {
+        let scratch = Scratch::new();
+        let machine = || {
+            let mut system = FakeSystem::new(vendor_machine(), &[(Slot::Endpoint, EVERY_STREAM)]);
+            let more = [(2, Presence::Active), (3, Presence::Unplugged)];
+            let more = more.map(|(number, presence)| endpoint(number, "Headset", presence));
+            system.endpoints.extend(more);
+            system
+        };
+        let any = microphone();
+        let asked = |microphone| Request {
+            microphone,
+            ..request(&any)
+        };
+        let list = || Ok(machine().endpoints);
+        for (wanted, outcome, part) in [
+            (None, Outcome::NoSuchMicrophone, text::NO_MICROPHONE_NAMED),
+            (Some("webcam"), Outcome::NoSuchMicrophone, "No microphone"),
+            (Some("headset"), Outcome::NoSuchMicrophone, "more than one"),
+            (Some("3"), Outcome::MicrophoneUnavailable, "is unplugged"),
+        ] {
+            let (early, reason) = in_vain(&asked(wanted), &Ok(None), list).unwrap();
+            assert_eq!(early, outcome, "{reason}");
+            assert!(reason.contains(part), "{reason}");
+            // The setup with the rights says the same, in the same words.
+            let mut system = machine();
+            let late = install(&mut system, &scratch.file(), &asked(wanted));
+            assert_eq!((late, system.said), (early, vec![reason]));
+        }
+        assert_eq!(in_vain(&asked(Some("1")), &Ok(None), list), None);
+        // Why there is no list is for the setup to say.
+        let no_list = || Err(io::Error::other("no audio service"));
+        assert_eq!(in_vain(&asked(Some("webcam")), &Ok(None), no_list), None);
+    }
+
+    #[test]
+    fn what_is_installed_or_cannot_be_read_is_left_to_the_setup_with_the_rights() {
+        let scratch = Scratch::new();
+        let list = || Ok(vec![endpoint(1, "Mic", Presence::Active)]);
+        let any = microphone();
+        let named = |microphone| Request {
+            microphone,
+            ..request(&any)
+        };
+        // Nobody knows whether the effect is on a microphone already.
+        for kind in [
+            io::ErrorKind::InvalidData,
+            io::ErrorKind::PermissionDenied,
+            io::ErrorKind::ResourceBusy,
+        ] {
+            for wanted in [None, Some("webcam")] {
+                assert_eq!(in_vain(&named(wanted), &Err(kind.into()), list), None);
+            }
+        }
+        // Interrupted: the sound may have to be started first.
+        let mut journal = Journal::create(&scratch.file(), &any.id, "Mic", None).unwrap();
+        let load = || Journal::load(&scratch.file());
+        for wanted in [None, Some("webcam")] {
+            assert_eq!(in_vain(&named(wanted), &load(), list), None);
+        }
+        // Whole: it stays where it is, unless another one is named.
+        journal.backup.slot = Some("efx".to_owned());
+        journal.save().unwrap();
+        assert_eq!(in_vain(&named(None), &load(), list), None);
+        let (outcome, _) = in_vain(&named(Some("webcam")), &load(), list).unwrap();
+        assert_eq!(outcome, Outcome::NoSuchMicrophone);
     }
 
     #[test]
