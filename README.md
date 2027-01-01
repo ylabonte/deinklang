@@ -564,9 +564,12 @@ Linux. Its settings are kept in `%APPDATA%\deinklang\config\config.toml`.
   sound once more, and leaves your settings. If the setup keeps its backup
   because of the microphone's audio formats (under "Windows lost its notes" in
   [Installing and removing](#installing-and-removing)), the page at the end
-  says so, and has a button to try again. Once that page is closed, the window
-  does not show it any more: then `uninstall` in a terminal looks once more, and
-  setting the microphone up again goes on from that backup.
+  says so, and has a button to try again. It does not say so if Windows' sound
+  did not start again, and neither does the page after a set-up or a repair that
+  failed. Once the page is closed, the window does not show it any more either.
+  In all these cases `status` in a terminal tells whether a backup is kept, and
+  `uninstall` looks once more. Setting the microphone up again goes on from that
+  backup.
 * What the window cannot do yet, and the setup can from a terminal: put the
   effect on another microphone, replace an older version, and repair an effect
   that Windows does not run or that is switched off. See
@@ -1080,7 +1083,9 @@ was; `uninstall` puts that back.
   virtual machine only, with an emulated microphone and no graphics card. That
   the window comes to the front after Windows' question has not been tried on
   Windows since it was made to. If Windows refuses, its button in the taskbar
-  flashes.
+  flashes. Nor has the window been tried on Windows together with the repair of
+  Windows' notes on the audio formats, nor with its page for a backup that is
+  kept.
 * A microphone that an earlier version of this setup left without Windows'
   notes on its audio formats (no program can open it, not even after `uninstall`
   and a restart) cannot be repaired by this one, because that version did not
