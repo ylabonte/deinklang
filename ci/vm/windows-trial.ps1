@@ -20,12 +20,14 @@
 # slots, and has the microphone tested in between. Nothing may be installed.
 #
 #   powershell -ExecutionPolicy Bypass -File windows-trial.ps1 -Part Slots `
-#       -Other C:\other [-Refused C:\refused.dll] [-Rounds 10]
+#       -Other C:\other [-Microphone 1] [-Refused C:\refused.dll] [-Rounds 10]
 #
-# -Other is the folder of a package with another build of the effect. -Refused is
-# a library that Windows does not load, to see an update refused. Where a slot
-# does not run with the driver of this machine, its checks fail. What a microphone
-# does without the effect, and after a restart of Windows, is to be tried by hand.
+# -Other is the folder of a package with another build of the effect. -Microphone
+# is the one to install on, by its number or its name as the setup's `list` shows
+# them; without it, the first. -Refused is a library that Windows does not load,
+# to see an update refused. Where a slot does not run with the driver of this
+# machine, its checks fail. What a microphone does without the effect, and after a
+# restart of Windows, is to be tried by hand.
 #
 # For the other two, stay with it: Windows asks for permission once in each,
 # when the window has the setup begin, and no script can answer that. Choose
@@ -77,6 +79,7 @@ param(
     [string]$Voice = "",
     [ValidateSet("Trial", "Remove", "Slots")][string]$Part = "Trial",
     [string]$Other = "",
+    [string]$Microphone = "1",
     [string]$Refused = "",
     [int]$Rounds = 1
 )
@@ -340,7 +343,9 @@ function Invoke-Slots {
     foreach ($round in 1..$Rounds) {
         foreach ($slot in "lfx", "sfx", "mfx", "efx") {
             $name = "$slot, round $round"
-            Check "${name}: it installs" ((Invoke-Setup "install", "--slot", $slot) -eq 0)
+            # Only the first installation has to name the microphone.
+            $ended = Invoke-Setup "install", "--endpoint", $Microphone, "--slot", $slot
+            Check "${name}: it installs" ($ended -eq 0)
             Test-Slot "${name}: installed"
             & $second install --slot $slot | Out-Host
             Check "${name}: another build replaces it" ($LASTEXITCODE -eq 0)
