@@ -759,8 +759,9 @@ pub(crate) mod tests {
     use crate::endpoint::tests::{GUID, endpoint};
     use crate::endpoint::{Endpoint, NO_NAME};
     use crate::install::tests::{
-        BUILD, EVERY_STREAM, FakeSystem, KeptFormats, VOICE_CHATS, Windows, bare_machine, ended,
-        installed, kept_values, microphone, no_program, request, values_for, with_formats,
+        BUILD, EVERY_STREAM, FakeSystem, KeptFormats, OURS, VOICE_CHATS, Windows, bare_machine,
+        ended, installed, kept_values, library_of, microphone, no_program, request, values_for,
+        with_formats,
     };
     use crate::install::{Request, install, uninstall};
     use crate::journal::tests::Scratch;
@@ -776,7 +777,7 @@ pub(crate) mod tests {
     const OLDER: u64 = 0x0D;
 
     /// How many histories the dice play. This many take a second or two. The
-    /// first 1,500,000 found nothing either when this file was last changed.
+    /// first 500,000 found nothing either when this file was last changed.
     const HISTORIES: u64 = 4000;
 
     /// Said whenever the backup stays although the effect is gone.
@@ -1628,7 +1629,10 @@ pub(crate) mod tests {
             for installing in [false, true] {
                 let (outcome, mut system, scratch) = removed_after(spoil);
                 assert_eq!(outcome, expected, "{reason}");
-                assert!(system.said(KEPT), "{reason}");
+                // Where the sound did not stop, more than the copy is left.
+                let held = system.said("Stopping the audio services failed");
+                assert_eq!(system.said(&text::still_held(false)), held, "{reason}");
+                assert_eq!(system.said(KEPT), !held, "{reason}");
                 assert!(system.said(reason), "{reason}: {:?}", system.said);
                 let kept = system.said.last().unwrap();
                 assert!(
@@ -1674,9 +1678,9 @@ pub(crate) mod tests {
 
     #[test]
     fn a_first_installation_taken_back_keeps_the_backup_for_the_same_reasons() {
-        for (step, outcome) in [
-            ("stop audio", Outcome::Failed),
-            ("start audio", Outcome::SoundNotStarted),
+        for (step, outcome, says) in [
+            ("stop audio", Outcome::Failed, &*text::still_held(false)),
+            ("start audio", Outcome::SoundNotStarted, KEPT),
         ] {
             let scratch = Scratch::new();
             let mut system = system(&faults()[0], Windows::AsSeen);
@@ -1685,7 +1689,7 @@ pub(crate) mod tests {
             let microphone = microphone();
             let asked = request(&microphone);
             assert_eq!(install(&mut system, &scratch.file(), &asked), outcome);
-            assert!(system.said(KEPT) && !system.said("is as it was before"));
+            assert!(system.said(says) && !system.said("is as it was before"));
             assert!(scratch.file().exists());
             system.failing.clear();
             system.start_audio().unwrap();
@@ -2083,7 +2087,7 @@ pub(crate) mod tests {
         let scratch = Scratch::new();
         let mut system = system(&faults()[0], Windows::AsSeen);
         with_an_older_one(&mut system, &scratch.file());
-        system.failing = vec!["stop audio"];
+        system.failing = vec!["start audio"];
         // From after the note that the removal began.
         system.obstacle = Some((
             system.changes + 1,
@@ -3466,7 +3470,9 @@ pub(crate) mod tests {
         system.carries = dice.one_of(&[OLDER, BUILD]);
         system.broken = dice.one_of(&[&[][..], &[BUILD], &[OLDER, BUILD]]).to_vec();
         if dice.once_in(8) {
+            // By somebody else, whatever the audio services hold.
             system.libraries.clear();
+            system.held = None;
         }
         // Windows gives the effects up by itself, during a test or a recording.
         let off = |test| (test, names::DISABLE_EFFECTS, Value::dword(1));
@@ -4426,6 +4432,208 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn nothing_goes_while_the_audio_services_hold_the_effect_and_the_next_run_finishes() {
+        type Prepare = fn(&mut FakeSystem, &Path);
+        type Act = fn(&mut FakeSystem, &Path) -> Outcome;
+        let older: Prepare = |system, backup| {
+            system.carries = OLDER;
+            installed_before(system, backup);
+            system.carries = BUILD;
+        };
+        let set_up: Act = |system, backup| install(system, backup, &request(&microphone()));
+        let replace: Act = |system, backup| install(system, backup, &plain());
+        let moves: Act = |system, backup| install(system, backup, &request(&other()));
+        let removes: Act = |system, backup| uninstall(system, backup);
+        let with_a_leftover: Prepare = |system, backup| {
+            system.carries = OLDER;
+            installed_before(system, backup);
+            system.carries = BUILD;
+            let key = names::fx_key(other().guid());
+            let name = names::fx(pid::ENDPOINT);
+            let registry = &mut system.registry;
+            registry.create_key(&key).unwrap();
+            registry.set(&key, &name, &Value::string(OURS)).unwrap();
+            starts_anew(system);
+        };
+        let cases: [(&str, Prepare, Act); 11] = [
+            ("first", |_, _| {}, set_up),
+            ("replace", older, replace),
+            ("move", older, moves),
+            ("remove", older, removes),
+            (
+                "remove, no notes on record",
+                |system, backup| {
+                    installed_before(system, backup);
+                    without_a_record(backup);
+                },
+                removes,
+            ),
+            (
+                "remove, no backup",
+                |system, backup| {
+                    installed_before(system, backup);
+                    std::fs::remove_file(backup).unwrap();
+                },
+                removes,
+            ),
+            (
+                "first, over a leftover without a backup",
+                |system, backup| {
+                    installed_before(system, backup);
+                    std::fs::remove_file(backup).unwrap();
+                },
+                set_up,
+            ),
+            (
+                "first, over one on another microphone",
+                |system, backup| {
+                    let to = other();
+                    install(system, backup, &request(&to));
+                    std::fs::remove_file(backup).unwrap();
+                    system.fresh();
+                },
+                set_up,
+            ),
+            (
+                "remove, with a leftover on another microphone",
+                with_a_leftover,
+                removes,
+            ),
+            (
+                "replace, with a leftover on another microphone",
+                with_a_leftover,
+                set_up,
+            ),
+            (
+                "remove, over a backup only kept for the formats",
+                |system, backup| {
+                    installed_before(system, backup);
+                    let mut journal = Journal::load(backup).unwrap().unwrap();
+                    journal.backup.slot = None;
+                    journal.backup.changes.clear();
+                    journal.backup.keys.clear();
+                    journal.keep_for_formats(&[]);
+                },
+                removes,
+            ),
+        ];
+        for (case, prepare, act) in cases {
+            let mut kept = 0;
+            for (runs, no_stop_from) in [true, false]
+                .into_iter()
+                .flat_map(|runs| (1..=4).map(move |from| (runs, from)))
+            {
+                // Before no change, and before one after the other.
+                'starts: for at in 0.. {
+                    for there_already in SOMEBODY {
+                        let scratch = Scratch::new();
+                        let backup = &scratch.file();
+                        let mut system = system(&faults()[0], Windows::AsSeen);
+                        driver_fails(&mut system, false);
+                        prepare(&mut system, backup);
+                        system.broken = if runs { vec![] } else { vec![BUILD] };
+                        system.no_stop_from = Some(no_stop_from);
+                        let last = system.changes + at;
+                        system.comes_at = (at > 0).then_some((last, there_already));
+                        let when = format!(
+                            "{case}, runs {runs}, no stop from {no_stop_from}, \
+                             started before {at}, {there_already}"
+                        );
+                        // The machine looks itself whether something is gone.
+                        let outcome = act(&mut system, backup);
+                        let over = system.changes < last;
+                        let none = [microphone(), other()]
+                            .iter()
+                            .all(|it| system.attached(&it.id).is_empty());
+                        let when = format!("{when}: {outcome:?}, {:#?}", system.said);
+                        if system.held.is_some() && none {
+                            kept += 1;
+                            assert_eq!(outcome, Outcome::Failed, "{when}");
+                            let said = [true, false].map(text::still_held);
+                            assert!(said.iter().any(|it| system.said(it)), "{when}");
+                            assert!(!system.said("effect is removed"), "{when}");
+                            assert!(!system.said("is as it was before"), "{when}");
+                            assert!(!system.blocks.is_empty(), "{when}");
+                            let state = Installation::of(&Journal::load(backup));
+                            assert_eq!(state, Installation::Unfinished, "{when}");
+                            finished_by_the_next(&system, backup, &when);
+                        } else if outcome == Outcome::FINISHED && case.starts_with("remove") {
+                            assert_eq!(system.held, None, "{when}");
+                            assert_eq!(system.registered(), None, "{when}");
+                            assert!(system.libraries.is_empty(), "{when}");
+                        }
+                        if over {
+                            break 'starts;
+                        }
+                    }
+                }
+            }
+            assert!(kept > 0, "{case}");
+        }
+    }
+
+    #[test]
+    fn a_leftover_goes_with_an_installation_that_is_taken_back_if_the_sound_stops_later() {
+        let scratch = Scratch::new();
+        let mut system = system(&faults()[0], Windows::AsSeen);
+        installed_before(&mut system, &scratch.file());
+        std::fs::remove_file(scratch.file()).unwrap();
+        // Only the first stop fails.
+        system.fail_at = Some(system.changes + 1);
+        let outcome = install(&mut system, &scratch.file(), &request(&microphone()));
+        assert_eq!(outcome, Outcome::Failed, "{:#?}", system.said);
+        assert!(system.said("The installation failed: went wrong"));
+        assert_eq!(system.registered(), None);
+        assert!(system.libraries.is_empty() && !scratch.file().exists());
+        assert!(system.attached(&microphone().id).is_empty());
+    }
+
+    /// The computer is started anew, and either run puts in order what was kept:
+    /// the removal, and an installation of any build.
+    fn finished_by_the_next(system: &FakeSystem, backup: &Path, when: &str) {
+        for build in [None, Some(OLDER), Some(BUILD)] {
+            let scratch = Scratch::new();
+            std::fs::copy(backup, scratch.file()).unwrap();
+            let mut system = system.clone();
+            system.no_stop_from = None;
+            system.comes_at = None;
+            system.starting = false;
+            system.one_runs = false;
+            system.never_runs = false;
+            system.broken.clear();
+            starts_anew(&mut system);
+            assert_eq!(system.held, None, "{when}");
+            assert!(system.opens(&microphone().id), "{when}");
+            if let Some(build) = build {
+                system.carries = build;
+                let outcome = install(&mut system, &scratch.file(), &request(&microphone()));
+                let said = &system.said;
+                assert_eq!(outcome, Outcome::FINISHED, "{build:x}: {said:#?}, {when}");
+                let there: Vec<_> = system.libraries.iter().cloned().collect();
+                assert_eq!(there, [library_of(build)], "{when}");
+                system.fresh();
+            }
+            let outcome = uninstall(&mut system, &scratch.file());
+            assert_eq!(outcome, Outcome::FINISHED, "{:#?}, {when}", system.said);
+            assert!(!scratch.file().exists(), "{when}");
+            assert_eq!(system.registered(), None, "{when}");
+            assert!(
+                system.libraries.is_empty() && system.blocks.is_empty(),
+                "{when}"
+            );
+            assert!(system.opens(&microphone().id), "{when}");
+        }
+    }
+
+    /// That the copy stays, or also the files Windows may still hold, and never
+    /// that the effect is removed.
+    fn says_what_is_left(system: &FakeSystem) -> bool {
+        let held = system.said(&text::still_held(false));
+        let files = !system.libraries.is_empty() && system.registered().is_some();
+        held == files && held != system.said(KEPT) && !system.said("effect is removed")
+    }
+
+    #[test]
     fn a_removal_during_which_somebody_starts_the_sound_loses_no_copy() {
         started_by_another(true, |system, backup, when| {
             let outcome = uninstall(system, backup);
@@ -4453,7 +4661,7 @@ pub(crate) mod tests {
                     assert!(stop || start, "{when}: {:#?}", system.said);
                     stops.set(stops.get() + usize::from(stop));
                     assert!(system.said(&because(Kept::NotRestarted)), "{when}");
-                    assert!(system.said(KEPT) && backup.exists(), "{when}");
+                    assert!(says_what_is_left(system) && backup.exists(), "{when}");
                     // The computer is started anew.
                     system.starting = false;
                     system.one_runs = false;
@@ -4596,7 +4804,7 @@ pub(crate) mod tests {
                             Outcome::SoundNotStarted
                         };
                         assert_eq!(outcome, expected, "{when}: {:#?}", system.said);
-                        assert!(system.said(KEPT) && backup.exists(), "{when}");
+                        assert!(says_what_is_left(system) && backup.exists(), "{when}");
                     }
                     // The computer is started anew.
                     starts_anew(system);

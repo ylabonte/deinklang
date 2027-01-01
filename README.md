@@ -833,6 +833,18 @@ If something goes wrong on the way:
   microphone that names an effect Windows cannot find loses all its
   effects. The backup is kept. After `install`, also as an update, run
   `install` again; after `uninstall`, run `uninstall` again.
+* **The Windows audio services do not stop.** They only let go of the effect
+  when they stop, and in one trial no program could record from the microphone
+  in the ordinary way any more after the setup had removed an effect that
+  they, as far as could be told, still had. So its registration, its library and
+  its settings only go after both services were seen down with the effect off
+  every microphone. If they do not stop, or another program keeps starting
+  them, the effect is off but the rest stays, with a backup, also where there
+  was none. The setup says so, `status` calls it unfinished, and the window says
+  that Deinklang is only partly set up. If they do not stop at the beginning of
+  an update or a repair, nothing of the installation is changed. **What to
+  do:** restart the computer and run `uninstall`, or remove it in the window. If
+  an older effect was to be replaced, `install` can still bring that one back.
 * **The older effect cannot be put back.** If that fails twice, because a
   file is in use or the sound does not start, the microphone is left
   without Deinklang, but the older library and the note of what was
@@ -924,11 +936,8 @@ If something goes wrong on the way:
   once more before it starts them itself. A service that is just starting cannot
   be stopped; the setup waits for it. It gives a service up that is not down
   after 30 seconds, or a little later if Windows takes long to answer, and each
-  service that depends on it has as long for itself. If they do not stop,
-  `uninstall` takes the effect off all the same and keeps the backup if it has
-  such notes, and an installation has failed: it is taken back, and an older
-  effect is put back. If that fails for the same reason, it goes as under "The
-  older effect cannot be put back".
+  service that depends on it has as long for itself. If they do not stop, it goes
+  as under "The Windows audio services do not stop".
 
   If a microphone opens, but a recording as voice chats make them was just seen
   to cost it these notes, the setup says that it
@@ -1133,8 +1142,10 @@ was; `uninstall` puts that back.
   Windows was seen to: that an unplugged microphone does not lose its only copy,
   that a refused update leaves a microphone without a copy as sound as before,
   that effects which are switched off stay off when an effect goes or comes back,
-  that one in order or in use hears of no harm, and the warning before the next
-  voice chat.
+  that one in order or in use hears of no harm, the warning before the next
+  voice chat, and that the effect's registration and files stay while Windows
+  may still be using them. Nobody has tried on Windows whether the microphone
+  works until the restart then.
 * A driver update or a larger Windows update can rewrite the microphone's
   effects; then run `install` again.
 * If several programs record at once, the levels in the window and in

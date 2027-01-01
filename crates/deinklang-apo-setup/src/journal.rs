@@ -1239,13 +1239,9 @@ impl Journal {
         self.save()
     }
 
-    /// Takes back all changes, latest first, and then the keys. What was
-    /// put back is forgotten once it is on the disk; what failed stays in
-    /// the file. The keys only go once every value is back: a value that is
-    /// left may still name the processing object, whose registration is two
-    /// of those keys, and a microphone that names an effect Windows cannot
-    /// find loses its effects altogether.
-    pub fn undo(&mut self, registry: &mut dyn Registry, how: Undo) -> Undone {
+    /// Takes back all changes, latest first. What was put back is forgotten once
+    /// it is on the disk ([`Self::undo_keys`]); what failed stays in the file.
+    pub fn undo_values(&mut self, registry: &mut dyn Registry, how: Undo) -> Undone {
         let mut undone = Undone::default();
         let mut remaining = Vec::new();
         for change in std::mem::take(&mut self.backup.changes).into_iter().rev() {
@@ -1267,8 +1263,22 @@ impl Journal {
         }
         remaining.reverse();
         self.backup.changes = remaining;
+        undone
+    }
 
-        if self.backup.changes.is_empty() {
+    /// Takes back the keys after the values, and brings the file up to date.
+    /// They only go once every value is back: a value that is left may still name
+    /// the processing object, whose registration is two of those keys, and a
+    /// microphone that names an effect Windows cannot find loses its effects
+    /// altogether. And they only go if they `may`: Windows can hold the effect
+    /// that no value names any more.
+    pub fn undo_keys(
+        &mut self,
+        registry: &mut dyn Registry,
+        mut undone: Undone,
+        may: bool,
+    ) -> Undone {
+        if may && self.backup.changes.is_empty() {
             let mut kept = Vec::new();
             for created in std::mem::take(&mut self.backup.keys).into_iter().rev() {
                 match remove_key(registry, &created) {
@@ -1293,6 +1303,13 @@ impl Journal {
             .err()
             .map(|error| error.to_string());
         undone
+    }
+
+    /// Both, for tests without audio services.
+    #[cfg(test)]
+    pub fn undo(&mut self, registry: &mut dyn Registry, how: Undo) -> Undone {
+        let undone = self.undo_values(registry, how);
+        self.undo_keys(registry, undone, true)
     }
 }
 

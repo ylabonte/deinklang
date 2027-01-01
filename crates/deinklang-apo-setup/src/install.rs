@@ -78,9 +78,12 @@
 //! Taking back has one rule above the others: the effect is removed whole
 //! or not at all. If a value cannot be put back, the microphone may still
 //! name the effect, so its registration and its library stay until a later
-//! `uninstall` gets everything back. And nothing is called "as it was
-//! before" without a look at what the microphone's values hold. What was seen
-//! of each microphone is said at the end of every run: [`crate::seen`].
+//! `uninstall` gets everything back. The same goes for an effect that is off
+//! every microphone while the audio services may still hold it: registration,
+//! library and shared block go only after those were seen down since
+//! (`let_go`). And nothing is called "as it was before" without a look at
+//! what the microphone's values hold. What was seen of each microphone is said
+//! at the end of every run: [`crate::seen`].
 //!
 //! How it ended is an [`Outcome`]. That the sound does not run is said
 //! before anything else: it is what the user notices, and what has to be
@@ -305,6 +308,7 @@ pub fn registration(library: &str) -> Vec<(String, &'static str, Value)> {
 /// the microphone's effects and, after ten failures, switch them off.
 fn sweep(system: &mut dyn System, seen: &mut Seen) -> io::Result<()> {
     sweep_effects(system, seen, &[])?;
+    let_go(system, seen)?;
     for key in [names::apo_key(), names::class_key()] {
         if system.key_exists(&key)? {
             system.delete_key(&key)?;
@@ -332,6 +336,30 @@ fn sweep_effects(system: &mut dyn System, seen: &mut Seen, recorded: &[Change]) 
         }
     }
     Ok(())
+}
+
+/// The one gate before the registration, the library and the shared block, to be
+/// asked once the effect is off every microphone: they may go only if the audio
+/// services are down at some moment after that. Services that went on, or that
+/// another program started before the last value was off, hold the effect as they
+/// read it, and in the trials no ordinary recording opened any more once its
+/// files were gone. Whoever starts them later finds it on no microphone.
+///
+/// It asks also if the stop before the values failed: what was in the way may be
+/// gone. An error means that they have to stay ([`Seen::held`],
+/// [`left_incomplete`]), with a backup, so that the next run finishes.
+/// Where nothing is registered, the services can hold nothing.
+fn let_go(system: &mut dyn System, seen: &mut Seen) -> io::Result<()> {
+    let is_there = |key: &String| system.key_exists(key).unwrap_or(true);
+    if ![names::apo_key(), names::class_key()].iter().any(is_there) {
+        return Ok(());
+    }
+    let down = stop_again(system);
+    seen.not_stopped = down.is_err();
+    seen.held = down.is_err();
+    down.inspect_err(|error| {
+        system.say(&format!("Stopping the audio services failed: {error}"));
+    })
 }
 
 /// Everything the checks before the first change found, and the backup that
@@ -921,6 +949,8 @@ fn install_and_look(
                 journal.backup.endpoint_name
             ));
         }
+        // Before the registration goes. If it fails, `attach` finds that out again.
+        let _ = sweep_effects(system, seen, &journal.backup.changes);
         if !take_back(system, &mut journal, seen, Undo::Untouched) {
             return left_incomplete(system, way_on(&journal), &mut journal, seen);
         }
@@ -1603,8 +1633,8 @@ fn unwatched(
 }
 
 /// Puts the registry back to what the backup recorded. Returns whether
-/// nothing is left to put back; if something is, the keys that register
-/// the effect are still there (see [`Journal::undo`]).
+/// nothing is left to put back; if something is, or if the audio services may
+/// still hold the effect ([`let_go`]), the keys that register it are still there.
 fn take_back(system: &mut dyn System, journal: &mut Journal, seen: &mut Seen, how: Undo) -> bool {
     formats::doubt_what_will_not_fit(system, journal, seen);
     let guid = journal.backup.endpoint_guid().to_owned();
@@ -1619,7 +1649,12 @@ fn take_back(system: &mut dyn System, journal: &mut Journal, seen: &mut Seen, ho
         system.say(&format!(r"Could not put back {effects}\{name}: {error}"));
         return false;
     }
-    let undone = journal.undo(system, how);
+    let undone = journal.undo_values(system, how);
+    if undone.failures.is_empty() {
+        // What it says goes by `held`.
+        let _ = let_go(system, seen);
+    }
+    let undone = journal.undo_keys(system, undone, !seen.held);
     let complete = tell(system, &undone);
     if complete {
         formats::put_back(system, journal, seen);
@@ -1630,7 +1665,7 @@ fn take_back(system: &mut dyn System, journal: &mut Journal, seen: &mut Seen, ho
     {
         journal.backup.enhancements = now.get(names::DISABLE_EFFECTS).map(Stored::from);
     }
-    complete
+    complete && !seen.held
 }
 
 /// The registry's part of step 6, with the audio services stopped if they
@@ -1648,7 +1683,14 @@ fn detach(system: &mut dyn System, journal: &mut Journal, seen: &mut Seen) -> bo
         journal.reopen();
         return false;
     }
-    take_back(system, journal, seen, Undo::Everything)
+    if !take_back(system, journal, seen, Undo::Everything) {
+        return false;
+    }
+    // A registration that was there before is not in the backup.
+    let swept = sweep(system, seen);
+    let complete = swept.is_ok();
+    report(system, "Removing leftovers", swept);
+    complete
 }
 
 /// Step 6: puts everything back, whatever state the installation is in.
@@ -1740,7 +1782,8 @@ fn way_on(journal: &Journal) -> &'static str {
 }
 
 /// What is left if a value could not be put back: the effect stays whole,
-/// and the sound comes back. `way_on` is what to do about it.
+/// and the sound comes back. `way_on` is what to do about it. The same if the
+/// audio services may still hold the effect, but then no value names it.
 fn left_incomplete(
     system: &mut dyn System,
     way_on: &str,
@@ -1748,6 +1791,12 @@ fn left_incomplete(
     seen: &mut Seen,
 ) -> Outcome {
     let (started, _) = start_audio_and_look(system, journal, seen);
+    if seen.held {
+        // It is unfinished work, also if it was only kept for the formats.
+        journal.reopen();
+        system.say(&text::still_held(journal.backup.keeps_older()));
+        return if_it_sounds(started, Outcome::Failed);
+    }
     system.say(&text::undo_incomplete(way_on));
     if_it_sounds(started, Outcome::UndoIncomplete)
 }
@@ -1886,6 +1935,26 @@ pub fn start_sound(system: &mut dyn System) -> Outcome {
     }
 }
 
+/// Begins a backup where there was none, for a removal that has to be done once
+/// more: without it `status` and the window would say that nothing is installed.
+/// It has to name a microphone, which is the one a leftover was on, or any.
+fn begin_for_the_next(system: &mut dyn System, backup: &Path, seen: &Seen) -> io::Result<()> {
+    let listed = system.endpoints().unwrap_or_default();
+    let (endpoint, name) = match seen.first() {
+        Some(first) => {
+            let known = listed
+                .iter()
+                .find(|it| same_name(it.guid(), journal::guid_of(first)));
+            known.map_or((first, endpoint::NO_NAME), |it| (&*it.id, &*it.name))
+        }
+        None => match listed.first() {
+            Some(any) => (&*any.id, &*any.name),
+            None => return Ok(()),
+        },
+    };
+    Journal::create(backup, endpoint, name, None).map(|_| ())
+}
+
 /// Detaches the object and restores what the backup recorded.
 pub fn uninstall(system: &mut dyn System, backup: &Path) -> Outcome {
     let mut seen = Seen::default();
@@ -1950,6 +2019,9 @@ fn uninstall_and_look(system: &mut dyn System, backup: &Path, seen: &mut Seen) -
                 .changes
                 .iter()
                 .any(|change| change.name == names::SWITCH);
+            // Before the registration goes. If it fails, `sweep` finds that out
+            // again.
+            let _ = sweep_effects(system, seen, &journal.backup.changes);
             if !take_back(system, journal, seen, Undo::Untouched) {
                 // The effect stays whole: no sweeping, no removing.
                 return left_incomplete(system, text::PUT_BACK, journal, seen);
@@ -1972,6 +2044,8 @@ fn uninstall_and_look(system: &mut dyn System, backup: &Path, seen: &mut Seen) -
             report(system, "Removing the shared block", block);
             true
         }
+        // Said already.
+        Err(_) if seen.held => false,
         Err(error) => {
             // A microphone may still name the effect, so that has to stay
             // where Windows finds it.
@@ -1994,6 +2068,12 @@ fn uninstall_and_look(system: &mut dyn System, backup: &Path, seen: &mut Seen) -
     if !complete {
         if let Some(journal) = &mut journal {
             journal.reopen();
+        } else if seen.held {
+            let begun = begin_for_the_next(system, backup, seen);
+            report(system, "Writing a backup for the next `uninstall`", begun);
+        }
+        if seen.held {
+            system.say(&text::still_held(false));
         }
         return if_it_sounds(started, Outcome::Failed);
     }
@@ -2158,6 +2238,13 @@ pub(crate) mod tests {
         pub starting: bool,
         /// It never gets to run.
         pub never_runs: bool,
+        /// Our library, if the audio services read the effect when they came
+        /// up: they hold it until they stop, whatever the registry says by then.
+        pub held: Option<String>,
+        /// From this one on, no stop works while they run; and how many there
+        /// were.
+        pub no_stop_from: Option<usize>,
+        pub stops: usize,
         /// The effects were changed since Windows read them.
         pub unread: bool,
         pub work: Rc<Work>,
@@ -2633,6 +2720,10 @@ pub(crate) mod tests {
         fn first_service_comes(&mut self) {
             self.coming_back = true;
             self.unread = false;
+            let mut all = self.endpoints.iter();
+            let ours = all.any(|microphone| !self.attached(&microphone.id).is_empty());
+            let library = self.registered().filter(|_| ours);
+            self.held = library.filter(|library| self.libraries.contains(library));
             for one in self.history.values_mut() {
                 one.written = one.written.map(|_| true);
             }
@@ -2689,6 +2780,25 @@ pub(crate) mod tests {
             Ok(())
         }
 
+        /// What has to hold after every removal: while the audio services hold
+        /// the effect, it stays registered and its library stays. Without them no
+        /// program could record any more, as one of the trials showed. Nothing that
+        /// fails and nobody who starts the services is an excuse, so the machine
+        /// looks itself, in every test.
+        fn assert_nothing_held_is_gone(&mut self) {
+            let Some(library) = self.held.clone().filter(|_| !self.audio_is_down()) else {
+                return;
+            };
+            let registered = self.registered() == Some(library.clone())
+                && self.registry.key_exists(&names::apo_key()).unwrap();
+            let there = self.libraries.contains(&library);
+            assert!(
+                registered && there,
+                "held, and gone: registered {registered}, library {there}: {:#?}",
+                self.said
+            );
+        }
+
         /// What has to hold whatever happened: if the microphone names the
         /// effect, Windows finds it.
         pub fn assert_no_dangling_effect(&self, when: &str) {
@@ -2728,6 +2838,7 @@ pub(crate) mod tests {
             self.said.clear();
             self.stages.clear();
             self.tests = 0;
+            self.stops = 0;
             self.recordings = 0;
             self.found_away = false;
             self.history.clear();
@@ -2805,6 +2916,7 @@ pub(crate) mod tests {
             // Nor does it look at every change whether somebody started them.
             let goes_on = self.fail_at.is_some()
                 || self.comes_at.is_some()
+                || self.no_stop_from.is_some()
                 || self.failing.contains(&"stop audio");
             assert!(
                 !self.audio_running || goes_on || names::is_format(name),
@@ -2836,7 +2948,9 @@ pub(crate) mod tests {
 
         fn delete_key(&mut self, key: &str) -> io::Result<()> {
             self.change()?;
-            self.registry.delete_key(key)
+            self.registry.delete_key(key)?;
+            self.assert_nothing_held_is_gone();
+            Ok(())
         }
 
         fn flush(&mut self) -> io::Result<()> {
@@ -2849,7 +2963,11 @@ pub(crate) mod tests {
         fn stop_audio(&mut self) -> io::Result<()> {
             self.time_passes();
             let looks = if self.never_runs { u32::MAX } else { 3 };
-            let stopped = if self.starting {
+            self.stops += 1;
+            let refused = self.no_stop_from.is_some_and(|from| self.stops >= from);
+            let stopped = if refused && !self.audio_is_down() {
+                Err(io::Error::other("it takes no stop"))
+            } else if self.starting {
                 // What Windows refuses then, the real sequence has to get by.
                 stop_while_starting(looks).and_then(|()| self.step("stop audio"))
             } else {
@@ -2861,6 +2979,7 @@ pub(crate) mod tests {
             if stopped.is_ok() {
                 self.one_runs = false;
                 self.starting = false;
+                self.held = None;
             } else if self.stops_halfway {
                 self.one_runs |= self.audio_running;
             }
@@ -2965,6 +3084,7 @@ pub(crate) mod tests {
             self.step("remove libraries")?;
             self.libraries
                 .retain(|library| Some(library.as_str()) == keep);
+            self.assert_nothing_held_is_gone();
             Ok(())
         }
 
@@ -4106,7 +4226,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn steps_that_fail_while_uninstalling_are_reported_and_passed() {
+    fn steps_that_fail_while_uninstalling_are_reported_and_told_apart() {
         let scratch = Scratch::new();
         let mut system = FakeSystem::new(bare_machine(), &[(Slot::Endpoint, EVERY_STREAM)]);
         let microphone = microphone();
@@ -4117,9 +4237,20 @@ pub(crate) mod tests {
         ));
 
         system.fresh();
-        system.failing = vec!["stop audio", "remove libraries", "remove blocks"];
-        assert!(removed(&mut system, &scratch.file()));
+        // While the audio services may hold the effect, all but its values stays.
+        system.failing = vec!["stop audio"];
+        let outcome = uninstall(&mut system, &scratch.file());
+        assert_eq!(outcome, Outcome::Failed);
         assert!(system.said("Stopping the audio services failed: stop audio went wrong"));
+        assert!(system.said(&text::still_held(false)) && !system.said("is removed"));
+        assert!(system.attached(&microphone.id).is_empty());
+        assert_eq!(system.registered().as_deref(), Some(LIBRARY));
+        assert!(system.libraries.contains(LIBRARY) && !system.blocks.is_empty());
+
+        // A file that is left does no harm.
+        system.fresh();
+        system.failing = vec!["remove libraries", "remove blocks"];
+        assert!(removed(&mut system, &scratch.file()));
         assert!(system.said("Removing the library failed"));
         assert!(system.said("Removing the shared block failed"));
         assert_eq!(system.registry.contents(), bare_machine().contents());

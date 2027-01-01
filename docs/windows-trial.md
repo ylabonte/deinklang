@@ -366,7 +366,8 @@ is removed.` should appear. If it says `Not everything could be put back` or
 `Deinklang's effect is off the microphone, but the backup was kept`, run
 `uninstall` again, with the microphone plugged in and no other program using
 it; the record of what is left is kept, and `status` begins with
-`Not installed. The backup is only kept` if it is only that. The second line can
+`Not installed. The backup is only kept` if it is only that. If it says that the Windows audio services
+did not stop, restart the computer before that. The second line can
 also come if the microphone is in order but unplugged. The last lines name every
 microphone this is about, which may be one the effect was on before. If it says
 so a second time, send `setup.log` (section 10). While it works, it records from the
@@ -503,6 +504,10 @@ trial, switch it on again.
   setup is at work, run `install`; it puts back what was changed and
   then installs anew. `uninstall` only puts it back. If there is no sound, run
   `start-audio`.
+* **`The effect is off the microphone, but the Windows audio services did not
+  stop`.** Restart the computer, then run `uninstall`. Until then the
+  rest of the effect stays, because Windows may still be using it. Send
+  `setup.log` (section 10).
 * **`The installation that was there before is kept`.** An earlier package
   was being replaced. Run `install`: it brings the earlier one back if the
   new one does not stay. `uninstall` removes both. Once you have run that, the

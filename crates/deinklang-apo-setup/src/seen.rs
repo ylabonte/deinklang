@@ -117,6 +117,9 @@ pub struct Seen {
     /// back, or came back meanwhile and did not stop again: then Windows has not
     /// read them anew, whatever a look shows.
     pub not_stopped: bool,
+    /// Whether that is so although the effect is off every microphone: then
+    /// Windows may still hold it, and its registration and its files stay.
+    pub held: bool,
     /// Whether this run started the audio services and has written none of the
     /// values since. Until then Windows still goes by what it read before, and
     /// that a microphone opens proves nothing ([`crate::formats::trust`]).
@@ -153,6 +156,11 @@ impl Seen {
         if known.name.is_none() {
             known.name = name.filter(|name| *name != NO_NAME).map(str::to_owned);
         }
+    }
+
+    /// The first one the run had to do with.
+    pub fn first(&self) -> Option<&str> {
+        self.microphones.first().map(|known| &*known.endpoint)
     }
 
     /// Takes in all that a backup names.
