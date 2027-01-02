@@ -112,6 +112,16 @@ pub enum Tone {
     Wrong,
 }
 
+/// The microphones to choose one from.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Listed {
+    pub there: Vec<InputDevice>,
+    /// The chosen one, and the one a program gets that names none, by the names
+    /// the system gives them.
+    pub chosen: Option<String>,
+    pub default: Option<String>,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Line {
     Words(String),
@@ -462,8 +472,9 @@ impl SettingUp {
         &self.microphones
     }
 
-    pub fn is_default(&self, microphone: &InputDevice) -> bool {
-        self.default.as_ref() == Some(&microphone.id)
+    /// The one a program gets that names none.
+    pub fn default(&self) -> Option<&str> {
+        self.default.as_deref()
     }
 
     /// The microphone that would be set up.
@@ -3157,7 +3168,7 @@ mod tests {
         let chosen = |it: &SettingUp| it.chosen().map(|it| it.id.clone());
         it.take_inputs(&there, Some("two".into()), 0.0);
         assert_eq!(chosen(&it).as_deref(), Some("two"));
-        assert!(it.is_default(&there[1]) && !it.is_default(&there[0]));
+        assert_eq!(it.default(), Some("two"));
         it.take_inputs(&there, Some("one".into()), 0.0);
         assert_eq!(chosen(&it).as_deref(), Some("one"));
         let state = AudioState::NotAttached;
