@@ -788,6 +788,77 @@ pub fn button(ui: &mut Ui, rect: Rect, text: &str, kind: ButtonKind) -> Response
     response
 }
 
+/// A field that shows a value on one line. One that is too long ends in an
+/// ellipsis.
+pub struct Field<'a> {
+    /// What the value is, which is not on display.
+    pub about: &'a str,
+    pub value: &'a str,
+    pub color: Color32,
+    /// Whether a click leads to where another one is chosen. It then looks like
+    /// a list that can be opened, and is a button; otherwise it can only be read.
+    pub opens: bool,
+}
+
+pub fn field(ui: &mut Ui, size: Vec2, field: &Field<'_>) -> Response {
+    const MARGIN: f32 = 12.0;
+    /// The sign of a list, and the room between it and the value.
+    const SIGN: Vec2 = Vec2::new(9.8, 6.3);
+    const BEFORE_SIGN: f32 = 10.0;
+    let Field {
+        about,
+        value,
+        color,
+        opens,
+    } = *field;
+    let sense = if opens {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
+    let (rect, response) = ui.allocate_exact_size(size, sense);
+    let fill = match (opens, response.hovered()) {
+        (false, _) => Color32::TRANSPARENT,
+        (true, false) => theme::RAISED,
+        (true, true) => theme::RAISED_HOVER,
+    };
+    let edge = Stroke::new(1.0, theme::BORDER);
+    ui.painter().rect(rect, 8.0, fill, edge, StrokeKind::Inside);
+    let mut right = rect.right() - MARGIN;
+    if opens {
+        let center = pos2(right - SIGN.x / 2.0, rect.center().y);
+        let sign = Rect::from_center_size(center, SIGN);
+        let corners = vec![sign.left_top(), sign.right_top(), sign.center_bottom()];
+        ui.painter()
+            .add(Shape::convex_polygon(corners, theme::TEXT, Stroke::NONE));
+        right = sign.left() - BEFORE_SIGN;
+    }
+    let left = rect.left() + MARGIN;
+    let font = theme::medium(13.5);
+    let mut line = egui::text::LayoutJob::simple_singleline(value.to_owned(), font, color);
+    line.wrap = egui::text::TextWrapping::truncate_at_width(right - left);
+    let galley = ui.painter().layout_job(line);
+    let place = pos2(left, rect.center().y - galley.size().y / 2.0);
+    ui.painter().galley(place, galley, color);
+    if response.has_focus() {
+        focus_ring(ui, rect, 8.0);
+    }
+    // It says what it is about, which a mere label could not.
+    response.widget_info(|| {
+        let role = if opens { Role::Button } else { Role::TextInput };
+        let mut info = WidgetInfo::labeled(role, true, about);
+        info.current_text_value = Some(value.to_owned());
+        info
+    });
+    if opens {
+        response.on_hover_cursor(CursorIcon::PointingHand)
+    } else {
+        ui.ctx()
+            .accesskit_node_builder(response.id, |node| node.set_read_only());
+        response
+    }
+}
+
 /// Shows where the keyboard is, around a control with corners of that radius.
 fn focus_ring(ui: &Ui, rect: Rect, radius: f32) {
     const GAP: f32 = 2.5;

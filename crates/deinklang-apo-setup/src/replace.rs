@@ -811,10 +811,10 @@ mod tests {
                 errands.push(errand);
             }
         }
-        assert_eq!(errands.len(), 5, "{errands:?}");
+        assert_eq!(errands.len(), 6, "{errands:?}");
         // Whatever the state said: the machine can be another by the time the
         // user has agreed. So every errand is run on every machine.
-        let chosen = microphone().id;
+        let (first, second) = (microphone().id, second_microphone().id);
         for (name, repairs, system, scratch) in machines_of_all_kinds() {
             let files = journal::files(&scratch.file()).map(|file| std::fs::read(file).ok());
             let journal = Journal::load(&scratch.file()).unwrap();
@@ -822,8 +822,7 @@ mod tests {
             for &errand in &errands {
                 for consent in [false, true] {
                     for sound in [true, false] {
-                        let attaches =
-                            matches!(errand, Errand::SetUp | Errand::Update | Errand::Repair);
+                        let attaches = !matches!(errand, Errand::Remove | Errand::StartSound);
                         if attaches && !sound && !unfinished {
                             // Not offered without sound. Where a setup was
                             // interrupted, the next one starts it first.
@@ -838,7 +837,12 @@ mod tests {
                         }
                         let mut system = system.clone();
                         system.audio_running = sound;
-                        let job = job(errand, Some(&chosen), consent).unwrap();
+                        let chosen = if errand == Errand::Move {
+                            &second
+                        } else {
+                            &first
+                        };
+                        let job = job(errand, Some(chosen), consent).unwrap();
                         let outcome = done(&mut system, &there.file(), &job);
                         assert_ne!(outcome, Outcome::AlreadyThere, "{when}");
                         assert!(system.audio_running, "{when}");

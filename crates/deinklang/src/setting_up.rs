@@ -11,7 +11,7 @@ use eframe::egui::{
     self, Align2, Color32, FontId, Rect, RichText, ScrollArea, Sense, Ui, pos2, vec2,
 };
 
-use crate::app::{App, place};
+use crate::app::{App, Level, place};
 use crate::attach::{Line, Listed, Press, SettingUp, Tone, label_of};
 use crate::explain;
 use crate::panels::{body, buttons_with_keyboard, hint, live_level, title};
@@ -28,6 +28,8 @@ const CAPTION: f32 = 26.0;
 /// How many microphones are on display at once. The list scrolls then, and the
 /// card does not.
 const MOST_ROWS: usize = 4;
+/// The same in the dialog, which says more around the list.
+const MOST_ROWS_IN_DIALOG: usize = 3;
 
 fn words(ui: &mut Ui, text: String, size: f32, color: Color32) {
     ui.label(RichText::new(text).font(theme::regular(size)).color(color));
@@ -291,9 +293,8 @@ pub fn dialog(app: &mut App, ctx: &egui::Context) {
     let put_away = panels::dialog("setting up", ctx, |ui| {
         title(ui, &view.title);
         for line in &view.lines {
-            draw_line(ui, line, |ui| {
-                live_level(ui, &texts.say(Message::Microphone), &input);
-            });
+            let press = draw_line(ui, line, view.page, &input, texts);
+            pressed = pressed.take().or(press);
         }
         // The banner is out of sight behind this.
         if let Some(words) = &not_shown {
@@ -302,8 +303,8 @@ pub fn dialog(app: &mut App, ctx: &egui::Context) {
         if !view.buttons.is_empty() {
             ui.add_space(8.0);
             let buttons = view.buttons.into_iter();
-            let buttons = buttons.map(|it| (it.label, it.press, true)).collect();
-            pressed = buttons_with_keyboard(ui, buttons, new);
+            let buttons = buttons.map(|it| (it.label, it.press, it.enabled)).collect();
+            pressed = buttons_with_keyboard(ui, buttons, new).or(pressed.take());
         }
     });
     // While a setup works, this comes to nothing like any other press.
@@ -315,7 +316,8 @@ pub fn dialog(app: &mut App, ctx: &egui::Context) {
     }
 }
 
-fn draw_line(ui: &mut Ui, line: &Line, level: impl FnOnce(&mut Ui)) {
+/// Draws a line of the page with that number, and says what was pressed on it.
+fn draw_line(ui: &mut Ui, line: &Line, page: u64, input: &Level, texts: Texts) -> Option<Press> {
     let label = |ui: &mut Ui, text: &str, font: FontId, color: Color32| {
         ui.label(RichText::new(text).font(font).color(color));
     };
@@ -330,8 +332,16 @@ fn draw_line(ui: &mut Ui, line: &Line, level: impl FnOnce(&mut Ui)) {
             let (bar, _) = ui.allocate_exact_size(size, Sense::hover());
             widgets::wandering_bar(ui, bar, *way, theme::ACCENT);
         }
-        Line::Level => level(ui),
+        Line::Level => live_level(ui, &texts.say(Message::Microphone), input),
+        Line::Microphones(listed) => {
+            let height = list_height(listed, MOST_ROWS_IN_DIALOG);
+            let size = vec2(ui.available_width(), height);
+            let (area, _) = ui.allocate_exact_size(size, Sense::hover());
+            // With the page, so that one that comes up begins at the top.
+            return list(ui, area, ("microphones", page), listed, texts);
+        }
     }
+    None
 }
 
 #[cfg(test)]
