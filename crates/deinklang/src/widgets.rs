@@ -688,6 +688,41 @@ pub fn wandering_bar(ui: &Ui, rect: Rect, way: f32, color: Color32) {
     painter.rect_filled(shown.intersect(rect), round, color);
 }
 
+/// A large time that runs down to something one only waits for: `left` is what is
+/// left of it, `until` what it is that comes then. A screen reader finds it under
+/// these words, but does not read out every change.
+pub fn countdown(ui: &mut Ui, rect: Rect, left: &str, until: &str) -> Response {
+    let response = ui.allocate_rect(rect, Sense::hover());
+    response.widget_info(|| {
+        let mut info = WidgetInfo::labeled(Role::Timer, true, until);
+        info.current_text_value = Some(left.to_owned());
+        info
+    });
+    let painter = ui.painter();
+    painter.rect(
+        rect,
+        12.0,
+        theme::WELL,
+        Stroke::new(1.0, theme::BORDER),
+        StrokeKind::Inside,
+    );
+    painter.text(
+        rect.center() - vec2(0.0, 10.0),
+        Align2::CENTER_CENTER,
+        left,
+        theme::semibold(44.0),
+        theme::TEXT,
+    );
+    caption_in(
+        ui,
+        pos2(rect.center().x, rect.bottom() - 12.0),
+        Align2::CENTER_BOTTOM,
+        until,
+        theme::TEXT_DIM,
+    );
+    response
+}
+
 /// Buttons side by side of which exactly one is selected. Returns whether
 /// the selection changed.
 pub fn segmented(ui: &mut Ui, rect: Rect, selected: &mut usize, labels: &[&str]) -> bool {
