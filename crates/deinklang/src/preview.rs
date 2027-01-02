@@ -960,6 +960,11 @@ fn views(language: Language) -> Vec<(&'static str, App)> {
             "wizard-silence",
             wizard(|w| w.show(Phase::Silence, 60_000.0 / 144_000.0)),
         ),
+        // The moment the countdown gives way to a bar that is still empty.
+        (
+            "wizard-speech-begins",
+            wizard(|w| w.show(Phase::Speech, 0.0)),
+        ),
         (
             "wizard-speech",
             wizard(|w| w.show(Phase::Speech, 150_000.0 / 384_000.0)),
@@ -3041,6 +3046,144 @@ fn a_calibration_with_a_dead_microphone_ends_with_a_sentence_in_both_languages()
         assert_eq!(*wizard.phase(), Phase::Silence);
         assert!(wizard.progress() > 0.3);
     }
+}
+
+/// A window whose calibration stands there, while the microphone is loud.
+fn measuring(language: Language, phase: Phase, progress: f32) -> Harness<'static, App> {
+    let mut app = speaking(speaks(language));
+    let mut wizard = Wizard::new();
+    wizard.show(phase, progress);
+    app.wizard = Some(wizard);
+    let mut harness = harness(app, false);
+    animate(&mut harness, 20, &SPEECH);
+    harness
+}
+
+/// The bars in the dialog on display, with their colours: whatever is as low as
+/// one and has a colour.
+fn bars_in_the_dialog(harness: &Harness<'_, App>) -> Vec<(Rect, Color32)> {
+    let filled = shapes(harness).into_iter().filter_map(|shape| match shape {
+        Shape::Rect(it) if it.fill != Color32::TRANSPARENT => Some((it.rect, it.fill)),
+        _ => None,
+    });
+    let filled: Vec<_> = filled.collect();
+    let ground = filled.iter().rposition(|(rect, fill)| {
+        *fill == theme::PANEL && rect.center().distance(harness.ctx.content_rect().center()) < 1.0
+    });
+    let inside = filled[ground.expect("no dialog") + 1..].iter();
+    inside
+        .filter(|(rect, _)| rect.height() < 10.0)
+        .copied()
+        .collect()
+}
+
+/// What the countdown reads, for a screen reader, if there is one.
+fn countdown(harness: &Harness<'_, App>) -> Option<String> {
+    let name = said(harness, Message::UntilYourTurn);
+    let node = harness.query_by_role_and_label(egui::Role::Timer, &name)?;
+    node.accesskit_node().value()
+}
+
+#[test]
+fn the_silent_part_counts_down_and_shows_no_bar() {
+    for language in Language::ALL {
+        // Also a report that was late and leaves a number out, and one from a
+        // measurement the service has begun anew.
+        for (progress, seconds) in [(0.0, 3), (0.2, 3), (0.9, 1), (0.1, 3), (0.5, 2), (1.0, 1)] {
+            let harness = measuring(language, Phase::Silence, progress);
+            let left = said(&harness, Message::SecondsLeft { seconds });
+            assert_eq!(countdown(&harness).as_ref(), Some(&left), "{progress}");
+            let place = find_painted(&harness, &left).unwrap();
+            let heading = find_painted(&harness, &said(&harness, Message::SilenceTitle)).unwrap();
+            assert!(place.height() > 1.5 * heading.height(), "{place:?}");
+            assert_eq!(bars_in_the_dialog(&harness), [], "{progress}");
+        }
+    }
+}
+
+#[test]
+fn the_speaking_part_has_the_bar_and_no_countdown() {
+    for language in Language::ALL {
+        let harness = measuring(language, Phase::Speech, 0.25);
+        assert_eq!(countdown(&harness), None);
+        let bars = bars_in_the_dialog(&harness);
+        // How far it is, and how loud the microphone.
+        let colors: Vec<Color32> = bars.iter().map(|(_, color)| *color).collect();
+        assert_eq!(
+            colors,
+            [theme::WELL, theme::ACCENT, theme::WELL, theme::GOOD]
+        );
+        let come = bars[1].0.width() / bars[0].0.width();
+        assert!((come - 0.25).abs() < 0.01, "{bars:?}");
+    }
+}
+
+#[test]
+fn the_button_stays_in_place_when_the_speaking_part_begins() {
+    for language in Language::ALL {
+        let [silence, speech] = [Phase::Silence, Phase::Speech].map(|phase| {
+            let harness = measuring(language, phase, 0.5);
+            let cancel = said(&harness, Message::Cancel);
+            harness.get_by_label(&cancel).rect()
+        });
+        assert_eq!(silence, speech);
+    }
+}
+
+#[test]
+fn the_countdown_stands_still_while_no_sound_comes() {
+    let mut harness = started();
+    harness
+        .get_by_label(&said(&harness, Message::Calibrate))
+        .click();
+    settle(&mut harness);
+    harness
+        .get_by_label(&said(&harness, Message::StartMeasuring))
+        .click();
+    settle(&mut harness);
+    // The service gives up after three seconds, which are ninety frames here.
+    for seconds in [3, 2, 1] {
+        let left = said(&harness, Message::SecondsLeft { seconds });
+        for _ in 0..60 {
+            harness.step();
+            assert_eq!(countdown(&harness).as_ref(), Some(&left));
+        }
+        harness.state().script().input = vec![0.001; SAMPLE_RATE as usize];
+        settle(&mut harness);
+    }
+    assert_eq!(countdown(&harness), None);
+    let wizard = harness.state().wizard.as_ref().unwrap();
+    assert_eq!(*wizard.phase(), Phase::Speech);
+}
+
+#[test]
+fn a_screen_reader_says_when_to_speak_and_when_it_is_over_but_nothing_into_the_silence() {
+    use egui::accesskit::Live;
+    let said_unasked = |phase: Phase| {
+        let harness = measuring(Language::En, phase, 0.5);
+        let all = harness.query_all(egui_kittest::kittest::By::new());
+        all.map(|node| node.accesskit_node())
+            // The pieces a text is made of are not told of on their own.
+            .filter(|node| node.live() != Live::Off && node.role() != egui::Role::TextRun)
+            .map(|node| (node.value().unwrap_or_default(), node.live()))
+            .collect::<Vec<_>>()
+    };
+    let say = |message: Message<'_>| Texts::new(Language::En).say(message);
+    assert_eq!(said_unasked(Phase::Silence), []);
+    assert_eq!(
+        said_unasked(Phase::Speech),
+        [(say(Message::SpeechTitle), Live::Assertive)]
+    );
+    let measured = Phase::Finished(Ok(report(Hints::default())));
+    assert_eq!(
+        said_unasked(measured),
+        [(say(Message::ResultTitle), Live::Polite)]
+    );
+    let failed = Phase::Finished(Err(calibration::Error::NoSpeech));
+    assert_eq!(
+        said_unasked(failed),
+        [(say(Message::FailedTitle), Live::Polite)]
+    );
 }
 
 #[test]

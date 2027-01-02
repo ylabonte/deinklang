@@ -317,7 +317,8 @@ cargo run --release
 Then:
 
 1. Pick the microphone at the top right.
-2. Click *Calibrate* and follow the two steps.
+2. Click *Calibrate*. Stay quiet while it counts down, then speak until the
+   bar is full.
 3. Select **Deinklang Microphone** as the input device in the voice chat
    (**Deinklang Mikrofon** on a German system: the microphone is named in
    the language of the system, because other programs list it). Should
