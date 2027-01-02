@@ -199,6 +199,7 @@ fn names_us(effects: &FxState, whole: &Whole) -> bool {
 mod tests {
     use deinklang_apo_setup::selftest::Reaches;
     use deinklang_service::attach::Stage;
+    use deinklang_service::attach::offer::{Remedy, offer};
     use deinklang_service::proto::Unread;
 
     use super::*;
@@ -587,6 +588,31 @@ mod tests {
                 case.seen.endpoints = Err("no service".to_owned());
             };
             assert_eq!(with(no_list), failed(ProcessorTrouble::Outdated));
+        }
+    }
+
+    #[test]
+    fn with_the_effects_off_a_repair_is_offered_whatever_else_is_broken() {
+        // Windows switches them off once an effect has failed a few times, and
+        // why it failed cannot be seen behind that any more.
+        let broken: [(&str, Change); 4] = [
+            ("nothing that is seen", |_| ()),
+            ("its library", |case| case.still_while_we_hear = true),
+            ("its entry on the microphone", |case| {
+                case.seen.effects = Some(slots(&[], false));
+            }),
+            ("its block", |case| {
+                case.way = Way::Blocked(Trouble::Missing, String::new());
+            }),
+        ];
+        for (what, change) in broken {
+            let state = with(|case| {
+                change(case);
+                let effects = case.seen.effects.as_mut().unwrap();
+                effects.values.push(switched_off());
+            });
+            assert_eq!(state, failed(ProcessorTrouble::SwitchedOff), "{what}");
+            assert_eq!(offer(&state).remedy, Some(Remedy::Repair), "{what}");
         }
     }
 

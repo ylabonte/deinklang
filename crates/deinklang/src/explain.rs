@@ -76,7 +76,7 @@ pub fn processor(
             texts.say(Message::ProcessorUnreadable { name, setup })
         }
         ProcessorTrouble::SoundOff => texts.say(Message::ProcessorSoundOff { setup }),
-        ProcessorTrouble::SwitchedOff => texts.say(Message::ProcessorSwitchedOff),
+        ProcessorTrouble::SwitchedOff => texts.say(Message::ProcessorSwitchedOff { setup }),
         ProcessorTrouble::NotRunning => texts.say(Message::ProcessorNotRunning { name, setup }),
         ProcessorTrouble::WrongRate(rate) => {
             let rate = Amount::frequency(*rate as f32);
@@ -635,7 +635,9 @@ mod tests {
                 "Windows' sound is not running. Run deinklang-apo-setup start-audio, or restart the \
                  computer",
                 "The audio enhancements of this microphone are off, so others hear you \
-                 unprocessed. Switch them on in Windows' sound settings",
+                 unprocessed. Switch them on in Windows' sound settings (in a list: the \
+                 device's default effects). If they go off again, run \
+                 deinklang-apo-setup install",
                 "Windows does not run Deinklang on this microphone, so others hear you \
                  unprocessed. Run deinklang-apo-setup install: it tests and repairs that",
                 "The microphone runs at 384\u{a0}kHz, which Deinklang cannot process; choose \

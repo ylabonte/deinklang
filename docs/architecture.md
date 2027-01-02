@@ -483,10 +483,20 @@ and nothing else happens: the user may be typing somewhere. The window's log
 tells whether Windows refused, or agreed and did not show the window in front yet.
 
 The window has no page yet for another microphone: `offer` gives a microphone
-that is gone no button. An effect that is switched off gets the way to Windows'
-sound settings and no repair, although that would switch it on: it may be off on
-purpose, because an effect of the driver is broken. In a window that can send
-the setup no sentence names a command (`processor_here` in `explain.rs`).
+that is gone no button. In a window that can send the setup no sentence names a
+command (`processor_here` in `explain.rs`).
+
+**Effects that are switched off.** Windows switches the "Audio enhancements" of a
+microphone off by itself once an effect has failed to start about ten times. So
+`NotRunning` soon turns into `SwitchedOff`, and whoever then switches them on by
+hand sees them go off again within a tenth of a second. The user can have
+switched them off as well, perhaps because an effect of the driver is broken.
+Both set the same value in the registry (`Disable_SysFx`), so the window does not
+guess: *Repair* is offered in both states, and where the effects are off its page
+says what cannot be told, that a repair switches them on, and has the button to
+Windows' sound settings too. For a repair in vain the two states are one trouble
+(`does_not_run` in the window's `attach.rs`), because the setup's own tests can
+use up the ten failures.
 
 This was seen in trials on Windows 11, with `for_window` and with the window:
 

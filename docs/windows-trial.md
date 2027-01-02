@@ -421,7 +421,9 @@ trial, switch it on again.
   same, on one version of Windows 11; the rest of the message says whether
   yours was seen to run. If it does not run, `install` switches the
   enhancements on again. Installing another build or with `--replace` does
-  that in any case.
+  that in any case. So does **Repair** in the window, whose page also leads to
+  Windows' sound settings. Where those have a list instead of a switch, the
+  effect runs only with `Device Default Effects`.
 * **The microphone does not open any more in any program.** If Windows cannot
   load the installed effect, for instance after an update of Windows,
   `install` notices that and installs it anew. `uninstall` removes it.

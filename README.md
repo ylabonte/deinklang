@@ -563,11 +563,17 @@ Linux. Its settings are kept in `%APPDATA%\deinklang\config\config.toml`.
     the effect up anew if Windows does not run it. If a repair has to take
     everything back, the microphone can be set up again from the page that
     says so.
+  * **Repair** is there too if the microphone's "Audio enhancements" are off.
+    Windows switches them off by itself when the effect has failed to start
+    about ten times, and the window cannot tell that from somebody who did it on
+    purpose. So the page behind the button says so and offers both ways: repair,
+    which switches them on, or **Sound settings**, to do it by hand. Windows 11
+    has a list there, and the effect runs only with "Device Default Effects",
+    not with "Voice Clarity".
   * **Start sound** starts Windows' sound, if that has been off for more than
     five seconds.
-  * Others open what is needed: a page of Windows' settings, for instance if
-    the microphone's "Audio enhancements" are off, or the folder with the
-    setup's log. For the rest the banner says what to do.
+  * Others open what is needed: a page of Windows' settings, or the folder with
+    the setup's log. For the rest the banner says what to do.
 * **Removing** is in the settings behind the gear. It asks first, stops the
   sound once more, and leaves your settings.
 * What the window cannot do yet, and the setup can from a terminal: put the
@@ -969,23 +975,27 @@ was; `uninstall` puts that back.
   virtual machine only, with an emulated microphone and no graphics card. That
   the window comes to the front after Windows' question has not been tried on
   Windows since it was made to. If Windows refuses, its button in the taskbar
-  flashes. Updating from the window, repairing an effect that Windows does not
-  run, and the way to the "Audio enhancements" are covered by tests only so far.
+  flashes. The same goes for updating from the window, for repairing an effect
+  that Windows does not run, and for the way to the "Audio enhancements". That
+  **Repair** is offered also once Windows has switched those off, and that a
+  repair in vain is still called that then, is covered by tests only so far.
 * If the setup had to put the previous effect back after an update or a repair,
   or the same problem is still there right after it, the window does not offer
   it again for that problem, but only for as long as it is open: started anew,
   it does. It also does if the microphone could not be tested, or if the setup
   was refused or ended before it was done. And it offers **Repair** again if the
   setup did not put the previous effect back, and only a later recording shows
-  that Windows does not run the one that is there.
+  that Windows does not run the one that is there. That Windows has switched
+  the "Audio enhancements" off meanwhile does not make it another problem.
 * If Windows does not run the effect and repairing did not help, the reason can
   be that it is not signed. Remove Deinklang in the window and set it up again:
   if that is the reason, the window asks about
   [unsigned effects](#the-switch-for-unsigned-effects).
 * **Update** and **Repair** switch "Audio enhancements" on for the microphone,
   as [every installation does](#installing-and-removing), and with them the
-  effects of the sound card's driver. Where you have switched them off because
-  one of those is broken, that can silence the microphone: see the next point.
+  effects of the sound card's driver. Their pages say so. Where you have
+  switched them off because one of those is broken, that can silence the
+  microphone: see the next point.
 * If an effect of the sound card's driver is broken, an attempt to install or
   update can leave the microphone silent for every program, also after
   `uninstall`. Windows then lacks its notes on the audio formats and cannot make

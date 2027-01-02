@@ -289,6 +289,23 @@ const fn has_tried(outcome: Outcome) -> bool {
     looks(Errand::Repair, outcome) && !cut_short
 }
 
+/// Whether Windows does not run the effect, be it that it has switched the
+/// effects of the microphone off by then. It does that by itself after some ten
+/// failures, so the one state turns into the other while nothing has changed for
+/// the user, and a repair in vain uses up the failures with its own tests.
+const fn does_not_run(state: &AudioState) -> bool {
+    use ProcessorTrouble::{NotRunning, SwitchedOff};
+    matches!(
+        state,
+        AudioState::Failed(Trouble::Processor(NotRunning | SwitchedOff))
+    )
+}
+
+/// Whether the same is wrong in both states, as far as a repair goes.
+fn alike(one: &AudioState, other: &AudioState) -> bool {
+    one == other || does_not_run(one) && does_not_run(other)
+}
+
 /// What an update or a repair would be for in `state`, if `known` was it until
 /// then. It is also what is wrong again once the setup has put back what there
 /// was before.
@@ -302,12 +319,18 @@ const fn has_tried(outcome: Outcome) -> bool {
 fn wrong_in(state: &AudioState, known: Option<ProcessorTrouble>) -> Option<ProcessorTrouble> {
     use ProcessorTrouble::{HalfReplaced, NotRunning, Outdated};
     match state {
-        AudioState::Failed(Trouble::Processor(NotRunning)) => Some(NotRunning),
+        state if does_not_run(state) => Some(NotRunning),
         AudioState::Failed(Trouble::Processor(Outdated)) => Some(Outdated),
         AudioState::Failed(Trouble::Processor(HalfReplaced)) => known.or(Some(Outdated)),
         AudioState::Running | AudioState::NotAttached => None,
         _ => known,
     }
+}
+
+/// Whether the effects of the microphone are seen to be switched off. Other
+/// states go before that one, and say nothing about it.
+fn switched_off(state: &AudioState) -> bool {
+    *state == AudioState::Failed(ProcessorTrouble::SwitchedOff.into())
 }
 
 /// Whether something of an installation is there that has to be finished or
@@ -499,7 +522,7 @@ impl SettingUp {
     }
 
     pub fn is_in_vain(&self, state: &AudioState) -> bool {
-        self.in_vain.as_ref() == Some(state)
+        self.in_vain.as_ref().is_some_and(|it| alike(it, state))
     }
 
     pub fn folder(&self) -> Option<std::path::PathBuf> {
@@ -565,12 +588,12 @@ impl SettingUp {
             .take_if(|(_, at)| seen_by(now, *at, state))
             .filter(|_| !unsettled(state))
         {
-            self.in_vain = (before == *state).then_some(before);
+            self.in_vain = alike(&before, state).then_some(before);
         }
         // Nothing records, so nobody can tell whether Windows runs the effect. It
         // is enough to minimise the window to get there.
-        let proves_nothing = *state == AudioState::Ready
-            && self.in_vain == Some(AudioState::Failed(ProcessorTrouble::NotRunning.into()));
+        let proves_nothing =
+            *state == AudioState::Ready && self.in_vain.as_ref().is_some_and(does_not_run);
         if (in_order(state) && !proves_nothing) || *state == AudioState::NotAttached {
             self.in_vain = None;
         }
@@ -845,6 +868,12 @@ impl SettingUp {
     fn buttons(&self, state: &AudioState) -> Vec<Press> {
         match &self.page {
             None | Some(Page::Working(_)) => Vec::new(),
+            // They may be off on purpose, so the page has both ways.
+            Some(Page::Ask(Question::Repair)) if switched_off(state) => vec![
+                Press::Close,
+                Press::Step(Step::Remedy(Remedy::SoundSettings)),
+                Press::Confirm,
+            ],
             Some(Page::Ask(_)) => vec![Press::Close, Press::Confirm],
             Some(Page::Unsigned(_)) => vec![Press::Close, Press::Allow],
             Some(Page::Over(over)) => {
@@ -1146,22 +1175,34 @@ fn ask(question: Question, around: &Around<'_>) -> (String, Vec<Line>) {
     let (title, about) = match question {
         Question::Update => (
             Message::AskUpdateTitle { name },
-            Message::AskUpdate { name, microphone },
+            vec![
+                Message::AskUpdate { name, microphone },
+                Message::AskSwitchesOn,
+            ],
+        ),
+        Question::Repair if switched_off(around.state) => (
+            Message::AskRepairTitle { name },
+            vec![
+                Message::AskSwitchedOff { name },
+                Message::AskSwitchOnByHand { name },
+                Message::AskRepairSwitchesOn { name },
+            ],
         ),
         Question::Repair => (
             Message::AskRepairTitle { name },
-            Message::AskRepair { name },
+            vec![Message::AskRepair { name }, Message::AskSwitchesOn],
         ),
         Question::Remove => (
             Message::AskRemoveTitle { name, microphone },
-            Message::AskRemove { name },
+            vec![Message::AskRemove { name }],
         ),
     };
     let price = match question {
         Question::Update | Question::Repair => Message::AskPrice,
         Question::Remove => Message::AskPriceRemoving,
     };
-    let mut lines = vec![Line::Words(texts.say(about)), Line::Words(texts.say(price))];
+    let words = about.into_iter().chain([price]);
+    let mut lines: Vec<Line> = words.map(|it| Line::Words(texts.say(it))).collect();
     lines.extend(in_a_call(around).or_else(|| maybe_in_a_call(question, around)));
     (texts.say(title), lines)
 }
@@ -2077,6 +2118,145 @@ mod tests {
         bench.pass(0.1);
         assert!(!bench.it.is_in_vain(&still));
         assert_eq!(bench.it.offer(&still).remedy, Some(Remedy::Repair));
+    }
+
+    #[test]
+    fn what_does_not_run_can_be_repaired_also_once_the_effects_are_off() {
+        let repair = Some(Remedy::Repair);
+        let off = ProcessorTrouble::SwitchedOff.into_state();
+        // A window that has seen it before, with the question open already.
+        let mut bench = Bench::new(ProcessorTrouble::NotRunning.into_state());
+        bench.press(Press::Remedy(Remedy::Repair));
+        bench.state = off.clone();
+        bench.pass(0.1);
+        assert_eq!(bench.it.offer(&off).remedy, repair);
+        assert!(says(&bench, Message::AskSwitchedOff { name: NAME }));
+        // The page says something else now, so a press for the one before it
+        // does not count.
+        assert_eq!(bench.press_now(Press::Confirm), None);
+        assert_eq!(bench.press(Press::Confirm), Some(Act::Begun));
+        assert_eq!(bench.script().begun, [attach_to(None, false)]);
+
+        // And one that is started only now.
+        let mut bench = Bench::new(off.clone());
+        assert_eq!(bench.it.offer(&off).remedy, repair);
+        bench.begin(Errand::Repair);
+        assert_eq!(bench.script().begun, [attach_to(None, false)]);
+    }
+
+    #[test]
+    fn effects_that_may_be_off_on_purpose_are_not_switched_on_unasked() {
+        let name = NAME;
+        let settings = Press::Step(Step::Remedy(Remedy::SoundSettings));
+        let mut bench = Bench::new(ProcessorTrouble::SwitchedOff.into_state());
+        bench.press(Press::Remedy(Remedy::Repair));
+        for message in [
+            Message::AskSwitchedOff { name },
+            Message::AskSwitchOnByHand { name },
+            Message::AskRepairSwitchesOn { name },
+            Message::AskPrice,
+        ] {
+            assert!(says(&bench, message));
+        }
+        // The other way is there as well, and is no job.
+        let presses = [Press::Close, settings.clone(), Press::Confirm];
+        assert_eq!(bench.presses(), presses);
+        assert_eq!(bench.press(settings), Some(Act::SoundSettings));
+        assert!(says(&bench, Message::AskRepairSwitchesOn { name }));
+        bench.press(Press::Close);
+        assert!(bench.view(TEXTS).is_none());
+        assert_eq!(begun(&bench), 0);
+
+        // Where nobody has looked whether they are off, it is said all the same.
+        for (press, trouble) in [
+            (Remedy::Repair, ProcessorTrouble::NotRunning),
+            (Remedy::Repair, ProcessorTrouble::Incomplete),
+            (Remedy::Repair, ProcessorTrouble::HalfReplaced),
+            (Remedy::Update, ProcessorTrouble::Outdated),
+        ] {
+            let mut bench = Bench::new(trouble.clone().into_state());
+            bench.press(Press::Remedy(press));
+            assert!(says(&bench, Message::AskSwitchesOn), "{trouble:?}");
+            assert_eq!(bench.presses(), [Press::Close, Press::Confirm]);
+        }
+    }
+
+    #[test]
+    fn whoever_has_switched_them_on_in_vain_still_has_the_repair() {
+        let off = ProcessorTrouble::SwitchedOff.into_state();
+        let on = [
+            AudioState::Connecting,
+            ProcessorTrouble::NotRunning.into_state(),
+        ];
+        let mut bench = Bench::new(off.clone());
+        bench.press(Press::Remedy(Remedy::Repair));
+        bench.press(Press::Step(Step::Remedy(Remedy::SoundSettings)));
+        // Windows switches them off again within a moment, which may be seen.
+        for state in on {
+            bench.state = state;
+            bench.pass(0.1);
+            bench.state = off.clone();
+            bench.pass(1.0);
+            assert!(bench.presses().contains(&Press::Confirm));
+        }
+        assert_eq!(bench.press(Press::Confirm), Some(Act::Begun));
+
+        // With the page closed, or gone because it looked well, the banner has it.
+        let mut bench = Bench::new(off.clone());
+        bench.press(Press::Remedy(Remedy::Repair));
+        bench.press(Press::Step(Step::Remedy(Remedy::SoundSettings)));
+        bench.state = AudioState::Ready;
+        bench.pass(0.1);
+        assert!(bench.view(TEXTS).is_none());
+        bench.state = off.clone();
+        bench.pass(0.1);
+        assert_eq!(bench.it.offer(&off).remedy, Some(Remedy::Repair));
+    }
+
+    #[test]
+    fn a_repair_in_vain_is_that_whatever_windows_does_to_the_switch() {
+        let not_running = ProcessorTrouble::NotRunning.into_state();
+        let off = ProcessorTrouble::SwitchedOff.into_state();
+        for before in [&not_running, &off] {
+            for outcome in [Outcome::WentBack, Outcome::Failed, Outcome::FINISHED] {
+                for after in [&not_running, &off] {
+                    let case = format!("{before:?}, {outcome:?}, {after:?}");
+                    let mut bench = Bench::new(before.clone());
+                    bench.begin(Errand::Repair);
+                    bench.end(outcome, after.clone());
+                    bench.pass(LOOKS_AT_LEAST_S);
+                    let repair = Press::Step(Step::Remedy(Remedy::Repair));
+                    assert!(!bench.presses().contains(&repair), "{case}");
+                    // Also once it is switched on by hand, or off by Windows, and
+                    // while nothing records in between.
+                    for state in [&not_running, &AudioState::Ready, &off, &not_running] {
+                        bench.state = state.clone();
+                        bench.pass(1.0);
+                        if *state != AudioState::Ready {
+                            assert!(bench.it.is_in_vain(state), "{case}, {state:?}");
+                            let remedy = bench.it.offer(state).remedy;
+                            assert_eq!(remedy, Some(Remedy::Folder), "{case}, {state:?}");
+                        }
+                    }
+                    // Once it has run, that is history.
+                    bench.state = AudioState::Running;
+                    bench.pass(0.1);
+                    assert!(!bench.it.is_in_vain(&off), "{case}");
+                    assert_eq!(bench.it.offer(&off).remedy, Some(Remedy::Repair));
+                }
+            }
+            // By the word of the setup also where nothing records at first.
+            let mut bench = Bench::new(before.clone());
+            bench.begin(Errand::Repair);
+            bench.end(Outcome::WentBack, AudioState::Ready);
+            bench.pass(LOOKS_AT_MOST_S);
+            for state in [&off, &not_running] {
+                bench.state = state.clone();
+                bench.pass(1.0);
+                let remedy = bench.it.offer(state).remedy;
+                assert_eq!(remedy, Some(Remedy::Folder), "{before:?}, {state:?}");
+            }
+        }
     }
 
     #[test]

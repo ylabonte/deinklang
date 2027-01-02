@@ -516,6 +516,52 @@ messages! {
         de: "{name} wird am selben Mikrofon neu eingerichtet; deine \
              Einstellungen bleiben.",
     }
+    /// For a repair as for an update, whether they are off or not: most states
+    /// do not tell.
+    AskSwitchesOn => {
+        en: "If audio enhancements are off for this microphone, this switches \
+             them on, and with them the effects of the sound card's driver.",
+        de: "Sind die Audioverbesserungen dieses Mikrofons aus, werden sie \
+             dabei eingeschaltet, und mit ihnen die Effekte des \
+             Soundkartentreibers.",
+    }
+    /// In place of the two above where they are seen to be off. Windows and the
+    /// user leave the same mark, so neither is claimed.
+    AskSwitchedOff { name: &'a str } => {
+        en: "Audio enhancements are off for this microphone, and without them \
+             Windows does not run {name}. Either somebody has switched them \
+             off, or Windows has, because an effect kept failing to start. \
+             {name} cannot tell which.",
+        de: "Die Audioverbesserungen dieses Mikrofons sind aus, und ohne sie \
+             führt Windows {name} nicht aus. Entweder hat sie jemand \
+             ausgeschaltet, oder Windows selbst, weil ein Effekt immer wieder \
+             nicht startete. {name} kann das nicht unterscheiden.",
+    }
+    /// The way by hand. Older versions of Windows have a switch there, and
+    /// Windows 11 a list (Off, Device Default Effects, Voice Clarity). What a
+    /// German Windows calls that entry is not known, so it is described and only
+    /// the English name is quoted.
+    AskSwitchOnByHand { name: &'a str } => {
+        en: "You can switch them on yourself: open this microphone in the sound \
+             settings. If there is a list, choose “Device Default Effects”; \
+             {name} runs with no other entry. If they go off again, only a \
+             repair is left.",
+        de: "Du kannst sie selbst einschalten: Öffne in den \
+             Soundeinstellungen dieses Mikrofon. Gibt es dort eine Liste, wähle \
+             die Standardeffekte des Geräts (englisch „Device Default \
+             Effects“); mit keinem anderen Eintrag läuft {name}. Gehen sie \
+             wieder aus, bleibt nur die Reparatur.",
+    }
+    AskRepairSwitchesOn { name: &'a str } => {
+        en: "Repairing sets {name} up anew, keeps your settings and switches the \
+             enhancements on, and with them the effects of the sound card's \
+             driver. If they are off because one of those is broken, the \
+             microphone can fall silent.",
+        de: "Die Reparatur richtet {name} neu ein, behält deine Einstellungen \
+             und schaltet die Verbesserungen ein, und mit ihnen die Effekte \
+             des Soundkartentreibers. Sind sie aus, weil einer davon defekt \
+             ist, kann das Mikrofon verstummen.",
+    }
     Repair => {
         en: "Repair",
         de: "Reparieren",
@@ -1092,14 +1138,18 @@ messages! {
         de: "Der Ton von Windows läuft nicht. Führe {setup} start-audio aus, \
              oder starte den Computer neu",
     }
-    /// Undone by hand and not by the setup: that is one switch and leaves
-    /// the sound running.
-    ProcessorSwitchedOff => {
+    /// By hand first: that leaves the sound running. But Windows also switches
+    /// them off itself, if the effect keeps failing, and then does so again at
+    /// once.
+    ProcessorSwitchedOff { setup: &'a str } => {
         en: "The audio enhancements of this microphone are off, so others \
-             hear you unprocessed. Switch them on in Windows' sound settings",
+             hear you unprocessed. Switch them on in Windows' sound settings \
+             (in a list: the device's default effects). If they go off again, \
+             run {setup} install",
         de: "Die Audioverbesserungen dieses Mikrofons sind aus; andere hören \
              dich unbearbeitet. Schalte sie in den Soundeinstellungen von \
-             Windows ein",
+             Windows ein (in einer Liste: die Standardeffekte des Geräts). \
+             Gehen sie wieder aus, führe {setup} install aus",
     }
     ProcessorNotRunning { name: &'a str, setup: &'a str } => {
         en: "Windows does not run {name} on this microphone, so others hear \
@@ -1193,13 +1243,13 @@ messages! {
         en: "Windows' sound is not running",
         de: "Der Ton von Windows läuft nicht",
     }
-    /// The page of Windows that the button opens lists the devices. The switch
-    /// is on the page of the microphone.
+    /// What can be done about it takes more than the banner has room for. It is
+    /// on the page behind the button ([`Self::AskSwitchedOff`]).
     ProcessorSwitchedOffHere => {
-        en: "Others hear you unprocessed: open this microphone in the sound \
-             settings and switch on its audio enhancements",
-        de: "Andere hören dich unbearbeitet: Wähle in den Soundeinstellungen \
-             dieses Mikrofon und schalte die Audioverbesserungen ein",
+        en: "The audio enhancements of this microphone are off, so others hear \
+             you unprocessed",
+        de: "Die Audioverbesserungen dieses Mikrofons sind aus; andere hören \
+             dich unbearbeitet",
     }
     ProcessorNotRunningHere { name: &'a str } => {
         en: "Windows does not run {name} on this microphone, so others hear \

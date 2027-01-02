@@ -114,10 +114,14 @@ impl Offer {
 /// that is gone, for which another could be chosen. Until then it has to be
 /// plugged in.
 ///
-/// Processing that is switched off gets no repair, although that would switch it
-/// on again: somebody may have switched it off on purpose, because an effect of
-/// the sound card's driver is broken and keeps the microphone silent while it is
-/// on. So the user is led to the switch.
+/// Processing that is switched off gets the repair of one that does not run. The
+/// system switches it off by itself once it has failed to start some ten times,
+/// so that state soon follows the other one, and switching it on by hand then
+/// lasts no longer than a moment. The user may as well have done it, because an
+/// effect of the sound card's driver is broken and keeps the microphone silent.
+/// Both leave the same mark, so nobody can tell them apart here: whoever asks
+/// before the repair has to say that it switches the effects on, and has to show
+/// the way to the switch as well.
 pub const fn offer(state: &AudioState) -> Offer {
     use ProcessorTrouble::*;
     let trouble = match state {
@@ -141,8 +145,7 @@ pub const fn offer(state: &AudioState) -> Offer {
         // The helper puts nothing older in its place, but takes it off.
         Newer => Offer::NOTHING.and_removal(),
         Outdated => Offer::remedy(Remedy::Update).and_removal(),
-        NotRunning => Offer::remedy(Remedy::Repair).and_removal(),
-        SwitchedOff => Offer::remedy(Remedy::SoundSettings).and_removal(),
+        NotRunning | SwitchedOff => Offer::remedy(Remedy::Repair).and_removal(),
         MicrophoneGone => Offer::NOTHING.and_removal(),
         Faulted | ExclusiveUse | OutOfReach(_) | System(_) => Offer::NOTHING.and_removal(),
         // The processing is theirs as well, and they are using it.
@@ -433,7 +436,7 @@ mod tests {
             (failed(Incomplete), Some(Remedy::Repair), true),
             (failed(HalfReplaced), Some(Remedy::Repair), true),
             (failed(SoundOff), Some(Remedy::StartSound), false),
-            (failed(SwitchedOff), Some(Remedy::SoundSettings), true),
+            (failed(SwitchedOff), Some(Remedy::Repair), true),
             (failed(NotRunning), Some(Remedy::Repair), true),
             (failed(MicrophoneGone), None, true),
             (failed(AccessDenied), Some(Remedy::PrivacySettings), true),
