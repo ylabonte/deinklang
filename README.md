@@ -981,12 +981,18 @@ was; `uninstall` puts that back.
   so Windows names an unknown publisher. The question can open behind other
   windows, as a flashing symbol in the taskbar, although it always came in front
   in the trial. In front, Windows takes it for a no after about two minutes.
-* Setting up, updating, repairing and removing from the window, and the way to
-  the "Audio enhancements", were tried on Windows 11 in a virtual machine only,
-  with an emulated microphone and no graphics card. That **Repair** is offered
-  also once Windows has switched the enhancements off, what its page says about
-  them, and that a repair in vain is still called that then, is covered by tests
-  only so far.
+* Setting up, updating, repairing and removing from the window, going over to
+  another microphone there, and the way to the "Audio enhancements" were tried on
+  an English Windows 11 in a virtual machine only, with emulated microphones, no
+  effect of a driver and no graphics card. **Repair** once Windows has switched
+  the enhancements off was tried there too, with the effect in the legacy
+  pre-mix slot (LFX) only.
+* If the microphone could not be tested, the page asks whether it is connected
+  and whether another program has it to itself. In the virtual machine neither
+  was so at times: the effect gave an error, or Windows switched the enhancements
+  off just before or during the test. In the second case one more try ended
+  rightly. In the first, the banner goes on offering **Repair**, however often that
+  is in vain.
 * After Windows' question the window came to the front in most of those trials,
   but not in all: Windows can refuse that. The window's button in the taskbar
   flashes then.
@@ -1006,9 +1012,15 @@ was; `uninstall` puts that back.
   signed. Remove Deinklang in the window and set it up again:
   if that is the reason, the window asks about
   [unsigned effects](#the-switch-for-unsigned-effects).
-* Going over to another microphone was tried with the setup in a terminal, in a
-  virtual machine only. The way there in the window is covered by tests only so
-  far.
+* Going over to another microphone ended in the endpoint slot (EFX) every time in
+  the virtual machine. How it goes with a microphone on which Windows does not run
+  the effect there, with more than two microphones, or when a USB microphone is
+  unplugged meanwhile, has not been tried on Windows.
+* If the setup is ended by force while the sound is stopped, and the window too, a
+  window opened after that says only that replacing Deinklang did not finish. It
+  does not say that the sound is off and has no **Start sound**, and the page for
+  another microphone says that there is none to choose. **Repair** finishes the
+  installation and starts the sound.
 * A USB microphone in another socket can be another microphone to Windows. The
   effect is then still on the one in the old socket; put it back there, or
   choose the other one in the window.

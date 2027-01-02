@@ -319,7 +319,9 @@ change that while the window is open. Look at these:
 * The name of your microphone is a button that leads to the other ones. Trying
   that costs the sound once more. After it, choose the new microphone in your
   voice chat too, and say whether the one before still works in another program.
-  To go back, do the same the other way round.
+  To go back, do the same the other way round. In the virtual machine this worked
+  between two emulated microphones, and the one before went on working; with real
+  ones nobody has tried it.
 * `Hear original` lets every program hear the untreated microphone until you
   switch it off or close the window. Closing it ends that at once: whoever
   listens hears the processed voice again.
@@ -379,8 +381,10 @@ trial, switch it on again.
 ## If something goes wrong
 
 * **No sound.** The window says so after five seconds and has a button that
-  starts it. Or type the command below, or restart the PC. In a terminal
-  that was started as administrator, `net start audiosrv` does the same.
+  starts it. If it was opened after a setup had been ended in the middle, it may
+  say only that replacing did not finish: its **Repair** starts the sound too. Or
+  type the command below, or restart the PC. In a terminal that was started as
+  administrator, `net start audiosrv` does the same.
 
 ```
 .\deinklang-apo-setup start-audio
