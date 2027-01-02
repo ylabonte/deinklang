@@ -1142,7 +1142,11 @@ impl SettingUp {
                         _ => Message::OverBackToTheCall,
                     }));
                 } else {
-                    lines.push(words(Message::OverBackToTheCallNow));
+                    lines.push(words(match errand {
+                        // It may have been a move that it has finished.
+                        Errand::Repair => Message::OverRepairedCall { microphone },
+                        _ => Message::OverBackToTheCallNow,
+                    }));
                 }
             }
             Outcome::Done { .. } => {}
@@ -1309,14 +1313,17 @@ fn ask(
         Question::Repair if does_not_run(around.state) => (
             Message::AskRepairTitle { name },
             vec![
-                Message::AskRepair { name },
+                Message::AskRepair { name, microphone },
                 Message::AskSwitchesOn,
                 Message::AskOtherEntry { name },
             ],
         ),
         Question::Repair => (
             Message::AskRepairTitle { name },
-            vec![Message::AskRepair { name }, Message::AskSwitchesOn],
+            vec![
+                Message::AskRepair { name, microphone },
+                Message::AskSwitchesOn,
+            ],
         ),
         Question::Remove => (
             Message::AskRemoveTitle { name, microphone },
@@ -2349,7 +2356,7 @@ mod tests {
 
     #[test]
     fn whoever_chooses_the_wrong_entry_is_told_which_one_it_has_to_be() {
-        let name = NAME;
+        let (name, microphone) = (NAME, "Mikrofon (in place)");
         let settings = Press::Step(Step::Remedy(Remedy::SoundSettings));
         let mut bench = Bench::new(ProcessorTrouble::SwitchedOff.into_state());
         bench.press(Press::Remedy(Remedy::Repair));
@@ -2359,7 +2366,7 @@ mod tests {
         bench.state = ProcessorTrouble::NotRunning.into_state();
         bench.pass(0.1);
         for message in [
-            Message::AskRepair { name },
+            Message::AskRepair { name, microphone },
             Message::AskSwitchesOn,
             Message::AskOtherEntry { name },
         ] {
@@ -3367,6 +3374,36 @@ mod tests {
         bench.pass(LOOKS_AT_LEAST_S);
         assert!(!says(&bench, change));
         assert!(says(&bench, Message::OverBackToTheCall));
+    }
+
+    #[test]
+    fn a_repair_that_finishes_a_move_says_which_microphone_the_voice_chat_needs() {
+        let (name, microphone) = (NAME, "Mikrofon (two)");
+        let mut bench = at(Errand::Move);
+        bench.begin(Errand::Move);
+        bench.end(
+            Outcome::Stopped,
+            ProcessorTrouble::HalfReplaced.into_state(),
+        );
+        // The record names the new one by then.
+        bench.processed = Some(super::testing::microphone("two"));
+        bench.pass(LOOKS_AT_LEAST_S);
+        bench.script().state = State::Working(Stage::Asking);
+        bench.press(Press::Step(Step::Remedy(Remedy::Repair)));
+        assert!(says(&bench, Message::AskRepair { name, microphone }));
+        assert_eq!(bench.press(Press::Confirm), Some(Act::Begun));
+        bench.end(Outcome::FINISHED, AudioState::Ready);
+        bench.pass(LOOKS_AT_LEAST_S);
+        assert!(says(&bench, Message::OverSetUp { microphone }));
+        assert!(says(&bench, Message::OverRepairedCall { microphone }));
+        assert!(!says(&bench, Message::OverBackToTheCallNow));
+
+        // An update stays on the microphone the voice chat is on.
+        let mut bench = at(Errand::Update);
+        bench.begin(Errand::Update);
+        bench.end(Outcome::FINISHED, AudioState::Ready);
+        bench.pass(LOOKS_AT_LEAST_S);
+        assert!(says(&bench, Message::OverBackToTheCallNow));
     }
 
     #[test]

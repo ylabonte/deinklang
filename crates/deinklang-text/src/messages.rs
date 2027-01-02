@@ -510,10 +510,11 @@ messages! {
         en: "Repair {name} on the microphone",
         de: "{name} am Mikrofon reparieren",
     }
-    AskRepair { name: &'a str } => {
-        en: "{name} is set up anew on the same microphone; your settings are \
-             kept.",
-        de: "{name} wird am selben Mikrofon neu eingerichtet; deine \
+    /// It names the microphone: after a move that was broken off, that need not
+    /// be the one the user had before.
+    AskRepair { name: &'a str, microphone: &'a str } => {
+        en: "{name} is set up anew on “{microphone}”; your settings are kept.",
+        de: "{name} wird auf „{microphone}“ neu eingerichtet; deine \
              Einstellungen bleiben.",
     }
     /// For a repair as for an update, whether they are off or not: most states
@@ -829,6 +830,17 @@ messages! {
         de: "Wähle danach „{microphone}“ auch in deinem Voice-Chat aus; auf \
              dem bisherigen hören andere dich unbearbeitet. Hört dich \
              niemand, starte das Programm neu.",
+    }
+    /// The same after a repair. That can finish a move that was broken off, and
+    /// then the voice chat is still on the microphone before. Whether it was one
+    /// is not known, so this is right either way.
+    OverRepairedCall { microphone: &'a str } => {
+        en: "You can join your voice chat again. “{microphone}” has to be chosen \
+             there; on another one others hear you unprocessed. If nobody hears \
+             you, restart that program.",
+        de: "Du kannst wieder in deinen Voice-Chat gehen. Dort muss \
+             „{microphone}“ ausgewählt sein; auf einem anderen hören andere \
+             dich unbearbeitet. Hört dich niemand, starte das Programm neu.",
     }
     /// The same as the one for a first set-up where nothing is to be done before
     /// it.

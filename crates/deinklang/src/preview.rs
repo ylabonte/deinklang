@@ -322,7 +322,7 @@ fn on_the_card(message: Message<'_>, texts: Texts) -> String {
 }
 
 /// What else there is to say about setting up, on one page or another.
-const ABOUT_SETTING_UP: [Message<'_>; 38] = [
+const ABOUT_SETTING_UP: [Message<'_>; 39] = [
     Message::SetUpNoMicrophone,
     Message::SetUpUnpackTitle,
     Message::SetUpBlocksUnsigned { name: NAME },
@@ -339,7 +339,10 @@ const ABOUT_SETTING_UP: [Message<'_>; 38] = [
         name: NAME,
         microphone: SCARLETT,
     },
-    Message::AskRepair { name: NAME },
+    Message::AskRepair {
+        name: NAME,
+        microphone: SCARLETT,
+    },
     Message::AskSwitchesOn,
     Message::AskSwitchedOff { name: NAME },
     Message::AskSwitchOnByHand { name: NAME },
@@ -359,6 +362,9 @@ const ABOUT_SETTING_UP: [Message<'_>; 38] = [
     Message::OverCalibrate { name: NAME },
     Message::OverMovedCall {
         microphone: BUILT_IN,
+    },
+    Message::OverRepairedCall {
+        microphone: SCARLETT,
     },
     Message::OverSetUpCutShort,
     Message::OverRemovalCutShort,
