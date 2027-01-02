@@ -1166,10 +1166,11 @@ impl App {
     fn look_after_the_setup(&mut self, ctx: &egui::Context, seen: bool, now: f64) {
         let state = self.audio_now().clone();
         let own_log = self.logs.is_some();
+        let runs = self.measured.active;
         let Some(setting_up) = &mut self.setting_up else {
             return;
         };
-        let news = setting_up.pass(now, &state, own_log);
+        let news = setting_up.pass(now, &state, runs, own_log);
         let choosing = seen && state == AudioState::NotAttached;
         if news.ended {
             // Whoever does something else meanwhile finds out that it is over.
@@ -2513,6 +2514,36 @@ mod tests {
                     assert!(right, "{audio:?} {kind:?}: {counted:?}");
                 }
             }
+        }
+    }
+
+    #[test]
+    fn a_window_that_hears_the_effect_run_forgets_the_repair_in_vain() {
+        use crate::attach::testing::Bench;
+        use deinklang_service::attach::{Outcome, offer::Errand};
+
+        let off = || AudioState::Failed(ProcessorTrouble::SwitchedOff.into());
+        // Blocks of audio count, however quiet they are.
+        for active in [false, true] {
+            let mut bench = Bench::new(off());
+            bench.begin(Errand::Repair);
+            bench.end(Outcome::WentBack, off());
+            assert!(bench.it.is_in_vain(&off()));
+            let microphone = Some(crate::attach::testing::microphone("in place"));
+            let ready = AudioState::Ready;
+            let mut app = App::preview_in_place(Config::default(), ready, microphone, Reach::Every);
+            app.setting_up = Some(bench.it);
+            let time = Rc::new(std::cell::Cell::new(0.0));
+            let clock = time.clone();
+            app.clock = Box::new(move || clock.get());
+            for n in 0..20 {
+                let silence = moment(-90.0);
+                app.script().meters = Some(MeterSnapshot { active, ..silence });
+                time.set(f64::from(n) * 0.1);
+                app.tick(&egui::Context::default());
+            }
+            let setting_up = app.setting_up.as_ref().unwrap();
+            assert_eq!(setting_up.is_in_vain(&off()), !active);
         }
     }
 

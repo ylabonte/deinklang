@@ -532,8 +532,9 @@ impl SettingUp {
     // --- What happens -----------------------------------------------------
 
     /// Looks after the job and the page at `now` seconds on the window's clock,
-    /// also while nobody sees the window.
-    pub fn pass(&mut self, now: f64, state: &AudioState, own_log: bool) -> News {
+    /// also while nobody sees the window. `runs` is whether the effect has just
+    /// processed audio, whoever records: the state only tells of other programs.
+    pub fn pass(&mut self, now: f64, state: &AudioState, runs: bool, own_log: bool) -> News {
         let mut news = News::default();
         self.own_log = own_log;
         self.ask_what_speaks_against_it(now, state);
@@ -590,10 +591,12 @@ impl SettingUp {
         {
             self.in_vain = alike(&before, state).then_some(before);
         }
-        // Nothing records, so nobody can tell whether Windows runs the effect. It
-        // is enough to minimise the window to get there.
+        // While nothing records nobody can tell whether Windows runs the effect. It
+        // is enough to minimise the window to get there. If it is seen to run in
+        // the window's own recording, what goes wrong later is another trouble: the
+        // user may then have switched the effects off.
         let proves_nothing =
-            *state == AudioState::Ready && self.in_vain.as_ref().is_some_and(does_not_run);
+            *state == AudioState::Ready && !runs && self.in_vain.as_ref().is_some_and(does_not_run);
         if (in_order(state) && !proves_nothing) || *state == AudioState::NotAttached {
             self.in_vain = None;
         }
@@ -1404,6 +1407,8 @@ pub mod testing {
         pub now: f64,
         pub state: AudioState,
         pub processed: Option<InputDevice>,
+        /// Whether the effect is seen to process audio.
+        pub runs: bool,
     }
 
     impl Bench {
@@ -1414,6 +1419,7 @@ pub mod testing {
                 it: SettingUp::new(Box::new(helper.clone())),
                 helper,
                 now: -1_000.0,
+                runs: false,
                 processed: (state != AudioState::NotAttached).then(|| microphone("in place")),
                 state,
             }
@@ -1435,7 +1441,7 @@ pub mod testing {
 
         pub fn pass(&mut self, seconds: f64) -> News {
             self.now += seconds;
-            self.it.pass(self.now, &self.state, true)
+            self.it.pass(self.now, &self.state, self.runs, true)
         }
 
         /// Presses once the page has been there for long enough.
@@ -2256,6 +2262,30 @@ mod tests {
                 let remedy = bench.it.offer(state).remedy;
                 assert_eq!(remedy, Some(Remedy::Folder), "{before:?}, {state:?}");
             }
+        }
+    }
+
+    #[test]
+    fn once_the_effect_has_run_for_the_window_itself_a_repair_in_vain_is_history() {
+        let not_running = ProcessorTrouble::NotRunning.into_state();
+        let off = ProcessorTrouble::SwitchedOff.into_state();
+        for runs in [false, true] {
+            let mut bench = Bench::new(not_running.clone());
+            bench.begin(Errand::Repair);
+            bench.end(Outcome::WentBack, not_running.clone());
+            bench.pass(LOOKS_AT_LEAST_S);
+            bench.press(Press::Close);
+            // No other program records, so the state is the same in both cases.
+            bench.state = AudioState::Ready;
+            bench.runs = runs;
+            bench.pass(1.0);
+            // Somebody switches the effects off later.
+            bench.state = off.clone();
+            bench.runs = false;
+            bench.pass(1.0);
+            assert_eq!(bench.it.is_in_vain(&off), !runs);
+            let remedy = if runs { Remedy::Repair } else { Remedy::Folder };
+            assert_eq!(bench.it.offer(&off).remedy, Some(remedy));
         }
     }
 
@@ -3377,7 +3407,7 @@ mod tests {
         bench.script().folder = Some("setup".into());
         assert_eq!(bench.it.offer(&damaged).remedy, Some(Remedy::Folder));
         // There is no such log.
-        bench.it.pass(bench.now, &bench.state, false);
+        bench.it.pass(bench.now, &bench.state, false, false);
         assert_eq!(bench.presses(), [Press::Close]);
     }
 }
