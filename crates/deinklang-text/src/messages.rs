@@ -1912,6 +1912,16 @@ messages! {
         en: "Measuring the noise of the room.",
         de: "Gemessen wird das Grundrauschen im Raum.",
     }
+    /// The large countdown of the silent part, and below it what it runs down
+    /// to.
+    SecondsLeft { seconds: u32 } => {
+        en: "{seconds}\u{a0}s",
+        de: "{seconds}\u{a0}s",
+    }
+    UntilYourTurn => {
+        en: "until it is your turn",
+        de: "bis du dran bist",
+    }
     SpeechTitle => {
         en: "Speak now",
         de: "Jetzt sprechen",

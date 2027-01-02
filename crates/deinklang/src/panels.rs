@@ -11,8 +11,8 @@ use deinklang_engine::identity::NAME;
 use deinklang_service::proto::Delivery;
 use deinklang_text::{Amount, Message, Texts, Unit};
 use eframe::egui::{
-    self, Align2, Color32, CursorIcon, Pos2, Rect, RichText, Role, Sense, Shape, Stroke, Ui,
-    WidgetInfo, pos2, vec2,
+    self, Align2, Color32, CursorIcon, Pos2, Rect, Response, RichText, Role, Sense, Shape, Stroke,
+    StrokeKind, Ui, WidgetInfo, accesskit::Live, pos2, vec2,
 };
 
 use crate::app::{App, GAP, Level, place};
@@ -1404,12 +1404,20 @@ pub fn dialog(name: &str, ctx: &egui::Context, content: impl FnOnce(&mut Ui)) ->
     modal.should_close() && !modal.backdrop_response.clicked()
 }
 
-pub fn title(ui: &mut Ui, text: &str) {
+pub fn title(ui: &mut Ui, text: &str) -> Response {
     ui.label(
         RichText::new(text)
             .font(theme::semibold(19.0))
             .color(theme::TEXT),
-    );
+    )
+}
+
+/// The same, and a screen reader says it as soon as it is there, without being
+/// asked.
+fn title_read_aloud(ui: &mut Ui, text: &str, live: Live) {
+    let title = title(ui, text);
+    ui.ctx()
+        .accesskit_node_builder(title.id, |node| node.set_live(live));
 }
 
 pub fn body(ui: &mut Ui, text: &str) {
@@ -1418,6 +1426,19 @@ pub fn body(ui: &mut Ui, text: &str) {
             .font(theme::regular(13.5))
             .color(theme::TEXT_DIM),
     );
+}
+
+/// What one is to do in a part of the measurement, and below it the area for how
+/// far that part has come. The two take the same height together, with one line of
+/// text or with two, so that the button below stays where it is when one part
+/// follows the other.
+fn part(ui: &mut Ui, text: &str) -> Rect {
+    const HEIGHT: f32 = 136.0;
+    let end = ui.cursor().top() + HEIGHT;
+    body(ui, text);
+    ui.add_space(4.0);
+    let size = vec2(ui.available_width(), end - ui.cursor().top());
+    ui.allocate_exact_size(size, Sense::hover()).0
 }
 
 /// What the user decided in the dialog this frame.
@@ -1433,7 +1454,6 @@ pub fn calibration(app: &mut App, ctx: &egui::Context) {
         return;
     };
     let phase = wizard.phase().clone();
-    let progress = wizard.progress();
     let texts = app.texts;
     let say = |message: Message<'_>| texts.say(message);
     let mut decision = None;
@@ -1459,24 +1479,53 @@ pub fn calibration(app: &mut App, ctx: &egui::Context) {
                 ],
             );
         }
-        Phase::Silence | Phase::Speech => {
-            if phase == Phase::Silence {
-                title(ui, &say(Message::SilenceTitle));
-                body(ui, &say(Message::SilenceBody));
-            } else {
-                title(ui, &say(Message::SpeechTitle));
-                body(ui, &say(Message::SpeechBody));
-            }
-            ui.add_space(6.0);
-            let (bar, _) = ui.allocate_exact_size(vec2(ui.available_width(), 6.0), Sense::hover());
-            widgets::activity_bar(ui, bar, progress, theme::ACCENT);
-            ui.add_space(2.0);
-            live_level(ui, &say(Message::Microphone), &input);
+        Phase::Silence => {
+            // Never read aloud on its own: through loudspeakers it would be
+            // measured as the noise of the room.
+            title(ui, &say(Message::SilenceTitle));
+            let area = part(ui, &say(Message::SilenceBody));
+            // Nothing in this part fills or moves, not even the level of the
+            // microphone: people take that for the sign to speak.
+            widgets::countdown(
+                ui,
+                area,
+                &say(Message::SecondsLeft {
+                    seconds: wizard.seconds_of_silence_left(),
+                }),
+                &say(Message::UntilYourTurn),
+            );
+            ui.add_space(8.0);
+            decision = buttons(ui, vec![(say(Message::Cancel), Decision::Close)]);
+        }
+        Phase::Speech => {
+            title_read_aloud(ui, &say(Message::SpeechTitle), Live::Assertive);
+            let area = part(ui, &say(Message::SpeechBody));
+            // In the colour of the bar, so that it is noticed without reading
+            // that the waiting is over.
+            ui.painter().rect(
+                area,
+                12.0,
+                theme::fade(theme::ACCENT, 0.12),
+                Stroke::new(1.0, theme::fade(theme::ACCENT, 0.5)),
+                StrokeKind::Inside,
+            );
+            // A little below the middle: the last line has room under its bar.
+            let center = area.center() + vec2(0.0, 4.0);
+            let inside = Rect::from_center_size(center, vec2(area.width() - 36.0, 34.0));
+            // The area is taken already, so what stands in it takes no more.
+            let inside = &mut ui.new_child(egui::UiBuilder::new().max_rect(inside));
+            // Without a name for screen readers on purpose: some beep along
+            // with a progress bar, and that would be recorded. That the part is
+            // over, they learn from the next title.
+            let (bar, _) =
+                inside.allocate_exact_size(vec2(inside.available_width(), 6.0), Sense::hover());
+            widgets::activity_bar(inside, bar, wizard.progress(), theme::ACCENT);
+            live_level(inside, &say(Message::Microphone), &input);
             ui.add_space(8.0);
             decision = buttons(ui, vec![(say(Message::Cancel), Decision::Close)]);
         }
         Phase::Finished(Ok(report)) => {
-            title(ui, &say(Message::ResultTitle));
+            title_read_aloud(ui, &say(Message::ResultTitle), Live::Polite);
             let level = |db| texts.amount(Amount::new(db, 0, Unit::FullScale));
             result_row(ui, &say(Message::Voice), &level(report.speech_level_db));
             result_row(ui, &say(Message::RoomNoise), &level(report.noise_floor_db));
@@ -1502,7 +1551,7 @@ pub fn calibration(app: &mut App, ctx: &egui::Context) {
             );
         }
         Phase::Finished(Err(error)) => {
-            title(ui, &say(Message::FailedTitle));
+            title_read_aloud(ui, &say(Message::FailedTitle), Live::Polite);
             let microphone = &app.name_of_processed();
             let in_place = app.delivery == Delivery::Direct;
             body(
