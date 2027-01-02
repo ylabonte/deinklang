@@ -1584,11 +1584,16 @@ pub fn buttons_with_keyboard<T>(
             } else {
                 ButtonKind::Secondary
             };
-            let place = Rect::from_min_size(pos2(left, row.top()), vec2(width, HEIGHT));
+            let cell = Rect::from_min_size(pos2(left, row.top()), vec2(width, HEIGHT));
             left += width + BETWEEN;
-            let button = ui
-                .add_enabled_ui(usable, |ui| widgets::button(ui, place, &text, kind))
-                .inner;
+            // In a place of its own: a scope that follows the one before would
+            // make the dialog higher with each button.
+            let button = place(ui, cell, |ui| {
+                if !usable {
+                    ui.disable();
+                }
+                widgets::button(ui, cell, &text, kind)
+            });
             if first && index == 0 {
                 button.request_focus();
             }

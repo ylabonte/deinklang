@@ -5034,6 +5034,39 @@ fn the_banner_that_names_a_trouble_has_the_button_that_helps() {
 }
 
 #[test]
+fn below_the_buttons_a_dialog_has_its_margin_however_many_there_are() {
+    let unsigned = Outcome::NothingLoaded { consent: true };
+    let cases = [
+        (Errand::Remove, AudioState::Ready, Outcome::FINISHED, 1),
+        (Errand::SetUp, AudioState::NotAttached, Outcome::WentBack, 2),
+        (Errand::SetUp, AudioState::NotAttached, unsigned, 3),
+    ];
+    for (errand, before, outcome, count) in cases {
+        let app = at_a_page(Language::En, before, |bench| {
+            bench.begin(errand);
+            bench.end(outcome, AudioState::NotAttached);
+            bench.pass(10.0);
+        });
+        let mut harness = sized_harness(app, false, MIN_WINDOW_SIZE);
+        settle(&mut harness);
+        let buttons = harness.state().page().unwrap().buttons;
+        assert_eq!(buttons.len(), count, "{outcome:?}");
+        // It lies on top of everything else that has this colour.
+        let of_a_panel = |shape: &Shape| match shape {
+            Shape::Rect(it) if it.fill == theme::PANEL => Some(it.rect),
+            _ => None,
+        };
+        let dialog = shapes(&harness).into_iter().rev().find_map(of_a_panel);
+        let dialog = dialog.unwrap();
+        for button in &buttons {
+            let bottom = harness.get_by_label(&button.label).rect().bottom();
+            let below = dialog.bottom() - bottom;
+            assert!((below - 26.0).abs() <= 1.0, "{count} buttons: {below}");
+        }
+    }
+}
+
+#[test]
 fn a_place_that_was_not_shown_is_said_on_the_banner_and_in_the_dialog() {
     let mut app = in_place(
         Language::En,
