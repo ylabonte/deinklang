@@ -972,22 +972,24 @@ was; `uninstall` puts that back.
   so Windows names an unknown publisher. The question can open behind other
   windows, as a flashing symbol in the taskbar, although it always came in front
   in the trial. In front, Windows takes it for a no after about two minutes.
-* Setting up, repairing and removing from the window was tried on Windows 11 in a
-  virtual machine only, with an emulated microphone and no graphics card. That
-  the window comes to the front after Windows' question has not been tried on
-  Windows since it was made to. If Windows refuses, its button in the taskbar
-  flashes. The same goes for updating from the window, for repairing an effect
-  that Windows does not run, and for the way to the "Audio enhancements". That
-  **Repair** is offered also once Windows has switched those off, and that a
-  repair in vain is still called that then, is covered by tests only so far.
+* Setting up, updating, repairing and removing from the window, and the way to
+  the "Audio enhancements", were tried on Windows 11 in a virtual machine only,
+  with an emulated microphone and no graphics card. That **Repair** is offered
+  also once Windows has switched the enhancements off, what its page says about
+  them, and that a repair in vain is still called that then, is covered by tests
+  only so far.
+* After Windows' question the window came to the front in most of those trials,
+  but not in all: Windows can refuse that. The window's button in the taskbar
+  flashes then.
 * If the setup had to put the previous effect back after an update or a repair,
   or the same problem is still there right after it, the window does not offer
-  it again for that problem, but only for as long as it is open: started anew,
-  it does. It also does if the microphone could not be tested, or if the setup
-  was refused or ended before it was done. And it offers **Repair** again if the
-  setup did not put the previous effect back, and only a later recording shows
-  that Windows does not run the one that is there. That Windows has switched
-  the "Audio enhancements" off meanwhile does not make it another problem.
+  it again for that problem until the effect has run, but only for as long as it
+  is open: started anew, it does. It also does if the microphone could not be
+  tested, or if the setup was refused or ended before it was done. And it offers
+  **Repair** again if the setup did not put the previous effect back, and only a
+  later recording shows that Windows does not run the one that is there. That
+  Windows has switched the "Audio enhancements" off meanwhile does not make it
+  another problem.
 * If Windows does not run the effect and repairing did not help, look at the
   "Audio enhancements" in Windows' sound settings first: where there is a list,
   only "Device Default Effects" will do. The banner does not say that then, only
