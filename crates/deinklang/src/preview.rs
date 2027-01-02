@@ -3096,6 +3096,9 @@ fn the_silent_part_counts_down_and_shows_no_bar() {
             let place = find_painted(&harness, &left).unwrap();
             let heading = find_painted(&harness, &said(&harness, Message::SilenceTitle)).unwrap();
             assert!(place.height() > 1.5 * heading.height(), "{place:?}");
+            // The name of the timer alone would not show that anybody sees it.
+            let until = said(&harness, Message::UntilYourTurn).to_uppercase();
+            assert!(shows_whole(&harness, &until), "{until}");
             assert_eq!(bars_in_the_dialog(&harness), [], "{progress}");
         }
     }
