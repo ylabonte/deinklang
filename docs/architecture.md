@@ -495,7 +495,11 @@ switched them off as well, perhaps because an effect of the driver is broken.
 Both set the same value in the registry (`Disable_SysFx`), so the window does not
 guess: *Repair* is offered in both states, and where the effects are off its page
 says what cannot be told, that a repair switches them on, and has the button to
-Windows' sound settings too. For a repair in vain the two states are one trouble
+Windows' sound settings too. It has that button also where they are on and the
+effect does not run: Windows 11 has a list there, the effect runs only with
+"Device Default Effects", and a repair does not change what is chosen. That
+another entry is chosen looks to the window like an effect that fails, so the
+page names the right one. For a repair in vain the two states are one trouble
 (`does_not_run` in the window's `attach.rs`), because the setup's own tests can
 use up the ten failures.
 

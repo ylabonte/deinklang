@@ -317,7 +317,7 @@ fn on_the_card(message: Message<'_>, texts: Texts) -> String {
 }
 
 /// What else there is to say about setting up, on one page or another.
-const ABOUT_SETTING_UP: [Message<'_>; 33] = [
+const ABOUT_SETTING_UP: [Message<'_>; 34] = [
     Message::SetUpNoMicrophone,
     Message::SetUpUnpackTitle,
     Message::SetUpBlocksUnsigned { name: NAME },
@@ -332,6 +332,7 @@ const ABOUT_SETTING_UP: [Message<'_>; 33] = [
     Message::AskSwitchesOn,
     Message::AskSwitchedOff { name: NAME },
     Message::AskSwitchOnByHand { name: NAME },
+    Message::AskOtherEntry { name: NAME },
     Message::AskRepairSwitchesOn { name: NAME },
     Message::AskRemove { name: NAME },
     Message::RemoveFromMicrophone,
@@ -508,6 +509,12 @@ fn views_of_setting_up(language: Language) -> Vec<(&'static str, App)> {
         (
             "repair",
             page(incomplete(), &|bench| {
+                bench.press(Press::Remedy(Remedy::Repair));
+            }),
+        ),
+        (
+            "repair-not-running",
+            page(trouble(ProcessorTrouble::NotRunning), &|bench| {
                 bench.press(Press::Remedy(Remedy::Repair));
             }),
         ),
@@ -4965,10 +4972,21 @@ fn a_place_that_was_not_shown_is_said_on_the_banner_and_in_the_dialog() {
 }
 
 #[test]
-fn from_the_repair_of_effects_that_are_off_the_sound_settings_are_a_click_away() {
-    let off = AudioState::Failed(ProcessorTrouble::SwitchedOff.into());
-    for language in Language::ALL {
-        let mut app = in_place(language, off.clone());
+fn from_the_repair_of_what_does_not_run_the_sound_settings_are_a_click_away() {
+    let off = (
+        ProcessorTrouble::SwitchedOff,
+        Message::AskRepairSwitchesOn { name: NAME },
+    );
+    let not_running = (
+        ProcessorTrouble::NotRunning,
+        Message::AskOtherEntry { name: NAME },
+    );
+    let cases = [off, not_running];
+    for (language, (trouble, about)) in Language::ALL
+        .into_iter()
+        .flat_map(|language| cases.clone().map(|case| (language, case)))
+    {
+        let mut app = in_place(language, AudioState::Failed(trouble.into()));
         // With a refusal the page has the most to say.
         app.guide = Some(Guide::new(|_, not_shown| not_shown()));
         let mut harness = sized_harness(app, false, MIN_WINDOW_SIZE);
@@ -4979,7 +4997,7 @@ fn from_the_repair_of_effects_that_are_off_the_sound_settings_are_a_click_away()
         harness.run_steps(2);
         assert_shows(&harness, Message::SoundSettingsNotShown);
         // The repair is still there to be chosen, and was not begun.
-        assert_shows(&harness, Message::AskRepairSwitchesOn { name: NAME });
+        assert_shows(&harness, about);
         assert!(!harness.state().setting_up.as_ref().unwrap().is_at_work());
         assert_eq!(layout_faults(&harness), [""; 0], "{language:?}");
     }

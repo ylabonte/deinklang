@@ -552,6 +552,20 @@ messages! {
              Effects“); mit keinem anderen Eintrag läuft {name}. Gehen sie \
              wieder aus, bleibt nur die Reparatur.",
     }
+    /// Where they are on and the effect does not run all the same. That another
+    /// entry of the list is chosen cannot be told from a fault, and a repair
+    /// leaves the choice as it is.
+    AskOtherEntry { name: &'a str } => {
+        en: "If the sound settings have a list of enhancements for this \
+             microphone, “Device Default Effects” has to be chosen there: \
+             {name} runs with no other entry, and repairing does not change \
+             that.",
+        de: "Gibt es für dieses Mikrofon in den Soundeinstellungen eine Liste \
+             von Verbesserungen, müssen dort die Standardeffekte des Geräts \
+             gewählt sein (englisch „Device Default Effects“): Mit keinem \
+             anderen Eintrag läuft {name}, und die Reparatur ändert daran \
+             nichts.",
+    }
     AskRepairSwitchesOn { name: &'a str } => {
         en: "Repairing sets {name} up anew, keeps your settings and switches the \
              enhancements on, and with them the effects of the sound card's \

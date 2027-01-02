@@ -368,6 +368,9 @@ pub struct SettingUp {
     /// The number of the page, and its buttons as they were last on display.
     number: u64,
     shown: Vec<Press>,
+    /// Whether the page was last about effects that are switched off: a repair
+    /// then does more, with the same buttons.
+    shown_off: bool,
     /// Since when what can be pressed, and what that would do, has been the same.
     fresh_since: f64,
     microphones: Vec<InputDevice>,
@@ -403,6 +406,7 @@ impl SettingUp {
             page: None,
             number: 0,
             shown: Vec::new(),
+            shown_off: false,
             fresh_since: f64::NEG_INFINITY,
             microphones: Vec::new(),
             default: None,
@@ -626,8 +630,10 @@ impl SettingUp {
 
     fn show_buttons(&mut self, now: f64, state: &AudioState) {
         let buttons = self.buttons(state);
-        if buttons != self.shown {
+        let off = matches!(self.page, Some(Page::Ask(Question::Repair))) && switched_off(state);
+        if buttons != self.shown || off != self.shown_off {
             self.shown = buttons;
+            self.shown_off = off;
             self.fresh_since = now;
         }
     }
@@ -871,8 +877,10 @@ impl SettingUp {
     fn buttons(&self, state: &AudioState) -> Vec<Press> {
         match &self.page {
             None | Some(Page::Working(_)) => Vec::new(),
-            // They may be off on purpose, so the page has both ways.
-            Some(Page::Ask(Question::Repair)) if switched_off(state) => vec![
+            // The effects may be off on purpose, or another entry than theirs is
+            // chosen in Windows' list, which a repair does not change. So the
+            // page has both ways.
+            Some(Page::Ask(Question::Repair)) if does_not_run(state) => vec![
                 Press::Close,
                 Press::Step(Step::Remedy(Remedy::SoundSettings)),
                 Press::Confirm,
@@ -1189,6 +1197,16 @@ fn ask(question: Question, around: &Around<'_>) -> (String, Vec<Line>) {
                 Message::AskSwitchedOff { name },
                 Message::AskSwitchOnByHand { name },
                 Message::AskRepairSwitchesOn { name },
+            ],
+        ),
+        // They are on then. Another entry than the device's default effects, in
+        // the list that Windows 11 has, looks like that too.
+        Question::Repair if does_not_run(around.state) => (
+            Message::AskRepairTitle { name },
+            vec![
+                Message::AskRepair { name },
+                Message::AskSwitchesOn,
+                Message::AskOtherEntry { name },
             ],
         ),
         Question::Repair => (
@@ -2133,6 +2151,7 @@ mod tests {
         // A window that has seen it before, with the question open already.
         let mut bench = Bench::new(ProcessorTrouble::NotRunning.into_state());
         bench.press(Press::Remedy(Remedy::Repair));
+        bench.pass(1.0);
         bench.state = off.clone();
         bench.pass(0.1);
         assert_eq!(bench.it.offer(&off).remedy, repair);
@@ -2175,7 +2194,6 @@ mod tests {
 
         // Where nobody has looked whether they are off, it is said all the same.
         for (press, trouble) in [
-            (Remedy::Repair, ProcessorTrouble::NotRunning),
             (Remedy::Repair, ProcessorTrouble::Incomplete),
             (Remedy::Repair, ProcessorTrouble::HalfReplaced),
             (Remedy::Update, ProcessorTrouble::Outdated),
@@ -2185,6 +2203,35 @@ mod tests {
             assert!(says(&bench, Message::AskSwitchesOn), "{trouble:?}");
             assert_eq!(bench.presses(), [Press::Close, Press::Confirm]);
         }
+    }
+
+    #[test]
+    fn whoever_chooses_the_wrong_entry_is_told_which_one_it_has_to_be() {
+        let name = NAME;
+        let settings = Press::Step(Step::Remedy(Remedy::SoundSettings));
+        let mut bench = Bench::new(ProcessorTrouble::SwitchedOff.into_state());
+        bench.press(Press::Remedy(Remedy::Repair));
+        assert_eq!(bench.press(settings.clone()), Some(Act::SoundSettings));
+        assert!(says(&bench, Message::AskSwitchOnByHand { name }));
+        // With another entry they are on, and the effect does not run.
+        bench.state = ProcessorTrouble::NotRunning.into_state();
+        bench.pass(0.1);
+        for message in [
+            Message::AskRepair { name },
+            Message::AskSwitchesOn,
+            Message::AskOtherEntry { name },
+        ] {
+            assert!(says(&bench, message));
+        }
+        let presses = [Press::Close, settings.clone(), Press::Confirm];
+        assert_eq!(bench.presses(), presses);
+        assert_eq!(bench.press(settings), Some(Act::SoundSettings));
+        assert_eq!(begun(&bench), 0);
+
+        // An installation that is not finished has nothing to do with that.
+        let mut bench = Bench::new(ProcessorTrouble::Incomplete.into_state());
+        bench.press(Press::Remedy(Remedy::Repair));
+        assert!(!says(&bench, Message::AskOtherEntry { name }));
     }
 
     #[test]

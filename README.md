@@ -569,7 +569,8 @@ Linux. Its settings are kept in `%APPDATA%\deinklang\config\config.toml`.
     purpose. So the page behind the button says so and offers both ways: repair,
     which switches them on, or **Sound settings**, to do it by hand. Windows 11
     has a list there, and the effect runs only with "Device Default Effects",
-    not with "Voice Clarity".
+    not with "Voice Clarity". Repairing does not change that choice, so the page
+    says so as well if the effect does not run although they are on.
   * **Start sound** starts Windows' sound, if that has been off for more than
     five seconds.
   * Others open what is needed: a page of Windows' settings, or the folder with
@@ -987,8 +988,11 @@ was; `uninstall` puts that back.
   setup did not put the previous effect back, and only a later recording shows
   that Windows does not run the one that is there. That Windows has switched
   the "Audio enhancements" off meanwhile does not make it another problem.
-* If Windows does not run the effect and repairing did not help, the reason can
-  be that it is not signed. Remove Deinklang in the window and set it up again:
+* If Windows does not run the effect and repairing did not help, look at the
+  "Audio enhancements" in Windows' sound settings first: where there is a list,
+  only "Device Default Effects" will do. The banner does not say that then, only
+  the page before the repair does. The reason can also be that the effect is not
+  signed. Remove Deinklang in the window and set it up again:
   if that is the reason, the window asks about
   [unsigned effects](#the-switch-for-unsigned-effects).
 * **Update** and **Repair** switch "Audio enhancements" on for the microphone,
