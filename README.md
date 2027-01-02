@@ -550,21 +550,35 @@ Linux. Its settings are kept in `%APPDATA%\deinklang\config\config.toml`.
 * Stay signed in while a setup works. If you sign out, Windows ends the window at
   once, also if you then choose "Cancel" because the setup is still at work. The
   setup goes on; open the window again to see how far it is.
-* If Windows does not run the effect, the window offers to allow unsigned
-  effects, says what that costs, and does nothing of it before you agree
-  ([more](#the-switch-for-unsigned-effects)).
+* If Windows runs the effect nowhere while it is set up, the window offers to
+  allow unsigned effects, says what that costs, and does nothing of it before
+  you agree ([more](#the-switch-for-unsigned-effects)).
 * The banner that says what is wrong with the microphone has a button where
-  the window can help. **Repair** finishes an installation that did not get to
-  its end. If a repair has to take everything back, the microphone can be set
-  up again from the page that says so. **Start sound** starts Windows' sound,
-  if that has been off for more than five seconds. Others open what is needed:
-  a page of Windows' settings, or the folder with the setup's log. For the
-  rest the banner says what to do.
+  the window can help.
+  * **Update** is there if the effect on the microphone is of another version.
+    It puts the one this window came with in its place, on the same
+    microphone, and keeps your settings. If the new one does not run, the setup
+    tries to bring the previous one back.
+  * **Repair** finishes an installation that did not get to its end, and sets
+    the effect up anew if Windows does not run it. If a repair has to take
+    everything back, the microphone can be set up again from the page that
+    says so.
+  * **Repair** is there too if the microphone's "Audio enhancements" are off.
+    Windows switches them off by itself when the effect has failed to start
+    about ten times, and the window cannot tell that from somebody who did it on
+    purpose. So the page behind the button says so and offers both ways: repair,
+    which switches them on, or **Sound settings**, to do it by hand. Windows 11
+    has a list there, and the effect runs only with "Device Default Effects",
+    not with "Voice Clarity". Repairing does not change that choice, so the page
+    says so as well if the effect does not run although they are on.
+  * **Start sound** starts Windows' sound, if that has been off for more than
+    five seconds.
+  * Others open what is needed: a page of Windows' settings, or the folder with
+    the setup's log. For the rest the banner says what to do.
 * **Removing** is in the settings behind the gear. It asks first, stops the
   sound once more, and leaves your settings.
 * What the window cannot do yet, and the setup can from a terminal: put the
-  effect on another microphone, replace an older version, and repair an effect
-  that Windows does not run or that is switched off. See
+  effect on another microphone. See
   [Installing and removing](#installing-and-removing).
 * It also shows a setup at work that somebody else has started, and notices
   when the effect is replaced or removed.
@@ -669,8 +683,8 @@ times a second, and an unoptimised build does not keep up.
 
 ### Installing and removing
 
-The window does the first installation, the repair of one that did not finish,
-and the removal ([above](#the-window)). The setup it starts for that is a
+The window does the first installation, updates, repairs and the removal
+([above](#the-window)). The setup it starts for that is a
 program for the terminal as well, which can do more and says more:
 
 ```
@@ -958,11 +972,36 @@ was; `uninstall` puts that back.
   so Windows names an unknown publisher. The question can open behind other
   windows, as a flashing symbol in the taskbar, although it always came in front
   in the trial. In front, Windows takes it for a no after about two minutes.
-* Setting up, repairing and removing from the window was tried on Windows 11 in a
-  virtual machine only, with an emulated microphone and no graphics card. That
-  the window comes to the front after Windows' question has not been tried on
-  Windows since it was made to. If Windows refuses, its button in the taskbar
-  flashes.
+* Setting up, updating, repairing and removing from the window, and the way to
+  the "Audio enhancements", were tried on Windows 11 in a virtual machine only,
+  with an emulated microphone and no graphics card. That **Repair** is offered
+  also once Windows has switched the enhancements off, what its page says about
+  them, and that a repair in vain is still called that then, is covered by tests
+  only so far.
+* After Windows' question the window came to the front in most of those trials,
+  but not in all: Windows can refuse that. The window's button in the taskbar
+  flashes then.
+* If the setup had to put the previous effect back after an update or a repair,
+  or the same problem is still there right after it, the window does not offer
+  it again for that problem until the effect has run, but only for as long as it
+  is open: started anew, it does. It also does if the microphone could not be
+  tested, or if the setup was refused or ended before it was done. And it offers
+  **Repair** again if the setup did not put the previous effect back, and only a
+  later recording shows that Windows does not run the one that is there. That
+  Windows has switched the "Audio enhancements" off meanwhile does not make it
+  another problem.
+* If Windows does not run the effect and repairing did not help, look at the
+  "Audio enhancements" in Windows' sound settings first: where there is a list,
+  only "Device Default Effects" will do. The banner does not say that then, only
+  the page before the repair does. The reason can also be that the effect is not
+  signed. Remove Deinklang in the window and set it up again:
+  if that is the reason, the window asks about
+  [unsigned effects](#the-switch-for-unsigned-effects).
+* **Update** and **Repair** switch "Audio enhancements" on for the microphone,
+  as [every installation does](#installing-and-removing), and with them the
+  effects of the sound card's driver. Their pages say so. Where you have
+  switched them off because one of those is broken, that can silence the
+  microphone: see the next point.
 * If an effect of the sound card's driver is broken, an attempt to install or
   update can leave the microphone silent for every program, also after
   `uninstall`. Windows then lacks its notes on the audio formats and cannot make

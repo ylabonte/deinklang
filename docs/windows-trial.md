@@ -421,15 +421,19 @@ trial, switch it on again.
   same, on one version of Windows 11; the rest of the message says whether
   yours was seen to run. If it does not run, `install` switches the
   enhancements on again. Installing another build or with `--replace` does
-  that in any case.
+  that in any case. So does **Repair** in the window, whose page also leads to
+  Windows' sound settings. Where those have a list instead of a switch, the
+  effect runs only with `Device Default Effects`.
 * **The microphone does not open any more in any program.** If Windows cannot
   load the installed effect, for instance after an update of Windows,
   `install` notices that and installs it anew. `uninstall` removes it.
-* **An earlier package is still installed.** `install` replaces it, and
-  keeps the microphone, the mode and the settings. If the new effect does
-  not run, the setup puts the earlier one back and says so. It then stays,
-  even if its test did not show that it works; the second window says what
-  was seen:
+* **An earlier package is still installed.** The window says `Another version
+  of Deinklang is on this microphone` and has the button **Update**, which puts
+  the new effect in its place and runs the voice chain. In a terminal,
+  `install` replaces it and keeps the microphone, the mode and the settings. If
+  the new effect does not run, the setup puts the earlier one back and says so.
+  It then stays, even if its test did not show that it works; the second window
+  says what was seen:
   * `It is in place again, but the test did not see it run`: restart the PC
     and run `selftest`.
   * `It is in place again, but an ordinary recording does not open now`: try

@@ -264,10 +264,12 @@ fn speaks(language: Language) -> Config {
 
 /// The microphone of a view in which it is processed in place, by the name
 /// Windows gives one.
+const SCARLETT: &str = "Mikrofon (Scarlett 2i2 USB)";
+
 fn scarlett() -> InputDevice {
     InputDevice {
         id: "{0.0.1.00000000}.{6cf0a8b1}".into(),
-        name: "Mikrofon (Scarlett 2i2 USB)".into(),
+        name: SCARLETT.into(),
     }
 }
 
@@ -315,14 +317,23 @@ fn on_the_card(message: Message<'_>, texts: Texts) -> String {
 }
 
 /// What else there is to say about setting up, on one page or another.
-const ABOUT_SETTING_UP: [Message<'_>; 27] = [
+const ABOUT_SETTING_UP: [Message<'_>; 34] = [
     Message::SetUpNoMicrophone,
     Message::SetUpUnpackTitle,
     Message::SetUpBlocksUnsigned { name: NAME },
     Message::AskPrice,
     Message::AskInACall,
     Message::AskIfInACall,
+    Message::AskUpdate {
+        name: NAME,
+        microphone: SCARLETT,
+    },
     Message::AskRepair { name: NAME },
+    Message::AskSwitchesOn,
+    Message::AskSwitchedOff { name: NAME },
+    Message::AskSwitchOnByHand { name: NAME },
+    Message::AskOtherEntry { name: NAME },
+    Message::AskRepairSwitchesOn { name: NAME },
     Message::AskRemove { name: NAME },
     Message::RemoveFromMicrophone,
     Message::WorkingForeign,
@@ -342,6 +353,7 @@ const ABOUT_SETTING_UP: [Message<'_>; 27] = [
     Message::NowLooking,
     Message::NowOnNone { name: NAME },
     Message::ProcessorRepairInVain,
+    Message::ProcessorUpdateInVain,
     Message::SoundSettingsNotShown,
 ];
 
@@ -433,6 +445,8 @@ fn views_of_setting_up(language: Language) -> Vec<(&'static str, App)> {
     let page = |state, prepare: &dyn Fn(&mut Bench)| at_a_page(language, state, prepare);
     let trouble = |trouble: ProcessorTrouble| AudioState::Failed(trouble.into());
     let incomplete = || trouble(ProcessorTrouble::Incomplete);
+    let outdated = || trouble(ProcessorTrouble::Outdated);
+    let switched_off = || trouble(ProcessorTrouble::SwitchedOff);
 
     // `seconds` after Windows has got the permission.
     let working = |errand, stage, seconds: f64| {
@@ -487,8 +501,26 @@ fn views_of_setting_up(language: Language) -> Vec<(&'static str, App)> {
         ),
         ("set-up-package", first(some, Some(Warning::PartMissing))),
         (
+            "update",
+            page(outdated(), &|bench| {
+                bench.press(Press::Remedy(Remedy::Update));
+            }),
+        ),
+        (
             "repair",
             page(incomplete(), &|bench| {
+                bench.press(Press::Remedy(Remedy::Repair));
+            }),
+        ),
+        (
+            "repair-not-running",
+            page(trouble(ProcessorTrouble::NotRunning), &|bench| {
+                bench.press(Press::Remedy(Remedy::Repair));
+            }),
+        ),
+        (
+            "repair-switched-off",
+            page(switched_off(), &|bench| {
                 bench.press(Press::Remedy(Remedy::Repair));
             }),
         ),
@@ -558,6 +590,14 @@ fn views_of_setting_up(language: Language) -> Vec<(&'static str, App)> {
         (
             "over-repaired",
             over(Errand::Repair, &incomplete(), Outcome::FINISHED, &Ready),
+        ),
+        (
+            "over-updated",
+            over(Errand::Update, &outdated(), Outcome::FINISHED, &Ready),
+        ),
+        (
+            "over-update-went-back",
+            over(Errand::Update, &outdated(), Outcome::WentBack, &outdated()),
         ),
         (
             "over-removed",
@@ -686,6 +726,14 @@ fn views_of_setting_up(language: Language) -> Vec<(&'static str, App)> {
             page(incomplete(), &|bench| {
                 bench.begin(Errand::Repair);
                 bench.end(Outcome::FINISHED, incomplete());
+                bench.pass(10.0);
+                bench.press(Press::Close);
+            })
+        }),
+        ("trouble-update-in-vain", {
+            page(outdated(), &|bench| {
+                bench.begin(Errand::Update);
+                bench.end(Outcome::WentBack, outdated());
                 bench.pass(10.0);
                 bench.press(Press::Close);
             })
@@ -4872,6 +4920,10 @@ fn the_banner_that_names_a_trouble_has_the_button_that_helps() {
                     let title = Message::AskRepairTitle { name: NAME };
                     assert_eq!(page, Some(said(&harness, title)));
                 }
+                Remedy::Update => {
+                    let title = Message::AskUpdateTitle { name: NAME };
+                    assert_eq!(page, Some(said(&harness, title)));
+                }
                 Remedy::StartSound => {
                     assert_eq!(page, Some(said(&harness, Message::WorkingSound)));
                 }
@@ -4917,6 +4969,38 @@ fn a_place_that_was_not_shown_is_said_on_the_banner_and_in_the_dialog() {
     let folder = said(&harness, Message::SetupFolderNotShown { folder: "setup" });
     assert_eq!(all.iter().filter(|(text, _)| *text == folder).count(), 2);
     assert_eq!(layout_faults(&harness), [""; 0]);
+}
+
+#[test]
+fn from_the_repair_of_what_does_not_run_the_sound_settings_are_a_click_away() {
+    let off = (
+        ProcessorTrouble::SwitchedOff,
+        Message::AskRepairSwitchesOn { name: NAME },
+    );
+    let not_running = (
+        ProcessorTrouble::NotRunning,
+        Message::AskOtherEntry { name: NAME },
+    );
+    let cases = [off, not_running];
+    for (language, (trouble, about)) in Language::ALL
+        .into_iter()
+        .flat_map(|language| cases.clone().map(|case| (language, case)))
+    {
+        let mut app = in_place(language, AudioState::Failed(trouble.into()));
+        // With a refusal the page has the most to say.
+        app.guide = Some(Guide::new(|_, not_shown| not_shown()));
+        let mut harness = sized_harness(app, false, MIN_WINDOW_SIZE);
+        settle(&mut harness);
+        press(&mut harness, Message::Repair);
+        settle(&mut harness);
+        press(&mut harness, Message::OpenSoundSettings);
+        harness.run_steps(2);
+        assert_shows(&harness, Message::SoundSettingsNotShown);
+        // The repair is still there to be chosen, and was not begun.
+        assert_shows(&harness, about);
+        assert!(!harness.state().setting_up.as_ref().unwrap().is_at_work());
+        assert_eq!(layout_faults(&harness), [""; 0], "{language:?}");
+    }
 }
 
 #[test]

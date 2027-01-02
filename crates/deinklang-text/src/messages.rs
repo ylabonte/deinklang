@@ -487,6 +487,25 @@ messages! {
         en: "If you are in a call right now, it will be interrupted.",
         de: "Falls du gerade in einem Gespräch bist, wird es unterbrochen.",
     }
+    Update => {
+        en: "Update",
+        de: "Aktualisieren",
+    }
+    AskUpdateTitle { name: &'a str } => {
+        en: "Update {name} on the microphone",
+        de: "{name} am Mikrofon aktualisieren",
+    }
+    /// The one before is not promised: it can go as well, if Windows cannot load
+    /// it or its library is gone.
+    AskUpdate { name: &'a str, microphone: &'a str } => {
+        en: "Another version of {name} is on “{microphone}”. This program puts \
+             its own in its place; your settings are kept. If that does not \
+             run, the setup tries to bring the previous one back.",
+        de: "An „{microphone}“ ist eine andere Version von {name}. Dieses \
+             Programm setzt seine eigene an ihre Stelle; deine Einstellungen \
+             bleiben. Läuft sie nicht, versucht das Setup, die bisherige \
+             zurückzuholen.",
+    }
     AskRepairTitle { name: &'a str } => {
         en: "Repair {name} on the microphone",
         de: "{name} am Mikrofon reparieren",
@@ -496,6 +515,66 @@ messages! {
              kept.",
         de: "{name} wird am selben Mikrofon neu eingerichtet; deine \
              Einstellungen bleiben.",
+    }
+    /// For a repair as for an update, whether they are off or not: most states
+    /// do not tell.
+    AskSwitchesOn => {
+        en: "If audio enhancements are off for this microphone, this switches \
+             them on, and with them the effects of the sound card's driver.",
+        de: "Sind die Audioverbesserungen dieses Mikrofons aus, werden sie \
+             dabei eingeschaltet, und mit ihnen die Effekte des \
+             Soundkartentreibers.",
+    }
+    /// In place of the two above where they are seen to be off. Windows and the
+    /// user leave the same mark, so neither is claimed.
+    AskSwitchedOff { name: &'a str } => {
+        en: "Audio enhancements are off for this microphone, and without them \
+             Windows does not run {name}. Either somebody has switched them \
+             off, or Windows has, because an effect kept failing to start. \
+             {name} cannot tell which.",
+        de: "Die Audioverbesserungen dieses Mikrofons sind aus, und ohne sie \
+             führt Windows {name} nicht aus. Entweder hat sie jemand \
+             ausgeschaltet, oder Windows selbst, weil ein Effekt immer wieder \
+             nicht startete. {name} kann das nicht unterscheiden.",
+    }
+    /// The way by hand. Older versions of Windows have a switch there, and
+    /// Windows 11 a list (Off, Device Default Effects, Voice Clarity). What a
+    /// German Windows calls that entry is not known, so it is described and only
+    /// the English name is quoted.
+    AskSwitchOnByHand { name: &'a str } => {
+        en: "You can switch them on yourself: open this microphone in the sound \
+             settings. If there is a list, choose “Device Default Effects”; \
+             {name} runs with no other entry. If they go off again, only a \
+             repair is left.",
+        de: "Du kannst sie selbst einschalten: Öffne in den \
+             Soundeinstellungen dieses Mikrofon. Gibt es dort eine Liste, wähle \
+             die Standardeffekte des Geräts (englisch „Device Default \
+             Effects“); mit keinem anderen Eintrag läuft {name}. Gehen sie \
+             wieder aus, bleibt nur die Reparatur.",
+    }
+    /// Where they are on and the effect does not run all the same. That another
+    /// entry of the list is chosen cannot be told from a fault, and a repair
+    /// leaves the choice as it is.
+    AskOtherEntry { name: &'a str } => {
+        en: "If the sound settings have a list of enhancements for this \
+             microphone, “Device Default Effects” has to be chosen there: \
+             {name} runs with no other entry, and repairing does not change \
+             that.",
+        de: "Gibt es für dieses Mikrofon in den Soundeinstellungen eine Liste \
+             von Verbesserungen, müssen dort die Standardeffekte des Geräts \
+             gewählt sein (englisch „Device Default Effects“): Mit keinem \
+             anderen Eintrag läuft {name}, und die Reparatur ändert daran \
+             nichts.",
+    }
+    AskRepairSwitchesOn { name: &'a str } => {
+        en: "Repairing sets {name} up anew, keeps your settings and switches the \
+             enhancements on, and with them the effects of the sound card's \
+             driver. If they are off because one of those is broken, the \
+             microphone can fall silent.",
+        de: "Die Reparatur richtet {name} neu ein, behält deine Einstellungen \
+             und schaltet die Verbesserungen ein, und mit ihnen die Effekte \
+             des Soundkartentreibers. Sind sie aus, weil einer davon defekt \
+             ist, kann das Mikrofon verstummen.",
     }
     Repair => {
         en: "Repair",
@@ -1000,11 +1079,11 @@ messages! {
     /// If the one that is installed is newer, the setup says that it takes
     /// `--downgrade` as well.
     ProcessorOutdated { name: &'a str, setup: &'a str } => {
-        en: "This microphone was set up with another version of {name}, which \
-             your settings do not reach. Run {setup} install to replace it",
-        de: "Das Mikrofon wurde mit einer anderen Version von {name} \
-             eingerichtet; Einstellungen wirken nicht. Führe {setup} install \
-             aus, um sie zu ersetzen",
+        en: "Another version of {name} is on this microphone, so some of what \
+             you set may not work. Run {setup} install to replace it",
+        de: "An diesem Mikrofon ist eine andere Version von {name}; womöglich \
+             wirken nicht alle Einstellungen. Führe {setup} install aus, um \
+             sie zu ersetzen",
     }
     /// The setup of this program would not replace it either.
     ProcessorNewer { name: &'a str, setup: &'a str } => {
@@ -1073,14 +1152,18 @@ messages! {
         de: "Der Ton von Windows läuft nicht. Führe {setup} start-audio aus, \
              oder starte den Computer neu",
     }
-    /// Undone by hand and not by the setup: that is one switch and leaves
-    /// the sound running.
-    ProcessorSwitchedOff => {
+    /// By hand first: that leaves the sound running. But Windows also switches
+    /// them off itself, if the effect keeps failing, and then does so again at
+    /// once.
+    ProcessorSwitchedOff { setup: &'a str } => {
         en: "The audio enhancements of this microphone are off, so others \
-             hear you unprocessed. Switch them on in Windows' sound settings",
+             hear you unprocessed. Switch them on in Windows' sound settings \
+             (in a list: the device's default effects). If they go off again, \
+             run {setup} install",
         de: "Die Audioverbesserungen dieses Mikrofons sind aus; andere hören \
              dich unbearbeitet. Schalte sie in den Soundeinstellungen von \
-             Windows ein",
+             Windows ein (in einer Liste: die Standardeffekte des Geräts). \
+             Gehen sie wieder aus, führe {setup} install aus",
     }
     ProcessorNotRunning { name: &'a str, setup: &'a str } => {
         en: "Windows does not run {name} on this microphone, so others hear \
@@ -1144,6 +1227,14 @@ messages! {
         de: "Es gibt ein Problem mit dem Mikrofon. Mehr sagt vielleicht \
              {setup} status",
     }
+    /// "May": one of another build takes all settings as long as it reads the
+    /// same shared block.
+    ProcessorOutdatedHere { name: &'a str } => {
+        en: "Another version of {name} is on this microphone, so some of what \
+             you set may not work",
+        de: "An diesem Mikrofon ist eine andere Version von {name}; womöglich \
+             wirken nicht alle Einstellungen",
+    }
     ProcessorIncompleteHere { name: &'a str } => {
         en: "{name} is only partly set up on this microphone, so others may \
              hear you unprocessed",
@@ -1166,6 +1257,26 @@ messages! {
         en: "Windows' sound is not running",
         de: "Der Ton von Windows läuft nicht",
     }
+    /// What can be done about it takes more than the banner has room for. It is
+    /// on the page behind the button ([`Self::AskSwitchedOff`]).
+    ProcessorSwitchedOffHere => {
+        en: "The audio enhancements of this microphone are off, so others hear \
+             you unprocessed",
+        de: "Die Audioverbesserungen dieses Mikrofons sind aus; andere hören \
+             dich unbearbeitet",
+    }
+    ProcessorNotRunningHere { name: &'a str } => {
+        en: "Windows does not run {name} on this microphone, so others hear \
+             you unprocessed",
+        de: "Windows führt {name} an diesem Mikrofon nicht aus; andere hören \
+             dich unbearbeitet",
+    }
+    ProcessorUnknownProblemHere => {
+        en: "There is a problem with the microphone. If it does not go away, \
+             restart the computer",
+        de: "Es gibt ein Problem mit dem Mikrofon. Wenn es nicht weggeht, \
+             starte den Computer neu",
+    }
     /// `sheet` is a file of the package, which lies next to the program.
     ProcessorUnreadableHere { sheet: &'a str } => {
         en: "The record of this microphone is damaged. {sheet}, next to this \
@@ -1185,6 +1296,14 @@ messages! {
              has the log for a report",
         de: "Reparieren hat nicht geholfen. Starte den Computer neu; im \
              Setup-Ordner liegt das Protokoll",
+    }
+    /// The same after an update. It names the next try, since a window that is
+    /// started anew offers it.
+    ProcessorUpdateInVain => {
+        en: "Updating did not work. Restart the computer and try again; the \
+             setup's folder has the log",
+        de: "Aktualisieren hat nicht geklappt. Starte den Computer neu und \
+             versuch es noch einmal; im Setup-Ordner liegt das Protokoll",
     }
     /// The configuration could not be written. `reason` is one of the two
     /// below.

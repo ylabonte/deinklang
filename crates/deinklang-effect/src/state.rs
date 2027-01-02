@@ -107,19 +107,22 @@ fn failed(trouble: ProcessorTrouble) -> AudioState {
 fn trouble(facts: &Facts, whole: &Whole) -> Option<ProcessorTrouble> {
     let seen = facts.seen;
     let build = facts.build.map(build_name);
-    if whole.block != Some(VERSION) || build.is_some() && whole.build != build {
-        return Some(if whole.newer {
-            ProcessorTrouble::Newer
-        } else {
-            ProcessorTrouble::Outdated
-        });
+    let another = whole.block != Some(VERSION) || build.is_some() && whole.build != build;
+    if another && whole.newer {
+        return Some(ProcessorTrouble::Newer);
     }
-    let microphone = match &seen.endpoints {
-        Ok(endpoints) => microphone(endpoints, &whole.endpoint),
-        Err(words) => return Some(ProcessorTrouble::System(words.clone())),
+    // An update cannot be tested on a microphone that is not there, and would
+    // come to nothing after the user has been asked for permission. A newer one
+    // goes before that, because there is nothing to update then.
+    let there = |endpoints| {
+        microphone(endpoints, &whole.endpoint)
+            .is_some_and(|microphone| microphone.presence == Presence::Active)
     };
-    if microphone.is_none_or(|microphone| microphone.presence != Presence::Active) {
-        return Some(ProcessorTrouble::MicrophoneGone);
+    match &seen.endpoints {
+        Ok(endpoints) if !there(endpoints) => return Some(ProcessorTrouble::MicrophoneGone),
+        _ if another => return Some(ProcessorTrouble::Outdated),
+        Ok(_) => {}
+        Err(words) => return Some(ProcessorTrouble::System(words.clone())),
     }
     if let Some(effects) = &seen.effects {
         // Not every slot obeys the switch. What is seen goes before what it
@@ -196,6 +199,7 @@ fn names_us(effects: &FxState, whole: &Whole) -> bool {
 mod tests {
     use deinklang_apo_setup::selftest::Reaches;
     use deinklang_service::attach::Stage;
+    use deinklang_service::attach::offer::{Remedy, offer};
     use deinklang_service::proto::Unread;
 
     use super::*;
@@ -559,6 +563,56 @@ mod tests {
                 case.seen.endpoints = Ok(vec![endpoint(2, Presence::Active), ours]);
             });
             assert_eq!(state, expected, "{presence:?}");
+        }
+    }
+
+    #[test]
+    fn an_unplugged_microphone_goes_before_another_build() {
+        type Change = fn(&mut Case);
+        let build: Change = |case| case.whole.build = Some("00000000000000cd".to_owned());
+        let block: Change = |case| case.whole.block = Some(2);
+        for another in [build, block] {
+            let unplugged = |case: &mut Case| {
+                another(case);
+                case.seen.endpoints = Ok(vec![endpoint(1, Presence::Unplugged)]);
+            };
+            assert_eq!(with(unplugged), failed(ProcessorTrouble::MicrophoneGone));
+            let newer = |case: &mut Case| {
+                unplugged(case);
+                case.whole.newer = true;
+            };
+            assert_eq!(with(newer), failed(ProcessorTrouble::Newer));
+            // Whether it is plugged in is not known, and the other build is.
+            let no_list = |case: &mut Case| {
+                another(case);
+                case.seen.endpoints = Err("no service".to_owned());
+            };
+            assert_eq!(with(no_list), failed(ProcessorTrouble::Outdated));
+        }
+    }
+
+    #[test]
+    fn with_the_effects_off_a_repair_is_offered_whatever_else_is_broken() {
+        // Windows switches them off once an effect has failed a few times, and
+        // why it failed cannot be seen behind that any more.
+        let broken: [(&str, Change); 4] = [
+            ("nothing that is seen", |_| ()),
+            ("its library", |case| case.still_while_we_hear = true),
+            ("its entry on the microphone", |case| {
+                case.seen.effects = Some(slots(&[], false));
+            }),
+            ("its block", |case| {
+                case.way = Way::Blocked(Trouble::Missing, String::new());
+            }),
+        ];
+        for (what, change) in broken {
+            let state = with(|case| {
+                change(case);
+                let effects = case.seen.effects.as_mut().unwrap();
+                effects.values.push(switched_off());
+            });
+            assert_eq!(state, failed(ProcessorTrouble::SwitchedOff), "{what}");
+            assert_eq!(offer(&state).remedy, Some(Remedy::Repair), "{what}");
         }
     }
 

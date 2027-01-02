@@ -70,11 +70,10 @@ lock is held (`claimed_then_read` in `crates/deinklang/src/main.rs`), because
 until then another one may still save them.
 
 The window has the setup do what takes administrator rights: put the effect on a
-microphone, finish an installation that did not get to its end, start Windows'
-sound and take the effect off again
-([how](#the-setup-as-a-helper-of-the-window)). It cannot yet move the effect to
-another microphone, replace an older version, or repair one that is switched off
-or that Windows does not run; those take the setup in a terminal. The steps to
+microphone, replace one of another version, repair one that did not get to its
+end or that Windows does not run, start Windows' sound and take the effect off
+again ([how](#the-setup-as-a-helper-of-the-window)). It cannot yet move the
+effect to another microphone; that takes the setup in a terminal. The steps to
 that and to the service are the checklist in
 [a comment on issue 9](https://github.com/ylabonte/deinklang/issues/9#issuecomment-8139740682).
 
@@ -452,11 +451,18 @@ that, and the card of the first start. The rules of the model:
 * What has come to the same twice is not offered a third time, but for two
   things that are up to the user: the permission (`Declined`) and the access to
   the microphone (`MicrophoneDenied`) can be given at any time, so *Try again*
-  stays. A repair that
-  leaves the state it began from is not offered again until another repair has
-  changed something, or the effect works or is gone. One that Windows did not
-  start, or that was ended from outside, does not count: it has tried nothing,
-  or nobody knows what.
+  stays. A repair or an update that leaves the state it began from is not
+  offered again until another one has changed something, or the effect works or
+  is gone. One that Windows did not start, or that was ended from outside, does
+  not count: it has tried nothing, or nobody knows what.
+* If the setup says that it has put back what was there (`Outcome::WentBack`),
+  that counts at once, whatever the state says then. What counts is the trouble
+  the job was for, also if it is the second try and the state was another one
+  when that began (`wrong_in` in the window's `attach.rs`). That Windows does
+  not run the effect is only seen while something records, and until then the
+  state is `Ready`: that does not end it here, but a recording that gets the
+  processed voice does. The window's own counts as well: the state stays `Ready`
+  with it, but the meters tell that the effect has processed audio.
 
 The model is looked after also while the window is not drawn. It asks for a
 picture four times a second while a setup works, and for one a second where the
@@ -477,9 +483,25 @@ front, or if a job ends while it is not there, its button in the taskbar flashes
 and nothing else happens: the user may be typing somewhere. The window's log
 tells whether Windows refused, or agreed and did not show the window in front yet.
 
-The window has no page yet for another microphone, an older version, or an
-effect that is switched off or does not run: `offer` gives those states no
-button, and their sentences name the command.
+The window has no page yet for another microphone: `offer` gives a microphone
+that is gone no button. In a window that can send the setup no sentence names a
+command (`processor_here` in `explain.rs`).
+
+**Effects that are switched off.** Windows switches the "Audio enhancements" of a
+microphone off by itself once an effect has failed to start about ten times. So
+`NotRunning` soon turns into `SwitchedOff`, and whoever then switches them on by
+hand sees them go off again within a tenth of a second. The user can have
+switched them off as well, perhaps because an effect of the driver is broken.
+Both set the same value in the registry (`Disable_SysFx`), so the window does not
+guess: *Repair* is offered in both states, and where the effects are off its page
+says what cannot be told, that a repair switches them on, and has the button to
+Windows' sound settings too. It has that button also where they are on and the
+effect does not run: Windows 11 has a list there, the effect runs only with
+"Device Default Effects", and a repair does not change what is chosen. That
+another entry is chosen looks to the window like an effect that fails, so the
+page names the right one. For a repair in vain the two states are one trouble
+(`does_not_run` in the window's `attach.rs`), because the setup's own tests can
+use up the ten failures.
 
 This was seen in trials on Windows 11, with `for_window` and with the window:
 
@@ -553,9 +575,11 @@ is refused the audio API.
   unfinished goes before it: the setup that repairs it starts the sound first.
   While a setup starts the sound, the state says that a setup is at work, also
   if it is the window's own.
-* **How it is doing** is one table (`state.rs`), read from the top. What stands
-  still is only known by watching it (`motion.rs`): that Windows does not run
-  the effect is said after two seconds in which it should have run. If Windows
+* **How it is doing** is one table (`state.rs`), read from the top. That the
+  microphone is unplugged goes before an older effect on it, because an update
+  cannot be tested then and would come to nothing. What stands still is only
+  known by watching it (`motion.rs`): that Windows does not run the effect is
+  said after two seconds in which it should have run. If Windows
   has the effects of the microphone switched off, only a stream that began
   after that proves that ours runs all the same: Windows may let one that ran
   before keep it until it ends. So an effect that does run in spite of the

@@ -37,6 +37,7 @@ fn the_window_and_the_setup_give_the_same_advice() {
             Message::ProcessorHalfReplaced { name, setup },
             Message::ProcessorOutdated { name, setup },
             Message::ProcessorNotRunning { name, setup },
+            Message::ProcessorSwitchedOff { setup },
         ] {
             let said = Texts::new(language).say(message);
             assert_eq!(advised(&said), Some("install"), "{said}");

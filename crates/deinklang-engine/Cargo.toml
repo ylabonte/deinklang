@@ -8,7 +8,7 @@ publish.workspace = true
 
 [dependencies]
 rtrb = "0.4.1"
-deinklang-dsp = { version = "0.1.0", path = "../deinklang-dsp" }
+deinklang-dsp = { version = "0.2.0", path = "../deinklang-dsp" }
 
 [lints]
 workspace = true

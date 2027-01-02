@@ -76,7 +76,7 @@ pub fn processor(
             texts.say(Message::ProcessorUnreadable { name, setup })
         }
         ProcessorTrouble::SoundOff => texts.say(Message::ProcessorSoundOff { setup }),
-        ProcessorTrouble::SwitchedOff => texts.say(Message::ProcessorSwitchedOff),
+        ProcessorTrouble::SwitchedOff => texts.say(Message::ProcessorSwitchedOff { setup }),
         ProcessorTrouble::NotRunning => texts.say(Message::ProcessorNotRunning { name, setup }),
         ProcessorTrouble::WrongRate(rate) => {
             let rate = Amount::frequency(*rate as f32);
@@ -99,8 +99,8 @@ pub fn processor(
 }
 
 /// The same in a window that has a button for what helps, or shows that there is
-/// none: it sends nobody to a terminal for that. Where the window cannot help
-/// yet, the command stays.
+/// none: it sends nobody to a terminal, which a user of the window need not know
+/// how to use.
 pub fn processor_here(
     texts: Texts,
     trouble: &ProcessorTrouble,
@@ -116,6 +116,10 @@ pub fn processor_here(
         }
         ProcessorTrouble::Unreadable(Unread::Damaged) => Message::ProcessorUnreadableHere { sheet },
         ProcessorTrouble::SoundOff => Message::ProcessorSoundOffHere,
+        ProcessorTrouble::SwitchedOff => Message::ProcessorSwitchedOffHere,
+        ProcessorTrouble::Outdated => Message::ProcessorOutdatedHere { name },
+        ProcessorTrouble::NotRunning => Message::ProcessorNotRunningHere { name },
+        ProcessorTrouble::System(words) if words.is_empty() => Message::ProcessorUnknownProblemHere,
         other => return processor(texts, other, microphone),
     })
 }
@@ -611,8 +615,8 @@ mod tests {
         assert_eq!(
             said(Language::En, Some(&microphone)),
             [
-                "This microphone was set up with another version of Deinklang, which your \
-                 settings do not reach. Run deinklang-apo-setup install to replace it",
+                "Another version of Deinklang is on this microphone, so some of what you set \
+                 may not work. Run deinklang-apo-setup install to replace it",
                 "Deinklang is only partly set up on this microphone, so others may hear you \
                  unprocessed. Run deinklang-apo-setup install: it finishes or undoes \
                  that",
@@ -631,7 +635,9 @@ mod tests {
                 "Windows' sound is not running. Run deinklang-apo-setup start-audio, or restart the \
                  computer",
                 "The audio enhancements of this microphone are off, so others hear you \
-                 unprocessed. Switch them on in Windows' sound settings",
+                 unprocessed. Switch them on in Windows' sound settings (in a list: the \
+                 device's default effects). If they go off again, run \
+                 deinklang-apo-setup install",
                 "Windows does not run Deinklang on this microphone, so others hear you \
                  unprocessed. Run deinklang-apo-setup install: it tests and repairs that",
                 "The microphone runs at 384\u{a0}kHz, which Deinklang cannot process; choose \
@@ -678,6 +684,29 @@ mod tests {
                 names.extend(theirs);
                 assert_eq!(proof::stray_besides(&words, &names), None, "{words}");
             }
+        }
+    }
+
+    #[test]
+    fn no_banner_of_a_window_with_a_setup_names_a_command() {
+        let microphone = InputDevice {
+            id: "{0.0.1}".into(),
+            name: "Mikrofon (Scarlett 2i2 USB)".into(),
+        };
+        // The name alone is that of a file. With a word after it, it is a command.
+        let command = format!("{SETUP} ");
+        for language in Language::ALL {
+            let texts = Texts::new(language);
+            let here = |trouble: &ProcessorTrouble| {
+                let sentence = processor_here(texts, trouble, Some(&microphone));
+                assert!(!sentence.contains(&command), "{sentence}");
+            };
+            processor_troubles()
+                .iter()
+                .for_each(|(_, trouble)| here(trouble));
+            // What the terminal is told does have them.
+            let terminal = processor(texts, &ProcessorTrouble::NotRunning, None);
+            assert!(terminal.contains(&command), "{terminal}");
         }
     }
 

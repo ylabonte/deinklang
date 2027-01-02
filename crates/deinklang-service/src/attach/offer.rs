@@ -93,9 +93,9 @@ impl Offer {
         }
     }
 
-    /// The same once an update or a repair has ended in the very state it
-    /// began in: another one would do no better, and stop the sound of the
-    /// machine for it. Whoever begins the jobs has to remember that state.
+    /// The same once an update or a repair has led back to the state it began
+    /// in: another one would do no better, and stop the sound of the machine
+    /// for it. Whoever begins the jobs has to remember that state.
     #[must_use]
     pub const fn in_vain(self) -> Self {
         match self.remedy {
@@ -110,9 +110,18 @@ impl Offer {
 
 /// What to offer in `state`.
 ///
-/// Four troubles have no remedy here yet although there will be one: an older
-/// version, processing that is switched off or does not run, and a microphone
-/// that is gone. Until then the sentence that goes with them says what helps.
+/// One trouble has no remedy here yet although there will be one: a microphone
+/// that is gone, for which another could be chosen. Until then it has to be
+/// plugged in.
+///
+/// Processing that is switched off gets the repair of one that does not run. The
+/// system switches it off by itself once it has failed to start some ten times,
+/// so that state soon follows the other one, and switching it on by hand then
+/// lasts no longer than a moment. The user may as well have done it, because an
+/// effect of the sound card's driver is broken and keeps the microphone silent.
+/// Both leave the same mark, so nobody can tell them apart here: whoever asks
+/// before the repair has to say that it switches the effects on, and has to show
+/// the way to the switch as well.
 pub const fn offer(state: &AudioState) -> Offer {
     use ProcessorTrouble::*;
     let trouble = match state {
@@ -135,7 +144,9 @@ pub const fn offer(state: &AudioState) -> Offer {
         Unreadable(Unread::InUse | Unread::Newer) => Offer::NOTHING,
         // The helper puts nothing older in its place, but takes it off.
         Newer => Offer::NOTHING.and_removal(),
-        Outdated | SwitchedOff | NotRunning | MicrophoneGone => Offer::NOTHING.and_removal(),
+        Outdated => Offer::remedy(Remedy::Update).and_removal(),
+        NotRunning | SwitchedOff => Offer::remedy(Remedy::Repair).and_removal(),
+        MicrophoneGone => Offer::NOTHING.and_removal(),
         Faulted | ExclusiveUse | OutOfReach(_) | System(_) => Offer::NOTHING.and_removal(),
         // The processing is theirs as well, and they are using it.
         OtherUser => Offer::NOTHING,
@@ -420,13 +431,13 @@ mod tests {
             (AudioState::SettingUp(Stage::Testing), None, false),
             (AudioState::Ready, None, true),
             (AudioState::Running, None, true),
-            (failed(Outdated), None, true),
+            (failed(Outdated), Some(Remedy::Update), true),
             (failed(Newer), None, true),
             (failed(Incomplete), Some(Remedy::Repair), true),
             (failed(HalfReplaced), Some(Remedy::Repair), true),
             (failed(SoundOff), Some(Remedy::StartSound), false),
-            (failed(SwitchedOff), None, true),
-            (failed(NotRunning), None, true),
+            (failed(SwitchedOff), Some(Remedy::Repair), true),
+            (failed(NotRunning), Some(Remedy::Repair), true),
             (failed(MicrophoneGone), None, true),
             (failed(AccessDenied), Some(Remedy::PrivacySettings), true),
             (
@@ -532,14 +543,12 @@ mod tests {
     fn a_repair_that_changed_nothing_is_not_offered_again() {
         for (state, remedy, removes) in table() {
             let wanted = match remedy {
-                Some(Remedy::Repair) => Some(Remedy::Folder),
+                Some(Remedy::Repair | Remedy::Update) => Some(Remedy::Folder),
                 other => other,
             };
             let there = offer(&state).in_vain();
             assert_eq!((there.remedy, there.removes), (wanted, removes));
         }
-        let update = Offer::remedy(Remedy::Update);
-        assert_eq!(update.in_vain().remedy, Some(Remedy::Folder));
     }
 
     #[test]
@@ -635,7 +644,7 @@ mod tests {
                 SetUp,
                 Outcome::FINISHED,
                 &failed(NotRunning),
-                &[],
+                &[REPAIR],
                 &[FOLDER],
             ),
             (SetUp, UNTESTED, &AudioState::Ready, &[FOLDER], &[FOLDER]),
