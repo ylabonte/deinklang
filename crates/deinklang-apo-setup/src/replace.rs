@@ -682,8 +682,8 @@ mod tests {
             let runs = !system.working.is_empty();
             machines.push((reason.to_owned(), runs, system, scratch));
         }
-        // And wherever a setup that installs, replaces or removes can end.
-        let microphone = microphone();
+        // And wherever a setup that installs, replaces, moves or removes can end.
+        let (microphone, second) = (microphone(), second_microphone());
         let first = || {
             let working = [(Slot::Stream, EVERY_STREAM), (Slot::Mode, EVERY_STREAM)];
             let mut system = FakeSystem::new(vendor_machine(), &working);
@@ -695,10 +695,12 @@ mod tests {
         type Begin<'a> = &'a dyn Fn() -> (FakeSystem, Scratch);
         let installs: Work = &|system, backup| _ = install(system, backup, &request(&microphone));
         let replaces: Work = &|system, backup| _ = install(system, backup, &plain());
+        let moves: Work = &|system, backup| _ = install(system, backup, &request(&second));
         let removes: Work = &|system, backup| _ = uninstall(system, backup);
-        let works: [(&str, Begin, Work); 3] = [
+        let works: [(&str, Begin, Work); 4] = [
             ("installing", &first, installs),
             ("replacing", &|| older.another(), replaces),
+            ("moving", &up_to_date, moves),
             ("removing", &up_to_date, removes),
         ];
         for (what, begin, work) in works {
@@ -1105,6 +1107,55 @@ mod tests {
 
         assert!(removed(&mut system, &scratch.file()));
         assert_original(&system, "removed");
+    }
+
+    #[test]
+    fn a_move_that_was_broken_off_is_finished_or_taken_back_from_the_window() {
+        let (first, second) = (microphone().id, second_microphone().id);
+        // The ways on that the window has then, and where the effect is to be.
+        let ways = [
+            (Errand::Repair, None),
+            (Errand::Move, Some(&first)),
+            (Errand::Move, Some(&second)),
+        ];
+        let mut seen = Vec::new();
+        for (name, _, system, scratch) in machines_of_all_kinds() {
+            if !name.starts_with("moving") {
+                continue;
+            }
+            let recorded = Journal::load(&scratch.file()).unwrap().expect(&name);
+            let recorded = recorded.backup.endpoint;
+            seen.push(recorded.clone());
+            let files = journal::files(&scratch.file()).map(|file| std::fs::read(file).ok());
+            for (errand, chosen) in ways {
+                let when = format!("{name}, {errand:?} to {chosen:?}");
+                let there = Scratch::new();
+                for (to, holds) in journal::files(&there.file()).iter().zip(&files) {
+                    if let Some(holds) = holds {
+                        std::fs::write(to, holds).unwrap();
+                    }
+                }
+                let mut system = system.clone();
+                let job = job(errand, chosen.map(String::as_str), false).unwrap();
+                let outcome = done(&mut system, &there.file(), &job);
+                assert_eq!(outcome, Outcome::FINISHED, "{when}");
+                // A repair stays on the one the record names.
+                let wanted = chosen.unwrap_or(&recorded);
+                let journal = Journal::load(&there.file()).unwrap().expect(&when);
+                assert_eq!(journal.backup.endpoint, *wanted, "{when}");
+                assert_installed(&system, &there.file(), BUILD, &when);
+                let other = if *wanted == first { &second } else { &first };
+                assert!(system.attached(other).is_empty(), "{when}");
+                assert!(system.audio_running, "{when}");
+
+                assert!(removed(&mut system, &there.file()), "{when}");
+                // Both have what their drivers gave them.
+                assert_original(&system, &when);
+                assert!(system.audio_running, "{when}");
+            }
+        }
+        // It was broken off on either side of the change.
+        assert!(seen.contains(&first) && seen.contains(&second));
     }
 
     #[test]
