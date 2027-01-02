@@ -71,10 +71,10 @@ until then another one may still save them.
 
 The window has the setup do what takes administrator rights: put the effect on a
 microphone, replace one of another version, repair one that did not get to its
-end or that Windows does not run, start Windows' sound and take the effect off
-again ([how](#the-setup-as-a-helper-of-the-window)). It cannot yet move the
-effect to another microphone; that takes the setup in a terminal. The steps to
-that and to the service are the checklist in
+end or that Windows does not run, put it on another microphone, start Windows'
+sound and take the effect off again
+([how](#the-setup-as-a-helper-of-the-window)). The steps to the service are the
+checklist in
 [a comment on issue 9](https://github.com/ylabonte/deinklang/issues/9#issuecomment-8139740682).
 
 **The two ways of delivery.** A virtual microphone does not need a driver
@@ -483,8 +483,15 @@ front, or if a job ends while it is not there, its button in the taskbar flashes
 and nothing else happens: the user may be typing somewhere. The window's log
 tells whether Windows refused, or agreed and did not show the window in front yet.
 
-The window has no page yet for another microphone: `offer` gives a microphone
-that is gone no button. In a window that can send the setup no sentence names a
+**Another microphone.** Where the effect can leave its microphone (`moves` in
+`offer.rs`), the name in the top bar is a button. It leads to the same page as the
+banner over a microphone that is gone and the page after a job that did not work.
+The list leaves out the microphone the effect is on, and nothing is picked in
+advance. The job names the microphone; the setup then does not try first the slot
+that worked on the one before, because that was a matter of the other driver. The
+microphone that was left is not looked at again.
+
+In a window that can send the setup no sentence names a
 command (`processor_here` in `explain.rs`).
 
 **Effects that are switched off.** Windows switches the "Audio enhancements" of a

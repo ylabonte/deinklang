@@ -316,6 +316,10 @@ change that while the window is open. Look at these:
   yourself once more.
 * The settings behind the gear have an entry that removes Deinklang from the
   microphone. Leave that for section 9.
+* The name of your microphone is a button that leads to the other ones. Trying
+  that costs the sound once more. After it, choose the new microphone in your
+  voice chat too, and say whether the one before still works in another program.
+  To go back, do the same the other way round.
 * `Hear original` lets every program hear the untreated microphone until you
   switch it off or close the window. Closing it ends that at once: whoever
   listens hears the processed voice again.
