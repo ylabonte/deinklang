@@ -1,8 +1,8 @@
-//! Setting a microphone up, repairing that, starting the sound and removing
-//! it all again, as the window goes through it with the user: which page of
-//! the dialog is on display, what it says and which buttons it has. Nothing
-//! here draws, and what helps when is decided by the table that
-//! [`offer`](deinklang_service::attach::offer) is.
+//! Setting a microphone up, going over to another one, repairing what is there,
+//! starting the sound and removing it all again, as the window goes through it
+//! with the user: which page of the dialog is on display, what it says and which
+//! buttons it has. Nothing here draws, and what helps when is decided by the
+//! table that [`offer`](deinklang_service::attach::offer) is.
 //!
 //! The first microphone is set up from a card that stands in place of the
 //! controls. Everything else goes through one dialog, which asks first, then
@@ -15,8 +15,10 @@
 //! what the audio side sees, which lags behind by a moment: until it can have
 //! seen the result, the page says that it is looking ([`LOOKS_AT_LEAST_S`]).
 //!
-//! What takes no job here yet is another microphone: [`offer`] has no button for
-//! that.
+//! Another microphone is chosen on a page of the dialog ([`Question::Move`]). What
+//! is picked there is kept apart from the mark on the card, so that neither can be
+//! taken for the other: nothing is picked in advance there, because the page is as
+//! close to a job as the card is, and comes up over a microphone that works.
 
 use deinklang_engine::InputDevice;
 use deinklang_engine::identity::NAME;
@@ -58,7 +60,8 @@ const SETUP_LOG: &str = "setup.log";
 const OWN_LOG: &str = "window.log";
 
 /// What the user can press. Only the first two are on the card, the next two on
-/// the banner and behind the gear.
+/// the banner, behind the gear and on the microphone's name in the top bar. The
+/// first is on the page for another microphone as well.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Press {
     /// A microphone of the list, by the name the system gives it.
@@ -112,6 +115,16 @@ pub enum Tone {
     Wrong,
 }
 
+/// The microphones to choose one from.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Listed {
+    pub there: Vec<InputDevice>,
+    /// The chosen one, and the one a program gets that names none, by the names
+    /// the system gives them.
+    pub chosen: Option<String>,
+    pub default: Option<String>,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Line {
     Words(String),
@@ -125,11 +138,14 @@ pub enum Line {
     Moving(f32),
     /// How loud the microphone is.
     Level,
+    Microphones(Listed),
 }
 
 pub struct Button {
     pub label: String,
     pub press: Press,
+    /// Whether what it needs is there. What is missing can be seen on the page.
+    pub enabled: bool,
 }
 
 /// A page of the dialog, ready to be drawn. The last of several buttons is what
@@ -147,6 +163,8 @@ pub struct View {
 /// starting the sound costs nothing: there is none.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Question {
+    /// Which microphone it is to be from now on.
+    Move,
     Update,
     Repair,
     Remove,
@@ -155,6 +173,7 @@ enum Question {
 impl Question {
     const fn errand(self) -> Errand {
         match self {
+            Self::Move => Errand::Move,
             Self::Update => Errand::Update,
             Self::Repair => Errand::Repair,
             Self::Remove => Errand::Remove,
@@ -166,6 +185,7 @@ impl Question {
     fn stands_in(self, state: &AudioState) -> bool {
         let offer = offer(state);
         let offered = match self {
+            Self::Move => offer.moves,
             Self::Update => offer.remedy == Some(Remedy::Update),
             Self::Repair => offer.remedy == Some(Remedy::Repair),
             Self::Remove => offer.removes,
@@ -379,6 +399,9 @@ pub struct SettingUp {
     /// any more, and whether it stays marked whatever becomes the default.
     marked: Option<String>,
     pinned: bool,
+    /// The microphone the user has picked on the page for another one. It need
+    /// not be plugged in any more either, and a page that comes up has none.
+    picked: Option<String>,
     warning: Option<Warning>,
     asked_at: Option<f64>,
     /// The job before, and what came of it.
@@ -412,6 +435,7 @@ impl SettingUp {
             default: None,
             marked: None,
             pinned: false,
+            picked: None,
             warning: None,
             asked_at: None,
             last: None,
@@ -434,9 +458,10 @@ impl SettingUp {
     /// seen there. For the same reason a mark that has moved by itself counts as
     /// new at `now`, and what is new takes no press at first.
     pub fn take_inputs(&mut self, microphones: &[InputDevice], default: Option<String>, now: f64) {
-        let before = self.chosen().map(|it| it.id.clone());
+        let known = |it: &Self| [it.chosen(), it.picked(None)].map(|it| it.map(|it| it.id.clone()));
+        let before = known(self);
         self.mark(microphones, default);
-        if before != self.chosen().map(|it| it.id.clone()) {
+        if before != known(self) {
             self.fresh_since = now;
         }
     }
@@ -462,14 +487,41 @@ impl SettingUp {
         &self.microphones
     }
 
-    pub fn is_default(&self, microphone: &InputDevice) -> bool {
-        self.default.as_ref() == Some(&microphone.id)
+    /// The one a program gets that names none.
+    pub fn default(&self) -> Option<&str> {
+        self.default.as_deref()
     }
 
     /// The microphone that would be set up.
     pub fn chosen(&self) -> Option<&InputDevice> {
         let marked = self.marked.as_ref()?;
         self.microphones.iter().find(|it| it.id == *marked)
+    }
+
+    /// The microphone to go over to, if the user has picked one that is there.
+    /// None takes its place once it is unplugged, and if the effect has got there
+    /// in another way it is no other one any more.
+    fn picked(&self, processed: Option<&InputDevice>) -> Option<&InputDevice> {
+        let picked = self.picked.as_ref()?;
+        self.others(processed).find(|it| it.id == *picked)
+    }
+
+    /// The microphones there are besides the one the effect is on. If that is
+    /// not known, they are all there.
+    fn others(&self, processed: Option<&InputDevice>) -> impl Iterator<Item = &InputDevice> {
+        // The setup does not go by the case of an identifier either.
+        let current = processed.map(|it| it.id.clone());
+        let differs = move |id: &str| {
+            !current
+                .as_ref()
+                .is_some_and(|it| it.eq_ignore_ascii_case(id))
+        };
+        self.microphones.iter().filter(move |it| differs(&it.id))
+    }
+
+    /// Whether the page is on display on which another microphone is picked.
+    pub fn is_choosing(&self) -> bool {
+        matches!(self.page, Some(Page::Ask(Question::Move)))
     }
 
     pub fn warning(&self) -> Option<Warning> {
@@ -650,9 +702,11 @@ impl SettingUp {
     }
 
     /// The buttons of the page are new as soon as they are known
-    /// ([`Self::show_buttons`]).
+    /// ([`Self::show_buttons`]). What was picked goes with the page it was picked
+    /// on.
     fn turn_to(&mut self, page: Option<Page>) {
         self.page = page;
+        self.picked = None;
         self.number += 1;
     }
 
@@ -686,6 +740,12 @@ impl SettingUp {
             // What is wrong after one that is done is another matter.
             self.wrong
                 .take_if(|_| matches!(outcome, Outcome::Done { .. }));
+        }
+        // All of that was about the microphone that was left.
+        if errand == Errand::Move && matches!(outcome, Outcome::Done { .. }) {
+            self.wrong = None;
+            self.repaired = None;
+            self.in_vain = None;
         }
         // The one that was in the way is still at work, and this window goes on
         // with it. One that never ran leaves nothing behind to be taken for
@@ -749,7 +809,10 @@ impl SettingUp {
             press,
             Press::Confirm | Press::Allow | Press::Step(_) | Press::Close
         );
-        if of_the_page != self.page.is_some() || (of_the_page && !self.shown.contains(&press)) {
+        // The card has a list as well, and is no page.
+        let of_the_list = harmless && self.is_choosing();
+        let there = of_the_list || !of_the_page || self.shown.contains(&press);
+        if (of_the_page || of_the_list) != self.page.is_some() || !there {
             return None;
         }
         let act = self.carry_out(press, now, state, processed);
@@ -771,6 +834,10 @@ impl SettingUp {
             consent: false,
         };
         match press {
+            Press::Pick(id) if self.is_choosing() => {
+                self.picked = Some(id);
+                None
+            }
             Press::Pick(id) => {
                 self.marked = Some(id);
                 self.pinned = true;
@@ -791,6 +858,11 @@ impl SettingUp {
             // The page says what: consent comes from its own page only.
             Press::Confirm | Press::Allow | Press::Step(Step::Again) => {
                 let attempt = match &self.page {
+                    // Any other is about the microphone the effect is on.
+                    Some(Page::Ask(Question::Move)) => Attempt {
+                        microphone: Some(self.picked(processed)?.clone()),
+                        ..first(Errand::Move)
+                    },
                     Some(Page::Ask(question)) => first(question.errand()),
                     Some(Page::Unsigned(over)) => Attempt {
                         consent: true,
@@ -801,11 +873,11 @@ impl SettingUp {
                 };
                 self.begin(attempt, now, state)
             }
-            Press::Close | Press::Step(Step::Choose) => {
-                // The card is where a microphone is chosen.
+            Press::Close => {
                 self.turn_to(None);
                 None
             }
+            Press::Step(Step::Choose) => self.choose(state),
             Press::Step(Step::Unsigned) => {
                 let page = match self.page.take() {
                     Some(Page::Over(over)) => Some(Page::Unsigned(over)),
@@ -832,14 +904,22 @@ impl SettingUp {
                 Remedy::SoundSettings => Some(Act::SoundSettings),
                 Remedy::PrivacySettings => Some(Act::PrivacySettings),
                 Remedy::Folder => Some(Act::SetupFolder),
-                // The first is what the card is for. No state offers the other
-                // yet ([`offer`]): it needs a page of its own.
-                Remedy::SetUp | Remedy::Choose => {
+                // That is what the card is for.
+                Remedy::SetUp => {
                     self.turn_to(None);
                     None
                 }
+                Remedy::Choose => self.choose(state),
             },
         }
+    }
+
+    /// Turns to where a microphone is chosen: the card as long as none is set up,
+    /// and a page of the dialog after that.
+    fn choose(&mut self, state: &AudioState) -> Option<Act> {
+        let set_up = *state != AudioState::NotAttached;
+        self.turn_to(set_up.then_some(Page::Ask(Question::Move)));
+        None
     }
 
     // --- The page ---------------------------------------------------------
@@ -907,6 +987,7 @@ impl SettingUp {
             Press::Confirm => match &self.page {
                 Some(Page::Ask(Question::Remove)) => Message::Remove,
                 Some(Page::Ask(Question::Update)) => Message::Update,
+                Some(Page::Ask(Question::Move)) => Message::SetUpStart,
                 _ => Message::Repair,
             },
             Press::Allow => Message::UnsignedAllow,
@@ -925,7 +1006,9 @@ impl SettingUp {
     pub fn view(&self, now: f64, around: &Around<'_>) -> Option<View> {
         let texts = around.texts;
         let (title, lines) = match (&self.page, self.another_since, around.state) {
-            (Some(Page::Ask(question)), ..) => ask(*question, around),
+            (Some(Page::Ask(question)), ..) => {
+                ask(*question, || self.other_microphones(around), around)
+            }
             (Some(Page::Unsigned(over)), ..) => ask_for_consent(over, around),
             (Some(Page::Over(over)), ..) => self.what_came_of_it(over, now, around),
             (Some(Page::Working(working)), ..) => {
@@ -958,15 +1041,30 @@ impl SettingUp {
             }
             (None, ..) => return None,
         };
+        let waits_for_nothing = !self.is_choosing() || self.picked(around.processed).is_some();
         let buttons = self.shown.iter().map(|press| Button {
             label: texts.say(self.label(press)),
             press: press.clone(),
+            enabled: *press != Press::Confirm || waits_for_nothing,
         });
         Some(View {
             page: self.number,
             title,
             lines,
             buttons: buttons.collect(),
+        })
+    }
+
+    /// What there is to choose from on the page for another microphone.
+    fn other_microphones(&self, around: &Around<'_>) -> Line {
+        let there: Vec<InputDevice> = self.others(around.processed).cloned().collect();
+        if there.is_empty() {
+            return Line::Note(Tone::Careful, around.texts.say(Message::MoveNoOther));
+        }
+        Line::Microphones(Listed {
+            there,
+            chosen: self.picked(around.processed).map(|it| it.id.clone()),
+            default: self.default.clone(),
         })
     }
 
@@ -1028,7 +1126,7 @@ impl SettingUp {
                 lines.push(words(Message::OverRemovedAbout));
             }
             Outcome::Done { reach, .. } if attaches && in_order => {
-                let first = errand == Errand::SetUp;
+                let first = matches!(errand, Errand::SetUp | Errand::Move);
                 if first {
                     lines.push(words(Message::OverSaySomething { name: NAME }));
                     lines.push(Line::Level);
@@ -1038,9 +1136,17 @@ impl SettingUp {
                 }
                 if first {
                     lines.push(words(Message::OverCalibrate { name: NAME }));
-                    lines.push(words(Message::OverBackToTheCall));
+                    lines.push(words(match errand {
+                        // The voice chat is still on the one before.
+                        Errand::Move => Message::OverMovedCall { microphone },
+                        _ => Message::OverBackToTheCall,
+                    }));
                 } else {
-                    lines.push(words(Message::OverBackToTheCallNow));
+                    lines.push(words(match errand {
+                        // It may have been a move that it has finished.
+                        Errand::Repair => Message::OverRepairedCall { microphone },
+                        _ => Message::OverBackToTheCallNow,
+                    }));
                 }
             }
             Outcome::Done { .. } => {}
@@ -1048,13 +1154,6 @@ impl SettingUp {
         }
         if outcome == Outcome::CutShort {
             lines.push(words(Message::OverSoundNotStarted));
-        }
-        let gone = matches!(
-            outcome,
-            Outcome::NoSuchMicrophone | Outcome::MicrophoneUnavailable
-        );
-        if gone && attaches && stuck {
-            lines.push(words(Message::OverGoneForGood { name: NAME }));
         }
         // What the page that asked for it has said of the way back.
         let nothing_left = over.looked && *state == AudioState::NotAttached;
@@ -1179,11 +1278,21 @@ fn maybe_in_a_call(question: Question, around: &Around<'_>) -> Option<Line> {
     unknown.then(|| Line::Note(Tone::Careful, words()))
 }
 
-fn ask(question: Question, around: &Around<'_>) -> (String, Vec<Line>) {
+/// What a page that asks says. `list` is for the one that has microphones to choose
+/// from.
+fn ask(
+    question: Question,
+    list: impl FnOnce() -> Line,
+    around: &Around<'_>,
+) -> (String, Vec<Line>) {
     let texts = around.texts;
     let microphone = &explain::processed(texts, around.processed);
     let name = NAME;
     let (title, about) = match question {
+        Question::Move => (
+            Message::AskMoveTitle,
+            vec![Message::AskMove { name, microphone }],
+        ),
         Question::Update => (
             Message::AskUpdateTitle { name },
             vec![
@@ -1204,14 +1313,17 @@ fn ask(question: Question, around: &Around<'_>) -> (String, Vec<Line>) {
         Question::Repair if does_not_run(around.state) => (
             Message::AskRepairTitle { name },
             vec![
-                Message::AskRepair { name },
+                Message::AskRepair { name, microphone },
                 Message::AskSwitchesOn,
                 Message::AskOtherEntry { name },
             ],
         ),
         Question::Repair => (
             Message::AskRepairTitle { name },
-            vec![Message::AskRepair { name }, Message::AskSwitchesOn],
+            vec![
+                Message::AskRepair { name, microphone },
+                Message::AskSwitchesOn,
+            ],
         ),
         Question::Remove => (
             Message::AskRemoveTitle { name, microphone },
@@ -1219,12 +1331,19 @@ fn ask(question: Question, around: &Around<'_>) -> (String, Vec<Line>) {
         ),
     };
     let price = match question {
-        Question::Update | Question::Repair => Message::AskPrice,
+        Question::Move | Question::Update | Question::Repair => Message::AskPrice,
         Question::Remove => Message::AskPriceRemoving,
     };
-    let words = about.into_iter().chain([price]);
-    let mut lines: Vec<Line> = words.map(|it| Line::Words(texts.say(it))).collect();
-    lines.extend(in_a_call(around).or_else(|| maybe_in_a_call(question, around)));
+    let words = |message| Line::Words(texts.say(message));
+    let mut lines: Vec<Line> = about.into_iter().map(words).collect();
+    if question == Question::Move {
+        lines.push(list());
+    }
+    lines.push(words(price));
+    // Two microphones are on the page for another one, and the sentence on
+    // what is seen speaks of "this" one.
+    let seen = in_a_call(around).filter(|_| question != Question::Move);
+    lines.extend(seen.or_else(|| maybe_in_a_call(question, around)));
     (texts.say(title), lines)
 }
 
@@ -1453,6 +1572,15 @@ pub mod testing {
             bench
         }
 
+        /// With the effect on one of three microphones.
+        pub fn in_place(state: AudioState) -> Self {
+            let mut bench = Self::new(state);
+            let there = ["in place", "one", "two"].map(microphone);
+            let default = Some("in place".into());
+            bench.it.take_inputs(&there, default, f64::NEG_INFINITY);
+            bench
+        }
+
         pub fn script(&self) -> MutexGuard<'_, Script> {
             self.helper.script()
         }
@@ -1482,8 +1610,15 @@ pub mod testing {
                     self.press(Press::Remedy(Remedy::Update));
                     self.press(Press::Confirm);
                 }
-                Errand::SetUp | Errand::Move => {
+                Errand::SetUp => {
                     self.press(Press::SetUp);
+                }
+                Errand::Move => {
+                    let others = self.it.others(self.processed.as_ref());
+                    let last = others.last().expect("no other microphone").id.clone();
+                    self.press(Press::Remedy(Remedy::Choose));
+                    self.press(Press::Pick(last));
+                    self.press(Press::Confirm);
                 }
                 Errand::Repair => {
                     self.press(Press::Remedy(Remedy::Repair));
@@ -1502,6 +1637,12 @@ pub mod testing {
 
         /// The job ends like this and leaves `state`.
         pub fn end(&mut self, outcome: Outcome, state: AudioState) -> News {
+            if let Some(Page::Working(Working { attempt, .. })) = &self.it.page
+                && attempt.errand == Errand::Move
+                && matches!(outcome, Outcome::Done { .. })
+            {
+                self.processed = attempt.microphone.clone();
+            }
             if state != AudioState::NotAttached && self.processed.is_none() {
                 self.processed = Some(microphone("one"));
             }
@@ -1536,8 +1677,9 @@ mod tests {
     const TEXTS: Texts = Texts::new(Language::En);
 
     /// Every errand the window can begin, with a state in which it does.
-    const ERRANDS: [Errand; 5] = [
+    const ERRANDS: [Errand; 6] = [
         Errand::SetUp,
+        Errand::Move,
         Errand::Update,
         Errand::Repair,
         Errand::Remove,
@@ -1546,7 +1688,8 @@ mod tests {
 
     fn at(errand: Errand) -> Bench {
         match errand {
-            Errand::SetUp | Errand::Move => Bench::first(),
+            Errand::SetUp => Bench::first(),
+            Errand::Move => Bench::in_place(AudioState::Ready),
             Errand::Update => Bench::new(ProcessorTrouble::Outdated.into_state()),
             Errand::Repair => Bench::new(ProcessorTrouble::Incomplete.into_state()),
             Errand::Remove => Bench::new(AudioState::Ready),
@@ -1582,7 +1725,7 @@ mod tests {
             Line::Words(text) | Line::Stage(text) | Line::Aside(text) | Line::Note(_, text) => {
                 Some(text.as_str())
             }
-            Line::Moving(_) | Line::Level => None,
+            Line::Moving(_) | Line::Level | Line::Microphones(_) => None,
         });
         texts.collect()
     }
@@ -1764,6 +1907,7 @@ mod tests {
                     Press::Close,
                     Press::Step(Step::Again),
                     Press::Remedy(Remedy::Repair),
+                    Press::Remedy(Remedy::Choose),
                     Press::Remedy(Remedy::StartSound),
                 ] {
                     assert_eq!(bench.press(press), None);
@@ -1853,6 +1997,7 @@ mod tests {
     #[test]
     fn the_price_comes_before_every_job_that_stops_the_sound() {
         for (errand, state) in [
+            (Press::Remedy(Remedy::Choose), Errand::Move),
             (Press::Remedy(Remedy::Repair), Errand::Repair),
             (Press::Remedy(Remedy::Update), Errand::Update),
             (Press::Remove, Errand::Remove),
@@ -1952,6 +2097,9 @@ mod tests {
                 Press::Remove,
                 true,
             ),
+            // "This microphone" could be either of the two on that page.
+            (AudioState::Ready, Press::Remedy(Remedy::Choose), true),
+            (AudioState::Running, Press::Remedy(Remedy::Choose), true),
             // Nobody records, and somebody does: that is known.
             (AudioState::Ready, Press::Remove, false),
             (AudioState::Running, Press::Remove, false),
@@ -1960,7 +2108,7 @@ mod tests {
             bench.press(press.clone());
             assert_eq!(says(&bench, maybe), wanted, "{state:?} {press:?}");
             let seen = says(&bench, Message::AskInACall);
-            assert_eq!(seen, state == AudioState::Running);
+            assert_eq!(seen, state == AudioState::Running && !wanted);
             // It does not come and go with a state that passes by.
             if press != Press::Remove {
                 bench.state = AudioState::Connecting;
@@ -1976,6 +2124,7 @@ mod tests {
         let start = Press::Step(Step::Remedy(Remedy::StartSound));
         for (errand, title) in [
             (Errand::SetUp, Message::OverSetUpCutShort),
+            (Errand::Move, Message::OverSetUpCutShort),
             (Errand::Update, Message::OverSetUpCutShort),
             (Errand::Repair, Message::OverSetUpCutShort),
             (Errand::Remove, Message::OverRemovalCutShort),
@@ -2207,7 +2356,7 @@ mod tests {
 
     #[test]
     fn whoever_chooses_the_wrong_entry_is_told_which_one_it_has_to_be() {
-        let name = NAME;
+        let (name, microphone) = (NAME, "Mikrofon (in place)");
         let settings = Press::Step(Step::Remedy(Remedy::SoundSettings));
         let mut bench = Bench::new(ProcessorTrouble::SwitchedOff.into_state());
         bench.press(Press::Remedy(Remedy::Repair));
@@ -2217,7 +2366,7 @@ mod tests {
         bench.state = ProcessorTrouble::NotRunning.into_state();
         bench.pass(0.1);
         for message in [
-            Message::AskRepair { name },
+            Message::AskRepair { name, microphone },
             Message::AskSwitchesOn,
             Message::AskOtherEntry { name },
         ] {
@@ -2655,7 +2804,17 @@ mod tests {
                 ProcessorTrouble::Outdated.into_state(),
                 vec![AudioState::NotAttached, AudioState::Ready],
             ),
-            (Press::Remove, broken, vec![AudioState::NotAttached]),
+            (Press::Remove, broken.clone(), vec![AudioState::NotAttached]),
+            // What is newer is not replaced, wherever it is to go.
+            (
+                Press::Remedy(Remedy::Choose),
+                broken,
+                vec![
+                    AudioState::NotAttached,
+                    ProcessorTrouble::SoundOff.into_state(),
+                    ProcessorTrouble::Newer.into_state(),
+                ],
+            ),
         ] {
             for after in gone {
                 let mut bench = Bench::new(before.clone());
@@ -2952,23 +3111,353 @@ mod tests {
 
     #[test]
     fn a_microphone_that_does_not_come_back_is_no_dead_end() {
-        let way_out = Message::OverGoneForGood { name: NAME };
+        let gone = ProcessorTrouble::MicrophoneGone.into_state();
+        // The banner that says so has the way out.
+        let mut bench = Bench::in_place(gone.clone());
+        assert_eq!(bench.it.offer(&gone).remedy, Some(Remedy::Choose));
+        bench.press(Press::Remedy(Remedy::Choose));
+        assert!(says(&bench, Message::AskMoveTitle));
+        // So has the page of a repair that cannot do without it.
         let broken = ProcessorTrouble::Incomplete.into_state();
         for outcome in [Outcome::NoSuchMicrophone, Outcome::MicrophoneUnavailable] {
-            let mut bench = at(Errand::Repair);
-            bench.begin(Errand::Repair);
-            bench.end(outcome, broken.clone());
-            bench.pass(LOOKS_AT_LEAST_S);
-            assert!(says(&bench, way_out), "{outcome:?}");
-            // What it speaks of is there.
-            assert!(bench.it.offer(&broken).removes);
-            // On the card another one can be chosen right away.
-            let mut bench = Bench::first();
-            bench.begin(Errand::SetUp);
-            bench.end(outcome, AudioState::NotAttached);
-            bench.pass(LOOKS_AT_LEAST_S);
-            assert!(!says(&bench, way_out), "{outcome:?}");
+            for state in [&broken, &gone] {
+                let mut bench = Bench::in_place(broken.clone());
+                bench.begin(Errand::Repair);
+                bench.end(outcome, state.clone());
+                bench.pass(LOOKS_AT_LEAST_S);
+                assert_eq!(bench.press(Press::Step(Step::Choose)), None);
+                assert!(says(&bench, Message::AskMoveTitle), "{outcome:?}");
+            }
         }
+    }
+
+    /// The microphones to choose from on the page on display, and the one that is
+    /// picked.
+    fn listed(bench: &Bench) -> (Vec<String>, Option<String>) {
+        let view = bench.view(TEXTS).unwrap();
+        let list = view.lines.into_iter().find_map(|line| match line {
+            Line::Microphones(listed) => Some(listed),
+            _ => None,
+        });
+        let Listed { there, chosen, .. } = list.unwrap_or_default();
+        (there.into_iter().map(|it| it.id).collect(), chosen)
+    }
+
+    /// Whether the last button of the page can be used.
+    fn can_go_on(bench: &Bench) -> bool {
+        bench.view(TEXTS).unwrap().buttons.last().unwrap().enabled
+    }
+
+    #[test]
+    fn nothing_is_picked_until_the_user_picks() {
+        let mut bench = at(Errand::Move);
+        // Not even if there is only one to pick, and that is the default.
+        for there in [&["in place", "one", "two"][..], &["in place", "two"]] {
+            let there: Vec<_> = there.iter().copied().map(microphone).collect();
+            bench.it.take_inputs(&there, Some("two".into()), bench.now);
+            bench.press(Press::Remedy(Remedy::Choose));
+            assert_eq!(listed(&bench).1, None);
+            let view = bench.view(TEXTS).unwrap();
+            let enabled: Vec<bool> = view.buttons.iter().map(|it| it.enabled).collect();
+            assert_eq!(enabled, [true, false]);
+            assert_eq!(bench.press(Press::Confirm), None);
+            assert_eq!(begun(&bench), 0);
+            assert!(says(&bench, Message::AskMoveTitle), "it is still asked");
+            bench.press(Press::Pick("two".into()));
+            assert_eq!(listed(&bench).1.as_deref(), Some("two"));
+            assert!(can_go_on(&bench));
+            bench.press(Press::Close);
+        }
+        // What the other pages ask about is there.
+        bench.press(Press::Remove);
+        assert!(can_go_on(&bench));
+    }
+
+    #[test]
+    fn the_microphone_in_use_is_not_in_the_list() {
+        for id in ["in place", "IN PLACE"] {
+            let mut bench = at(Errand::Move);
+            bench.processed = Some(microphone(id));
+            bench.press(Press::Remedy(Remedy::Choose));
+            assert_eq!(listed(&bench).0, ["one", "two"]);
+            // Nor is it taken from anywhere else.
+            bench.press(Press::Pick("in place".into()));
+            assert!(!can_go_on(&bench));
+            assert_eq!(bench.press(Press::Confirm), None);
+            assert_eq!(begun(&bench), 0);
+        }
+        // Somebody moves it in a terminal, to the very one that is picked.
+        let mut bench = at(Errand::Move);
+        bench.press(Press::Remedy(Remedy::Choose));
+        bench.press(Press::Pick("one".into()));
+        bench.processed = Some(microphone("one"));
+        assert_eq!(
+            listed(&bench),
+            (vec!["in place".into(), "two".into()], None)
+        );
+        assert!(!can_go_on(&bench));
+        // If it is not known which one it is, none is kept from the user.
+        bench.processed = None;
+        assert_eq!(listed(&bench).0.len(), 3);
+    }
+
+    #[test]
+    fn without_another_microphone_the_page_says_so_and_waits_for_one() {
+        let mut bench = at(Errand::Move);
+        bench.it.take_inputs(&[microphone("in place")], None, 0.0);
+        bench.press(Press::Remedy(Remedy::Choose));
+        assert!(says(&bench, Message::MoveNoOther));
+        assert!(!can_go_on(&bench));
+        let there = ["in place", "one"].map(microphone);
+        bench.it.take_inputs(&there, None, bench.now);
+        assert!(!says(&bench, Message::MoveNoOther));
+        assert_eq!(listed(&bench), (vec!["one".into()], None));
+    }
+
+    #[test]
+    fn the_job_names_the_picked_microphone_and_not_the_one_before() {
+        let mut bench = at(Errand::Move);
+        bench.press(Press::Remedy(Remedy::Choose));
+        let (name, microphone) = (NAME, "Mikrofon (in place)");
+        assert!(says(&bench, Message::AskMove { name, microphone }));
+        bench.press(Press::Pick("one".into()));
+        bench.press(Press::Pick("two".into()));
+        assert!(matches!(
+            bench.it.label(&Press::Confirm),
+            Message::SetUpStart
+        ));
+        assert_eq!(bench.press(Press::Confirm), Some(Act::Begun));
+        assert_eq!(bench.script().begun, [attach_to(Some("two"), false)]);
+        let microphone = "Mikrofon (two)";
+        assert!(says(&bench, Message::WorkingOnMicrophone { microphone }));
+        // Also once more, and with the consent.
+        bench.end(Outcome::Declined, AudioState::Ready);
+        bench.script().state = State::Working(Stage::Asking);
+        bench.press(Press::Step(Step::Again));
+        let nothing_ran = Outcome::NothingLoaded { consent: false };
+        bench.end(nothing_ran, AudioState::NotAttached);
+        bench.pass(LOOKS_AT_LEAST_S);
+        bench.press(Press::Step(Step::Unsigned));
+        bench.press(Press::Allow);
+        let two = Some("two");
+        let jobs = [false, false, true].map(|consent| attach_to(two, consent));
+        assert_eq!(bench.script().begun, jobs);
+    }
+
+    #[test]
+    fn a_picked_one_that_is_unplugged_is_not_swapped_for_another() {
+        let mut bench = at(Errand::Move);
+        bench.press(Press::Remedy(Remedy::Choose));
+        bench.press(Press::Pick("one".into()));
+        let there = ["in place", "one", "two"].map(microphone);
+        let without = ["in place", "two"].map(microphone);
+        bench
+            .it
+            .take_inputs(&without, Some("two".into()), bench.now);
+        assert_eq!(listed(&bench), (vec!["two".into()], None));
+        assert!(!can_go_on(&bench));
+        assert_eq!(bench.press(Press::Confirm), None);
+        assert_eq!(begun(&bench), 0);
+        // It is the one the user wants, so it is picked again once it is back. But
+        // that is new, and takes no press that was under way.
+        bench.it.take_inputs(&there, Some("two".into()), bench.now);
+        assert_eq!(listed(&bench).1.as_deref(), Some("one"));
+        assert_eq!(bench.press_now(Press::Confirm), None);
+        assert_eq!(bench.press(Press::Confirm), Some(Act::Begun));
+        assert_eq!(bench.script().begun, [attach_to(Some("one"), false)]);
+    }
+
+    #[test]
+    fn a_pick_does_not_reach_the_card() {
+        let mut bench = at(Errand::Move);
+        bench.press(Press::Remedy(Remedy::Choose));
+        bench.press(Press::Pick("two".into()));
+        bench.press(Press::Close);
+        // Another look has none either.
+        bench.press(Press::Remedy(Remedy::Choose));
+        assert_eq!(listed(&bench).1, None);
+        bench.press(Press::Pick("two".into()));
+        bench.state = AudioState::NotAttached;
+        bench.pass(0.1);
+        assert!(bench.view(TEXTS).is_none());
+        assert_eq!(bench.it.chosen(), Some(&microphone("in place")));
+        // And what is marked there is no pick.
+        bench.press(Press::Pick("one".into()));
+        bench.state = AudioState::Ready;
+        bench.press(Press::Remedy(Remedy::Choose));
+        assert_eq!(listed(&bench).1, None);
+    }
+
+    #[test]
+    fn a_microphone_is_picked_on_no_other_page() {
+        let mut bench = at(Errand::Move);
+        bench.press(Press::Remove);
+        let before = bench.it.chosen().cloned();
+        bench.press(Press::Pick("two".into()));
+        assert_eq!(bench.it.chosen().cloned(), before);
+        bench.press(Press::Close);
+        bench.press(Press::Remedy(Remedy::Choose));
+        assert_eq!(listed(&bench).1, None);
+    }
+
+    #[test]
+    fn choose_leads_to_the_card_only_where_nothing_is_set_up() {
+        let choose = Press::Step(Step::Choose);
+        for (errand, outcome, state, page) in [
+            (
+                Errand::SetUp,
+                Outcome::ShutsOut,
+                AudioState::NotAttached,
+                false,
+            ),
+            (
+                Errand::Move,
+                Outcome::NothingLoaded { consent: true },
+                AudioState::NotAttached,
+                false,
+            ),
+            (Errand::Move, Outcome::WentBack, AudioState::Ready, true),
+            (
+                Errand::Repair,
+                Outcome::ShutsOut,
+                ProcessorTrouble::Incomplete.into_state(),
+                true,
+            ),
+        ] {
+            let mut bench = at(errand);
+            bench.begin(errand);
+            bench.end(outcome, state);
+            bench.pass(LOOKS_AT_LEAST_S);
+            assert_eq!(bench.press(choose.clone()), None);
+            assert_eq!(bench.view(TEXTS).is_some(), page, "{errand:?}");
+            assert!(!page || says(&bench, Message::AskMoveTitle));
+        }
+    }
+
+    #[test]
+    fn a_move_that_went_back_offers_another_choice() {
+        let mut bench = at(Errand::Move);
+        for _ in 0..2 {
+            bench.begin(Errand::Move);
+            bench.end(Outcome::WentBack, AudioState::Ready);
+            bench.pass(LOOKS_AT_LEAST_S);
+            let (name, microphone) = (NAME, "Mikrofon (in place)");
+            assert!(says(&bench, Message::OverNotSetUp));
+            assert!(says(&bench, Message::NowOn { name, microphone }));
+            let folder = Press::Step(Step::Remedy(Remedy::Folder));
+            let choose = Press::Step(Step::Choose);
+            assert_eq!(bench.presses(), [Press::Close, folder, choose]);
+            bench.press(Press::Close);
+        }
+    }
+
+    #[test]
+    fn after_a_move_the_voice_chat_is_to_be_changed_too() {
+        let microphone = "Mikrofon (two)";
+        let change = Message::OverMovedCall { microphone };
+        let mut bench = at(Errand::Move);
+        bench.begin(Errand::Move);
+        bench.end(Outcome::FINISHED, AudioState::Ready);
+        bench.pass(LOOKS_AT_LEAST_S);
+        assert!(says(&bench, Message::OverSetUp { microphone }));
+        assert!(says(&bench, change));
+        assert!(!says(&bench, Message::OverBackToTheCall));
+        // It is as new as after the first set-up.
+        let calibrate = Press::Step(Step::Calibrate);
+        assert_eq!(bench.presses(), [Press::Close, calibrate]);
+        assert!(bench.view(TEXTS).unwrap().lines.contains(&Line::Level));
+
+        let mut bench = Bench::first();
+        bench.press(Press::Pick("two".into()));
+        bench.begin(Errand::SetUp);
+        bench.end(Outcome::FINISHED, AudioState::Ready);
+        bench.pass(LOOKS_AT_LEAST_S);
+        assert!(!says(&bench, change));
+        assert!(says(&bench, Message::OverBackToTheCall));
+    }
+
+    #[test]
+    fn a_repair_that_finishes_a_move_says_which_microphone_the_voice_chat_needs() {
+        let (name, microphone) = (NAME, "Mikrofon (two)");
+        let mut bench = at(Errand::Move);
+        bench.begin(Errand::Move);
+        bench.end(
+            Outcome::Stopped,
+            ProcessorTrouble::HalfReplaced.into_state(),
+        );
+        // The record names the new one by then.
+        bench.processed = Some(super::testing::microphone("two"));
+        bench.pass(LOOKS_AT_LEAST_S);
+        bench.script().state = State::Working(Stage::Asking);
+        bench.press(Press::Step(Step::Remedy(Remedy::Repair)));
+        assert!(says(&bench, Message::AskRepair { name, microphone }));
+        assert_eq!(bench.press(Press::Confirm), Some(Act::Begun));
+        bench.end(Outcome::FINISHED, AudioState::Ready);
+        bench.pass(LOOKS_AT_LEAST_S);
+        assert!(says(&bench, Message::OverSetUp { microphone }));
+        assert!(says(&bench, Message::OverRepairedCall { microphone }));
+        assert!(!says(&bench, Message::OverBackToTheCallNow));
+
+        // An update stays on the microphone the voice chat is on.
+        let mut bench = at(Errand::Update);
+        bench.begin(Errand::Update);
+        bench.end(Outcome::FINISHED, AudioState::Ready);
+        bench.pass(LOOKS_AT_LEAST_S);
+        assert!(says(&bench, Message::OverBackToTheCallNow));
+    }
+
+    #[test]
+    fn a_repair_in_vain_is_not_held_against_another_microphone() {
+        let not_running = ProcessorTrouble::NotRunning.into_state();
+        for (looked, outcome, in_vain) in [
+            (true, Outcome::FINISHED, false),
+            (true, Outcome::WentBack, true),
+            // What the repair came to has not been seen yet.
+            (false, Outcome::FINISHED, false),
+            (false, Outcome::WentBack, true),
+        ] {
+            let mut bench = Bench::in_place(not_running.clone());
+            bench.begin(Errand::Repair);
+            bench.end(Outcome::Failed, not_running.clone());
+            if looked {
+                bench.pass(LOOKS_AT_LEAST_S);
+                assert!(bench.it.is_in_vain(&not_running));
+            }
+            bench.press(Press::Close);
+            // As quickly as the pages allow it.
+            bench.script().state = State::Working(Stage::Asking);
+            bench.press(Press::Remedy(Remedy::Choose));
+            bench.press_now(Press::Pick("two".into()));
+            assert_eq!(bench.press(Press::Confirm), Some(Act::Begun));
+            assert_eq!(bench.it.is_in_vain(&not_running), looked);
+            bench.end(outcome, AudioState::Connecting);
+            bench.pass(0.1);
+            bench.state = not_running.clone();
+            bench.pass(LOOKS_AT_MOST_S);
+            assert_eq!(bench.it.is_in_vain(&not_running), in_vain, "{outcome:?}");
+            let remedy = if in_vain {
+                Remedy::Folder
+            } else {
+                Remedy::Repair
+            };
+            assert_eq!(bench.it.offer(&not_running).remedy, Some(remedy));
+        }
+    }
+
+    #[test]
+    fn what_was_wrong_with_the_one_before_is_not_what_a_later_repair_brings_back() {
+        let half = ProcessorTrouble::HalfReplaced.into_state();
+        let outdated = ProcessorTrouble::Outdated.into_state();
+        let mut bench = Bench::in_place(ProcessorTrouble::NotRunning.into_state());
+        bench.begin(Errand::Move);
+        bench.end(Outcome::FINISHED, AudioState::Ready);
+        bench.pass(LOOKS_AT_LEAST_S);
+        bench.press(Press::Close);
+        bench.state = half;
+        bench.begin(Errand::Repair);
+        bench.end(Outcome::WentBack, outdated.clone());
+        bench.pass(LOOKS_AT_LEAST_S);
+        assert!(bench.it.is_in_vain(&outdated));
     }
 
     #[test]
@@ -3157,7 +3646,7 @@ mod tests {
         let chosen = |it: &SettingUp| it.chosen().map(|it| it.id.clone());
         it.take_inputs(&there, Some("two".into()), 0.0);
         assert_eq!(chosen(&it).as_deref(), Some("two"));
-        assert!(it.is_default(&there[1]) && !it.is_default(&there[0]));
+        assert_eq!(it.default(), Some("two"));
         it.take_inputs(&there, Some("one".into()), 0.0);
         assert_eq!(chosen(&it).as_deref(), Some("one"));
         let state = AudioState::NotAttached;

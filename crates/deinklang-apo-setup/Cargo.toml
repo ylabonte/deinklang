@@ -8,9 +8,9 @@ publish.workspace = true
 
 [dependencies]
 serde = { version = "1.0.230", features = ["derive"] }
-deinklang-dsp = { version = "0.2.0", path = "../deinklang-dsp" }
-deinklang-service = { version = "0.2.0", path = "../deinklang-service" }
-deinklang-windows = { version = "0.2.0", path = "../deinklang-windows" }
+deinklang-dsp = { version = "0.3.0", path = "../deinklang-dsp" }
+deinklang-service = { version = "0.3.0", path = "../deinklang-service" }
+deinklang-windows = { version = "0.3.0", path = "../deinklang-windows" }
 toml = "1.2.3"
 
 [target.'cfg(windows)'.dependencies]
@@ -46,4 +46,4 @@ workspace = true
 
 [dev-dependencies]
 # What the window says of an installation, to compare it with the setup's.
-deinklang-text = { version = "0.2.0", path = "../deinklang-text" }
+deinklang-text = { version = "0.3.0", path = "../deinklang-text" }

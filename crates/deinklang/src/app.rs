@@ -470,7 +470,7 @@ pub struct App {
     pub setting_up: Option<SettingUp>,
     /// What shows the user the places where they put something right.
     pub guide: Option<native::Guide>,
-    /// When the microphones were listed last for the card to choose one from.
+    /// When the microphones were listed last for the user to choose one from.
     listed_at: Option<f64>,
     pub devices: Vec<InputDevice>,
     /// What the service has measured last. It stands until the service says
@@ -778,6 +778,12 @@ impl App {
         let setting_up = self.setting_up.as_ref()?;
         let offered = !setting_up.is_at_work() && setting_up.offer(self.audio_now()).removes;
         offered.then(|| setting_up.label(&Press::Remove))
+    }
+
+    /// Whether another microphone can be chosen from here.
+    fn can_move(&self) -> bool {
+        let it = self.setting_up.as_ref();
+        it.is_some_and(|it| !it.is_at_work() && it.offer(self.audio_now()).moves)
     }
 
     /// The page of the dialog around setting up, if one is on display.
@@ -1171,7 +1177,9 @@ impl App {
             return;
         };
         let news = setting_up.pass(now, &state, runs, own_log);
-        let choosing = seen && state == AudioState::NotAttached;
+        // On the card, or on the page for another one.
+        let choosing = state == AudioState::NotAttached || setting_up.is_choosing();
+        let choosing = seen && choosing;
         if news.ended {
             // Whoever does something else meanwhile finds out that it is over.
             let in_front = ctx.input(|i| i.viewport().focused) == Some(true);
@@ -1596,26 +1604,16 @@ impl App {
                         self.withhold(ui);
                         menu::settings(self, ui);
                     }
-                    // There may be no microphone to choose or to measure.
-                    if self.without_microphone() {
-                        ui.disable();
-                    }
                     // The gear has no body, so it wants a little more air.
                     ui.add_space(4.0);
-
-                    let text = texts.say(Message::Calibrate);
-                    let size = vec2(widgets::button_width(ui, &text), 32.0);
-                    let (button, _) = ui.allocate_exact_size(size, Sense::hover());
-                    if widgets::button(ui, button, &text, ButtonKind::Secondary)
-                        .on_hover_text(texts.say(Message::CalibrateHint))
-                        .clicked()
-                    {
-                        self.close_calibration();
-                        self.wizard = Some(Wizard::new());
-                    }
-
+                    // There may be no microphone to choose or to measure.
+                    let usable = !self.without_microphone();
+                    ui.add_enabled_ui(usable, |ui| self.calibrate_button(ui));
                     match self.delivery {
-                        Delivery::Virtual { .. } => self.input_selector(ui),
+                        Delivery::Virtual { .. } => {
+                            ui.add_enabled_ui(usable, |ui| self.input_selector(ui));
+                        }
+                        // Another one is wanted most when this one is of no use.
                         Delivery::Direct => self.processed_microphone(ui),
                     }
                 });
@@ -1645,6 +1643,19 @@ impl App {
     /// system.
     pub fn language_of_the_system(&self) -> Language {
         Preference::System.resolve(&self.wanted)
+    }
+
+    fn calibrate_button(&mut self, ui: &mut Ui) {
+        let text = self.texts.say(Message::Calibrate);
+        let size = vec2(widgets::button_width(ui, &text), 32.0);
+        let (button, _) = ui.allocate_exact_size(size, Sense::hover());
+        if widgets::button(ui, button, &text, ButtonKind::Secondary)
+            .on_hover_text(self.texts.say(Message::CalibrateHint))
+            .clicked()
+        {
+            self.close_calibration();
+            self.wizard = Some(Wizard::new());
+        }
     }
 
     fn input_selector(&mut self, ui: &mut Ui) {
@@ -1684,8 +1695,9 @@ impl App {
     }
 
     /// The microphone that is processed in place, where otherwise one is
-    /// chosen: which one that is, is a fact of the system and no setting.
-    fn processed_microphone(&self, ui: &mut Ui) {
+    /// chosen: which one that is, is a fact of the system and no setting. Where
+    /// another one can take its place, a click leads to the page for that.
+    fn processed_microphone(&mut self, ui: &mut Ui) {
         let texts = self.texts;
         let (color, name) = match (&self.processed, self.status()) {
             (Some(_), _) => (theme::TEXT, self.name_of_processed()),
@@ -1693,34 +1705,22 @@ impl App {
             // Not known, or not yet.
             (None, _) => return,
         };
-        let (rect, response) = ui.allocate_exact_size(vec2(INPUT_WIDTH, 30.0), Sense::hover());
-        ui.painter().rect_stroke(
-            rect,
-            8.0,
-            egui::Stroke::new(1.0, theme::BORDER),
-            egui::StrokeKind::Inside,
-        );
-        let left = rect.left() + 12.0;
-        let mut line =
-            egui::text::LayoutJob::simple_singleline(name.clone(), theme::medium(13.5), color);
-        line.wrap = egui::text::TextWrapping::truncate_at_width(rect.right() - 12.0 - left);
-        let galley = ui.painter().layout_job(line);
-        let place = pos2(left, rect.center().y - galley.size().y / 2.0);
-        ui.painter().galley(place, galley, color);
-        // A field that says what it is about, which a mere label could not.
         let about = texts.say(Message::Microphone);
-        response.widget_info(|| {
-            let mut info = egui::WidgetInfo::labeled(egui::Role::TextInput, true, &about);
-            info.current_text_value = Some(name.clone());
-            info
-        });
-        ui.ctx()
-            .accesskit_node_builder(response.id, |node| node.set_read_only());
+        let field = widgets::Field {
+            about: &about,
+            value: &name,
+            color,
+            opens: self.can_move(),
+        };
+        let mut response = widgets::field(ui, vec2(INPUT_WIDTH, 30.0), &field);
         if self.processed.is_some() {
-            response.on_hover_text(texts.say(Message::InPlaceSetUpOn {
+            response = response.on_hover_text(texts.say(Message::InPlaceSetUpOn {
                 name: NAME,
                 microphone: &name,
             }));
+        }
+        if response.clicked() {
+            self.press(ui.ctx(), Press::Remedy(Remedy::Choose));
         }
     }
 

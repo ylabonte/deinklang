@@ -23,10 +23,10 @@ hound = "3.5.1"
 # What the libraries of the window warn about goes into the log.
 log = "0.4.35"
 serde = { version = "1.0.230", features = ["derive"] }
-deinklang-dsp = { version = "0.2.0", path = "../deinklang-dsp" }
-deinklang-engine = { version = "0.2.0", path = "../deinklang-engine" }
-deinklang-service = { version = "0.2.0", path = "../deinklang-service" }
-deinklang-text = { version = "0.2.0", path = "../deinklang-text" }
+deinklang-dsp = { version = "0.3.0", path = "../deinklang-dsp" }
+deinklang-engine = { version = "0.3.0", path = "../deinklang-engine" }
+deinklang-service = { version = "0.3.0", path = "../deinklang-service" }
+deinklang-text = { version = "0.3.0", path = "../deinklang-text" }
 toml = "1.2.3"
 # Not used directly. eframe passes winit's default features on only through
 # its own defaults, and without them a window on Wayland has no title bar
@@ -35,7 +35,7 @@ toml = "1.2.3"
 winit = "0.30.13"
 
 [target.'cfg(windows)'.dependencies]
-deinklang-effect = { version = "0.2.0", path = "../deinklang-effect" }
+deinklang-effect = { version = "0.3.0", path = "../deinklang-effect" }
 windows = { version = "0.101.0", features = [
     "Wdk_System_SystemServices",
     "Win32_Foundation",

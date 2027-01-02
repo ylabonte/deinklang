@@ -1597,19 +1597,25 @@ pub fn calibration(app: &mut App, ctx: &egui::Context) {
 /// order; the last one is the action the step is about. Returns what the
 /// clicked button stands for.
 fn buttons<T>(ui: &mut Ui, actions: Vec<(String, T)>) -> Option<T> {
-    buttons_with_keyboard(ui, actions, false)
+    let usable = |(text, action)| (text, action, true);
+    buttons_with_keyboard(ui, actions.into_iter().map(usable).collect(), false)
 }
 
-/// The same, and `first` gives the keyboard to the first of them. Each keeps it
-/// by its place in the row, also when more turn up beside it.
-pub fn buttons_with_keyboard<T>(ui: &mut Ui, actions: Vec<(String, T)>, first: bool) -> Option<T> {
+/// The same, where each also says whether it can be used, and `first` gives the
+/// keyboard to the first of them. Each keeps it by its place in the row, also
+/// when more turn up beside it.
+pub fn buttons_with_keyboard<T>(
+    ui: &mut Ui,
+    actions: Vec<(String, T, bool)>,
+    first: bool,
+) -> Option<T> {
     const HEIGHT: f32 = 34.0;
     const BETWEEN: f32 = 10.0;
     let mut decision = None;
     let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), HEIGHT), Sense::hover());
     let widths: Vec<f32> = actions
         .iter()
-        .map(|(text, _)| widgets::button_width(ui, text) + 8.0)
+        .map(|(text, ..)| widgets::button_width(ui, text) + 8.0)
         .collect();
     let all = widths.iter().sum::<f32>() + BETWEEN * widths.len().saturating_sub(1) as f32;
     let mut left = row.right() - all;
@@ -1620,15 +1626,23 @@ pub fn buttons_with_keyboard<T>(ui: &mut Ui, actions: Vec<(String, T)>, first: b
     ui.scope_builder(row, |ui| {
         let row = ui.max_rect();
         // From left to right, which is the way the keyboard goes.
-        for (index, ((text, action), width)) in actions.into_iter().zip(widths).enumerate() {
+        for (index, ((text, action, usable), width)) in actions.into_iter().zip(widths).enumerate()
+        {
             let kind = if index == primary && index > 0 {
                 ButtonKind::Primary
             } else {
                 ButtonKind::Secondary
             };
-            let place = Rect::from_min_size(pos2(left, row.top()), vec2(width, HEIGHT));
+            let cell = Rect::from_min_size(pos2(left, row.top()), vec2(width, HEIGHT));
             left += width + BETWEEN;
-            let button = widgets::button(ui, place, &text, kind);
+            // In a place of its own: a scope that follows the one before would
+            // make the dialog higher with each button.
+            let button = place(ui, cell, |ui| {
+                if !usable {
+                    ui.disable();
+                }
+                widgets::button(ui, cell, &text, kind)
+            });
             if first && index == 0 {
                 button.request_focus();
             }

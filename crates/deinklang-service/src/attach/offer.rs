@@ -65,8 +65,7 @@ impl Remedy {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Offer {
     pub remedy: Option<Remedy>,
-    /// Whether the processing can be put on another microphone. In no state
-    /// yet: the window has no page for it.
+    /// Whether the processing can be put on another microphone.
     pub moves: bool,
     /// Whether it can be taken off the microphone.
     pub removes: bool,
@@ -86,10 +85,19 @@ impl Offer {
         }
     }
 
+    /// And what is there can be taken off, but not be put elsewhere.
     const fn and_removal(self) -> Self {
         Self {
             removes: true,
             ..self
+        }
+    }
+
+    /// And what is there can be put on another microphone, or be taken off.
+    const fn and_changes(self) -> Self {
+        Self {
+            moves: true,
+            ..self.and_removal()
         }
     }
 
@@ -110,9 +118,10 @@ impl Offer {
 
 /// What to offer in `state`.
 ///
-/// One trouble has no remedy here yet although there will be one: a microphone
-/// that is gone, for which another could be chosen. Until then it has to be
-/// plugged in.
+/// Whatever can be taken off can be put on another microphone as well, with one
+/// exception: the helper does not put this version in the place of a newer one.
+/// A microphone that is gone may only have to be plugged in, which the sentence
+/// about it says; choosing another is what helps if it does not come back.
 ///
 /// Processing that is switched off gets the repair of one that does not run. The
 /// system switches it off by itself once it has failed to start some ten times,
@@ -129,25 +138,25 @@ pub const fn offer(state: &AudioState) -> Offer {
         // The next look tells, or a setup is at work: a second one would be
         // turned away.
         AudioState::Connecting | AudioState::SettingUp(_) => return Offer::NOTHING,
-        AudioState::Ready | AudioState::Running => return Offer::NOTHING.and_removal(),
+        AudioState::Ready | AudioState::Running => return Offer::NOTHING.and_changes(),
         AudioState::Failed(Trouble::Engine(_)) => return Offer::NOTHING,
         AudioState::Failed(Trouble::Processor(trouble)) => trouble,
     };
     match trouble {
-        Incomplete | HalfReplaced => Offer::remedy(Remedy::Repair).and_removal(),
+        Incomplete | HalfReplaced => Offer::remedy(Remedy::Repair).and_changes(),
         // Whatever is installed can only be judged once there is sound.
         SoundOff => Offer::remedy(Remedy::StartSound),
-        AccessDenied => Offer::remedy(Remedy::PrivacySettings).and_removal(),
-        WrongRate(_) => Offer::remedy(Remedy::SoundSettings).and_removal(),
+        AccessDenied => Offer::remedy(Remedy::PrivacySettings).and_changes(),
+        WrongRate(_) => Offer::remedy(Remedy::SoundSettings).and_changes(),
         // The helper does nothing without its record, not even a removal.
         Unreadable(Unread::Damaged | Unread::Foreign) => Offer::remedy(Remedy::Folder),
         Unreadable(Unread::InUse | Unread::Newer) => Offer::NOTHING,
         // The helper puts nothing older in its place, but takes it off.
         Newer => Offer::NOTHING.and_removal(),
-        Outdated => Offer::remedy(Remedy::Update).and_removal(),
-        NotRunning | SwitchedOff => Offer::remedy(Remedy::Repair).and_removal(),
-        MicrophoneGone => Offer::NOTHING.and_removal(),
-        Faulted | ExclusiveUse | OutOfReach(_) | System(_) => Offer::NOTHING.and_removal(),
+        Outdated => Offer::remedy(Remedy::Update).and_changes(),
+        NotRunning | SwitchedOff => Offer::remedy(Remedy::Repair).and_changes(),
+        MicrophoneGone => Offer::remedy(Remedy::Choose).and_changes(),
+        Faulted | ExclusiveUse | OutOfReach(_) | System(_) => Offer::NOTHING.and_changes(),
         // The processing is theirs as well, and they are using it.
         OtherUser => Offer::NOTHING,
     }
@@ -311,6 +320,8 @@ pub fn next(ended: &Ended, state: &AudioState, warning: Option<Warning>) -> Vec<
         Outcome::NothingLoaded { consent: true } | Outcome::ShutsOut => {
             [Some(FOLDER), Some(Step::Choose)]
         }
+        // Another microphone may take it.
+        Outcome::WentBack if matches!(errand, Errand::Move) => [Some(FOLDER), Some(Step::Choose)],
         Outcome::WentBack | Outcome::Unreadable => [None, Some(FOLDER)],
         Outcome::MicrophoneUnavailable => [once(Some(Step::Again)), Some(Step::Choose)],
         // It may only have to be plugged in.
@@ -422,49 +433,59 @@ mod tests {
         AudioState::Failed(trouble.into())
     }
 
-    /// Every state with what it offers: the remedy, and whether to remove.
-    fn table() -> Vec<(AudioState, Option<Remedy>, bool)> {
+    /// Every state with what it offers: the remedy, whether to move, and whether
+    /// to remove.
+    fn table() -> Vec<(AudioState, Option<Remedy>, bool, bool)> {
         let words = || "words".to_owned();
         vec![
-            (AudioState::NotAttached, Some(Remedy::SetUp), false),
-            (AudioState::Connecting, None, false),
-            (AudioState::SettingUp(Stage::Testing), None, false),
-            (AudioState::Ready, None, true),
-            (AudioState::Running, None, true),
-            (failed(Outdated), Some(Remedy::Update), true),
-            (failed(Newer), None, true),
-            (failed(Incomplete), Some(Remedy::Repair), true),
-            (failed(HalfReplaced), Some(Remedy::Repair), true),
-            (failed(SoundOff), Some(Remedy::StartSound), false),
-            (failed(SwitchedOff), Some(Remedy::Repair), true),
-            (failed(NotRunning), Some(Remedy::Repair), true),
-            (failed(MicrophoneGone), None, true),
-            (failed(AccessDenied), Some(Remedy::PrivacySettings), true),
+            (AudioState::NotAttached, Some(Remedy::SetUp), false, false),
+            (AudioState::Connecting, None, false, false),
+            (AudioState::SettingUp(Stage::Testing), None, false, false),
+            (AudioState::Ready, None, true, true),
+            (AudioState::Running, None, true, true),
+            (failed(Outdated), Some(Remedy::Update), true, true),
+            (failed(Newer), None, false, true),
+            (failed(Incomplete), Some(Remedy::Repair), true, true),
+            (failed(HalfReplaced), Some(Remedy::Repair), true, true),
+            (failed(SoundOff), Some(Remedy::StartSound), false, false),
+            (failed(SwitchedOff), Some(Remedy::Repair), true, true),
+            (failed(NotRunning), Some(Remedy::Repair), true, true),
+            (failed(MicrophoneGone), Some(Remedy::Choose), true, true),
+            (
+                failed(AccessDenied),
+                Some(Remedy::PrivacySettings),
+                true,
+                true,
+            ),
             (
                 failed(WrongRate(384_000)),
                 Some(Remedy::SoundSettings),
                 true,
+                true,
             ),
-            (failed(Unreadable(Unread::InUse)), None, false),
-            (failed(Unreadable(Unread::Newer)), None, false),
+            (failed(Unreadable(Unread::InUse)), None, false, false),
+            (failed(Unreadable(Unread::Newer)), None, false, false),
             (
                 failed(Unreadable(Unread::Foreign)),
                 Some(Remedy::Folder),
+                false,
                 false,
             ),
             (
                 failed(Unreadable(Unread::Damaged)),
                 Some(Remedy::Folder),
                 false,
+                false,
             ),
-            (failed(Faulted), None, true),
-            (failed(ExclusiveUse), None, true),
-            (failed(OutOfReach(words())), None, true),
-            (failed(System(words())), None, true),
-            (failed(OtherUser), None, false),
+            (failed(Faulted), None, true, true),
+            (failed(ExclusiveUse), None, true, true),
+            (failed(OutOfReach(words())), None, true, true),
+            (failed(System(words())), None, true, true),
+            (failed(OtherUser), None, false, false),
             (
                 AudioState::Failed(Error::AlreadyRunning.into()),
                 None,
+                false,
                 false,
             ),
         ]
@@ -529,10 +550,10 @@ mod tests {
 
     #[test]
     fn every_state_offers_what_the_table_says() {
-        for (state, remedy, removes) in table() {
+        for (state, remedy, moves, removes) in table() {
             let wanted = Offer {
                 remedy,
-                moves: false,
+                moves,
                 removes,
             };
             assert_eq!(offer(&state), wanted, "{state:?}");
@@ -541,13 +562,14 @@ mod tests {
 
     #[test]
     fn a_repair_that_changed_nothing_is_not_offered_again() {
-        for (state, remedy, removes) in table() {
+        for (state, remedy, moves, removes) in table() {
             let wanted = match remedy {
                 Some(Remedy::Repair | Remedy::Update) => Some(Remedy::Folder),
                 other => other,
             };
             let there = offer(&state).in_vain();
-            assert_eq!((there.remedy, there.removes), (wanted, removes));
+            assert_eq!(there.remedy, wanted);
+            assert_eq!((there.moves, there.removes), (moves, removes));
         }
     }
 
@@ -606,7 +628,7 @@ mod tests {
 
     #[test]
     fn every_outcome_leads_on_as_the_table_says() {
-        use Errand::{Remove, Repair, SetUp, StartSound};
+        use Errand::{Move, Remove, Repair, SetUp, StartSound};
         use Step::{Again, Calibrate, Choose, OwnLog, Unsigned};
         let sound = Step::Remedy(Remedy::StartSound);
         let privacy = Step::Remedy(Remedy::PrivacySettings);
@@ -689,14 +711,55 @@ mod tests {
                 &[FOLDER, Choose],
                 &[FOLDER, Choose],
             ),
-            // There is no page to choose on.
-            (Repair, Outcome::ShutsOut, &incomplete, &[FOLDER], &[FOLDER]),
+            (
+                Repair,
+                Outcome::ShutsOut,
+                &incomplete,
+                &[FOLDER, Choose],
+                &[FOLDER, Choose],
+            ),
             (
                 Repair,
                 Outcome::WentBack,
                 &AudioState::Ready,
                 &[FOLDER],
                 &[FOLDER],
+            ),
+            (
+                Move,
+                Outcome::WentBack,
+                &AudioState::Ready,
+                &[FOLDER, Choose],
+                &[FOLDER, Choose],
+            ),
+            (
+                Move,
+                Outcome::FINISHED,
+                &AudioState::Ready,
+                &[Calibrate],
+                &[Calibrate],
+            ),
+            (
+                Move,
+                Outcome::MicrophoneUnavailable,
+                &AudioState::Ready,
+                &[Again, Choose],
+                &[FOLDER, Choose],
+            ),
+            // The one before could not come back either.
+            (
+                Move,
+                Outcome::NothingLoaded { consent: false },
+                &none,
+                &[Unsigned],
+                &[Unsigned],
+            ),
+            (
+                Move,
+                Outcome::NothingLoaded { consent: true },
+                &none,
+                &[FOLDER, Choose],
+                &[FOLDER, Choose],
             ),
             (
                 SetUp,
@@ -709,8 +772,8 @@ mod tests {
                 Repair,
                 Outcome::MicrophoneUnavailable,
                 &incomplete,
-                &[Again],
-                &[FOLDER],
+                &[Again, Choose],
+                &[FOLDER, Choose],
             ),
             (
                 SetUp,
@@ -730,8 +793,8 @@ mod tests {
                 Repair,
                 Outcome::NoSuchMicrophone,
                 &incomplete,
-                &[Again],
-                &[FOLDER],
+                &[Choose],
+                &[Choose],
             ),
             (
                 SetUp,

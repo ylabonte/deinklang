@@ -283,11 +283,16 @@ fn headset() -> InputDevice {
 
 /// A window on a system that processes the real microphone itself.
 fn in_place(language: Language, state: AudioState) -> App {
+    in_place_with_helper(language, state).0
+}
+
+fn in_place_with_helper(language: Language, state: AudioState) -> (App, attach::Scripted) {
     let microphone = (state != AudioState::NotAttached).then(scarlett);
     let bench = Bench::new(state.clone());
+    let helper = bench.helper.clone();
     let mut app = App::preview_in_place(speaks(language), state, microphone, Reach::Every);
     furnish(&mut app, bench, &[scarlett(), headset(), built_in()]);
-    app
+    (app, helper)
 }
 
 /// What stands there where none is set up.
@@ -317,18 +322,27 @@ fn on_the_card(message: Message<'_>, texts: Texts) -> String {
 }
 
 /// What else there is to say about setting up, on one page or another.
-const ABOUT_SETTING_UP: [Message<'_>; 34] = [
+const ABOUT_SETTING_UP: [Message<'_>; 39] = [
     Message::SetUpNoMicrophone,
     Message::SetUpUnpackTitle,
     Message::SetUpBlocksUnsigned { name: NAME },
     Message::AskPrice,
     Message::AskInACall,
     Message::AskIfInACall,
+    Message::AskMoveTitle,
+    Message::AskMove {
+        name: NAME,
+        microphone: SCARLETT,
+    },
+    Message::MoveNoOther,
     Message::AskUpdate {
         name: NAME,
         microphone: SCARLETT,
     },
-    Message::AskRepair { name: NAME },
+    Message::AskRepair {
+        name: NAME,
+        microphone: SCARLETT,
+    },
     Message::AskSwitchesOn,
     Message::AskSwitchedOff { name: NAME },
     Message::AskSwitchOnByHand { name: NAME },
@@ -346,6 +360,12 @@ const ABOUT_SETTING_UP: [Message<'_>; 34] = [
     Message::UnsignedNotEveryWay,
     Message::UnsignedAllow,
     Message::OverCalibrate { name: NAME },
+    Message::OverMovedCall {
+        microphone: BUILT_IN,
+    },
+    Message::OverRepairedCall {
+        microphone: SCARLETT,
+    },
     Message::OverSetUpCutShort,
     Message::OverRemovalCutShort,
     Message::OverRepeated,
@@ -358,10 +378,12 @@ const ABOUT_SETTING_UP: [Message<'_>; 34] = [
 ];
 
 /// A microphone built into the machine.
+const BUILT_IN: &str = "Mikrofonarray (Realtek(R) Audio)";
+
 fn built_in() -> InputDevice {
     InputDevice {
         id: "{0.0.1.00000000}.{0a55c1d4}".into(),
-        name: "Mikrofonarray (Realtek(R) Audio)".into(),
+        name: BUILT_IN.into(),
     }
 }
 
@@ -399,18 +421,35 @@ fn with_the_last_as_default(language: Language, microphones: &[InputDevice]) -> 
 /// begins on the card, or if there is a microphone, on that. It ends when the
 /// window begins to be drawn.
 fn at_a_page(language: Language, state: AudioState, prepare: impl FnOnce(&mut Bench)) -> App {
-    let microphones = [scarlett(), headset(), built_in()];
+    at_a_page_among(
+        &[scarlett(), headset(), built_in()],
+        language,
+        state,
+        prepare,
+    )
+}
+
+/// The same with these `microphones` plugged in.
+fn at_a_page_among(
+    microphones: &[InputDevice],
+    language: Language,
+    state: AudioState,
+    prepare: impl FnOnce(&mut Bench),
+) -> App {
     let mut bench = Bench::new(state);
     bench
         .it
-        .take_inputs(&microphones, Some(scarlett().id), f64::NEG_INFINITY);
+        .take_inputs(microphones, Some(scarlett().id), f64::NEG_INFINITY);
     bench.processed = Some(scarlett());
     prepare(&mut bench);
     bench.pass(-bench.now);
     let state = bench.state.clone();
-    let microphone = (state != AudioState::NotAttached).then(scarlett);
+    let microphone = bench
+        .processed
+        .take()
+        .filter(|_| state != AudioState::NotAttached);
     let mut app = App::preview_in_place(speaks(language), state, microphone, Reach::Every);
-    furnish(&mut app, bench, &microphones);
+    furnish(&mut app, bench, microphones);
     with_logs(app)
 }
 
@@ -442,6 +481,25 @@ fn views_of_setting_up(language: Language) -> Vec<(&'static str, App)> {
         .chain(many[1..].iter().cloned())
         .collect();
     let some = &[scarlett(), headset(), built_in()];
+    // As it comes to be on a computer on which much has been plugged in and is
+    // called, like most, by what it is.
+    let others = (2..=18).map(|n| InputDevice {
+        id: format!("{{0.0.1.00000000}}.{{f{n}}}"),
+        name: match n % 3 {
+            0 => format!("Headset Microphone ({n}- USB Audio Device)"),
+            1 => format!("Microphone ({n}- Conference Camera with a Long Name Pro 4K)"),
+            _ => format!("Line ({n}- USB Audio Device)"),
+        },
+    });
+    let among_many: Vec<InputDevice> = [scarlett()].into_iter().chain(others).collect();
+    let choose = |microphones: &[InputDevice], state, picked: Option<&InputDevice>| {
+        at_a_page_among(microphones, language, state, |bench| {
+            bench.press(Press::Remedy(Remedy::Choose));
+            if let Some(picked) = picked {
+                bench.press(Press::Pick(picked.id.clone()));
+            }
+        })
+    };
     let page = |state, prepare: &dyn Fn(&mut Bench)| at_a_page(language, state, prepare);
     let trouble = |trouble: ProcessorTrouble| AudioState::Failed(trouble.into());
     let incomplete = || trouble(ProcessorTrouble::Incomplete);
@@ -500,6 +558,18 @@ fn views_of_setting_up(language: Language) -> Vec<(&'static str, App)> {
             first(some, Some(Warning::BlocksUnsigned)),
         ),
         ("set-up-package", first(some, Some(Warning::PartMissing))),
+        ("move", choose(some, Ready, None)),
+        ("move-picked", choose(some, Running, Some(&built_in()))),
+        (
+            "move-many",
+            choose(&among_many, Ready, Some(&among_many[2])),
+        ),
+        (
+            // Picked is one that is out of sight at first.
+            "move-many-last",
+            choose(&among_many, Ready, among_many.last()),
+        ),
+        ("move-none", choose(&some[..1], Ready, None)),
         (
             "update",
             page(outdated(), &|bench| {
@@ -592,6 +662,26 @@ fn views_of_setting_up(language: Language) -> Vec<(&'static str, App)> {
             over(Errand::Repair, &incomplete(), Outcome::FINISHED, &Ready),
         ),
         (
+            "over-moved",
+            over(Errand::Move, &Ready, Outcome::FINISHED, &Ready),
+        ),
+        (
+            "over-moved-not-every",
+            over(
+                Errand::Move,
+                &Ready,
+                Outcome::Done {
+                    reach: Reach::NotEvery,
+                    tested: true,
+                },
+                &Ready,
+            ),
+        ),
+        (
+            "over-move-went-back",
+            over(Errand::Move, &Ready, Outcome::WentBack, &Ready),
+        ),
+        (
             "over-updated",
             over(Errand::Update, &outdated(), Outcome::FINISHED, &Ready),
         ),
@@ -617,7 +707,7 @@ fn views_of_setting_up(language: Language) -> Vec<(&'static str, App)> {
             ),
         ),
         (
-            "over-gone-for-good",
+            "over-repair-without-microphone",
             over(
                 Errand::Repair,
                 &incomplete(),
@@ -787,6 +877,12 @@ fn views_in_place(language: Language) -> Vec<(&'static str, App)> {
     let mut views = vec![
         ("in-place-active", in_place(language, AudioState::Running)),
         ("in-place-ready", in_place(language, AudioState::Ready)),
+        ("in-place-long-name", {
+            // With the sign that another one can be chosen.
+            let app = in_place(language, AudioState::Ready);
+            app.script().processed = Some(headset());
+            app
+        }),
         ("in-place-active-some", some(AudioState::Running)),
         ("in-place-ready-some", some(AudioState::Ready)),
         ("in-place-active-original", original(AudioState::Running)),
@@ -4831,27 +4927,43 @@ fn press_on_top(harness: &mut Harness<'_, App>, message: Message<'_>) {
     harness.run_steps(2);
 }
 
+/// The name of what the keyboard is on.
+fn focused(harness: &Harness<'_, App>) -> Option<String> {
+    let all = harness.query_all(egui_kittest::kittest::By::new());
+    let mut focused = all.filter(|node| node.accesskit_node().is_focused());
+    focused.find_map(|node| node.accesskit_node().label())
+}
+
+#[track_caller]
+fn walk_to(harness: &mut Harness<'_, App>, label: &str) {
+    let there = (0..30).any(|_| {
+        let there = focused(harness).as_deref() == Some(label);
+        if !there {
+            harness.key_press(Key::Tab);
+            harness.run_steps(2);
+        }
+        there
+    });
+    assert!(there, "the keyboard does not get to {label}");
+}
+
+/// How many rings there are around the control of that name, which show that the
+/// keyboard is on it.
+fn rings(harness: &Harness<'_, App>, label: &str) -> usize {
+    let button = harness.get_by_label(label).rect();
+    let shapes = harness.output().shapes.iter();
+    let ring = |shape: &Shape| match shape {
+        Shape::Rect(it) => it.fill == Color32::TRANSPARENT && it.rect == button.expand(2.5),
+        _ => false,
+    };
+    shapes.filter(|clipped| ring(&clipped.shape)).count()
+}
+
 #[test]
 fn the_keyboard_alone_sets_a_microphone_up_and_begins_on_the_way_out() {
     let (app, helper) = first_start(Language::En, &[scarlett(), headset()]);
     let mut harness = harness(app, false);
     settle(&mut harness);
-    let focused = |harness: &Harness<'_, App>| {
-        let all = harness.query_all(egui_kittest::kittest::By::new());
-        let mut focused = all.filter(|node| node.accesskit_node().is_focused());
-        focused.find_map(|node| node.accesskit_node().label())
-    };
-    let walk_to = |harness: &mut Harness<'_, App>, label: &str| {
-        let there = (0..30).any(|_| {
-            let there = focused(harness).as_deref() == Some(label);
-            if !there {
-                harness.key_press(Key::Tab);
-                harness.run_steps(2);
-            }
-            there
-        });
-        assert!(there, "the keyboard does not get to {label}");
-    };
     // The second microphone, by its name without what it is on.
     walk_to(&mut harness, "Headset Microphone");
     harness.key_press(Key::Space);
@@ -4874,15 +4986,6 @@ fn the_keyboard_alone_sets_a_microphone_up_and_begins_on_the_way_out() {
     let close = said(&harness, Message::Close);
     assert_eq!(focused(&harness).as_deref(), Some(close.as_str()));
     // And it is seen where it is: there is a ring around that, and no other.
-    let rings = |harness: &Harness<'_, App>, label: &str| {
-        let button = harness.get_by_label(label).rect();
-        let shapes = harness.output().shapes.iter();
-        let ring = |shape: &Shape| match shape {
-            Shape::Rect(it) => it.fill == Color32::TRANSPARENT && it.rect == button.expand(2.5),
-            _ => false,
-        };
-        shapes.filter(|clipped| ring(&clipped.shape)).count()
-    };
     assert_eq!(rings(&harness, &close), 1);
     wait(&mut harness, 3.0);
     assert_eq!(focused(&harness).as_deref(), Some(close.as_str()));
@@ -5073,8 +5176,44 @@ fn the_banner_that_names_a_trouble_has_the_button_that_helps() {
                 Remedy::StartSound => {
                     assert_eq!(page, Some(said(&harness, Message::WorkingSound)));
                 }
+                Remedy::Choose => {
+                    assert_eq!(page, Some(said(&harness, Message::AskMoveTitle)));
+                }
                 _ => assert!(page.is_none() && place, "{name}"),
             }
+        }
+    }
+}
+
+#[test]
+fn below_the_buttons_a_dialog_has_its_margin_however_many_there_are() {
+    let unsigned = Outcome::NothingLoaded { consent: true };
+    let cases = [
+        (Errand::Remove, AudioState::Ready, Outcome::FINISHED, 1),
+        (Errand::SetUp, AudioState::NotAttached, Outcome::WentBack, 2),
+        (Errand::SetUp, AudioState::NotAttached, unsigned, 3),
+    ];
+    for (errand, before, outcome, count) in cases {
+        let app = at_a_page(Language::En, before, |bench| {
+            bench.begin(errand);
+            bench.end(outcome, AudioState::NotAttached);
+            bench.pass(10.0);
+        });
+        let mut harness = sized_harness(app, false, MIN_WINDOW_SIZE);
+        settle(&mut harness);
+        let buttons = harness.state().page().unwrap().buttons;
+        assert_eq!(buttons.len(), count, "{outcome:?}");
+        // It lies on top of everything else that has this colour.
+        let of_a_panel = |shape: &Shape| match shape {
+            Shape::Rect(it) if it.fill == theme::PANEL => Some(it.rect),
+            _ => None,
+        };
+        let dialog = shapes(&harness).into_iter().rev().find_map(of_a_panel);
+        let dialog = dialog.unwrap();
+        for button in &buttons {
+            let bottom = harness.get_by_label(&button.label).rect().bottom();
+            let below = dialog.bottom() - bottom;
+            assert!((below - 26.0).abs() <= 1.0, "{count} buttons: {below}");
         }
     }
 }
@@ -5356,6 +5495,173 @@ fn a_microphone_that_is_plugged_in_appears_by_itself() {
 }
 
 #[test]
+fn another_microphone_that_is_plugged_in_appears_on_the_page_by_itself() {
+    let app = at_a_page_among(&[scarlett()], Language::En, AudioState::Ready, |bench| {
+        bench.press(Press::Remedy(Remedy::Choose));
+    });
+    let mut harness = harness(app, false);
+    settle(&mut harness);
+    assert_shows(&harness, Message::MoveNoOther);
+    let start = said(&harness, Message::SetUpStart);
+    assert!(harness.get_by_label(&start).accesskit_node().is_disabled());
+    harness.state().script().inputs = Some(vec![scarlett(), built_in()]);
+    // Nobody moves the mouse meanwhile.
+    assert!(next_frame(&harness) <= Duration::from_secs(2));
+    wait(&mut harness, 2.2);
+    assert!(find_painted(&harness, "Mikrofonarray").is_some());
+    // It is there to be picked, and is not picked by itself.
+    assert!(harness.get_by_label(&start).accesskit_node().is_disabled());
+    harness.get_by_label("Mikrofonarray").click();
+    harness.run_steps(2);
+    assert!(!harness.get_by_label(&start).accesskit_node().is_disabled());
+}
+
+#[test]
+fn the_name_in_the_top_bar_opens_the_choice_in_every_state_that_allows_it() {
+    use ProcessorTrouble::{Newer, OtherUser, SoundOff, Unreadable};
+    let troubles = explain::processor_troubles().into_iter();
+    let states = troubles.map(|(_, trouble)| {
+        // Whatever is not one of these is on a microphone and can leave it.
+        let stays = matches!(trouble, Newer | OtherUser | SoundOff | Unreadable(_));
+        (AudioState::Failed(trouble.into()), !stays)
+    });
+    let others = [
+        (AudioState::Ready, true),
+        (AudioState::Running, true),
+        (AudioState::Connecting, false),
+        (AudioState::NotAttached, false),
+        (AudioState::SettingUp(SetupStage::Testing), false),
+        (
+            AudioState::Failed(deinklang_engine::Error::AlreadyRunning.into()),
+            false,
+        ),
+    ];
+    for (state, opens) in states.chain(others) {
+        let mut harness = harness(in_place(Language::En, state.clone()), false);
+        settle(&mut harness);
+        let microphone = said(&harness, Message::Microphone);
+        let before = harness.state().page().map(|view| view.title);
+        let field = harness.get_by_label(&microphone);
+        let role = field.accesskit_node().role();
+        assert_eq!(role == egui::Role::Button, opens, "{state:?}");
+        assert!(opens || field.accesskit_node().is_read_only(), "{state:?}");
+        field.click();
+        harness.run_steps(3);
+        let after = harness.state().page().map(|view| view.title);
+        let wanted = opens.then(|| said(&harness, Message::AskMoveTitle));
+        assert_eq!(after, wanted.or(before), "{state:?}");
+    }
+    // While a setup of this window works, whatever the state says meanwhile.
+    let app = at_a_page(Language::En, AudioState::Ready, |bench| {
+        bench.begin(Errand::Remove);
+    });
+    let mut harness = harness(app, false);
+    settle(&mut harness);
+    let microphone = said(&harness, Message::Microphone);
+    let field = harness.get_by_label(&microphone);
+    assert!(field.accesskit_node().is_read_only());
+    field.click();
+    harness.run_steps(3);
+    assert_shows(&harness, Message::WorkingRemove);
+}
+
+/// The job that puts the effect on `microphone`.
+fn attach_to(microphone: &InputDevice) -> attach::Job {
+    attach::Job::Attach {
+        microphone: Some(microphone.id.clone()),
+        consent: false,
+    }
+}
+
+#[test]
+fn somebody_who_only_clicks_gets_from_a_microphone_that_is_gone_to_another() {
+    for language in Language::ALL {
+        let gone = AudioState::Failed(ProcessorTrouble::MicrophoneGone.into());
+        let (app, helper) = in_place_with_helper(language, gone);
+        let mut harness = sized_harness(app, false, MIN_WINDOW_SIZE);
+        settle(&mut harness);
+        press(&mut harness, Message::Microphone);
+        assert_shows(&harness, Message::AskMoveTitle);
+        // What is picked is seen to be it, and the button waits for that.
+        press(&mut harness, Message::SetUpStart);
+        assert!(helper.script().begun.is_empty());
+        harness.get_by_label("Headset Microphone").click();
+        harness.run_steps(2);
+        let tile = harness.get_by_label("Headset Microphone");
+        let chosen = tile.accesskit_node().toggled();
+        assert_eq!(chosen, Some(egui::accesskit::Toggled::True));
+        press(&mut harness, Message::SetUpStart);
+        assert_eq!(helper.script().begun, [attach_to(&headset())]);
+
+        helper.script().state = State::Over(Outcome::FINISHED);
+        {
+            let mut script = harness.state().script();
+            script.processed = Some(headset());
+            script.state = AudioState::Ready;
+        }
+        wait(&mut harness, 2.5);
+        let microphone = &headset().name;
+        assert_shows(&harness, Message::OverSetUp { microphone });
+        assert_shows(&harness, Message::OverMovedCall { microphone });
+        assert_eq!(layout_faults(&harness), [""; 0], "{language:?}");
+        press_on_top(&mut harness, Message::Calibrate);
+        settle(&mut harness);
+        assert!(harness.state().wizard.is_some());
+    }
+}
+
+#[test]
+fn the_keyboard_alone_moves_the_effect_to_another_microphone() {
+    let (app, helper) = in_place_with_helper(Language::En, AudioState::Ready);
+    let mut harness = harness(app, false);
+    settle(&mut harness);
+    let microphone = said(&harness, Message::Microphone);
+    walk_to(&mut harness, &microphone);
+    assert_eq!(rings(&harness, &microphone), 1);
+    harness.key_press(Key::Enter);
+    harness.run_steps(3);
+    assert_shows(&harness, Message::AskMoveTitle);
+    let cancel = said(&harness, Message::Cancel);
+    assert_eq!(focused(&harness).as_deref(), Some(cancel.as_str()));
+    walk_to(&mut harness, "Mikrofonarray");
+    harness.key_press(Key::Space);
+    harness.run_steps(2);
+    let start = said(&harness, Message::SetUpStart);
+    walk_to(&mut harness, &start);
+    wait(&mut harness, 0.7);
+    harness.key_press(Key::Enter);
+    harness.run_steps(2);
+    assert_eq!(helper.script().begun, [attach_to(&built_in())]);
+}
+
+#[test]
+fn a_list_that_is_opened_again_begins_at_the_top() {
+    let many: Vec<InputDevice> = (1..=9)
+        .map(|n| InputDevice {
+            id: format!("{n}"),
+            name: format!("Line {n}"),
+        })
+        .collect();
+    let app = at_a_page_among(&many, Language::En, AudioState::Ready, |bench| {
+        bench.press(Press::Remedy(Remedy::Choose));
+        bench.press(Press::Pick("9".into()));
+    });
+    let mut harness = sized_harness(app, false, MIN_WINDOW_SIZE);
+    wait(&mut harness, 1.0);
+    let in_sight = |harness: &Harness<'_, App>, name: &str| {
+        let all = all_painted(harness);
+        all.iter().any(|it| it.text == name && it.is_visible())
+    };
+    // Three are, and the picked one is among them.
+    assert!(in_sight(&harness, "Line 9") && in_sight(&harness, "Line 7"));
+    assert!(!in_sight(&harness, "Line 6") && !in_sight(&harness, "Line 1"));
+    press(&mut harness, Message::Cancel);
+    press(&mut harness, Message::Microphone);
+    wait(&mut harness, 1.0);
+    assert!(in_sight(&harness, "Line 1") && !in_sight(&harness, "Line 9"));
+}
+
+#[test]
 fn no_text_promises_that_everything_is_as_before() {
     for language in Language::ALL {
         for (name, app) in views_of_setting_up(language) {
@@ -5502,7 +5808,10 @@ fn the_hint_on_the_status_says_who_gets_the_processed_voice_and_what_to_do() {
 
 #[test]
 fn a_microphone_that_is_processed_in_place_is_named_and_not_chosen() {
-    let mut harness = harness(in_place(Language::En, AudioState::Running), false);
+    // Nothing is there that could put the effect on another one.
+    let (state, microphone) = (AudioState::Running, Some(scarlett()));
+    let app = App::preview_in_place(speaks(Language::En), state, microphone, Reach::Every);
+    let mut harness = harness(app, false);
     settle(&mut harness);
     // What the configuration says about an input means nothing here.
     harness.state_mut().config.input = Some("alsa_input.gone".into());

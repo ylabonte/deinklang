@@ -11,8 +11,8 @@ use eframe::egui::{
     self, Align2, Color32, FontId, Rect, RichText, ScrollArea, Sense, Ui, pos2, vec2,
 };
 
-use crate::app::{App, place};
-use crate::attach::{Line, Press, SettingUp, Tone, label_of};
+use crate::app::{App, Level, place};
+use crate::attach::{Line, Listed, Press, SettingUp, Tone, label_of};
 use crate::explain;
 use crate::panels::{body, buttons_with_keyboard, hint, live_level, title};
 use crate::widgets::{self, ButtonKind, Choice};
@@ -28,6 +28,8 @@ const CAPTION: f32 = 26.0;
 /// How many microphones are on display at once. The list scrolls then, and the
 /// card does not.
 const MOST_ROWS: usize = 4;
+/// The same in the dialog, which says more around the list.
+const MOST_ROWS_IN_DIALOG: usize = 3;
 
 fn words(ui: &mut Ui, text: String, size: f32, color: Color32) {
     ui.label(RichText::new(text).font(theme::regular(size)).color(color));
@@ -145,33 +147,60 @@ fn microphones(ui: &mut Ui, column: Rect, it: &SettingUp, texts: Texts) -> Optio
     let row = widgets::TILE_HEIGHT + widgets::TILE_GAP;
     let room = column.bottom() - top.y - note.size().y - 6.0;
     let fit = (room / row).floor().max(1.0) as usize;
-    let all = it.microphones().len();
-    let shown = all.min(MOST_ROWS).min(fit);
-    let height = shown as f32 * row - widgets::TILE_GAP;
-    let list = Rect::from_min_size(top, vec2(column.width(), height));
+    let listed = Listed {
+        there: it.microphones().to_vec(),
+        chosen: it.chosen().map(|it| it.id.clone()),
+        default: it.default().map(str::to_owned),
+    };
+    let size = vec2(column.width(), list_height(&listed, MOST_ROWS.min(fit)));
+    let area = Rect::from_min_size(top, size);
+    let pressed = list(ui, area, "microphones", &listed, texts);
+    let below = pos2(column.left(), area.bottom() + 10.0);
+    ui.painter().galley(below, note, theme::TEXT_DIM);
+    pressed
+}
+
+/// How high a [`list`] is that has no more than `rows` on display at once.
+fn list_height(listed: &Listed, rows: usize) -> f32 {
+    let row = widgets::TILE_HEIGHT + widgets::TILE_GAP;
+    listed.there.len().min(rows) as f32 * row - widgets::TILE_GAP
+}
+
+/// The microphones to choose one from, in `area`. They scroll if it is not high
+/// enough for all. `salt` tells this list from others.
+fn list(
+    ui: &mut Ui,
+    area: Rect,
+    salt: impl egui::AsIdSalt,
+    listed: &Listed,
+    texts: Texts,
+) -> Option<Press> {
+    let about = texts.say(Message::SetUpWhich);
+    let all = listed.there.len();
     let mut pressed = None;
-    place(ui, list, |ui| {
+    place(ui, area, |ui| {
         ScrollArea::vertical()
-            .id_salt("microphones")
-            .max_height(height)
+            .id_salt(salt)
+            .max_height(area.height())
             .auto_shrink(false)
             .show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = widgets::TILE_GAP;
-                let marked = it.chosen().map(|it| it.id.clone());
-                let moved = is_new(ui, &(marked, all));
+                let moved = is_new(ui, &(listed.chosen.clone(), all));
                 // Room for the scroll bar.
-                let bar = if all > shown { 14.0 } else { 0.0 };
+                let scrolls = list_height(listed, all) > area.height() + 0.5;
+                let bar = if scrolls { 14.0 } else { 0.0 };
                 let badge = texts.say(Message::SetUpDefault);
-                for microphone in it.microphones() {
+                for microphone in &listed.there {
                     let (name, detail) = name_and_device(microphone);
                     let choice = Choice {
                         about: &about,
                         name,
                         detail,
-                        chosen: it.chosen() == Some(microphone),
+                        chosen: listed.chosen.as_ref() == Some(&microphone.id),
                     };
-                    let badge = it.is_default(microphone).then_some(badge.as_str());
-                    let tile = widgets::tile(ui, column.width() - bar, &choice, badge);
+                    let default = listed.default.as_ref() == Some(&microphone.id);
+                    let badge = default.then_some(badge.as_str());
+                    let tile = widgets::tile(ui, area.width() - bar, &choice, badge);
                     // The mark is what the button goes by. It can be on one
                     // further down from the beginning, or go there by itself.
                     if tile.gained_focus() || (moved && choice.chosen) {
@@ -183,8 +212,6 @@ fn microphones(ui: &mut Ui, column: Rect, it: &SettingUp, texts: Texts) -> Optio
                 }
             });
     });
-    let below = pos2(column.left(), list.bottom() + 10.0);
-    ui.painter().galley(below, note, theme::TEXT_DIM);
     pressed
 }
 
@@ -266,9 +293,8 @@ pub fn dialog(app: &mut App, ctx: &egui::Context) {
     let put_away = panels::dialog("setting up", ctx, |ui| {
         title(ui, &view.title);
         for line in &view.lines {
-            draw_line(ui, line, |ui| {
-                live_level(ui, &texts.say(Message::Microphone), &input);
-            });
+            let press = draw_line(ui, line, view.page, &input, texts);
+            pressed = pressed.take().or(press);
         }
         // The banner is out of sight behind this.
         if let Some(words) = &not_shown {
@@ -277,8 +303,8 @@ pub fn dialog(app: &mut App, ctx: &egui::Context) {
         if !view.buttons.is_empty() {
             ui.add_space(8.0);
             let buttons = view.buttons.into_iter();
-            let buttons = buttons.map(|it| (it.label, it.press)).collect();
-            pressed = buttons_with_keyboard(ui, buttons, new);
+            let buttons = buttons.map(|it| (it.label, it.press, it.enabled)).collect();
+            pressed = buttons_with_keyboard(ui, buttons, new).or(pressed.take());
         }
     });
     // While a setup works, this comes to nothing like any other press.
@@ -290,7 +316,8 @@ pub fn dialog(app: &mut App, ctx: &egui::Context) {
     }
 }
 
-fn draw_line(ui: &mut Ui, line: &Line, level: impl FnOnce(&mut Ui)) {
+/// Draws a line of the page with that number, and says what was pressed on it.
+fn draw_line(ui: &mut Ui, line: &Line, page: u64, input: &Level, texts: Texts) -> Option<Press> {
     let label = |ui: &mut Ui, text: &str, font: FontId, color: Color32| {
         ui.label(RichText::new(text).font(font).color(color));
     };
@@ -305,8 +332,16 @@ fn draw_line(ui: &mut Ui, line: &Line, level: impl FnOnce(&mut Ui)) {
             let (bar, _) = ui.allocate_exact_size(size, Sense::hover());
             widgets::wandering_bar(ui, bar, *way, theme::ACCENT);
         }
-        Line::Level => level(ui),
+        Line::Level => live_level(ui, &texts.say(Message::Microphone), input),
+        Line::Microphones(listed) => {
+            let height = list_height(listed, MOST_ROWS_IN_DIALOG);
+            let size = vec2(ui.available_width(), height);
+            let (area, _) = ui.allocate_exact_size(size, Sense::hover());
+            // With the page, so that one that comes up begins at the top.
+            return list(ui, area, ("microphones", page), listed, texts);
+        }
     }
+    None
 }
 
 #[cfg(test)]

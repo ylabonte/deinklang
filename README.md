@@ -572,15 +572,23 @@ Linux. Its settings are kept in `%APPDATA%\deinklang\config\config.toml`.
     has a list there, and the effect runs only with "Device Default Effects",
     not with "Voice Clarity". Repairing does not change that choice, so the page
     says so as well if the effect does not run although they are on.
+  * **Choose microphone** is there if the microphone is not connected or is
+    switched off: it leads to the page for another one (see below).
   * **Start sound** starts Windows' sound, if that has been off for more than
     five seconds.
   * Others open what is needed: a page of Windows' settings, or the folder with
     the setup's log. For the rest the banner says what to do.
 * **Removing** is in the settings behind the gear. It asks first, stops the
   sound once more, and leaves your settings.
-* What the window cannot do yet, and the setup can from a terminal: put the
-  effect on another microphone. See
-  [Installing and removing](#installing-and-removing).
+* **For another microphone** click the name of the present one at the top. The
+  page lists the others that are connected, and one that you plug in appears by
+  itself. Nothing is changed before you have picked one and pressed **Set up**.
+  Your settings are kept, and all sound stops as it does when a microphone is set
+  up. If it does not work, the setup tries to put the effect back on the
+  microphone it came from. Afterwards choose the new one **in your voice chat
+  too**: on the previous one others hear you unprocessed. The name can only be
+  read where a move is not possible, for instance while Windows' sound is off or
+  if a newer Deinklang is on the microphone.
 * It also shows a setup at work that somebody else has started, and notices
   when the effect is replaced or removed.
 * From then on it looks after the effect: levels, spectrum, all controls,
@@ -684,9 +692,9 @@ times a second, and an unoptimised build does not keep up.
 
 ### Installing and removing
 
-The window does the first installation, updates, repairs and the removal
-([above](#the-window)). The setup it starts for that is a
-program for the terminal as well, which can do more and says more:
+The window does the first installation, updates, repairs, the move to another
+microphone and the removal ([above](#the-window)). The setup it starts for
+that is a program for the terminal as well, which can do more and says more:
 
 ```
 deinklang-apo-setup list                    the microphones, numbered
@@ -973,12 +981,18 @@ was; `uninstall` puts that back.
   so Windows names an unknown publisher. The question can open behind other
   windows, as a flashing symbol in the taskbar, although it always came in front
   in the trial. In front, Windows takes it for a no after about two minutes.
-* Setting up, updating, repairing and removing from the window, and the way to
-  the "Audio enhancements", were tried on Windows 11 in a virtual machine only,
-  with an emulated microphone and no graphics card. That **Repair** is offered
-  also once Windows has switched the enhancements off, what its page says about
-  them, and that a repair in vain is still called that then, is covered by tests
-  only so far.
+* Setting up, updating, repairing and removing from the window, going over to
+  another microphone there, and the way to the "Audio enhancements" were tried on
+  an English Windows 11 in a virtual machine only, with emulated microphones, no
+  effect of a driver and no graphics card. **Repair** once Windows has switched
+  the enhancements off was tried there too, with the effect in the legacy
+  pre-mix slot (LFX) only.
+* If the microphone could not be tested, the page asks whether it is connected
+  and whether another program has it to itself. In the virtual machine neither
+  was so at times: the effect gave an error, or Windows switched the enhancements
+  off just before or during the test. In the second case one more try ended
+  rightly. In the first, the banner goes on offering **Repair**, however often that
+  is in vain.
 * After Windows' question the window came to the front in most of those trials,
   but not in all: Windows can refuse that. The window's button in the taskbar
   flashes then.
@@ -998,6 +1012,23 @@ was; `uninstall` puts that back.
   signed. Remove Deinklang in the window and set it up again:
   if that is the reason, the window asks about
   [unsigned effects](#the-switch-for-unsigned-effects).
+* Going over to another microphone ended in the endpoint slot (EFX) every time in
+  the virtual machine. How it goes with a microphone on which Windows does not run
+  the effect there, with more than two microphones, or when a USB microphone is
+  unplugged meanwhile, has not been tried on Windows.
+* If the setup is ended by force while the sound is stopped, and the window too, a
+  window opened after that says only that replacing Deinklang did not finish. It
+  does not say that the sound is off and has no **Start sound**, and the page for
+  another microphone says that there is none to choose. **Repair** finishes the
+  installation and starts the sound.
+* A USB microphone in another socket can be another microphone to Windows. The
+  effect is then still on the one in the old socket; put it back there, or
+  choose the other one in the window.
+* After a move the window does not look whether the microphone it has left still
+  opens, and says nothing if it does not. Where an effect of the sound card's
+  driver is broken, that can happen (see below).
+* A move switches "Audio enhancements" on for the new microphone as well. Its page
+  does not say so, just as that of the first set-up does not.
 * **Update** and **Repair** switch "Audio enhancements" on for the microphone,
   as [every installation does](#installing-and-removing), and with them the
   effects of the sound card's driver. Their pages say so. Where you have

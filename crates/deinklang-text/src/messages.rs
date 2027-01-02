@@ -510,10 +510,11 @@ messages! {
         en: "Repair {name} on the microphone",
         de: "{name} am Mikrofon reparieren",
     }
-    AskRepair { name: &'a str } => {
-        en: "{name} is set up anew on the same microphone; your settings are \
-             kept.",
-        de: "{name} wird am selben Mikrofon neu eingerichtet; deine \
+    /// It names the microphone: after a move that was broken off, that need not
+    /// be the one the user had before.
+    AskRepair { name: &'a str, microphone: &'a str } => {
+        en: "{name} is set up anew on “{microphone}”; your settings are kept.",
+        de: "{name} wird auf „{microphone}“ neu eingerichtet; deine \
              Einstellungen bleiben.",
     }
     /// For a repair as for an update, whether they are off or not: most states
@@ -584,6 +585,29 @@ messages! {
     RemoveFromMicrophone => {
         en: "Remove from the microphone …",
         de: "Vom Mikrofon entfernen …",
+    }
+    /// Above the microphones the effect can be put on in place of the one it is
+    /// on.
+    AskMoveTitle => {
+        en: "Use another microphone",
+        de: "Anderes Mikrofon verwenden",
+    }
+    /// The one before is not promised, as with an update.
+    AskMove { name: &'a str, microphone: &'a str } => {
+        en: "{name} leaves “{microphone}” for the one you choose here; your \
+             settings are kept. If that does not work, the setup tries to put \
+             it back.",
+        de: "{name} zieht von „{microphone}“ auf das Mikrofon um, das du hier \
+             auswählst; deine Einstellungen bleiben. Klappt das nicht, \
+             versucht das Setup, es zurückzuholen.",
+    }
+    /// In the place of these microphones, also if Windows does not say which
+    /// there are.
+    MoveNoOther => {
+        en: "There is no other microphone to choose at the moment. Connect \
+             one; it appears here by itself.",
+        de: "Im Moment gibt es kein anderes Mikrofon zur Auswahl. Schließ \
+             eines an; es erscheint hier von selbst.",
     }
     AskRemoveTitle { name: &'a str, microphone: &'a str } => {
         en: "Remove {name} from “{microphone}”?",
@@ -798,7 +822,28 @@ messages! {
         de: "Geh danach wieder in deinen Voice-Chat. Hört dich dort niemand, \
              starte das Programm neu.",
     }
-    /// The same where nothing is to be done before it.
+    /// The same once the effect is on another microphone than before.
+    OverMovedCall { microphone: &'a str } => {
+        en: "Then choose “{microphone}” in your voice chat too; on the \
+             previous one others hear you unprocessed. If nobody hears you, \
+             restart that program.",
+        de: "Wähle danach „{microphone}“ auch in deinem Voice-Chat aus; auf \
+             dem bisherigen hören andere dich unbearbeitet. Hört dich \
+             niemand, starte das Programm neu.",
+    }
+    /// The same after a repair. That can finish a move that was broken off, and
+    /// then the voice chat is still on the microphone before. Whether it was one
+    /// is not known, so this is right either way.
+    OverRepairedCall { microphone: &'a str } => {
+        en: "You can join your voice chat again. “{microphone}” has to be chosen \
+             there; on another one others hear you unprocessed. If nobody hears \
+             you, restart that program.",
+        de: "Du kannst wieder in deinen Voice-Chat gehen. Dort muss \
+             „{microphone}“ ausgewählt sein; auf einem anderen hören andere \
+             dich unbearbeitet. Hört dich niemand, starte das Programm neu.",
+    }
+    /// The same as the one for a first set-up where nothing is to be done before
+    /// it.
     OverBackToTheCallNow => {
         en: "You can join your voice chat again. If nobody hears you there, restart that \
              program.",
@@ -899,13 +944,6 @@ messages! {
     OverNoSuchMicrophone => {
         en: "This microphone is not there any more. Nothing was changed.",
         de: "Dieses Mikrofon ist nicht mehr da. Es wurde nichts verändert.",
-    }
-    /// Where a repair cannot do without the microphone it is about.
-    OverGoneForGood { name: &'a str } => {
-        en: "If that microphone does not come back, remove {name} in the \
-             settings menu. Then you can set up another.",
-        de: "Kommt dieses Mikrofon nicht wieder, entferne {name} im \
-             Einstellungsmenü. Dann kannst du ein anderes einrichten.",
     }
     /// Right whether the page has a button for the repair or that was in vain.
     OverUndoIncomplete { name: &'a str } => {

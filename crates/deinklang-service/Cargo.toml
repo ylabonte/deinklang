@@ -9,9 +9,9 @@ publish.workspace = true
 [dependencies]
 rustfft = "6.4.1"
 serde = { version = "1.0.230", features = ["derive"] }
-deinklang-dsp = { version = "0.2.0", path = "../deinklang-dsp" }
-deinklang-engine = { version = "0.2.0", path = "../deinklang-engine" }
-deinklang-text = { version = "0.2.0", path = "../deinklang-text" }
+deinklang-dsp = { version = "0.3.0", path = "../deinklang-dsp" }
+deinklang-engine = { version = "0.3.0", path = "../deinklang-engine" }
+deinklang-text = { version = "0.3.0", path = "../deinklang-text" }
 serde_json = "1.0.157"
 toml = "1.2.3"
 
@@ -26,7 +26,7 @@ signal-hook = { version = "0.4.6", default-features = false, features = ["iterat
 [target.'cfg(windows)'.dependencies]
 # The pipe between the service and its windows, and who may use it. The
 # standard library has pipes only between a program and one it starts.
-deinklang-windows = { version = "0.2.0", path = "../deinklang-windows" }
+deinklang-windows = { version = "0.3.0", path = "../deinklang-windows" }
 windows = { version = "0.101.0", features = [
     "Win32_Foundation",
     "Win32_Security",
